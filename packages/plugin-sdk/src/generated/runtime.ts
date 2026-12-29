@@ -4050,7 +4050,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {

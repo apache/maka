@@ -903,6 +903,7 @@ pub struct Send {
 #[schemars(rename = "AgentOnComplete")]
 pub enum OnComplete {
     NotifyCaller,
+    DeliverToUser,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

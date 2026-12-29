@@ -329,6 +329,16 @@ impl QueueStore {
     ) -> Result<Option<UnixMillis>, StoreError> {
         self.data.query(ReadEntryEnqueuedAt(session, request)).await
     }
+    pub async fn sole_delivery(
+        &self,
+        session: &str,
+        run: RunId,
+        message: &str,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(SoleDelivery(session.to_owned(), run, message.to_owned()))
+            .await
+    }
     pub async fn is_holding(&self, session: String) -> Result<bool, StoreError> {
         self.data.query(IsHolding(session)).await
     }
@@ -741,6 +751,41 @@ impl Query for ReadEntryEnqueuedAt {
         sql::entry_enqueued_at(c, &self.0, &self.1)
     }
 }
+pub fn accepts_worker_result(
+    db: &Connection,
+    session: &str,
+    caller: RunId,
+    message: &str,
+) -> Result<bool, StoreError> {
+    Ok(!sql::holding(db, session)?
+        && !sql::run_is_stopped(db, caller)?
+        && sole_delivery(db, session, caller, message)?)
+}
+
+struct SoleDelivery(String, RunId, String);
+impl Query for SoleDelivery {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        sole_delivery(c, &self.0, self.1, &self.2)
+    }
+}
+
+fn sole_delivery(
+    c: &Connection,
+    session: &str,
+    run: RunId,
+    message: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT count(*)=1 AND count(CASE WHEN message=?3 AND shared=0 THEN 1 END)=1
+             FROM agent_queue_items WHERE session=?1 AND accepted_run=?2",
+    )?
+    .query_row(
+        rusqlite::params![session, run.to_string(), message],
+        |row| row.get(0),
+    )?)
+}
+
 struct IsHolding(String);
 impl Query for IsHolding {
     type Output = bool;

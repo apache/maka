@@ -38,6 +38,52 @@ fn intent_key(binding: Uuid, member: Option<&WorkMemberRef>) -> String {
     }
 }
 
+// A remote mutation is only prepared until the peer confirms it. Commit the
+// receipt, outbox messages and worker version together, then notify subscribers.
+struct ReceiveUpdate {
+    inbox: Inbox,
+    write: WorkWrite,
+    answers: Vec<AppendBakaOutbox>,
+}
+
+impl Statement for ReceiveUpdate {
+    type Value = Option<tokio::sync::watch::Sender<()>>;
+    type Output = ();
+    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Self::Value>, RootError> {
+        if self.inbox.read(db)?.is_some() {
+            return Ok(Prepared {
+                value: None,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let mut notification = Notification::NONE;
+        let mut changed = None;
+        for answer in &self.answers {
+            let out = answer.execute(db)?;
+            notification = notification.combine(out.notification);
+            changed = out.value.1.or(changed);
+        }
+        let write = self.write.execute(db)?;
+        self.inbox.record(db, &Value::Null, None)?;
+        Ok(Prepared {
+            value: changed,
+            changed: true,
+            notification: notification.combine(write.notification),
+        })
+    }
+    fn committed(changed: Self::Value) {
+        if let Some(sender) = changed {
+            sender.send_replace(());
+        }
+    }
+    fn isolated_rejection(error: &RootError) -> bool {
+        Inbox::is_conflict(error)
+            || WorkWrite::isolated_rejection(error)
+            || AppendBakaOutbox::isolated_rejection(error)
+    }
+}
+
 impl Owner {
     pub(super) async fn stage_watch(
         &self,
@@ -317,10 +363,145 @@ impl Owner {
             .is_some())
     }
 
+    async fn receive_worker_answers(
+        &self,
+        update: &WorkUpdate,
+        worker: &WorkMemberRef,
+        revision: u64,
+        answers: &mut Vec<AppendBakaOutbox>,
+        reviews: &mut Vec<(RunId, Terminal)>,
+    ) -> Result<bool, String> {
+        use maka_agent_api::contract::cross_root::{Action, DeliveryRequest, WorkerOutcome};
+        use maka_agent_state::cross_root::OriginalDirectDispatch;
+        let manager = &update.manager_session_id;
+        let id = worker.qualified_id();
+        self.baka.load().await.map_err(|e| e.to_string())?;
+        if update.snapshot.member.archived
+            || !self.baka.is(manager)
+            || self
+                .durable
+                .queue()
+                .is_holding(manager.clone())
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        let mut reported = false;
+        let mut runs = BTreeSet::new();
+        let mut dispatches = BTreeSet::new();
+        for result in &update.answers {
+            if !dispatches.insert(result.original_op_id) || !runs.insert(result.run_id) {
+                continue;
+            }
+            let run = result.run_id;
+            let current = update.snapshot.run == Some(run);
+            let dispatch_id = result.original_op_id.to_string();
+            let receipt = delivery::remote_receipt(manager, &dispatch_id);
+            if let (_, Some(previous)) = self
+                .baka
+                .read::<RunId>(&receipt)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                reported |= current && previous == run;
+                continue;
+            }
+            let Some(value) = self
+                .store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(OriginalDirectDispatch {
+                    owner: self.run_owner(),
+                    op_id: result.original_op_id,
+                    target_root: worker.root_id.clone(),
+                    worker_session: worker.session_id.clone(),
+                    caller_session: manager.clone(),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let original =
+                serde_json::from_value::<DeliveryRequest>(value).map_err(|e| e.to_string())?;
+            let Action::Send {
+                caller: Some(caller),
+                worker_delivery: Some(permit),
+                ..
+            } = original.operation.action
+            else {
+                continue;
+            };
+            if permit.binding_id != update.binding_id
+                || original.operation.source_root != self.data_source.state_domain
+                || original.operation.op_id != result.original_op_id
+            {
+                continue;
+            }
+            if self
+                .baka
+                .has_message(manager, &delivery::delivery_id(&id, run))
+                .await?
+            {
+                reported |= current;
+                continue;
+            }
+            let (text, row, through) = match &result.outcome {
+                WorkerOutcome::Review { terminal } => {
+                    if !current || update.snapshot.terminal.as_ref() == Some(terminal) {
+                        reviews.push((run, terminal.clone()));
+                    }
+                    continue;
+                }
+                WorkerOutcome::Deliver { text, row, through } => (text, row, through),
+            };
+            if current && update.snapshot.terminal != Some(Terminal::Completed) {
+                continue;
+            }
+            let target = self.current_delivery_target(&caller, &id).await?;
+            let Some(target) = target else {
+                reviews.push((run, Terminal::Completed));
+                continue;
+            };
+            if !delivery::suitable_text(text)
+                || !matches!(row,
+                    maka_agent_facts::history::HistoryRowAddress::Live { sequence, .. }
+                        if *sequence > 0 && sequence <= through
+                )
+                || target.remote_binding != Some(update.binding_id)
+                || permit.authorization != target.authorization()?
+                || !self
+                    .delivery_authorized(&id, &caller, &target, revision)
+                    .await?
+            {
+                reviews.push((run, Terminal::Completed));
+                continue;
+            }
+            answers.push(self.prepare_worker_answer(
+                &caller,
+                &target,
+                revision,
+                BakaWorkerResult {
+                    root_id: worker.root_id.clone(),
+                    session_id: worker.session_id.clone(),
+                    run_id: run,
+                    title: update.snapshot.member.title.clone(),
+                    dispatch_id,
+                    through: *through,
+                    row: row.clone(),
+                },
+                text.clone(),
+            )?);
+            reported |= current;
+        }
+        Ok(reported)
+    }
+
     pub(in crate::owner) async fn receive_work_update(
         &self,
         inbox: Inbox,
-        update: WorkUpdate,
+        mut update: WorkUpdate,
         request: Uuid,
     ) -> Result<NativeMutation<Value>, String> {
         let member = WorkMemberRef {
@@ -359,7 +540,7 @@ impl Owner {
             }
         }
         let mut write = self.work_write()?;
-        write.inbox = Some(inbox);
+        let mut answers = Vec::new();
         if let Some(mut watch) = watch {
             let remote = watch.remote.as_mut().ok_or("baka_remote_watch_missing")?;
             if remote.binding_id != update.binding_id
@@ -369,8 +550,26 @@ impl Owner {
                     return Err("baka_work_binding_conflict".into());
                 }
             } else if update.version > remote.version {
-                if update.version != remote.version + 1 {
+                // Leave the next version in the sender's durable outbox until every
+                // review in this batch has its own queue entry.
+                if update.version != remote.version + 1 || !watch.reviews.is_empty() {
                     return Ok(NativeMutation::Returned(json!({"retry":true})));
+                }
+                if !update.answers.is_empty()
+                    && watch.mode == WorkMode::Delegated
+                    && self
+                        .receive_worker_answers(
+                            &update,
+                            &member,
+                            revision.ok_or("baka_remote_watch_missing")?,
+                            &mut answers,
+                            &mut watch.reviews,
+                        )
+                        .await?
+                {
+                    watch.notified = update.snapshot.run;
+                    watch.report = Report::Pending;
+                    update.snapshot.summary = None;
                 }
                 let mut next = update.snapshot;
                 next.member.adopted = watch.adopted;
@@ -426,7 +625,11 @@ impl Owner {
         }
         Ok(NativeMutation::Commit {
             value: Value::Null,
-            change: write.writer.clone().prepare(write),
+            change: write.writer.clone().prepare(ReceiveUpdate {
+                inbox,
+                write,
+                answers,
+            }),
         })
     }
 }

@@ -20,7 +20,7 @@
 use super::*;
 use maka_agent_facts::durable::RunId;
 use maka_agent_state::{
-    cross_root::{PublishWork, WorkRoute, WorkRoutes, WorkTarget},
+    cross_root::{PendingAnswers, PublishWork, WorkRoute, WorkRoutes, WorkTarget},
     session_catalog::SessionProgress,
 };
 
@@ -48,6 +48,22 @@ impl Owner {
                 binding,
             },
         })
+    }
+
+    pub(super) async fn supports_worker_delivery(
+        &self,
+        member: &WorkMemberRef,
+        manager: &str,
+        dispatch: Uuid,
+    ) -> Result<bool, String> {
+        // Probe without submitting work. Retrying a timed-out Send with another policy is unsafe.
+        let op = related_id(dispatch, &["delivery-support"]);
+        let request = self.work_operation(member, manager, op, WorkBinding::DeliverySupport)?;
+        match self.call_root::<bool>(op, request).await {
+            Ok(flag) => Ok(flag),
+            Err(RootCallError::Rejected(_)) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub(in crate::owner) async fn bind_remote_worker(
@@ -123,7 +139,7 @@ impl Owner {
             owner: self.run_owner(),
             root: inbox.source_root.clone(),
             binding_id: match binding {
-                WorkBinding::Bind => inbox.op_id,
+                WorkBinding::Bind | WorkBinding::DeliverySupport => inbox.op_id,
                 WorkBinding::Unbind { binding_id } | WorkBinding::MarkRead { binding_id, .. } => {
                     binding_id
                 }
@@ -135,6 +151,7 @@ impl Owner {
             return Err("cross_root_invalid_work_binding".into());
         }
         let baseline = match binding {
+            WorkBinding::DeliverySupport => return Ok(NativeMutation::Returned(Value::Bool(true))),
             WorkBinding::Bind => {
                 let progress = self
                     .worker_progress(&target.session)
@@ -309,6 +326,7 @@ fn work_update(
     route: &WorkRoute,
     snapshot: WorkSnapshot,
     user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+    answers: Vec<WorkerAnswer>,
 ) -> Result<Outgoing, String> {
     outgoing(Operation {
         op_id: update_id(route.binding_id, &route.root, route.version),
@@ -317,6 +335,7 @@ fn work_update(
         hop_count: 0,
         action: Action::WorkUpdate {
             update: Box::new(WorkUpdate {
+                answers,
                 manager_session_id: route.manager.clone(),
                 binding_id: route.binding_id,
                 version: route.version,
@@ -359,7 +378,7 @@ pub(in crate::owner) fn bind_created(
     let snapshot = created_snapshot(session);
     let route = baseline(inbox, manager, &snapshot, 0)?;
     route.bind(db, owner, &session.id, unbind_id(route.binding_id))?;
-    work_update(&route, snapshot, None)
+    work_update(&route, snapshot, None, Vec::new())
         .map_err(StoreError::InvalidTransition)?
         .insert(db, owner, None)
 }
@@ -477,6 +496,93 @@ impl Owner {
         }
     }
 
+    async fn worker_answers(
+        &self,
+        writer: &DataWriter,
+        session: &str,
+        route: &WorkRoute,
+        snapshot: &WorkSnapshot,
+    ) -> Result<(Vec<Uuid>, Vec<WorkerAnswer>), String> {
+        let pending = writer
+            .query(PendingAnswers {
+                owner: self.run_owner(),
+                session: session.to_owned(),
+                binding_id: route.binding_id,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut settled = Vec::new();
+        if pending.is_empty() {
+            return Ok((settled, Vec::new()));
+        }
+        let mut dispatches = Vec::new();
+        for dispatch in pending {
+            match self
+                .durable
+                .queue()
+                .resolve_message(session.into(), dispatch.message.clone())
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                MessageResolution::Delivered { run, shared } => {
+                    dispatches.push((run, shared, dispatch))
+                }
+                MessageResolution::Cancelled | MessageResolution::Missing => {
+                    settled.push(dispatch.op_id)
+                }
+                MessageResolution::Pending => {}
+            }
+        }
+        let runs = dispatches.iter().map(|(run, _, _)| *run).collect();
+        let states = self
+            .durable
+            .notification_states(self.run_owner(), runs)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut answers = Vec::new();
+        // The current terminal snapshot and its answer must arrive in the same version,
+        // even if recovery finds several older completions for this worker.
+        dispatches.sort_by_key(|(run, _, _)| Some(*run) != snapshot.run);
+        for (run, shared, dispatch) in dispatches {
+            let Some(end) = states.get(&run).and_then(|s| s.terminal.as_ref()) else {
+                continue;
+            };
+            // The run can finish between the progress read and notification lookup.
+            if snapshot.run == Some(run) && snapshot.terminal.is_none() {
+                continue;
+            }
+            settled.push(dispatch.op_id);
+            if snapshot.member.archived {
+                continue;
+            }
+            let outcome = if *end == Terminal::Completed
+                && !shared
+                && let Some(answer) = self
+                    .final_worker_answer(session, run, &dispatch.message)
+                    .await?
+            {
+                WorkerOutcome::Deliver {
+                    text: answer.text,
+                    through: answer.through,
+                    row: answer.row,
+                }
+            } else {
+                WorkerOutcome::Review {
+                    terminal: end.clone(),
+                }
+            };
+            answers.push(WorkerAnswer {
+                original_op_id: dispatch.op_id,
+                run_id: run,
+                outcome,
+            });
+            if answers.len() >= super::MAX_WORKER_ANSWERS {
+                break;
+            }
+        }
+        Ok((settled, answers))
+    }
+
     async fn publish_worker(
         &self,
         writer: &DataWriter,
@@ -492,7 +598,8 @@ impl Owner {
             let Some(progress) = self.worker_progress(&session).await? else {
                 return Ok(PublicationEnd::Stopped);
             };
-            let user_preview = if progress.queue_revision > route.queue_revision {
+            let queue_revision = progress.queue_revision;
+            let user_preview = if queue_revision > route.queue_revision {
                 let mut updates = self
                     .canonical_catalog()?
                     .updates(BTreeMap::from([(session.clone(), route.queue_revision)]))
@@ -504,14 +611,21 @@ impl Owner {
                 if update.queue_revision != progress.queue_revision {
                     continue;
                 }
-                route.queue_revision = update.queue_revision;
                 update.user_preview
             } else {
                 None
             };
             let mut snapshot = self.worker_snapshot(progress, route.adopted).await?;
             let digest = content_digest(&serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?);
-            if digest != route.snapshot_digest || user_preview.is_some() {
+            let (settled, answers) = self
+                .worker_answers(writer, &session, &route, &snapshot)
+                .await?;
+            if !answers.is_empty() && changes.has_changed().map_err(|e| e.to_string())? {
+                continue;
+            }
+            route.queue_revision = queue_revision;
+            let drain = answers.len() >= super::MAX_WORKER_ANSWERS;
+            if digest != route.snapshot_digest || user_preview.is_some() || !settled.is_empty() {
                 if let (Some(run), Some(terminal)) = (snapshot.run, &snapshot.terminal)
                     && route.finished != Some(run)
                 {
@@ -525,10 +639,11 @@ impl Owner {
                 route.snapshot_digest = digest;
                 route.version += 1;
                 let publish = PublishWork {
+                    settled,
                     owner: self.run_owner(),
                     session: session.clone(),
                     previous: update_id(route.binding_id, &route.root, route.version - 1),
-                    outgoing: work_update(&route, snapshot, user_preview)?,
+                    outgoing: work_update(&route, snapshot, user_preview, answers)?,
                     route: route.clone(),
                 };
                 let Some(_producer) = self.producer().await else {
@@ -537,6 +652,9 @@ impl Owner {
                 if !writer.write(publish).await.map_err(|e| e.to_string())? {
                     return Ok(PublicationEnd::Stale);
                 }
+            }
+            if drain {
+                continue;
             }
             changes.changed().await.map_err(|e| e.to_string())?;
         }

@@ -38,6 +38,8 @@ const UNANSWERED_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CompletionRequest {
+    #[serde(default, rename = "deliverTo", skip_serializing_if = "Option::is_none")]
+    deliver_to: Option<baka::delivery::DeliveryTarget>,
     source: maka_agent_facts::durable::ExecutionIdentity,
     #[serde(flatten)]
     backend: notifications::NotificationBackend,
@@ -528,7 +530,13 @@ impl Owner {
             return Err("agent_completion_requires_other_session".into());
         }
         let route = self.return_route(source).await?;
+        let deliver_to = if matches!(option, Some(OnComplete::DeliverToUser)) {
+            Some(self.worker_delivery_target(source, target).await?)
+        } else {
+            None
+        };
         Ok(Some(CompletionRequest {
+            deliver_to,
             managed_at_send: self.baka.is(&source.session_id)
                 && self
                     .baka
@@ -1198,6 +1206,86 @@ impl Owner {
         Ok(())
     }
 
+    async fn try_worker_delivery(
+        &self,
+        worker: &str,
+        recipient: &str,
+        run: RunId,
+        revision: u64,
+        watches: &[EligibleWatch],
+    ) -> Result<bool, String> {
+        let key = baka::delivery::delivery_id(worker, run);
+        if self.baka.has_message(recipient, &key).await? {
+            return Ok(true);
+        }
+        let [watch] = watches else { return Ok(false) };
+        let Some(target) = &watch.request.deliver_to else {
+            return Ok(false);
+        };
+        if !self
+            .delivery_authorized(worker, &watch.request.source, target, revision)
+            .await?
+            || !self
+                .durable
+                .queue()
+                .sole_delivery(recipient, watch.request.source.run_id, &target.message_id)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        if !matches!(watch.placement, QueuePlacement::Completion { .. })
+            || !matches!(
+                watch.resolution,
+                MessageResolution::Delivered { shared: false, .. }
+            )
+            || self
+                .durable
+                .queue()
+                .entry(
+                    recipient.into(),
+                    RequestId(finished_run_identity(worker, run)),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(session) = self
+            .store
+            .get_session::<StoredSessionConfiguration>(worker)
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|s| !s.archived)
+        else {
+            return Ok(false);
+        };
+        let Some(answer) = self
+            .final_worker_answer(worker, run, &watch.entry.message_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.publish_worker_answer(
+            &watch.request.source,
+            target,
+            revision,
+            BakaWorkerResult {
+                root_id: self.data_source.state_domain.clone(),
+                session_id: worker.to_owned(),
+                run_id: run,
+                title: session.configuration.title,
+                dispatch_id: watch.entry.message_id.clone(),
+                through: answer.through,
+                row: answer.row,
+            },
+            answer.text,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn deliver_notice_bucket(
         self: &Arc<Self>,
         worker_session: &str,
@@ -1243,6 +1331,24 @@ impl Owner {
         } else {
             BackgroundGuard::Target(None)
         };
+        if let Notice::Finished {
+            run: Some(run),
+            terminal: Terminal::Completed,
+        } = notice
+            && let BackgroundGuard::Watch { revision, .. } = guard
+            && watches.iter().any(|w| w.request.deliver_to.is_some())
+            && box_future(|| {
+                self.try_worker_delivery(worker_session, recipient, *run, revision, watches)
+            })
+            .await?
+        {
+            for watch in watches {
+                self.mark_baka_completion(worker_session, &watch.entry.message_id, recipient)
+                    .await?;
+                self.retire_completion(&watch.entry).await?;
+            }
+            return Ok(());
+        }
         let request_id = maka_agent_state::queue::RequestId(identity.clone());
         let notification = if let Notice::Attention { cause, .. } = notice {
             if let Some(notified_at) = self

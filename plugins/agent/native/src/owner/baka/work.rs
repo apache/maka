@@ -382,12 +382,13 @@ impl Owner {
                 );
             }
             let (pending, created_at, group) = members.entry(id).or_default();
-            *pending |= watch.mode == WorkMode::Delegated
-                && !member.archived
-                && match finished {
-                    Some(run) => watch.notified != Some(run) || watch.report == Report::Pending,
-                    None => !watch.adopted,
-                };
+            *pending |= !watch.reviews.is_empty()
+                || watch.mode == WorkMode::Delegated
+                    && !member.archived
+                    && match finished {
+                        Some(run) => watch.notified != Some(run) || watch.report == Report::Pending,
+                        None => !watch.adopted,
+                    };
             if let Some(ts) = member_created_at {
                 *created_at = Some(created_at.map_or(ts, |current| current.min(ts)));
             }
@@ -465,7 +466,6 @@ pub(in crate::owner) struct WorkWrite {
     writer: DataWriter,
     mutations: Vec<Mutation>,
     outgoing: Vec<Outgoing>,
-    inbox: Option<Inbox>,
     choices_index: Option<(String, u64)>,
     manager: Option<String>,
     adopt_local: Option<String>,
@@ -510,20 +510,10 @@ impl Statement for WorkWrite {
                 });
             }
         }
-        if let Some(inbox) = &self.inbox {
-            if inbox.read(db)?.is_some() {
-                return Ok(Prepared {
-                    value: (),
-                    changed: false,
-                    notification: Notification::NONE,
-                });
-            }
-            inbox.record(db, &Value::Null, None)?;
-        }
         if self.mutations.is_empty() {
             return Ok(Prepared {
                 value: (),
-                changed: self.inbox.is_some(),
+                changed: false,
                 notification: Notification::NONE,
             });
         }
@@ -535,7 +525,7 @@ impl Statement for WorkWrite {
             .storage
             .prepare_statement(self.mutations.clone(), &self.writer)?
             .execute(db)?;
-        let mut changed = result.changed || self.inbox.is_some();
+        let mut changed = result.changed;
         let mut notification = result.notification.with_topic(CommitTopic::BakaWatches);
         if let Some((worker, run)) = &self.mark_read
             && maka_agent_state::session_catalog::mark_worker_run_read_in_tx(db, worker, *run)?
@@ -593,7 +583,6 @@ impl Owner {
             writer,
             mutations: vec![],
             outgoing: vec![],
-            inbox: None,
             choices_index: None,
             manager: None,
             adopt_local: None,
@@ -866,10 +855,7 @@ impl Owner {
         for (worker, rev, mut watch) in watches {
             watch.work_item_id = ids.contains(worker).then(|| item.id.clone());
             if watch.work_item_id.is_some() {
-                watch.mode = item.mode;
-                if watch.mode == WorkMode::Direct {
-                    watch.report = Report::Idle;
-                }
+                watch.set_mode(item.mode);
             }
             write.put(watch_key(&self.member_key(worker)), rev, &watch)?;
         }
@@ -1016,10 +1002,7 @@ impl Owner {
                             watch.notified = cursor.finished;
                         }
                     }
-                    if mode == WorkMode::Direct {
-                        watch.report = Report::Idle;
-                    }
-                    watch.mode = mode;
+                    watch.set_mode(mode);
                     write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
                 }
                 if explicit {
@@ -1210,10 +1193,23 @@ pub(super) struct RemoteWork {
 }
 
 impl Watch {
+    fn set_mode(&mut self, mode: WorkMode) {
+        if mode == WorkMode::Direct {
+            self.reviews.clear();
+            self.report = Report::Idle;
+        }
+        if self.mode != mode {
+            // A later return to Delegated must not restore a pre-takeover publication grant.
+            self.delivery_epoch = Some(Uuid::new_v4());
+            self.mode = mode;
+        }
+    }
+
     pub(super) fn adopted(mode: WorkMode, notified: Option<RunId>, created_at: u64) -> Self {
         Self {
             mode,
             adopted: true,
+            delivery_epoch: Some(Uuid::new_v4()),
             notified,
             created_at,
             ..Default::default()
@@ -1283,6 +1279,87 @@ impl Owner {
         write.choices_index = Some((open_choices_key(session), revision));
         write.put(key, rev, &current)?;
         Ok(Some(format_open_choices(&items)))
+    }
+
+    pub(in crate::owner) async fn work_facts_for_admission(
+        &self,
+        session: &str,
+        request: &maka_agent_state::queue::PreparedRequest,
+    ) -> Result<Option<(String, WorkWrite)>, String> {
+        let base = self.work_facts_delta(session).await?;
+        if !matches!(
+            request.spec.trigger,
+            maka_agent_facts::durable::Trigger::Message { .. }
+        ) {
+            return Ok(base);
+        }
+        let prefix = format!("{}{session}/", delivery::PENDING);
+        let pending = self.baka.records::<u64>(&prefix).await?;
+        if pending.is_empty() {
+            return Ok(base);
+        }
+        let bytes = self
+            .durable
+            .queue()
+            .content(session.into(), request.id.clone(), request.source.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let origin: RootSourceMessage =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if origin.from_channel || origin.message.origin.is_some() {
+            return Ok(base);
+        }
+        let (mut text, mut write) = match base {
+            Some(pair) => pair,
+            None => (String::new(), self.work_write()?),
+        };
+        let mut delivered = vec![];
+        let mut inline_bytes: usize = 16 * 1024;
+        for (key, (rev, sequence)) in pending.into_iter().rev().take(32) {
+            let message = self
+                .baka
+                .outbox_message(session, sequence)
+                .await?
+                .ok_or("Missing published worker answer")?;
+            let source = message
+                .worker_result
+                .ok_or("Missing worker answer origin")?;
+            let mut item = json!({
+                "alreadyDelivered": true,
+                "sequence": sequence,
+                "replyToMessageId": message.reply_to_message_id,
+                "worker": source,
+                "read": {"sessionId": session, "view":"source","messageId":message.message_id},
+            });
+            item["trace"] = if source.root_id != self.data_source.state_domain {
+                let path = maka_agent_facts::read::ResourceAddress::Session {
+                    session_id: source.session_id.clone(),
+                    through: Some(source.through),
+                    before: None,
+                }
+                .format_qualified(&source.root_id)?;
+                json!({"tool":"Read","input":{"path":path}})
+            } else {
+                json!({"tool":"SessionRead","input":{
+                    "sessionId":source.session_id,
+                    "row":{"position":source.row,"through":source.through}
+                }})
+            };
+            if let Some(left) = inline_bytes.checked_sub(message.text.len()) {
+                inline_bytes = left;
+                item["text"] = message.text.into();
+            }
+            delivered.push(item);
+            write.delete(format!("{prefix}{key}"), rev);
+        }
+        delivered.reverse();
+        let json = serde_json::to_string(&delivered)
+            .map_err(|e| e.to_string())?
+            .replace('<', "\\u003c");
+        text.push_str(&format!(
+            "\n<delivered_worker_answers>\n{json}\n</delivered_worker_answers>"
+        ));
+        Ok(Some((text, write)))
     }
 
     pub(in crate::owner) async fn work_facts_delta(

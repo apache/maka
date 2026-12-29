@@ -3100,9 +3100,20 @@ export const contracts: {
                 required: ['id', 'label'],
               },
               AgentBakaMessage: {
-                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
+                  workerResult: {
+                    description:
+                      'Identifies the worker run when the Host posted its answer directly.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaWorkerResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   discovery: {
                     description:
                       'Original investigation behind this publication, independent of later Baka Turns.',
@@ -3122,11 +3133,13 @@ export const contracts: {
                     minimum: 0,
                   },
                   messageId: {
-                    description: 'The model-chosen idempotency key of the `SendUser` call.',
+                    description:
+                      'Idempotency key chosen by SendUser or assigned by the Host for a worker result.',
                     type: 'string',
                   },
                   index: {
-                    description: 'Position of this message within its `SendUser` call.',
+                    description:
+                      'Position within the publication. A worker result always has index zero.',
                     type: 'integer',
                     format: 'uint32',
                     minimum: 0,
@@ -3170,7 +3183,7 @@ export const contracts: {
                   },
                   turnId: {
                     description:
-                      "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
+                      'Originating Baka Turn, including for a worker result delivered during a later Turn.',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -3181,6 +3194,139 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
+              },
+              AgentBakaWorkerResult: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  dispatchId: {
+                    type: 'string',
+                  },
+                  row: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -12673,6 +12819,16 @@ export const contracts: {
                         type: 'string',
                         const: 'send',
                       },
+                      workerDelivery: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/WorkerDelivery',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                       input: {
                         $ref: '#/$defs/AgentSessionSendInput',
                       },
@@ -13178,6 +13334,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'delivery_support',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'bind',
                       },
                     },
@@ -13226,6 +13393,12 @@ export const contracts: {
               WorkUpdate: {
                 type: 'object',
                 properties: {
+                  answers: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/WorkerAnswer',
+                    },
+                  },
                   managerSessionId: {
                     type: 'string',
                   },
@@ -13254,6 +13427,166 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['managerSessionId', 'bindingId', 'version', 'snapshot'],
+              },
+              WorkerAnswer: {
+                type: 'object',
+                properties: {
+                  originalOpId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  outcome: {
+                    $ref: '#/$defs/WorkerOutcome',
+                  },
+                },
+                additionalProperties: false,
+                required: ['originalOpId', 'runId', 'outcome'],
+              },
+              WorkerOutcome: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deliver',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      row: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                      through: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text', 'row', 'through'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'review',
+                      },
+                      terminal: {
+                        $ref: '#/$defs/Terminal',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'terminal'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               WorkSnapshot: {
                 type: 'object',
@@ -13345,10 +13678,6 @@ export const contracts: {
                   'updatedAt',
                 ],
               },
-              Terminal: {
-                type: 'string',
-                enum: ['completed', 'failed', 'cancelled'],
-              },
               WorkUserProgress: {
                 description:
                   'User turns since the last worker observation. A single publication can\ncover several runs, and a run can consume several user messages.',
@@ -13365,6 +13694,20 @@ export const contracts: {
                   },
                 },
                 required: ['turns', 'preview'],
+              },
+              WorkerDelivery: {
+                type: 'object',
+                properties: {
+                  bindingId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  authorization: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bindingId', 'authorization'],
               },
               AgentSessionSendInput: {
                 type: 'object',
@@ -13395,7 +13738,7 @@ export const contracts: {
                   },
                   onComplete: {
                     description:
-                      'For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.',
+                      'Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentSessionNotifyMode',
@@ -13469,7 +13812,7 @@ export const contracts: {
               },
               AgentSessionNotifyMode: {
                 type: 'string',
-                enum: ['notify_caller', 'none'],
+                enum: ['notify_caller', 'deliver_to_user', 'none'],
               },
               ExecutionIdentity: {
                 type: 'object',
@@ -38706,9 +39049,20 @@ export const contracts: {
                 required: ['id', 'label'],
               },
               AgentBakaMessage: {
-                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
+                  workerResult: {
+                    description:
+                      'Identifies the worker run when the Host posted its answer directly.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaWorkerResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   discovery: {
                     description:
                       'Original investigation behind this publication, independent of later Baka Turns.',
@@ -38728,11 +39082,13 @@ export const contracts: {
                     minimum: 0,
                   },
                   messageId: {
-                    description: 'The model-chosen idempotency key of the `SendUser` call.',
+                    description:
+                      'Idempotency key chosen by SendUser or assigned by the Host for a worker result.',
                     type: 'string',
                   },
                   index: {
-                    description: 'Position of this message within its `SendUser` call.',
+                    description:
+                      'Position within the publication. A worker result always has index zero.',
                     type: 'integer',
                     format: 'uint32',
                     minimum: 0,
@@ -38776,7 +39132,7 @@ export const contracts: {
                   },
                   turnId: {
                     description:
-                      "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
+                      'Originating Baka Turn, including for a worker result delivered during a later Turn.',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -38787,6 +39143,139 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
+              },
+              AgentBakaWorkerResult: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  dispatchId: {
+                    type: 'string',
+                  },
+                  row: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -61536,7 +62025,7 @@ export const contracts: {
             $defs: {
               AgentOnComplete: {
                 type: 'string',
-                enum: ['notify_caller'],
+                enum: ['notify_caller', 'deliver_to_user'],
               },
               QuoteRef: {
                 type: 'object',
@@ -67674,7 +68163,8 @@ export const contracts: {
                 default: null,
               },
               messageId: {
-                description: 'Jump to or around a specific Room messageId.',
+                description:
+                  'Jump to a Room post, or use view "source" to read your own delivered worker answer.',
                 type: ['string', 'null'],
                 default: null,
               },
@@ -67732,7 +68222,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'Read one text body using sessionId and row with through. Continue by passing next unchanged.',
+                      'Read a text body using sessionId and row with through, or a delivered worker messageId\nin your own Baka chat. Continue by passing next unchanged.',
                     type: 'string',
                     const: 'source',
                   },
@@ -70371,7 +70861,7 @@ export const contracts: {
               },
               onComplete: {
                 description:
-                  'For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.',
+                  'Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review.',
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentSessionNotifyMode',
@@ -70445,7 +70935,7 @@ export const contracts: {
               },
               AgentSessionNotifyMode: {
                 type: 'string',
-                enum: ['notify_caller', 'none'],
+                enum: ['notify_caller', 'deliver_to_user', 'none'],
               },
               AgentBackendPreference: {
                 description:
@@ -77082,9 +77572,20 @@ export const contracts: {
                 required: ['id', 'label'],
               },
               AgentBakaMessage: {
-                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
+                  workerResult: {
+                    description:
+                      'Identifies the worker run when the Host posted its answer directly.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaWorkerResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   discovery: {
                     description:
                       'Original investigation behind this publication, independent of later Baka Turns.',
@@ -77104,11 +77605,13 @@ export const contracts: {
                     minimum: 0,
                   },
                   messageId: {
-                    description: 'The model-chosen idempotency key of the `SendUser` call.',
+                    description:
+                      'Idempotency key chosen by SendUser or assigned by the Host for a worker result.',
                     type: 'string',
                   },
                   index: {
-                    description: 'Position of this message within its `SendUser` call.',
+                    description:
+                      'Position within the publication. A worker result always has index zero.',
                     type: 'integer',
                     format: 'uint32',
                     minimum: 0,
@@ -77152,7 +77655,7 @@ export const contracts: {
                   },
                   turnId: {
                     description:
-                      "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
+                      'Originating Baka Turn, including for a worker result delivered during a later Turn.',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -77163,6 +77666,139 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
+              },
+              AgentBakaWorkerResult: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  dispatchId: {
+                    type: 'string',
+                  },
+                  row: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:

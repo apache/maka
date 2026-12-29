@@ -281,6 +281,7 @@ async fn upgraded_standalone_archived_done_work_item_survives_wake_pass() {
         notified: Some(RunId::new()),
         report: Report::Idle,
         remote: None,
+        ..Default::default()
     };
     write
         .put(format!("{ITEMS}{item_id}"), None, &record)

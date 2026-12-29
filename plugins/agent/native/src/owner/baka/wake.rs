@@ -47,6 +47,8 @@ pub(super) fn watch_key(worker: &str) -> String {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Watch {
     pub(super) mode: WorkMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delivery_epoch: Option<uuid::Uuid>,
     pub(super) adopted: bool,
     pub(super) work_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +58,8 @@ pub(super) struct Watch {
     pub(super) notified: Option<RunId>,
     pub(super) report: Report,
     pub(super) created_at: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) reviews: Vec<(RunId, Terminal)>,
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -239,23 +243,30 @@ impl Baka {
         &self,
         worker: &str,
         revision: Option<u64>,
-        watch: Watch,
+        mut watch: Watch,
         run: RunId,
     ) -> Result<(), StoreError> {
+        if watch
+            .reviews
+            .last()
+            .is_some_and(|(pending, _)| *pending == run)
+        {
+            watch.reviews.pop();
+        }
+        if watch
+            .remote
+            .as_ref()
+            .is_none_or(|remote| remote.snapshot.run == Some(run))
+        {
+            watch.notified = Some(run);
+            watch.report = if watch.mode == WorkMode::Delegated {
+                Report::Pending
+            } else {
+                Report::Idle
+            };
+        }
         self.storage
-            .batch(vec![Self::mutation(
-                watch_key(worker),
-                revision,
-                &Watch {
-                    notified: Some(run),
-                    report: if watch.mode == WorkMode::Delegated {
-                        Report::Pending
-                    } else {
-                        Report::Idle
-                    },
-                    ..watch
-                },
-            )?])
+            .batch(vec![Self::mutation(watch_key(worker), revision, &watch)?])
             .await
             .map(drop)
     }
@@ -510,7 +521,7 @@ impl Owner {
                     .map(|run| (id.clone(), run))
             })
             .collect();
-        let consumed = if awaiting.is_empty() {
+        let mut consumed = if awaiting.is_empty() {
             BTreeSet::new()
         } else {
             self.durable
@@ -540,15 +551,40 @@ impl Owner {
                     continue;
                 }
             };
+            // A published answer has a durable receipt but no Baka run to consume a notice.
+            if let Some(run) = watch.notified
+                && watch.report == Report::Pending
+                && !consumed.contains(&run)
+                && self
+                    .baka
+                    .has_message(&baka, &delivery::delivery_id(&worker, run))
+                    .await?
+            {
+                consumed.insert(run);
+            }
             if let Some(remote) = &watch.remote {
                 if remote.manager_session_id != baka {
                     continue;
                 }
                 let snapshot = &remote.snapshot;
+                if let Some((run, terminal)) = watch.reviews.last() {
+                    terminal_candidates.push(TerminalWake {
+                        source: WakeSource {
+                            worker,
+                            revision: revision.expect("live watch revision"),
+                            run: *run,
+                        },
+                        title: snapshot.member.title.clone(),
+                        terminal: terminal.clone(),
+                        watch,
+                    });
+                    continue;
+                }
                 let Some(run) = snapshot.run else {
                     continue;
                 };
-                if consumed.contains(&run)
+                if watch.notified == Some(run)
+                    && consumed.contains(&run)
                     && watch.report == Report::Pending
                     && !snapshot.member.working
                 {
@@ -767,6 +803,16 @@ impl Owner {
                 outcome.needs_poll_retry = true;
                 continue;
             }
+            if self
+                .baka
+                .has_message(&baka, &delivery::delivery_id(worker, run))
+                .await?
+            {
+                if !self.remember(&wake, watch).await? {
+                    outcome.needs_poll_retry |= self.owns(worker);
+                }
+                continue;
+            }
             // The completion path may already have reported this Run.
             let reported = RequestId(crate::owner::completions::finished_run_identity(
                 worker, run,
@@ -806,7 +852,12 @@ impl Owner {
             };
             let run_label = run.to_string();
             let inline = if let Some(remote) = &watch.remote {
-                crate::owner::completions::inline_reply(remote.snapshot.summary.as_deref())
+                let summary = remote
+                    .snapshot
+                    .summary
+                    .as_deref()
+                    .filter(|_| remote.snapshot.run == Some(run));
+                crate::owner::completions::inline_reply(summary)
             } else {
                 match self.run_result(worker, run, &terminal).await {
                     Ok(result) => result.inline(),
@@ -3136,8 +3187,37 @@ mod tests {
             .await
             .unwrap();
         assert_wake(finished, "build failed on remote").await;
+        let (rev, stored) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let mut watch = stored.unwrap();
+        assert_eq!(watch.notified, Some(run));
+
+        // Recovery can include a failure and a newer published result in one version.
+        let missed = RunId::new();
+        let published = RunId::new();
+        let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+        snapshot.run = Some(published);
+        snapshot.terminal = Some(Terminal::Completed);
+        snapshot.member.failed = false;
+        snapshot.summary = None;
+        watch.notified = Some(published);
+        watch.report = Report::Pending;
+        watch.reviews.push((missed, Terminal::Failed));
+        storage
+            .batch(vec![Baka::mutation(key.clone(), rev, &watch).unwrap()])
+            .await
+            .unwrap();
+        assert_wake(wake_request_id(&worker, missed), &missed.to_string()).await;
+        assert!(
+            queue
+                .entry(baka.clone(), wake_request_id(&worker, published))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (_, stored) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
-        assert_eq!(stored.unwrap().notified, Some(run));
+        let stored = stored.unwrap();
+        assert_eq!(stored.notified, Some(published));
+        assert!(stored.reviews.is_empty());
         drop(gate);
         fx.close().await;
     }

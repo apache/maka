@@ -895,6 +895,10 @@ impl Owner {
         session_id: &str,
         chunk: &BakaMessage,
     ) -> Result<Option<(String, Vec<ChannelAttachmentRef>)>, String> {
+        // These publications are authorized only for the original in-app Baka chat.
+        if chunk.worker_result.is_some() {
+            return Ok(Some((String::new(), vec![])));
+        }
         let caps = ChannelMediaCapabilities::for_kind(&account.channel_kind);
         let mut staged: Vec<ChannelAttachmentRef> = Vec::new();
         let mut degraded_notes = Vec::new();
@@ -8392,6 +8396,7 @@ mod tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m-other".into(),
@@ -8412,6 +8417,7 @@ mod tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m-later".into(),
@@ -9140,6 +9146,7 @@ mod tests {
                 expected_revision: None,
                 data: maka_plugin_core::storage::Data::Present(
                     serde_json::to_value(crate::contract::BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -9327,6 +9334,7 @@ mod tests {
                 expected_revision: None,
                 data: maka_plugin_core::storage::Data::Present(
                     serde_json::to_value(crate::contract::BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: 1,
                         message_id: "m-1".into(),

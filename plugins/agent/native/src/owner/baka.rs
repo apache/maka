@@ -17,9 +17,9 @@
  * under the License.
  */
 
-//! Baka mode: one persistent Session per installation. The model reaches its user
-//! only through `SendUser`; recorded messages form a Host-owned outbox kept apart
-//! from Run state, so a crash neither loses nor repeats a recorded message.
+//! Baka mode keeps one persistent Session per installation. Baka replies and
+//! authorized worker results share a Host-owned outbox separate from Run state,
+//! so a crash neither loses nor repeats a recorded message.
 //!
 //! The registered Baka record is the only source of Baka identity. Tool grants,
 //! recovery and `SendUser` all consult it, so forks and Sessions derived from the
@@ -232,6 +232,7 @@ enum Appended {
 }
 
 struct AppendBakaOutbox {
+    delivery: Option<delivery::Publication>,
     storage: Arc<maka_host_runtime::storage::Storage>,
     changed: tokio::sync::watch::Sender<()>,
     writer: maka_event_log::root_store::DataWriter,
@@ -358,6 +359,21 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                 data: Data::Present(serde_json::to_value(&call)?),
             },
         ];
+        if let Some(publication) = &self.delivery {
+            self.check_delivery(db, publication)?;
+            if publication.remote {
+                mutations.push(Mutation {
+                    key: delivery::remote_receipt(&self.session, &publication.source.dispatch_id),
+                    expected_revision: None,
+                    data: Data::Present(serde_json::to_value(publication.source.run_id)?),
+                });
+            }
+            mutations.push(Mutation {
+                key: format!("{}{}/{:020}", delivery::PENDING, self.session, call.first),
+                expected_revision: None,
+                data: Data::Present(serde_json::json!(call.first)),
+            });
+        }
         for (index, item) in self.messages.iter().enumerate() {
             if let Some(handoff) = &item.handoff {
                 self.check_handoff(db, handoff)?;
@@ -384,6 +400,7 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
                 data: Data::Present(serde_json::to_value(&BakaMessage {
+                    worker_result: self.delivery.as_ref().map(|d| d.source.clone()),
                     discovery: self.discovery.clone(),
                     sequence,
                     message_id: self.message_id.clone(),
@@ -505,6 +522,7 @@ fn message_key(session: &str, sequence: u64) -> String {
 }
 
 mod choices;
+pub(super) mod delivery;
 mod publication;
 mod wake;
 mod work;
@@ -913,6 +931,7 @@ impl Baka {
         }
         writer
             .write(AppendBakaOutbox {
+                delivery: None,
                 storage: self.storage.clone(),
                 changed: self.changed.clone(),
                 writer: writer.clone(),
@@ -1441,6 +1460,9 @@ fn prepare_baka_reply(
     automation: bool,
 ) -> Result<PreparedBakaReply, ToolRejection> {
     let message_id = message_id.trim().to_owned();
+    if message_id.starts_with(delivery::MESSAGE_PREFIX) {
+        return Err(invalid("Reserved Host message ID"));
+    }
     if message_id.is_empty() {
         return Err(invalid("messageId must not be empty"));
     }
@@ -3411,6 +3433,9 @@ pub(super) fn prompt_settings() -> Configuration {
 }
 
 #[cfg(test)]
+mod delivery_tests;
+
+#[cfg(test)]
 mod prompt_tests {
     use super::*;
     use maka_agent_facts::i18n::baka as baka_i18n;
@@ -4213,6 +4238,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "su-1".into(),
@@ -4433,6 +4459,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -4484,6 +4511,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -4546,6 +4574,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "mb1".into(),
@@ -5097,6 +5126,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -5117,6 +5147,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -5373,6 +5404,7 @@ mod prompt_tests {
         let mut mutations = Vec::with_capacity(251);
         for seq in 1..=250u64 {
             let msg = BakaMessage {
+                worker_result: None,
                 sequence: seq,
                 message_id: format!("m-{seq}"),
                 index: 0,
@@ -5452,6 +5484,7 @@ mod prompt_tests {
         let mut sparse_mutations = Vec::new();
         for seq in [1u64, 50, 200] {
             let msg = BakaMessage {
+                worker_result: None,
                 sequence: seq,
                 message_id: format!("sm-{seq}"),
                 index: 0,
@@ -5660,6 +5693,7 @@ mod prompt_tests {
                 expected_revision: None,
                 data: Data::Present(
                     serde_json::to_value(BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -5893,6 +5927,7 @@ mod prompt_tests {
                 expected_revision: None,
                 data: Data::Present(
                     serde_json::to_value(BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -6121,7 +6156,7 @@ mod prompt_tests {
         }
     }
 
-    async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
         let opened = fx
             .mutate(
                 "openBaka",
@@ -6132,7 +6167,7 @@ mod prompt_tests {
         opened["sessionId"].as_str().expect("baka session").into()
     }
 
-    async fn send_baka(
+    pub(super) async fn send_baka(
         fx: &super::settings_test_support::Boundary,
         baka_id: &str,
         message: &str,

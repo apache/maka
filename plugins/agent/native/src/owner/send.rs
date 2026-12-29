@@ -594,6 +594,9 @@ impl Owner {
             return Err("agent_message_invalid".into());
         }
         let mut input = input;
+        if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+            input.delivery = Some(SendDelivery::Queue);
+        }
         input.stage_context = input
             .stage_context
             .and_then(maka_agent_facts::input::StageContextRef::normalize);
@@ -603,6 +606,9 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+                return Err("Room posts cannot deliver worker answers".into());
+            }
             if input.on_complete.is_some()
                 && parent
                     .identity
