@@ -17,18 +17,23 @@
  * under the License.
  */
 
-use super::{MEDIA_MIME_PREFIX, MEDIA_PREFIX, MEDIA_SUFFIX, key_prefix_order, key_units, number};
+use super::{
+    MEDIA_MIME_PREFIX, MEDIA_PREFIX, MEDIA_SUFFIX, index, key_prefix_order, key_units, number,
+};
 use crate::{
     model::prompt_source::source::{
         ByteCursor, ByteSource, ChargedBuffer, JsonSource, NextRecipe, ReadSource, RecipeCursor,
         RecipeSource, SourceBudget, SourceBytes, SourceRead, TextEncoding, TextSource,
-        json::{self, ArrayCursor, JsonKind, JsonValue, ObjectCursor, number::NumberValidator},
+        json::{
+            self, ArrayCursor, JsonFieldSpans, JsonKind, JsonValue, ObjectCursor,
+            number::NumberValidator,
+        },
         text,
     },
     tool_output::DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE,
 };
 use bytes::Bytes;
-use std::{io, mem::size_of, ops::Range, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, io, mem::size_of, ops::Range, sync::Arc};
 
 /// Archive body bytes, not the original projection JSON or decoded text bytes.
 /// The supplied source retains its original custody; this adapter has no locator.
@@ -93,10 +98,13 @@ enum Plan {
         first: bool,
         nonempty: bool,
     },
-    Object {
+    SortedObject {
         fields: Directory,
         at: usize,
-        stable: bool,
+    },
+    Object {
+        fields: Box<EcmaFields>,
+        first: bool,
     },
     Done,
 }
@@ -198,7 +206,7 @@ impl Cursor {
                         Some(literal(end))
                     }
                 },
-                Plan::Object { fields, at, stable } => {
+                Plan::SortedObject { fields, at } => {
                     if *at == fields.len() {
                         let end = if *at == 0 {
                             b"{}" as &'static [u8]
@@ -209,18 +217,25 @@ impl Cursor {
                         Some(literal(end))
                     } else {
                         let (key, value) = fields.field(*at)?;
-                        let prefix = if *at == 0 {
-                            b"{" as &'static [u8]
-                        } else {
-                            b","
-                        };
-                        *at += 1;
-                        Some(joined([
-                            literal(prefix),
+                        let next = object_field(
+                            *at == 0,
                             text::json_string(key, self.budget.clone()).into_bytes(),
-                            literal(b":"),
-                            child(value, Mode::Json(*stable)),
-                        ]))
+                            value,
+                            true,
+                        );
+                        *at += 1;
+                        Some(next)
+                    }
+                }
+                Plan::Object { fields, first } => {
+                    if let Some((key, value)) = fields.next(self.budget.clone()).await? {
+                        let next = object_field(*first, key, value, false);
+                        *first = false;
+                        Some(next)
+                    } else {
+                        let end = if *first { b"{}" as &'static [u8] } else { b"}" };
+                        self.plan = Plan::Done;
+                        Some(literal(end))
                     }
                 }
                 Plan::Done => {
@@ -261,49 +276,57 @@ impl ByteSource for Joined {
     }
 }
 
+pub(crate) enum ProjectionBody {
+    Text(TextSource),
+    Json(JsonValue),
+    Content(JsonSource),
+}
+
+pub(crate) async fn projection_body(
+    source: &JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<ProjectionBody> {
+    let [kind, text_value, value, parts] =
+        schema(source, ["kind", "text", "value", "parts"], budget.clone()).await?;
+    let kind = required(kind)?.text()?;
+    if json::text_eq(&kind, "text", budget.clone()).await? && value.is_none() && parts.is_none() {
+        Ok(ProjectionBody::Text(required(text_value)?.text()?))
+    } else if json::text_eq(&kind, "json", budget.clone()).await?
+        && text_value.is_none()
+        && parts.is_none()
+    {
+        Ok(ProjectionBody::Json(required(value)?))
+    } else if json::text_eq(&kind, "content", budget.clone()).await?
+        && text_value.is_none()
+        && value.is_none()
+    {
+        Ok(ProjectionBody::Content(required(parts)?.source))
+    } else if json::text_eq(&kind, "failure", budget.clone()).await?
+        && text_value.is_none()
+        && value.is_none()
+        && parts.is_none()
+    {
+        Ok(ProjectionBody::Text(inline_text(
+            DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE,
+        )))
+    } else {
+        Err(invalid("invalid durable projection"))
+    }
+}
+
 async fn initialize(
     source: JsonSource,
     mode: Mode,
     budget: Arc<dyn SourceBudget>,
 ) -> io::Result<Plan> {
     match mode {
-        Mode::Projection => {
-            let [kind, text_value, value, parts] =
-                schema(&source, ["kind", "text", "value", "parts"], budget.clone()).await?;
-            let kind = required(kind)?.text()?;
-            if json::text_eq(&kind, "text", budget.clone()).await?
-                && value.is_none()
-                && parts.is_none()
-            {
-                Ok(sequence([text::json_string(
-                    required(text_value)?.text()?,
-                    budget,
-                )
-                .into_bytes()]))
-            } else if json::text_eq(&kind, "json", budget.clone()).await?
-                && text_value.is_none()
-                && parts.is_none()
-            {
-                Ok(Plan::Init(required(value)?.source, Mode::Json(false)))
-            } else if json::text_eq(&kind, "content", budget.clone()).await?
-                && text_value.is_none()
-                && value.is_none()
-            {
-                Ok(Plan::Init(required(parts)?.source, Mode::Parts))
-            } else if json::text_eq(&kind, "failure", budget.clone()).await?
-                && text_value.is_none()
-                && value.is_none()
-                && parts.is_none()
-            {
-                Ok(sequence([text::json_string(
-                    inline_text(DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE),
-                    budget,
-                )
-                .into_bytes()]))
-            } else {
-                Err(invalid("invalid durable projection"))
+        Mode::Projection => match projection_body(&source, budget.clone()).await? {
+            ProjectionBody::Text(text) => {
+                Ok(sequence([text::json_string(text, budget).into_bytes()]))
             }
-        }
+            ProjectionBody::Json(value) => Ok(Plan::Init(value.source, Mode::Json(false))),
+            ProjectionBody::Content(parts) => Ok(Plan::Init(parts, Mode::Parts)),
+        },
         Mode::Parts => Ok(Plan::Array {
             cursor: ArrayCursor::open(source, budget).await?,
             mode: Mode::Part,
@@ -325,10 +348,13 @@ async fn initialize(
                 first: true,
                 nonempty: false,
             }),
-            JsonKind::Object => Ok(Plan::Object {
-                fields: Directory::open(source, stable, budget).await?,
+            JsonKind::Object if stable => Ok(Plan::SortedObject {
+                fields: Directory::open(source, budget).await?,
                 at: 0,
-                stable,
+            }),
+            JsonKind::Object => Ok(Plan::Object {
+                fields: Box::new(EcmaFields::open(source, budget).await?),
+                first: true,
             }),
             JsonKind::String => Ok(sequence([text::json_string(
                 TextSource::new(source.into_bytes(), TextEncoding::JsonString),
@@ -393,45 +419,47 @@ async fn schema<const N: usize>(
 }
 
 async fn part_text(source: JsonSource, budget: Arc<dyn SourceBudget>) -> io::Result<TextSource> {
-    let [kind, text_value, image, audio] =
-        schema(&source, ["kind", "text", "image", "audio"], budget.clone()).await?;
+    let [kind, text_value, image, audio, video] = schema(
+        &source,
+        ["kind", "text", "image", "audio", "video"],
+        budget.clone(),
+    )
+    .await?;
     let kind = required(kind)?.text()?;
-    if json::text_eq(&kind, "text", budget.clone()).await? && image.is_none() && audio.is_none() {
-        return required(text_value)?.text();
-    }
-    if text_value.is_some() {
-        return Err(invalid("invalid projection part"));
-    }
-    let media = if json::text_eq(&kind, "artifact", budget.clone()).await? && audio.is_none() {
-        let [mime, reference, detail] = schema(
-            &required(image)?.source,
-            ["mimeType", "ref", "detail"],
-            budget.clone(),
-        )
-        .await?;
-        if let Some(detail) = detail
-            && detail.kind != JsonKind::Null
-        {
-            let detail = detail.text()?;
-            let mut valid = false;
-            for name in ["auto", "low", "high", "original"] {
-                valid |= json::text_eq(&detail, name, budget.clone()).await?;
-            }
-            if !valid {
-                return Err(invalid("invalid image detail"));
-            }
+    let media = match (text_value, image, audio, video) {
+        (Some(text), None, None, None) if json::text_eq(&kind, "text", budget.clone()).await? => {
+            return text.text();
         }
-        (required(mime)?.text()?, required(reference)?.source)
-    } else if json::text_eq(&kind, "audio", budget.clone()).await? && image.is_none() {
-        let [mime, reference] = schema(
-            &required(audio)?.source,
-            ["mimeType", "ref"],
-            budget.clone(),
-        )
-        .await?;
-        (required(mime)?.text()?, required(reference)?.source)
-    } else {
-        return Err(invalid("invalid projection part"));
+        (None, Some(image), None, None)
+            if json::text_eq(&kind, "artifact", budget.clone()).await? =>
+        {
+            let [mime, reference, detail] =
+                schema(&image.source, ["mimeType", "ref", "detail"], budget.clone()).await?;
+            if let Some(detail) = detail
+                && detail.kind != JsonKind::Null
+            {
+                let detail = detail.text()?;
+                let mut valid = false;
+                for name in ["auto", "low", "high", "original"] {
+                    valid |= json::text_eq(&detail, name, budget.clone()).await?;
+                }
+                if !valid {
+                    return Err(invalid("invalid image detail"));
+                }
+            }
+            (required(mime)?.text()?, required(reference)?.source)
+        }
+        (None, None, Some(media), None)
+            if json::text_eq(&kind, "audio", budget.clone()).await? =>
+        {
+            media_fields(media, budget.clone()).await?
+        }
+        (None, None, None, Some(media))
+            if json::text_eq(&kind, "video", budget.clone()).await? =>
+        {
+            media_fields(media, budget.clone()).await?
+        }
+        _ => return Err(invalid("invalid projection part")),
     };
     let [kind, session, path] = schema(
         &media.1,
@@ -454,6 +482,14 @@ async fn part_text(source: JsonSource, budget: Arc<dyn SourceBudget>) -> io::Res
         ])),
         budget,
     ))
+}
+
+async fn media_fields(
+    media: JsonValue,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<(TextSource, JsonSource)> {
+    let [mime, reference] = schema(&media.source, ["mimeType", "ref"], budget).await?;
+    Ok((required(mime)?.text()?, required(reference)?.source))
 }
 struct TextPieces([TextSource; 5]);
 struct TextPiecesCursor {
@@ -481,120 +517,228 @@ impl RecipeCursor<TextSource> for TextPiecesCursor {
     }
 }
 
-// Fixed records avoid a heap allocation or source handle per field. Keys alone
-// are decoded for sorting; opaque values remain ranges under the original owner.
-const RECORD: usize = 56;
-struct Arena {
-    buffer: Option<ChargedBuffer>,
-    used: usize,
+fn object_field(first: bool, key: SourceBytes, value: JsonSource, stable: bool) -> SourceBytes {
+    joined([
+        literal(if first { b"{" } else { b"," }),
+        key,
+        literal(b":"),
+        child(value, Mode::Json(stable)),
+    ])
 }
-impl Arena {
-    fn new() -> Self {
-        Self {
-            buffer: None,
-            used: 0,
-        }
-    }
-    fn bytes(&self) -> &[u8] {
-        self.buffer
-            .as_ref()
-            .map_or(&[], |buffer| &buffer.as_ref()[..self.used])
-    }
-    async fn append(&mut self, bytes: &[u8], budget: &Arc<dyn SourceBudget>) -> io::Result<()> {
-        let needed = self
-            .used
-            .checked_add(bytes.len())
-            .ok_or_else(|| invalid("archive directory overflow"))?;
-        if self
-            .buffer
-            .as_ref()
-            .is_none_or(|buffer| buffer.as_ref().len() < needed)
-        {
-            let previous = self
-                .buffer
-                .as_ref()
-                .map_or(0, |buffer| buffer.as_ref().len());
-            let capacity = needed.max(previous.saturating_mul(2)).max(RECORD);
-            let mut buffer = budget.allocate(capacity).await?;
-            if buffer.as_ref().len() < capacity {
-                return Err(invalid("short archive work allocation"));
+
+async fn indexed_field(
+    cursor: &mut ObjectCursor,
+) -> io::Result<Option<(JsonFieldSpans, Option<u32>)>> {
+    let mut key = [0u8; 10];
+    let mut length = 0;
+    let field = cursor
+        .next_spans_with_key(|text| {
+            if let Some(slot) = key.get_mut(length..length + text.len()) {
+                slot.copy_from_slice(text.as_bytes());
             }
-            buffer.as_mut()[..self.used].copy_from_slice(self.bytes());
-            self.buffer = Some(buffer);
-        }
-        self.buffer.as_mut().expect("reserved directory").as_mut()[self.used..needed]
-            .copy_from_slice(bytes);
-        self.used = needed;
-        Ok(())
-    }
+            length += text.len();
+        })
+        .await?;
+    let index = key
+        .get(..length)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(index);
+    Ok(field.map(|field| (field, index)))
 }
-struct Directory {
+
+const INDEX_RECORD: usize = 20;
+const INDEX_CHUNK: usize = 512;
+type IndexedField = (u32, u64, u64);
+
+fn index_record(record: &[u8]) -> IndexedField {
+    (
+        u32::from_le_bytes(record[..4].try_into().expect("array index")),
+        read(record, 4),
+        read(record, 12),
+    )
+}
+
+struct EcmaFields {
     source: JsonSource,
-    records: Arena,
-    keys: Arena,
+    indices: Vec<ChargedBuffer>,
+    order: BinaryHeap<Reverse<(IndexedField, usize, usize)>>,
+    ordinary: Option<ObjectCursor>,
+    ordered: bool,
 }
-impl Directory {
-    async fn open(
-        source: JsonSource,
-        stable: bool,
-        budget: Arc<dyn SourceBudget>,
-    ) -> io::Result<Self> {
+
+impl EcmaFields {
+    async fn open(source: JsonSource, budget: Arc<dyn SourceBudget>) -> io::Result<Self> {
         let mut cursor = ObjectCursor::open(source.clone(), budget.clone()).await?;
-        let mut directory = Self {
-            source,
-            records: Arena::new(),
-            keys: Arena::new(),
+        let mut previous = None;
+        let ordered = loop {
+            let Some((_, index)) = indexed_field(&mut cursor).await? else {
+                break true;
+            };
+            if index.is_some_and(|index| previous.is_some_and(|prev| index <= prev)) {
+                break false;
+            }
+            previous = Some(index.unwrap_or(u32::MAX));
         };
-        let mut work = budget.allocate(4096).await?;
-        while let Some(spans) = cursor.next_spans().await? {
-            let start = directory.keys.used;
-            let key = TextSource::new(
-                directory.source.bytes().slice(spans.key_range.clone())?,
-                TextEncoding::JsonString,
-            );
-            let mut key_cursor = text::cursor(key, budget.clone());
+        drop(cursor);
+        if ordered {
+            return Ok(Self {
+                ordinary: Some(ObjectCursor::open(source.clone(), budget).await?),
+                source,
+                indices: Vec::new(),
+                order: BinaryHeap::new(),
+                ordered,
+            });
+        }
+        let mut cursor = ObjectCursor::open(source.clone(), budget.clone()).await?;
+        let mut indices: Vec<ChargedBuffer> = Vec::new();
+        let mut count = 0usize;
+        while let Some((field, index)) = indexed_field(&mut cursor).await? {
+            let Some(index) = index else { continue };
+            if count.is_multiple_of(INDEX_CHUNK) {
+                let mut chunk = budget.allocate(INDEX_CHUNK * INDEX_RECORD).await?;
+                chunk.limit(INDEX_CHUNK * INDEX_RECORD);
+                indices.push(chunk);
+            }
+            let chunk = indices.last_mut().expect("index chunk");
+            let start = (count % INDEX_CHUNK) * INDEX_RECORD;
+            let record = &mut chunk.as_mut()[start..start + INDEX_RECORD];
+            record[..4].copy_from_slice(&index.to_le_bytes());
+            record[4..12].copy_from_slice(&field.value_range.start.to_le_bytes());
+            record[12..].copy_from_slice(&field.value_range.end.to_le_bytes());
+            count += 1;
+        }
+        if !count.is_multiple_of(INDEX_CHUNK) {
+            indices
+                .last_mut()
+                .expect("index chunk")
+                .limit(count % INDEX_CHUNK * INDEX_RECORD);
+        }
+        let mut order = BinaryHeap::new();
+        for (chunk, buffer) in indices.iter_mut().enumerate() {
+            let records = buffer.as_mut().as_chunks_mut::<INDEX_RECORD>().0;
+            records.sort_unstable_by_key(|record| index_record(record));
+            order.push(Reverse((index_record(&records[0]), chunk, 0)));
+        }
+        Ok(Self {
+            source,
+            indices,
+            order,
+            ordinary: None,
+            ordered,
+        })
+    }
+
+    async fn next(
+        &mut self,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<Option<(SourceBytes, JsonSource)>> {
+        if let Some(Reverse(((index, start, end), chunk, at))) = self.order.pop() {
+            let records = self.indices[chunk].as_ref().as_chunks::<INDEX_RECORD>().0;
+            if let Some(next) = records.get(at + 1) {
+                self.order
+                    .push(Reverse((index_record(next), chunk, at + 1)));
+            }
+            let key = SourceBytes::Inline(Bytes::from(format!("\"{index}\"")));
+            return Ok(Some((
+                key,
+                JsonSource::new(self.source.bytes().slice(start..end)?),
+            )));
+        }
+        if self.ordinary.is_none() {
+            self.indices.clear();
+            self.ordinary = Some(ObjectCursor::open(self.source.clone(), budget.clone()).await?);
+        }
+        let ordinary = self.ordinary.as_mut().expect("open object");
+        let field = if self.ordered {
+            ordinary.next_spans().await?
+        } else {
             loop {
-                let read = key_cursor.read_chunk(work).await?;
-                checked_read(&read)?;
-                directory
-                    .keys
-                    .append(&read.buffer.as_ref()[..read.bytes_read], &budget)
-                    .await?;
-                work = read.buffer;
-                if read.eof {
-                    break;
+                match indexed_field(ordinary).await? {
+                    Some((_, Some(_))) => {}
+                    field => break field.map(|(spans, _)| spans),
                 }
             }
-            let mut record = [0; RECORD];
+        };
+        field
+            .map(|field| {
+                let key = TextSource::new(
+                    ordinary.short_token(field.key_range)?,
+                    TextEncoding::JsonString,
+                );
+                Ok((
+                    text::json_string(key, budget).into_bytes(),
+                    JsonSource::new(ordinary.short_token(field.value_range)?),
+                ))
+            })
+            .transpose()
+    }
+}
+
+// The identity codec needs every key for its UTF-16 sort.
+const RECORD: usize = 56;
+struct Directory {
+    source: JsonSource,
+    records: ChargedBuffer,
+}
+impl Directory {
+    async fn open(source: JsonSource, budget: Arc<dyn SourceBudget>) -> io::Result<Self> {
+        let mut cursor = ObjectCursor::open(source.clone(), budget.clone()).await?;
+        let (mut count, mut key_bytes) = (0usize, 0usize);
+        while cursor
+            .next_spans_with_key(|decoded| key_bytes += decoded.len())
+            .await?
+            .is_some()
+        {
+            count += 1;
+        }
+        drop(cursor);
+        let mut records = budget
+            .allocate(
+                count
+                    .checked_mul(RECORD)
+                    .ok_or_else(|| invalid("archive directory overflow"))?,
+            )
+            .await?;
+        records.limit(count * RECORD);
+        let mut keys = budget.allocate(key_bytes).await?;
+        let mut cursor = ObjectCursor::open(source.clone(), budget).await?;
+        let mut end = 0;
+        for (at, record) in records
+            .as_mut()
+            .as_chunks_mut::<RECORD>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let start = end;
+            let spans = cursor
+                .next_spans_with_key(|decoded| {
+                    keys.as_mut()[end..end + decoded.len()].copy_from_slice(decoded.as_bytes());
+                    end += decoded.len();
+                })
+                .await?
+                .ok_or_else(|| invalid("archive directory changed during read"))?;
             for (slot, value) in record.as_chunks_mut::<8>().0.iter_mut().zip([
                 start as u64,
-                directory.keys.used as u64,
+                end as u64,
                 spans.key_range.start,
                 spans.key_range.end,
                 spans.value_range.start,
                 spans.value_range.end,
-                directory.len() as u64,
+                at as u64,
             ]) {
                 slot.copy_from_slice(&value.to_le_bytes());
             }
-            directory.records.append(&record, &budget).await?;
         }
         drop(cursor);
-        drop(work);
-        let keys = directory.keys.bytes();
-        if let Some(buffer) = &mut directory.records.buffer {
-            let (records, tail) =
-                buffer.as_mut()[..directory.records.used].as_chunks_mut::<RECORD>();
-            debug_assert!(tail.is_empty());
-            sort_fields(records, keys, stable).await;
-        }
-        Ok(directory)
+        sort_fields(records.as_mut().as_chunks_mut::<RECORD>().0, keys.as_ref()).await;
+        Ok(Self { source, records })
     }
     fn len(&self) -> usize {
-        self.records.used / RECORD
+        self.records.as_ref().len() / RECORD
     }
     fn field(&self, at: usize) -> io::Result<(TextSource, JsonSource)> {
-        let record = &self.records.bytes()[at * RECORD..(at + 1) * RECORD];
+        let record = &self.records.as_ref()[at * RECORD..(at + 1) * RECORD];
         let key = self.source.bytes().slice(range(record, 16))?;
         let value = self.source.bytes().slice(range(record, 32))?;
         Ok((
@@ -617,25 +761,19 @@ fn key<'a>(keys: &'a [u8], record: &[u8]) -> &'a str {
 // In-place heapsort needs no second field directory or uncharged sort scratch.
 // Cooperate during wide objects and long common key prefixes, rather than
 // monopolizing the caller's async executor for an entire comparison/sort.
-async fn sort_fields(records: &mut [[u8; RECORD]], keys: &[u8], stable: bool) {
+async fn sort_fields(records: &mut [[u8; RECORD]], keys: &[u8]) {
     let length = records.len();
     for root in (0..length / 2).rev() {
-        sift(records, keys, stable, root, length).await;
+        sift(records, keys, root, length).await;
         cooperate().await;
     }
     for end in (1..records.len()).rev() {
         records.swap(0, end);
-        sift(records, keys, stable, 0, end).await;
+        sift(records, keys, 0, end).await;
         cooperate().await;
     }
 }
-async fn sift(
-    records: &mut [[u8; RECORD]],
-    keys: &[u8],
-    stable: bool,
-    mut root: usize,
-    end: usize,
-) {
+async fn sift(records: &mut [[u8; RECORD]], keys: &[u8], mut root: usize, end: usize) {
     while let Some(left) = root
         .checked_mul(2)
         .and_then(|root| root.checked_add(1))
@@ -643,26 +781,23 @@ async fn sift(
     {
         let mut child = left;
         if left + 1 < end
-            && compare(keys, &records[left], &records[left + 1], stable)
+            && compare(keys, &records[left], &records[left + 1])
                 .await
                 .is_lt()
         {
             child += 1;
         }
-        if !compare(keys, &records[root], &records[child], stable)
-            .await
-            .is_lt()
-        {
+        if !compare(keys, &records[root], &records[child]).await.is_lt() {
             break;
         }
         records.swap(root, child);
         root = child;
     }
 }
-async fn compare(keys: &[u8], a: &[u8], b: &[u8], stable: bool) -> std::cmp::Ordering {
+async fn compare(keys: &[u8], a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let a_key = key(keys, a);
     let b_key = key(keys, b);
-    let order = if let Some(order) = key_prefix_order(a_key, b_key, stable) {
+    let order = if let Some(order) = key_prefix_order(a_key, b_key, true) {
         order
     } else {
         let mut a_units = key_units(a_key);

@@ -27,6 +27,7 @@ use serde_json::Value;
 use std::{borrow::Cow, cmp::Ordering};
 
 mod source;
+pub(crate) use source::{ProjectionBody, projection_body};
 pub use source::{projection_identity_source, projection_source};
 
 const MEDIA_PREFIX: &str = "[Artifact ";
@@ -49,7 +50,9 @@ pub fn outcome_projection(outcome: &ToolOutcome) -> Cow<'_, DurableToolProjectio
 }
 
 /// Frozen TS archive encoding, over projection only; never hydrate raw or media.
-pub fn encode_projection(projection: &DurableToolProjection) -> Result<Vec<u8>, &'static str> {
+pub(super) fn encode_projection_text(
+    projection: &DurableToolProjection,
+) -> Result<String, &'static str> {
     let mut result = String::new();
     match projection {
         DurableToolProjection::Text { text } => string(&mut result, text)?,
@@ -89,7 +92,12 @@ pub fn encode_projection(projection: &DurableToolProjection) -> Result<Vec<u8>, 
             result.push(']');
         }
     }
-    Ok(result.into_bytes())
+    Ok(result)
+}
+
+/// Frozen TS archive encoding, over projection only; never hydrate raw or media.
+pub fn encode_projection(projection: &DurableToolProjection) -> Result<Vec<u8>, &'static str> {
+    encode_projection_text(projection).map(String::into_bytes)
 }
 
 /// Key-sorted strict JSON identity of the native durable projection shape.
@@ -127,10 +135,9 @@ pub fn projection_digest(projection: &DurableToolProjection) -> Result<String, &
     Ok(content_digest(json.as_bytes()))
 }
 
-fn string(output: &mut String, value: &str) -> Result<(), &'static str> {
+fn escape_json_string(value: &str, mut sink: impl FnMut(&[u8])) -> Result<(), &'static str> {
     use maka_provider_protocol::json_stream::pull::{JsonEscape, Transform};
-    let mut encoded = Vec::new();
-    encoded.push(b'"');
+    sink(b"\"");
     let mut escape = JsonEscape::new();
     let mut input = value.as_bytes();
     let mut buffer = [0; 1024];
@@ -138,13 +145,27 @@ fn string(output: &mut String, value: &str) -> Result<(), &'static str> {
         let progress = escape
             .transform(input, true, &mut buffer)
             .map_err(|_| "invalid string")?;
-        encoded.extend_from_slice(&buffer[..progress.written]);
+        sink(&buffer[..progress.written]);
         input = &input[progress.consumed..];
         if progress.finished {
             break;
         }
     }
-    encoded.push(b'"');
+    sink(b"\"");
+    Ok(())
+}
+
+pub(crate) fn encoded_text_len(value: &str) -> Result<u64, &'static str> {
+    let mut total = 0u64;
+    escape_json_string(value, |chunk| {
+        total = total.saturating_add(chunk.len() as u64)
+    })?;
+    Ok(total)
+}
+
+fn string(output: &mut String, value: &str) -> Result<(), &'static str> {
+    let mut encoded = Vec::with_capacity(value.len() + 2);
+    escape_json_string(value, |chunk| encoded.extend_from_slice(chunk))?;
     output.push_str(std::str::from_utf8(&encoded).map_err(|_| "invalid string")?);
     Ok(())
 }
