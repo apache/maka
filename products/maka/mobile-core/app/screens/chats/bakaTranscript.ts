@@ -18,15 +18,19 @@
  */
 
 import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
+import type { BakaReplyRow } from '../../state/historyTurns';
 
 export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 type Message = BakaOutbox['messages'][number];
 
 export function bakaRows(
   generation: number,
-  messages: readonly Pick<Message, 'sequence' | 'turnId' | 'text' | 'choices' | 'attachments'>[],
+  messages: readonly Pick<
+    Message,
+    'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult'
+  >[],
 ) {
-  const byTurn = new Map<string, { key: string; text: string }[]>();
+  const byTurn = new Map<string, BakaReplyRow[]>();
   for (const message of messages) {
     if (!message.turnId) continue;
     const text = [
@@ -38,7 +42,12 @@ export function bakaRows(
       .join('\n');
     if (!text.trim()) continue;
     const rows = byTurn.get(message.turnId) ?? [];
-    rows.push({ key: bakaRowKey(generation, message.sequence), text });
+    const worker = message.workerResult;
+    rows.push({
+      key: bakaRowKey(generation, message.sequence),
+      text,
+      ...(worker ? { workerTitle: worker.title.trim() || worker.sessionId } : {}),
+    });
     byTurn.set(message.turnId, rows);
   }
   return byTurn;
@@ -49,18 +58,48 @@ function bakaRowKey(generation: number, sequence: number) {
   return `baka/${generation}/${sequence}`;
 }
 
+export function pendingWorkerReply(
+  generation: number,
+  outbox: Pick<BakaWindow, 'readThrough' | 'messages'>,
+) {
+  const pending = outbox.messages.filter(
+    (m) => m.sequence > outbox.readThrough && m.workerResult && m.turnId,
+  );
+  const message = pending[0];
+  if (message?.turnId)
+    return {
+      count: pending.length,
+      turnId: message.turnId,
+      sequence: message.sequence,
+      workerKey: bakaRowKey(generation, message.sequence),
+    };
+}
+
 export function visibleBakaRead(
   generation: number,
   sessionId: string,
-  outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'>,
+  outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'> &
+    Partial<Pick<BakaWindow, 'messages'>>,
   visible: readonly { key: string }[],
 ) {
+  const messages = outbox.messages ?? [];
+  const worker = pendingWorkerReply(generation, { readThrough: outbox.readThrough, messages });
+  const previous =
+    worker &&
+    messages.findLast(
+      (m) =>
+        m.sequence > outbox.readThrough &&
+        m.sequence < worker.sequence &&
+        m.turnId &&
+        (m.text.trim() || m.choices?.prompt || m.attachments?.length),
+    );
+  const through = previous?.sequence ?? worker?.sequence ?? outbox.through;
   if (
     outbox.sessionId === sessionId &&
-    outbox.through > outbox.readThrough &&
-    visible.some(({ key }) => key === bakaRowKey(generation, outbox.through))
+    through > outbox.readThrough &&
+    visible.some(({ key }) => key === bakaRowKey(generation, through))
   )
-    return outbox.through;
+    return through;
 }
 
 export type BakaWindow = Pick<

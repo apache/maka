@@ -193,6 +193,7 @@ export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMess
 }
 
 export type MergedBakaHeaderProps = {
+  workerResult?: () => BakaTranscriptMessage['workerResult'];
   timestamp: () => string;
   timestampTooltip: () => string | undefined;
   paneWidth?: () => number;
@@ -213,6 +214,7 @@ export function createMergedBakaHeaderProps(options: {
     return isValidMessageTimestamp(value) ? messageTime(value) : '';
   });
   return {
+    workerResult: () => options.messages().find(isVisible)?.workerResult,
     timestamp,
     timestampTooltip: () => {
       const value = firstGroup()?.firstVisibleAt;
@@ -254,7 +256,17 @@ export function BakaReplyHeader(
       hasTrailing: hasTrailing(),
     }),
   );
-  const name = () => appearance().displayName || tr('Baka');
+  const worker = () => props.workerResult?.();
+  const name = () => {
+    const result = worker();
+    return result
+      ? `${tr('Agent')} · ${result.title.trim() || result.sessionId}`
+      : appearance().displayName || tr('Baka');
+  };
+  const nameTooltip = () => {
+    const result = worker();
+    return result ? `${name()}\n${result.rootId} / ${result.sessionId} · ${result.runId}` : name();
+  };
   return (
     <View
       onLayout={({ bounds }) => {
@@ -275,13 +287,20 @@ export function BakaReplyHeader(
           width: '100%',
         }}
       >
-        <BakaAvatarView
-          appearance={appearance()}
-          state={work?.visualState(host.rootId) ?? 'idle'}
-          size={20}
-        />
+        <If
+          when={worker()}
+          else={
+            <BakaAvatarView
+              appearance={appearance()}
+              state={work?.visualState(host.rootId) ?? 'idle'}
+              size={20}
+            />
+          }
+        >
+          <Icon name="conversation" size={18} color={C.secondary} />
+        </If>
         <Text
-          tooltip={textTooltip(name)}
+          tooltip={textTooltip(nameTooltip)}
           style={{
             ...singleLineText,
             flexShrink: 1,
@@ -433,7 +452,8 @@ export function BakaReply(props: {
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
-          const header = () => useBakaHeader() && headers().get(message().sequence);
+          const header = () =>
+            (useBakaHeader() || !!message().workerResult) && headers().get(message().sequence);
           const segments = computed(() => splitSpecMarkdown(message().text));
           const plainText = () => formatBakaMessagePlainText(message());
           const hasText = () => isBakaMessageExportable(message());
@@ -1223,6 +1243,7 @@ export function BakaReply(props: {
             >
               <If when={header() && !(header() === 'first' && props.hideFirstGroupHeader?.())}>
                 <BakaReplyHeader
+                  workerResult={() => message().workerResult}
                   paneWidth={props.paneWidth}
                   timestamp={timestamp}
                   timestampTooltip={timestampTooltip}

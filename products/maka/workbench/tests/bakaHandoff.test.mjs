@@ -25,6 +25,9 @@ import {
   canReplyToBakaMessage,
   createBakaTranscriptCore,
   isVisibleBakaMessage,
+  nextWorkerReply,
+  nextBakaReadTarget,
+  shouldAcknowledgeBakaReply,
   replyToBakaMessage,
 } from '../app/bakaTranscriptCore.ts';
 import { exportMessageFromBakaMessage } from '../app/messageExport.ts';
@@ -96,4 +99,78 @@ test('handoff cards leave the copyable reply order and exported Markdown intact'
   assert.equal(recentBakaReply(1)([mixed, { ...card, sequence: 3 }]).messageId, 'm2');
   assert.equal(bakaTurnReply([mixed]), 'See **results**.');
   assert.equal(exportMessageFromBakaMessage(mixed).markdown, 'See **results**.');
+});
+
+test('worker headings are keyed by root, session, and run, even for the same task title', () => {
+  const message = { ...mixed, handoff: undefined };
+  const worker = { title: 'Build', rootId: 'a', sessionId: 'job', runId: '1' };
+  const messages = [
+    { ...message, sequence: 1 },
+    { ...message, sequence: 2, workerResult: worker },
+    { ...message, sequence: 3, text: '' },
+    { ...message, sequence: 4, workerResult: worker },
+    { ...message, sequence: 5, workerResult: { ...worker, rootId: 'b' } },
+    { ...message, sequence: 6, workerResult: { ...worker, rootId: 'b', runId: '2' } },
+    {
+      ...message,
+      sequence: 7,
+      workerResult: { ...worker, rootId: 'b', runId: '2', sessionId: 'other' },
+    },
+    { ...message, sequence: 8 },
+  ];
+  assert.deepEqual([...bakaReplyHeaders(messages).keys()], [1, 2, 5, 6, 7, 8]);
+  const quote = replyToBakaMessage(messages[1], 'chat', 'Baka', 1);
+  assert.equal(quote.label, 'Build');
+  assert.equal(quote.sourceMessageId, 'baka/2');
+  assert.equal(quote.source.sessionId, 'chat');
+});
+
+test('a later visible turn cannot mark an unseen worker result in an earlier turn read', () => {
+  const delayed = { ...mixed, turnId: 'early', sequence: 4, workerResult: { title: 'Build' } };
+  const later = { ...mixed, turnId: 'later', sequence: 5 };
+  const turns = new Map([
+    ['later', [later]],
+    ['early', [delayed]],
+  ]);
+  assert.equal(nextWorkerReply(turns, 3), delayed);
+  assert.equal(nextWorkerReply(turns, 4), undefined);
+  const input = {
+    latest: delayed,
+    reading: 'chat',
+    displayKeys: ['baka/early', 'baka/later'],
+    ready: true,
+    outboxReady: true,
+    visibleRows: new Set(['baka/later']),
+  };
+  assert.equal(shouldAcknowledgeBakaReply(input), false);
+  input.visibleRows.add('baka/early');
+  assert.equal(shouldAcknowledgeBakaReply(input), false);
+  assert.equal(shouldAcknowledgeBakaReply({ ...input, workerVisible: true }), true);
+});
+
+test('reading a delayed worker reply cannot skip a preceding unread reply in a later turn', () => {
+  const before = { ...mixed, turnId: 'b', sequence: 2 };
+  const worker = { ...mixed, turnId: 'a', sequence: 3, workerResult: { title: 'Build' } };
+  const tail = { ...mixed, turnId: 'c', sequence: 4 };
+  const turns = new Map([
+    ['a', [worker]],
+    ['b', [before]],
+    ['c', [tail]],
+  ]);
+  const target = nextBakaReadTarget(turns, 1, nextWorkerReply(turns, 1), tail);
+  assert.equal(target, before);
+  assert.equal(
+    shouldAcknowledgeBakaReply({
+      latest: target,
+      displayKeys: ['baka/a', 'baka/b', 'baka/c'],
+      visibleRows: new Set(['baka/a']),
+      reading: 'chat',
+      ready: true,
+      outboxReady: true,
+      workerVisible: true,
+    }),
+    false,
+  );
+  assert.equal(nextBakaReadTarget(turns, 2, nextWorkerReply(turns, 2), tail), worker);
+  assert.equal(nextBakaReadTarget(turns, 3, nextWorkerReply(turns, 3), tail), tail);
 });

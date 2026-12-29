@@ -56,6 +56,7 @@ export type BakaTranscriptChoiceResolution = NonNullable<
   >['resolution']
 >;
 export type BakaTranscriptMessage = {
+  workerResult?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['workerResult'];
   discovery?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
   messageId: string;
@@ -206,7 +207,7 @@ export function quoteBakaMessage(
 ): QuoteRef {
   return {
     text,
-    label: name,
+    label: message.workerResult?.title.trim() || name,
     sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     source: { sessionId, sessionName: name, capturedAt: at, truncated: false },
@@ -228,7 +229,7 @@ export function replyToBakaMessage(
     : fullText;
   return {
     text,
-    label: name,
+    label: message.workerResult?.title.trim() || name,
     sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     isReply: true,
@@ -851,8 +852,41 @@ export function bakaChatHidesRow(row: { role: string; origin?: { kind: string } 
   );
 }
 
+// A worker can finish in an older turn after more recent turns are already on screen.
+export function nextWorkerReply(
+  turns: ReadonlyMap<string, readonly BakaTranscriptMessage[]>,
+  readThrough: number,
+) {
+  let next: BakaTranscriptMessage | undefined;
+  for (const messages of turns.values()) {
+    for (const message of messages) {
+      if (message.sequence <= readThrough || !message.workerResult || !message.turnId) continue;
+      if (!next || message.sequence < next.sequence) next = message;
+    }
+  }
+  return next;
+}
+
+// The read cursor covers a prefix in publication order, not in turn order.
+export function nextBakaReadTarget(
+  turns: ReadonlyMap<string, readonly BakaTranscriptMessage[]>,
+  readThrough: number,
+  worker: BakaTranscriptMessage | undefined,
+  latest: BakaTranscriptMessage | null,
+) {
+  if (!worker) return latest;
+  if (worker.sequence === readThrough + 1) return worker;
+  let previous: BakaTranscriptMessage | undefined;
+  for (const messages of turns.values()) {
+    const prior = messages.findLast((message) => message.sequence < worker.sequence);
+    if (prior && prior.sequence > (previous?.sequence ?? readThrough)) previous = prior;
+  }
+  return previous ?? worker;
+}
+
 export type BakaReplyAckInput = {
-  readonly latest: Pick<BakaTranscriptMessage, 'at' | 'turnId'>;
+  readonly latest: Pick<BakaTranscriptMessage, 'at' | 'turnId' | 'workerResult'>;
+  readonly workerVisible?: boolean;
   readonly displayKeys: readonly string[];
   readonly visibleRows: ReadonlySet<string>;
   readonly reading: 'chat' | 'trajectory';
@@ -878,6 +912,17 @@ export type BakaReplyAckInput = {
 export function shouldAcknowledgeBakaReply(input: BakaReplyAckInput): boolean {
   if (input.reading !== 'chat') return false;
   const targetKey = input.latest.turnId ? `baka/${input.latest.turnId}` : null;
+  if (input.latest.workerResult) {
+    return (
+      targetKey !== null &&
+      input.workerVisible === true &&
+      input.ready &&
+      input.outboxReady &&
+      !input.navigating &&
+      !input.innerReaderOpen &&
+      input.visibleRows.has(targetKey)
+    );
+  }
   if (targetKey !== null) {
     const targetIndex = input.displayKeys.indexOf(targetKey);
     if (targetIndex >= 0) {
@@ -1003,12 +1048,18 @@ export function bakaTurnEnding(turn: {
 
 export function bakaReplyHeaders(messages: readonly BakaTranscriptMessage[], sessionId?: string) {
   const headers = new Map<number, 'first' | 'subsequent'>();
-  let previousDiscovery: boolean | undefined;
+  let previous: string | undefined;
   for (const message of messages) {
-    const discovery = Boolean(message.discovery);
-    if (discovery === previousDiscovery || !isVisibleBakaMessage(message, sessionId)) continue;
+    if (!isVisibleBakaMessage(message, sessionId)) continue;
+    const worker = message.workerResult;
+    const source = worker
+      ? JSON.stringify([worker.rootId, worker.sessionId, worker.runId])
+      : message.discovery
+        ? 'discovery'
+        : 'baka';
+    if (source === previous) continue;
     headers.set(message.sequence, headers.size === 0 ? 'first' : 'subsequent');
-    previousDiscovery = discovery;
+    previous = source;
   }
   return headers;
 }

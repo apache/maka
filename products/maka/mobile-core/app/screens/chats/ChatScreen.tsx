@@ -283,6 +283,7 @@ import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../stat
 import {
   bakaBefore,
   bakaRows,
+  pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
   watchBakaTail,
@@ -3870,8 +3871,16 @@ export function ChatScreen(
     const queueCount = () => ctrl.queuedMessages().length;
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
-    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const unreadWorker = computed(() => {
+      const page = baka();
+      if (!page || !isBaka() || !ctrl.historyLoaded()) return;
+      const target = pendingWorkerReply(page.generation, page.outbox);
+      if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
+    });
+    const showLatest = () => !ctrl.roomWindow() && (awaySince() !== null || !!unreadWorker());
     const newMessages = computed(() => {
+      const pending = unreadWorker();
+      if (pending) return pending.count;
       const through = awaySince();
       if (through === null) return 0;
       let count = 0;
@@ -3900,10 +3909,16 @@ export function ChatScreen(
       (quoteJump() || sectionOrigin() || sections() || latestControl() !== 'absent') &&
       !suggestions.visible();
     const latestLabel = () =>
-      newMessages()
-        ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
-        : tr('Scroll to latest');
-    const jumpToLatest = () => scrollToBottom(!reduceMotion());
+      unreadWorker()
+        ? tr('New messages: {count}', { count: newMessages() })
+        : newMessages()
+          ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
+          : tr('Scroll to latest');
+    const jumpToLatest = () => {
+      const target = unreadWorker();
+      if (target) void locateQuote(target);
+      else scrollToBottom(!reduceMotion());
+    };
     effect(() => {
       if (!searchKeyScope(false) || searching() || !showLatest()) return;
       return keymap.bind('mod+l', jumpToLatest, {
@@ -4084,13 +4099,17 @@ export function ChatScreen(
       )
         cancelJump();
     });
-    const locateQuote = async (target: SideAnchor | SentTarget) => {
+    const locateQuote = async (
+      target: SideAnchor | SentTarget | { turnId: string; workerKey: string },
+    ) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
       const anchor = 'position' in target ? target : undefined;
       let matches: (row: AgentHistoryChunk) => boolean;
-      if ('quote' in target) {
+      if ('workerKey' in target) {
+        matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
+      } else if ('quote' in target) {
         const source = sentQuoteSource(target.quote, sessionId);
         if (!source) return unavailable();
         matches = (row) => source(row) && compareHistoryRows(row, target.from) < 0;
@@ -4134,7 +4153,11 @@ export function ChatScreen(
         };
         const head = ctrl.chunks()[0];
         const findSource = () =>
-          turns().findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+          turns().findLastIndex((turn) =>
+            'workerKey' in target
+              ? turn.key === target.workerKey
+              : turn.bodies.some(({ first }) => matches(first)),
+          );
         let index = findSource();
         if (index < 0 && head && hasMoreBefore() && !reached(head)) {
           if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();
@@ -5264,17 +5287,32 @@ export function ChatScreen(
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
                               {(text) => (
-                                <ReplyMarkdown
-                                  body={text()}
-                                  selectable
-                                  options={{ preserveLineBreaks: true }}
-                                  styles={{
-                                    paragraph: { ...type.body, color: token('foreground') },
-                                  }}
-                                  onShareFile={shareWorkspaceFile}
-                                  media={imagesFor(turn().first)}
-                                  onLink={onLink}
-                                />
+                                <>
+                                  <If when={turn().workerTitle}>
+                                    {(title) => (
+                                      <Text
+                                        style={{
+                                          ...type.footnote,
+                                          color: token('muted-foreground'),
+                                          marginBottom: 4,
+                                        }}
+                                      >
+                                        {tr('Agent')} · {title()}
+                                      </Text>
+                                    )}
+                                  </If>
+                                  <ReplyMarkdown
+                                    body={text()}
+                                    selectable
+                                    options={{ preserveLineBreaks: true }}
+                                    styles={{
+                                      paragraph: { ...type.body, color: token('foreground') },
+                                    }}
+                                    onShareFile={shareWorkspaceFile}
+                                    media={imagesFor(turn().first)}
+                                    onLink={onLink}
+                                  />
+                                </>
                               )}
                             </If>
                           }
@@ -5623,7 +5661,11 @@ export function ChatScreen(
                         {formatCount(newMessages())}
                       </Text>
                     </If>
-                    <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
+                    <Icon
+                      name={unreadWorker() ? 'chat' : 'arrowDown'}
+                      color={token('glass-foreground')}
+                      size={20}
+                    />
                   </Button>
                 </Presence>
               </View>
