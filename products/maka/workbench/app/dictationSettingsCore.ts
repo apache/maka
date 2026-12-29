@@ -1036,9 +1036,29 @@ export type VoiceAssetsHost = {
   ): Promise<unknown>;
 };
 
+export type VoiceAssetRecoveredOperation = {
+  endpoint: string;
+  method: string;
+};
+
+export type VoiceAssetSettingsOperations = {
+  busy(): boolean;
+  pending(): readonly unknown[];
+  pendingKnown(): boolean;
+  run(operation: () => Promise<void>): Promise<void>;
+  onRecovered?(
+    listener: (original: VoiceAssetRecoveredOperation, value: unknown) => Promise<void> | void,
+  ): () => void;
+  onRecoveryError?(
+    listener: (reason: unknown, original?: VoiceAssetRecoveredOperation) => void,
+  ): () => void;
+};
+
 export type VoiceAssetsControllerDeps = {
   host: VoiceAssetsHost;
   signal: <T>(initial: T) => DictationSignal<T>;
+  operations?: VoiceAssetSettingsOperations;
+  externalBusy?: () => boolean;
   extractMutationValue?: (reply: unknown) => VoiceAssetActionResult | null;
   onAfterMutation?: () => Promise<void> | void;
   onDownloadingChange?: (downloading: boolean) => void;
@@ -1048,6 +1068,11 @@ export type VoiceAssetsControllerDeps = {
  * Isolated controller for on-device voice asset status, install, cancel, and remove.
  *
  * Guarantees:
+ * - Runs `install` and `remove` inside `SettingsOperations.run(...)` (when supplied) so
+ *   the shared Settings journal busy/recovery fence disables conflicting writes while
+ *   still cancelling in-flight installs on the original `OriginalMutation` Call.
+ * - Subscribes to `SettingsOperations.onRecovered` / `onRecoveryError` so reconnected
+ *   recovery of `voiceAssetInstall` / `voiceAssetRemove` refreshes status cleanly.
  * - Uses `host.beginSetting('settings', 'voiceAssetInstall', ...)` so mid-download
  *   cancellation cancels the original reserved Settings call directly and consumes its
  *   final receipt (never colliding with the single-owner Settings journal reservation).
@@ -1063,7 +1088,15 @@ export type VoiceAssetsControllerDeps = {
  *   responses overwriting newer snapshots via a monotonic request sequence number.
  */
 export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
-  const { host, signal, extractMutationValue, onAfterMutation, onDownloadingChange } = deps;
+  const {
+    host,
+    signal,
+    operations,
+    externalBusy,
+    extractMutationValue,
+    onAfterMutation,
+    onDownloadingChange,
+  } = deps;
   const status = signal<VoiceAssetsStatus | null>(null);
   const loading = signal(false);
   const loadError = signal('');
@@ -1143,95 +1176,134 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     return task;
   };
 
+  const operationsBlocked = () =>
+    Boolean(
+      operations &&
+        (operations.busy() || !operations.pendingKnown() || operations.pending().length > 0),
+    );
+  const mutating = () => installingId() !== null || removingId() !== null;
+  const blocked = () => mutating() || operationsBlocked() || Boolean(externalBusy?.());
+  const canCancel = (assetId: string) => installingId() === assetId && cancellingId() === null;
+
+  const isVoiceAssetOperation = (original?: VoiceAssetRecoveredOperation): boolean =>
+    original?.endpoint === 'settings' &&
+    (original.method === 'voiceAssetInstall' || original.method === 'voiceAssetRemove');
+
+  const stopRecovered = operations?.onRecovered?.((original) => {
+    if (!alive || !isVoiceAssetOperation(original)) return;
+    void refresh({ verify: false, force: true });
+    void onAfterMutation?.();
+  });
+
+  const stopRecoveryError = operations?.onRecoveryError?.((reason, original) => {
+    if (!alive || !isVoiceAssetOperation(original)) return;
+    mutationError.set(reason instanceof Error ? reason.message : String(reason));
+  });
+
+  const runWithOperations = (work: () => Promise<void>): Promise<void> =>
+    operations ? operations.run(work) : work();
+
   const install = async (assetId: string): Promise<void> => {
-    if (!alive || installingId() !== null || removingId() !== null) return;
-    mutationError.set('');
-    installingId.set(assetId);
-    cancelRequestedFor = null;
-    onDownloadingChange?.(true);
-    let installedOk = false;
-    try {
-      const mutation = await host.beginSetting('settings', 'voiceAssetInstall', { assetId }, null);
-      activeInstallMutation = mutation;
-      if (!alive || cancelRequestedFor === assetId) {
-        mutation.cancel();
-      }
-      for (;;) {
-        const event = (await mutation.next()) as VoiceAssetOriginalMutationEvent | null;
-        if (!event || typeof event !== 'object' || !('kind' in event)) {
-          throw new Error('The download did not finish cleanly.');
+    if (!alive || blocked()) return;
+    await runWithOperations(async () => {
+      if (!alive || mutating()) return;
+      mutationError.set('');
+      installingId.set(assetId);
+      cancelRequestedFor = null;
+      onDownloadingChange?.(true);
+      let installedOk = false;
+      try {
+        const mutation = await host.beginSetting(
+          'settings',
+          'voiceAssetInstall',
+          { assetId },
+          null,
+        );
+        activeInstallMutation = mutation;
+        if (!alive || cancelRequestedFor === assetId) {
+          mutation.cancel();
         }
-        if (event.kind === 'not_dispatched') {
+        for (;;) {
+          const event = (await mutation.next()) as VoiceAssetOriginalMutationEvent | null;
+          if (!event || typeof event !== 'object' || !('kind' in event)) {
+            throw new Error('The download did not finish cleanly.');
+          }
+          if (event.kind === 'not_dispatched') {
+            break;
+          }
+          if (event.kind === 'progress') {
+            continue;
+          }
+          if (event.kind !== 'finished') {
+            throw new Error('The download did not finish cleanly.');
+          }
+          const parsed = parseActionResult(event.reply);
+          if (event.cleanupError) {
+            throw new Error(event.cleanupError);
+          }
+          if (parsed?.status === 'installed') {
+            installedOk = true;
+          } else if (parsed?.status === 'failed') {
+            throw new Error(parsed.message || 'Voice asset installation failed.');
+          }
           break;
         }
-        if (event.kind === 'progress') {
-          continue;
+      } catch (reason) {
+        if (alive) {
+          mutationError.set(reason instanceof Error ? reason.message : String(reason));
         }
-        if (event.kind !== 'finished') {
-          throw new Error('The download did not finish cleanly.');
+      } finally {
+        activeInstallMutation = null;
+        cancelRequestedFor = null;
+        if (alive) {
+          installingId.set(null);
+          cancellingId.set(null);
+          await refresh({ verify: installedOk, force: true });
+          await onAfterMutation?.();
         }
-        const parsed = parseActionResult(event.reply);
-        if (event.cleanupError) {
-          throw new Error(event.cleanupError);
-        }
-        if (parsed?.status === 'installed') {
-          installedOk = true;
-        } else if (parsed?.status === 'failed') {
-          throw new Error(parsed.message || 'Voice asset installation failed.');
-        }
-        break;
       }
-    } catch (reason) {
-      if (alive) {
-        mutationError.set(reason instanceof Error ? reason.message : String(reason));
-      }
-    } finally {
-      activeInstallMutation = null;
-      cancelRequestedFor = null;
-      if (alive) {
-        installingId.set(null);
-        cancellingId.set(null);
-        await refresh({ verify: installedOk, force: true });
-        await onAfterMutation?.();
-      }
-    }
+    });
   };
 
   const cancel = async (assetId: string): Promise<void> => {
-    if (!alive || installingId() !== assetId || cancellingId() !== null) return;
+    if (!alive || !canCancel(assetId)) return;
     cancellingId.set(assetId);
     cancelRequestedFor = assetId;
     activeInstallMutation?.cancel();
   };
 
   const remove = async (assetId: string): Promise<void> => {
-    if (!alive || installingId() !== null || removingId() !== null) return;
-    mutationError.set('');
-    removingId.set(assetId);
-    try {
-      const reply = await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
-      const parsed = parseActionResult(reply);
-      if (parsed?.status === 'failed') {
-        throw new Error(parsed.message || 'Failed to remove voice asset.');
+    if (!alive || blocked()) return;
+    await runWithOperations(async () => {
+      if (!alive || mutating()) return;
+      mutationError.set('');
+      removingId.set(assetId);
+      try {
+        const reply = await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
+        const parsed = parseActionResult(reply);
+        if (parsed?.status === 'failed') {
+          throw new Error(parsed.message || 'Failed to remove voice asset.');
+        }
+      } catch (reason) {
+        if (alive) {
+          mutationError.set(reason instanceof Error ? reason.message : String(reason));
+        }
+      } finally {
+        if (alive) {
+          removingId.set(null);
+          await refresh({ verify: false, force: true });
+          await onAfterMutation?.();
+        }
       }
-    } catch (reason) {
-      if (alive) {
-        mutationError.set(reason instanceof Error ? reason.message : String(reason));
-      }
-    } finally {
-      if (alive) {
-        removingId.set(null);
-        await refresh({ verify: false, force: true });
-        await onAfterMutation?.();
-      }
-    }
+    });
   };
 
-  const mutating = () => installingId() !== null || removingId() !== null;
   const displayError = () => mutationError() || loadError();
   const clearMutationError = () => mutationError.set('');
   const dispose = () => {
     alive = false;
+    stopRecovered?.();
+    stopRecoveryError?.();
     activeInstallMutation?.cancel();
     activeInstallMutation = null;
     cancelRequestedFor = null;
@@ -1249,6 +1321,8 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     removingId,
     cancellingId,
     mutating,
+    blocked,
+    canCancel,
     refresh,
     install,
     cancel,

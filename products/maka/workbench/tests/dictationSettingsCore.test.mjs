@@ -1570,3 +1570,175 @@ test('summarizeVoiceAssetGroup reports partial bundles with retained size so use
   assert.equal(partial.installedBytes, 159792560);
   assert.equal(partial.verified, false);
 });
+
+test('createVoiceAssetsController integrates SettingsOperations busy fence, cancellation, and recovery', async () => {
+  const makeStatus = (bytes) => ({
+    assetsDir: '/tmp/voice-assets',
+    totalDiskBytes: bytes,
+    installedBytes: bytes,
+    stagingBytes: 0,
+    ortRuntime: {
+      state: 'configured',
+      ready: true,
+      loaded: false,
+      source: 'asset',
+      managedAssetId: 'onnxruntime',
+      detail: null,
+    },
+    localAsr: {
+      modelId: 'whisper-base-int8',
+      ready: bytes > 0,
+      assetsReady: bytes > 0,
+      ortReady: true,
+      blockedReason: bytes > 0 ? null : 'local_assets_not_installed',
+      detail: null,
+    },
+    assets: [],
+  });
+
+  let opsBusy = false;
+  let opsPending = [];
+  let opsPendingKnown = false;
+  const recoveredListeners = new Set();
+  const recoveryErrorListeners = new Set();
+  let runCalls = 0;
+
+  const operations = {
+    busy: () => opsBusy,
+    pending: () => opsPending,
+    pendingKnown: () => opsPendingKnown,
+    run: async (work) => {
+      if (opsBusy || !opsPendingKnown || opsPending.length > 0) return;
+      runCalls += 1;
+      opsBusy = true;
+      try {
+        await work();
+      } finally {
+        opsBusy = false;
+      }
+    },
+    onRecovered: (listener) => {
+      recoveredListeners.add(listener);
+      return () => recoveredListeners.delete(listener);
+    },
+    onRecoveryError: (listener) => {
+      recoveryErrorListeners.add(listener);
+      return () => recoveryErrorListeners.delete(listener);
+    },
+  };
+
+  let externalBusyFlag = false;
+  let queryCalls = 0;
+  let afterMutationCalls = 0;
+  let releaseMutation = null;
+  let cancelledOriginal = 0;
+  let removeCalls = 0;
+
+  const host = {
+    async query() {
+      queryCalls += 1;
+      return makeStatus(queryCalls * 100);
+    },
+    async beginSetting() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            releaseMutation = resolve;
+          });
+        },
+        cancel() {
+          cancelledOriginal += 1;
+          releaseMutation?.({
+            kind: 'finished',
+            reply: {
+              assetId: 'whisper-base-int8',
+              status: 'cancelled',
+              bytesOnDisk: 100,
+              message: null,
+            },
+            cleanupError: null,
+          });
+        },
+      };
+    },
+    async settingsMutation() {
+      removeCalls += 1;
+      return {
+        reply: { assetId: 'whisper-base-int8', status: 'removed', bytesOnDisk: 0, message: null },
+      };
+    },
+  };
+
+  const ctrl = createVoiceAssetsController({
+    host,
+    signal: makeSignal,
+    operations,
+    externalBusy: () => externalBusyFlag,
+    onAfterMutation: () => {
+      afterMutationCalls += 1;
+    },
+  });
+
+  // Blocked while pendingKnown is false.
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.install('whisper-base-int8');
+  assert.equal(runCalls, 0);
+
+  // Blocked while unrecovered pending operations exist.
+  opsPendingKnown = true;
+  opsPending = [{ id: 'op-1', endpoint: 'settings', method: 'voiceAssetInstall' }];
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.remove('whisper-base-int8');
+  assert.equal(removeCalls, 0);
+
+  // Recovery completes: onRecovered refreshes assets and onAfterMutation, and clears pending.
+  opsPending = [];
+  for (const listener of recoveredListeners) {
+    await listener({ endpoint: 'settings', method: 'voiceAssetInstall' }, { status: 'installed' });
+  }
+  await Promise.resolve();
+  assert.equal(queryCalls, 1);
+  assert.equal(afterMutationCalls, 1);
+  assert.equal(ctrl.blocked(), false);
+
+  // External busy (e.g. dictation policy save) blocks asset mutations.
+  externalBusyFlag = true;
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.remove('whisper-base-int8');
+  assert.equal(removeCalls, 0);
+  externalBusyFlag = false;
+
+  // Starting install acquires operations.run(), sets operations.busy() === true so
+  // conflicting writes are gated, while cancel() still works on the original Call!
+  const installPromise = ctrl.install('whisper-base-int8');
+  await Promise.resolve();
+  assert.equal(operations.busy(), true);
+  assert.equal(ctrl.blocked(), true);
+  assert.equal(ctrl.canCancel('whisper-base-int8'), true);
+  assert.equal(ctrl.canCancel('onnxruntime'), false);
+
+  // A conflicting remove during install is rejected without touching host.
+  await ctrl.remove('onnxruntime');
+  assert.equal(removeCalls, 0);
+
+  // Cancel cancels the original Call immediately and settles operations.busy() back to false.
+  await ctrl.cancel('whisper-base-int8');
+  assert.equal(cancelledOriginal, 1);
+  await installPromise;
+  assert.equal(operations.busy(), false);
+  assert.equal(ctrl.blocked(), false);
+  assert.equal(ctrl.mutationError(), '');
+
+  // Recovery error for voiceAssetRemove surfaces in mutationError.
+  for (const listener of recoveryErrorListeners) {
+    listener(new Error('Disk busy during recovery'), {
+      endpoint: 'settings',
+      method: 'voiceAssetRemove',
+    });
+  }
+  assert.equal(ctrl.mutationError(), 'Disk busy during recovery');
+
+  ctrl.dispose();
+  assert.equal(recoveredListeners.size, 0);
+  assert.equal(recoveryErrorListeners.size, 0);
+});

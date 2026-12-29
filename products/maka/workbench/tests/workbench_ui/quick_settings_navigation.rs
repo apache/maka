@@ -663,6 +663,19 @@ fn shared_journal_initial_pending_retries_after_transient_failure_and_reuses_inf
     .unwrap();
 }
 
+#[test]
+fn shared_journal_recovers_voice_asset_install_and_remove_receipts() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice scenario]").unwrap();
+    app.press("role:button[Run voice asset recovery test]")
+        .unwrap();
+    app.wait_for(
+        "text:voice-recovery:recovered=voiceAssetInstall:va-1,voiceAssetInstall:va-2,voiceAssetRemove:va-3,voiceAssetInstall:va-4 errors=voiceAssetInstall:Proxy refused",
+    )
+    .unwrap();
+}
+
 const SIDEBAR_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const SIDEBAR_FLOATING: &str = "text:Floating navigation";
 const SIDEBAR_DOCKED: &str = "text:Docked navigation";

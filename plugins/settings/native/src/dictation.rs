@@ -753,25 +753,22 @@ pub async fn dictation_status_with_assets(
         });
     }
 
-    let local_model_id = match &snapshot.policy.target {
-        Some(DictationTarget::LocalNative { model_id }) => model_id.clone(),
-        _ => None,
-    };
-    let local_native = if let Some(coordinator) = voice_assets {
-        Some(coordinator.local_asr_readiness(local_model_id, false).await)
-    } else if matches!(
-        snapshot.policy.target,
-        Some(DictationTarget::LocalNative { .. })
-    ) {
-        let default_coordinator = voice_assets_service::VoiceAssetsCoordinator::new();
-        Some(
-            default_coordinator
-                .local_asr_readiness(local_model_id, false)
-                .await,
-        )
-    } else {
-        None
-    };
+    let local_native =
+        if let Some(DictationTarget::LocalNative { model_id }) = &snapshot.policy.target {
+            let local_model_id = model_id.clone();
+            if let Some(coordinator) = voice_assets {
+                Some(coordinator.local_asr_readiness(local_model_id, false).await)
+            } else {
+                let default_coordinator = voice_assets_service::VoiceAssetsCoordinator::new();
+                Some(
+                    default_coordinator
+                        .local_asr_readiness(local_model_id, false)
+                        .await,
+                )
+            }
+        } else {
+            None
+        };
 
     let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
     Ok(DictationStatus {
@@ -3148,5 +3145,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), "dictation_local_asr_unavailable");
         assert!(err.to_string().contains("Download Whisper Base"));
+
+        // Switching back to Connection mode must skip local runtime inspection entirely.
+        store
+            .set_dictation(
+                status.revision,
+                DictationPolicy {
+                    target: None,
+                    allow_loopback: false,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+        let conn_status = dictation_status_with_assets(&store, Some(&coordinator))
+            .await
+            .unwrap();
+        assert!(
+            conn_status.local_native.is_none(),
+            "connection mode must not trigger local_native runtime inspection"
+        );
     }
 }

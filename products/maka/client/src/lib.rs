@@ -4013,23 +4013,51 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires built maka binary (MAKA_BIN), isolated root (MAKA_E2E_ROOT), and live network"]
+    #[ignore = "requires built maka binary (MAKA_BIN), optional parent dir (MAKA_E2E_ROOT), and live network"]
     async fn voice_assets_real_host_e2e() {
+        use maka_plugin_core::operation::{
+            OperationCleanup, OperationOutcome, OperationResult, Receipt,
+        };
         use std::path::PathBuf;
         use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::process::Command;
 
+        fn assert_recorded_success(reply: &OperationReply, label: &str) -> Value {
+            match &reply.receipt {
+                Receipt::Recorded {
+                    outcome:
+                        OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                    cleanup: OperationCleanup::Confirmed,
+                } => value.clone(),
+                other => panic!("{label}: expected recorded success receipt, got {other:?}"),
+            }
+        }
+
         let maka_bin = PathBuf::from(
             std::env::var_os("MAKA_BIN").expect("set MAKA_BIN to the built maka executable"),
         );
-        let root_base = PathBuf::from(
-            std::env::var_os("MAKA_E2E_ROOT").unwrap_or_else(|| "/tmp/maka-pr8929-verify".into()),
-        );
+        // Always allocate an exclusive child TempDir; never delete a caller-supplied directory.
+        let run_dir = match std::env::var_os("MAKA_E2E_ROOT").filter(|v| !v.is_empty()) {
+            Some(parent) => {
+                let parent_path = PathBuf::from(parent);
+                std::fs::create_dir_all(&parent_path).unwrap();
+                tempfile::Builder::new()
+                    .prefix("maka-pr8929-verify-")
+                    .tempdir_in(&parent_path)
+                    .expect("create exclusive E2E child directory under MAKA_E2E_ROOT")
+            }
+            None => tempfile::Builder::new()
+                .prefix("maka-pr8929-verify-")
+                .tempdir()
+                .expect("create exclusive E2E temp directory"),
+        };
+        let root_base = run_dir.path();
         let host_root = root_base.join("host-root");
         let fake_home = root_base.join("home");
         let assets_dir = root_base.join("voice-assets");
         let journal_path = root_base.join("client-journal.sqlite");
-        let _ = std::fs::remove_dir_all(&root_base);
         std::fs::create_dir_all(&fake_home).unwrap();
 
         let init_status = Command::new(&maka_bin)
@@ -4122,7 +4150,9 @@ mod tests {
                 other => panic!("unexpected ort event: {other:?}"),
             }
         };
-        println!("E2E STEP 2 ort install reply: {ort_reply:?}");
+        let ort_val = assert_recorded_success(&ort_reply, "ort install");
+        println!("E2E STEP 2 ort install value: {ort_val}");
+        assert_eq!(ort_val["status"], "installed");
 
         let s_ort = client
             .query("settings", "voiceAssetsStatus", json!({ "verify": true }))
@@ -4194,9 +4224,17 @@ mod tests {
             "expected to observe encoder installed and decoder downloading before cancelling"
         );
         let cancel_reply = driver_task.await.unwrap();
-        println!("E2E STEP 3 cancel receipt: {cancel_reply:?}");
+        let cancel_val = assert_recorded_success(&cancel_reply, "whisper mid-download cancel");
+        println!("E2E STEP 3 cancel value: {cancel_val}");
+        assert_eq!(cancel_val["status"], "cancelled");
 
         // Verify partial retained bytes (encoder 29,120,534 B) and zero staging leftovers.
+        let encoder_disk_path = assets_dir.join("asr/whisper-base-int8/base-encoder.int8.onnx");
+        assert!(
+            encoder_disk_path.is_file(),
+            "expected retained partial encoder on disk at {}",
+            encoder_disk_path.display()
+        );
         let s_partial = client
             .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
             .await
@@ -4216,7 +4254,7 @@ mod tests {
         assert_eq!(enc_bytes, 29_120_534);
         assert_eq!(s_partial["stagingBytes"], 0);
 
-        // 4. Clean up partial Whisper bundle via voiceAssetRemove.
+        // 4. Clean up partial Whisper bundle via voiceAssetRemove and assert retained file is deleted.
         let rm_partial = client
             .settings_mutation(
                 Uuid::new_v4(),
@@ -4229,7 +4267,28 @@ mod tests {
             .unwrap();
         rm_partial.prepare().await.unwrap();
         let rm_partial_reply = rm_partial.confirm().await.unwrap();
-        println!("E2E STEP 4 partial cleanup reply: {rm_partial_reply:?}");
+        let rm_partial_val = assert_recorded_success(&rm_partial_reply, "partial whisper cleanup");
+        println!("E2E STEP 4 partial cleanup value: {rm_partial_val}");
+        assert_eq!(rm_partial_val["status"], "removed");
+        assert_eq!(rm_partial_val["freedBytes"], 29_120_534);
+        assert!(
+            !encoder_disk_path.exists(),
+            "partial cleanup must delete retained encoder file {}",
+            encoder_disk_path.display()
+        );
+        let s_after_partial_rm = client
+            .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
+            .await
+            .unwrap();
+        let enc_after_rm = s_after_partial_rm["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "whisper-base-int8-encoder")
+            .unwrap();
+        assert_eq!(enc_after_rm["state"], "not_installed");
+        assert_eq!(enc_after_rm["installedBytes"], 0);
+        assert_eq!(s_after_partial_rm["stagingBytes"], 0);
 
         // 5. Reinstall full Whisper Base INT8 bundle.
         let whisper_full_op = client
@@ -4258,9 +4317,61 @@ mod tests {
                 other => panic!("unexpected full whisper event: {other:?}"),
             }
         };
-        println!("E2E STEP 5 full whisper install reply: {full_reply:?}");
+        let full_val = assert_recorded_success(&full_reply, "full whisper install");
+        println!("E2E STEP 5 full whisper install value: {full_val}");
+        assert_eq!(full_val["status"], "installed");
 
-        // 6. Real WAV transcription over real Client -> Host transcribeDictation RPC!
+        // 6. Save LocalNative policy via updateAssistantPreferences, verify dictationStatus,
+        //    and transcribe through the saved policy without bypassing via localNative=true.
+        let d_before = client
+            .query("settings", "dictationStatus", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            d_before["localNative"].is_null(),
+            "connection mode dictationStatus must omit localNative readiness"
+        );
+        let expected_revision = d_before["revision"].as_u64().unwrap();
+        let switch_policy = client
+            .settings_mutation(
+                Uuid::new_v4(),
+                "settings",
+                "updateAssistantPreferences",
+                json!({
+                    "expectedRevision": expected_revision,
+                    "mutation": {
+                        "kind": "dictation",
+                        "value": {
+                            "target": { "kind": "local_native", "modelId": "whisper-base-int8" },
+                            "allowLoopback": false,
+                            "language": null,
+                            "prompt": null
+                        }
+                    }
+                }),
+                Attachments::new(),
+            )
+            .await
+            .unwrap();
+        switch_policy.prepare().await.unwrap();
+        let switch_reply = switch_policy.confirm().await.unwrap();
+        let switch_val = assert_recorded_success(&switch_reply, "switch policy to LocalNative");
+        println!("E2E STEP 6a policy switch value: {switch_val}");
+        assert_eq!(switch_val["kind"], "committed");
+
+        let d_after = client
+            .query("settings", "dictationStatus", json!({}))
+            .await
+            .unwrap();
+        println!(
+            "E2E STEP 6b post-switch dictationStatus: policy={}, localNative={}",
+            d_after["policy"], d_after["localNative"]
+        );
+        assert_eq!(d_after["policy"]["target"]["kind"], "local_native");
+        assert_eq!(d_after["policy"]["target"]["modelId"], "whisper-base-int8");
+        assert!(d_after["resolved"].is_null());
+        assert_eq!(d_after["localNative"]["ready"], true);
+
         let wav_b64 = std::env::var("MAKA_E2E_WAV_B64")
             .expect("set MAKA_E2E_WAV_B64 with base64-encoded 16kHz PCM16 WAV");
         let transcript = client
@@ -4268,14 +4379,12 @@ mod tests {
                 "settings",
                 "transcribeDictation",
                 json!({
-                    "localNative": true,
-                    "model": "whisper-base-int8",
                     "audio": wav_b64,
                 }),
             )
             .await
             .unwrap();
-        println!("E2E STEP 6 real transcribeDictation output: {transcript}");
+        println!("E2E STEP 6c real transcribeDictation output (via saved policy): {transcript}");
         assert!(
             !transcript.as_str().unwrap_or("").trim().is_empty(),
             "expected non-empty local Whisper transcript"
@@ -4308,7 +4417,13 @@ mod tests {
                 .unwrap();
             rm_op.prepare().await.unwrap();
             let rm_reply = rm_op.confirm().await.unwrap();
-            println!("E2E STEP 8 remove {asset_id} reply: {rm_reply:?}");
+            let rm_val = assert_recorded_success(&rm_reply, &format!("remove {asset_id}"));
+            println!("E2E STEP 8 remove {asset_id} value: {rm_val}");
+            assert_eq!(rm_val["status"], "removed");
+            assert!(
+                rm_val["freedBytes"].as_u64().unwrap_or(0) > 0,
+                "expected non-zero freedBytes when removing {asset_id}, got {rm_val}"
+            );
         }
         let s_final = client
             .query("settings", "voiceAssetsStatus", json!({ "verify": false }))
@@ -4324,6 +4439,7 @@ mod tests {
         drop(client);
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let _ = std::fs::remove_dir_all(&root_base);
+        // TempDir drops here and cleans up ONLY our exclusive child directory.
+        drop(run_dir);
     }
 }

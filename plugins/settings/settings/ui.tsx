@@ -717,6 +717,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => (
               <DictationSettings
                 draft={draft}
+                operations={operations}
                 managedLifecycle
                 addConnection={() => {
                   openNewConnection.set(true);

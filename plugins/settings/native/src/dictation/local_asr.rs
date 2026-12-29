@@ -180,6 +180,25 @@ pub fn inspect_local_asr_readiness(
     model_id: Option<&str>,
     verify_hashes: bool,
 ) -> LocalAsrReadiness {
+    let ort_inspection = inspect_ort_runtime(assets, verify_hashes);
+    inspect_local_asr_readiness_from_statuses(
+        assets,
+        model_id,
+        verify_hashes,
+        &ort_inspection,
+        None,
+    )
+}
+
+/// Derive local ASR readiness using a precomputed ORT inspection and optional
+/// per-asset status snapshot so a single status query inspects each asset at most once.
+pub(crate) fn inspect_local_asr_readiness_from_statuses(
+    assets: Option<&VoiceAssetManager>,
+    model_id: Option<&str>,
+    verify_hashes: bool,
+    ort_inspection: &OrtRuntimeSource,
+    prefetched: Option<&HashMap<String, Result<AssetInstallStatus, String>>>,
+) -> LocalAsrReadiness {
     let resolved_model_id = model_id
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -198,15 +217,14 @@ pub fn inspect_local_asr_readiness(
         };
     };
 
-    let ort_inspection = inspect_ort_runtime(assets);
     let (ort_ready, ort_detail) = match ort_inspection {
         OrtRuntimeSource::Asset { .. } | OrtRuntimeSource::EnvOverride { .. } => (true, None),
         OrtRuntimeSource::Invalid { detail, .. } | OrtRuntimeSource::Missing(detail) => {
-            (false, Some(detail))
+            (false, Some(detail.clone()))
         }
     };
 
-    let Some(manager) = assets else {
+    if assets.is_none() && prefetched.is_none() {
         return LocalAsrReadiness {
             model_id: resolved_model_id,
             ready: false,
@@ -215,26 +233,36 @@ pub fn inspect_local_asr_readiness(
             blocked_reason: Some("local_assets_not_installed".into()),
             detail: Some("Voice assets directory is unavailable".into()),
         };
-    };
+    }
 
     let mut missing = Vec::new();
     let mut corrupted = Vec::new();
     for asset_id in &descriptor.required_asset_ids {
-        match manager.status(asset_id, verify_hashes) {
-            Ok(AssetInstallStatus::Installed { verified: true, .. }) => {}
-            Ok(AssetInstallStatus::Installed {
+        let owned_status;
+        let status_ref = if let Some(map) = prefetched {
+            map.get(asset_id)
+        } else {
+            owned_status = assets.map(|mgr| {
+                mgr.status(asset_id, verify_hashes)
+                    .map_err(|err| err.to_string())
+            });
+            owned_status.as_ref()
+        };
+        match status_ref {
+            Some(Ok(AssetInstallStatus::Installed { verified: true, .. })) => {}
+            Some(Ok(AssetInstallStatus::Installed {
                 verified: false, ..
-            }) if !verify_hashes => {}
-            Ok(AssetInstallStatus::NotInstalled) => missing.push(asset_id.as_str()),
-            Ok(AssetInstallStatus::Corrupted { reason, .. }) => {
+            })) if !verify_hashes => {}
+            Some(Ok(AssetInstallStatus::NotInstalled)) | None => missing.push(asset_id.as_str()),
+            Some(Ok(AssetInstallStatus::Corrupted { reason, .. })) => {
                 corrupted.push(format!("{asset_id}: {reason}"));
             }
-            Ok(AssetInstallStatus::Installed {
+            Some(Ok(AssetInstallStatus::Installed {
                 verified: false, ..
-            }) => {
+            })) => {
                 corrupted.push(format!("{asset_id}: checksum verification failed"));
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 corrupted.push(format!("{asset_id}: {err}"));
             }
         }

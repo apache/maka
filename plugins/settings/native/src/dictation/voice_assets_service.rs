@@ -27,8 +27,10 @@ use super::assets::{
     WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir,
     new_shared_in_flight,
 };
-use super::local_asr::{LocalWhisperEngine, inspect_local_asr_readiness};
-use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime};
+use super::local_asr::{
+    LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
+};
+use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime_from_status};
 use super::streaming::VoiceError;
 use crate::contract::{
     DictationLocalNativeStatus, VoiceAssetActionResult, VoiceAssetInstallState,
@@ -249,30 +251,52 @@ impl VoiceAssetsCoordinator {
             .map(|path| path.display().to_string());
 
         tokio::task::spawn_blocking(move || {
+            let platform_specs = catalog.for_current_platform();
+            // Inspect each non-downloading platform asset at most once per status query so
+            // ort_runtime, local_asr, and assets[] share one snapshot without duplicate I/O.
+            let mut prefetched_statuses: HashMap<String, Result<AssetInstallStatus, String>> =
+                HashMap::new();
+            if let Some(mgr) = manager.as_ref() {
+                for spec in &platform_specs {
+                    if active_snapshot.contains_key(&spec.id) {
+                        continue;
+                    }
+                    prefetched_statuses.insert(
+                        spec.id.clone(),
+                        mgr.status(&spec.id, verify_hashes)
+                            .map_err(|err| err.to_string()),
+                    );
+                }
+            }
+
             let managed_asset_id = catalog
                 .get(ONNX_RUNTIME_ASSET_ID)
                 .map(|_| ONNX_RUNTIME_ASSET_ID.to_owned());
-            let ort_runtime = match inspect_ort_runtime(manager.as_ref()) {
+            let ort_inspection = inspect_ort_runtime_from_status(
+                prefetched_statuses.get(ONNX_RUNTIME_ASSET_ID),
+                verify_hashes,
+            );
+            let ort_runtime = match &ort_inspection {
                 OrtRuntimeSource::Asset { loaded, .. } => VoiceRuntimeStatus {
-                    state: if loaded {
+                    state: if *loaded {
                         VoiceRuntimeState::Loaded
                     } else {
                         VoiceRuntimeState::Configured
                     },
                     ready: true,
-                    loaded,
+                    loaded: *loaded,
                     source: VoiceRuntimeSourceKind::Asset,
                     managed_asset_id,
                     detail: None,
                 },
                 OrtRuntimeSource::EnvOverride { loaded, .. } => VoiceRuntimeStatus {
-                    state: if loaded {
+                    state: if *loaded {
                         VoiceRuntimeState::Loaded
                     } else {
                         VoiceRuntimeState::Configured
                     },
                     ready: true,
-                    loaded,
+                    loaded: *loaded,
                     source: VoiceRuntimeSourceKind::EnvOverride,
                     managed_asset_id,
                     detail: None,
@@ -281,13 +305,13 @@ impl VoiceAssetsCoordinator {
                     state: VoiceRuntimeState::Invalid,
                     ready: false,
                     loaded: false,
-                    source: if source == "asset" {
+                    source: if *source == "asset" {
                         VoiceRuntimeSourceKind::Asset
                     } else {
                         VoiceRuntimeSourceKind::EnvOverride
                     },
                     managed_asset_id,
-                    detail: Some(detail),
+                    detail: Some(detail.clone()),
                 },
                 OrtRuntimeSource::Missing(reason) => VoiceRuntimeStatus {
                     state: VoiceRuntimeState::Missing,
@@ -295,11 +319,17 @@ impl VoiceAssetsCoordinator {
                     loaded: false,
                     source: VoiceRuntimeSourceKind::Missing,
                     managed_asset_id,
-                    detail: Some(reason),
+                    detail: Some(reason.clone()),
                 },
             };
 
-            let readiness = inspect_local_asr_readiness(manager.as_ref(), None, verify_hashes);
+            let readiness = inspect_local_asr_readiness_from_statuses(
+                manager.as_ref(),
+                None,
+                verify_hashes,
+                &ort_inspection,
+                manager.as_ref().map(|_| &prefetched_statuses),
+            );
             let local_asr = DictationLocalNativeStatus {
                 model_id: readiness.model_id,
                 ready: readiness.ready,
@@ -316,7 +346,7 @@ impl VoiceAssetsCoordinator {
                 .unwrap_or((0, 0, 0));
 
             let mut assets = Vec::new();
-            for spec in catalog.for_current_platform() {
+            for spec in platform_specs {
                 let kind = match spec.kind {
                     VoiceAssetKind::VadModel => "vad_model",
                     VoiceAssetKind::OnnxRuntime => "onnx_runtime",
@@ -345,41 +375,39 @@ impl VoiceAssetsCoordinator {
                     continue;
                 }
 
-                let (state, item_installed_bytes, verified, error) = match manager
-                    .as_ref()
-                    .map(|mgr| mgr.status(&spec.id, verify_hashes))
-                {
-                    Some(Ok(AssetInstallStatus::Installed {
-                        size_bytes,
-                        verified,
-                        ..
-                    })) => (
-                        VoiceAssetInstallState::Installed,
-                        size_bytes,
-                        verified,
-                        None,
-                    ),
-                    Some(Ok(AssetInstallStatus::Corrupted { path, reason })) => {
-                        let on_disk = std::fs::symlink_metadata(&path)
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        (
+                let (state, item_installed_bytes, verified, error) =
+                    match prefetched_statuses.get(&spec.id) {
+                        Some(Ok(AssetInstallStatus::Installed {
+                            size_bytes,
+                            verified,
+                            ..
+                        })) => (
+                            VoiceAssetInstallState::Installed,
+                            *size_bytes,
+                            *verified,
+                            None,
+                        ),
+                        Some(Ok(AssetInstallStatus::Corrupted { path, reason })) => {
+                            let on_disk = std::fs::symlink_metadata(path)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            (
+                                VoiceAssetInstallState::Corrupted,
+                                on_disk,
+                                false,
+                                Some(reason.clone()),
+                            )
+                        }
+                        Some(Ok(AssetInstallStatus::NotInstalled)) | None => {
+                            (VoiceAssetInstallState::NotInstalled, 0, false, None)
+                        }
+                        Some(Err(err)) => (
                             VoiceAssetInstallState::Corrupted,
-                            on_disk,
+                            0,
                             false,
-                            Some(reason),
-                        )
-                    }
-                    Some(Ok(AssetInstallStatus::NotInstalled)) | None => {
-                        (VoiceAssetInstallState::NotInstalled, 0, false, None)
-                    }
-                    Some(Err(err)) => (
-                        VoiceAssetInstallState::Corrupted,
-                        0,
-                        false,
-                        Some(err.to_string()),
-                    ),
-                };
+                            Some(err.clone()),
+                        ),
+                    };
 
                 assets.push(VoiceAssetItemSummary {
                     id: spec.id.clone(),

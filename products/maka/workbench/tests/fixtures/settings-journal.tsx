@@ -486,9 +486,80 @@ function InitialPendingScenario() {
   );
 }
 
+function VoiceAssetRecoveryScenario() {
+  const rootId = 'voice-asset-recovery-root';
+  let pendingRows: ClientOperation[] = [];
+  const replies = new Map<string, unknown>();
+  const recovered: string[] = [];
+  const errors: string[] = [];
+  const status = signal('idle');
+
+  const host = makeFakeHost(rootId, {
+    pendingSettings: async () => [...pendingRows],
+    recoverSetting: async (id) => {
+      pendingRows = pendingRows.filter((item) => item.id !== id);
+      return recordedReply(replies.get(id));
+    },
+  });
+
+  const ops = createSettingsOperations(host);
+  ops.onRecovered((original) => {
+    recovered.push(`${original.method}:${original.id}`);
+  });
+  ops.onRecoveryError((reason, original) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    errors.push(`${original?.method ?? 'none'}:${msg}`);
+  });
+
+  const runTest = async () => {
+    await ops.ready();
+    pendingRows = [
+      op('va-1', 'settings', 'voiceAssetInstall'),
+      op('va-2', 'settings', 'voiceAssetInstall'),
+      op('va-3', 'settings', 'voiceAssetRemove'),
+      op('va-4', 'settings', 'voiceAssetInstall'),
+    ];
+    replies.set('va-1', {
+      assetId: 'whisper-base-int8',
+      status: 'installed',
+      freedBytes: 0,
+      message: null,
+    });
+    replies.set('va-2', {
+      assetId: 'whisper-base-int8',
+      status: 'cancelled',
+      freedBytes: 0,
+      message: 'Download cancelled',
+    });
+    replies.set('va-3', {
+      assetId: 'whisper-base-int8',
+      status: 'removed',
+      freedBytes: 29120534,
+      message: null,
+    });
+    replies.set('va-4', {
+      assetId: 'whisper-base-int8',
+      status: 'failed',
+      freedBytes: 0,
+      message: 'Proxy refused',
+    });
+    await ops.recover();
+    status.set(`voice-recovery:recovered=${recovered.join(',')} errors=${errors.join(',')}`);
+  };
+
+  return (
+    <View>
+      <Text>{() => status()}</Text>
+      <Button accessibilityLabel="Run voice asset recovery test" onPress={() => void runTest()}>
+        <Text>Run voice asset recovery test</Text>
+      </Button>
+    </View>
+  );
+}
+
 function Fixture() {
   installWorkbenchLocaleCatalog();
-  const active = signal<'none' | 'broadcast' | 'leader' | 'probe'>('none');
+  const active = signal<'none' | 'broadcast' | 'leader' | 'probe' | 'voice'>('none');
   return (
     <View>
       <Text>{() => `scenario:${active()}`}</Text>
@@ -501,6 +572,9 @@ function Fixture() {
       <Button accessibilityLabel="Open probe scenario" onPress={() => active.set('probe')}>
         <Text>Open probe scenario</Text>
       </Button>
+      <Button accessibilityLabel="Open voice scenario" onPress={() => active.set('voice')}>
+        <Text>Open voice scenario</Text>
+      </Button>
       <If when={active() === 'broadcast'}>
         <BroadcastScenario />
       </If>
@@ -509,6 +583,9 @@ function Fixture() {
       </If>
       <If when={active() === 'probe'}>
         <InitialPendingScenario />
+      </If>
+      <If when={active() === 'voice'}>
+        <VoiceAssetRecoveryScenario />
       </If>
     </View>
   );

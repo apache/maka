@@ -614,42 +614,42 @@ pub(crate) fn verify_shared_library_header_for_target(
     }
 }
 
-pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRuntimeSource {
-    if let Some(assets) = assets
-        && assets.catalog().get(ONNX_RUNTIME_ASSET_ID).is_some()
-    {
-        match assets.status(ONNX_RUNTIME_ASSET_ID, true) {
-            Ok(AssetInstallStatus::Installed {
-                path,
-                verified: true,
-                ..
-            }) => match verify_shared_library_for_host(&path) {
-                Ok(()) => {
-                    let loaded = is_ort_runtime_loaded_for(&path);
-                    return OrtRuntimeSource::Asset { path, loaded };
-                }
-                Err(reason) => {
+pub(crate) fn inspect_ort_runtime_from_status(
+    asset_status: Option<&Result<AssetInstallStatus, String>>,
+    verify_hash: bool,
+) -> OrtRuntimeSource {
+    if let Some(status) = asset_status {
+        match status {
+            Ok(AssetInstallStatus::Installed { path, verified, .. }) => {
+                if verify_hash && !*verified {
                     return OrtRuntimeSource::Invalid {
                         source: "asset",
-                        detail: reason,
+                        detail: format!(
+                            "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
+                        ),
                     };
                 }
-            },
+                match verify_shared_library_for_host(path) {
+                    Ok(()) => {
+                        let loaded = is_ort_runtime_loaded_for(path);
+                        return OrtRuntimeSource::Asset {
+                            path: path.clone(),
+                            loaded,
+                        };
+                    }
+                    Err(reason) => {
+                        return OrtRuntimeSource::Invalid {
+                            source: "asset",
+                            detail: reason,
+                        };
+                    }
+                }
+            }
             Ok(AssetInstallStatus::Corrupted { reason, .. }) => {
                 return OrtRuntimeSource::Invalid {
                     source: "asset",
                     detail: format!(
                         "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
-                    ),
-                };
-            }
-            Ok(AssetInstallStatus::Installed {
-                verified: false, ..
-            }) => {
-                return OrtRuntimeSource::Invalid {
-                    source: "asset",
-                    detail: format!(
-                        "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
                     ),
                 };
             }
@@ -698,8 +698,22 @@ pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRunt
     ))
 }
 
+pub(crate) fn inspect_ort_runtime(
+    assets: Option<&VoiceAssetManager>,
+    verify_hash: bool,
+) -> OrtRuntimeSource {
+    let status = assets.and_then(|mgr| {
+        mgr.catalog().get(ONNX_RUNTIME_ASSET_ID).map(|_| {
+            mgr.status(ONNX_RUNTIME_ASSET_ID, verify_hash)
+                .map_err(|err| err.to_string())
+        })
+    });
+    inspect_ort_runtime_from_status(status.as_ref(), verify_hash)
+}
+
 pub(crate) fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String> {
-    match inspect_ort_runtime(Some(assets)) {
+    // Always enforce full SHA-256 verification right before dynamically loading the shared library.
+    match inspect_ort_runtime(Some(assets), true) {
         OrtRuntimeSource::Asset { path, .. } | OrtRuntimeSource::EnvOverride { path, .. } => {
             Ok(path)
         }
@@ -1322,6 +1336,68 @@ mod tests {
         assert!(verify_shared_library_header_for_target(b"not a lib", "linux", "x86_64").is_err());
         assert!(
             verify_shared_library_header_for_target(b"not a lib", "windows", "x86_64").is_err()
+        );
+    }
+
+    #[test]
+    fn lightweight_ort_inspection_skips_full_hash_while_verify_and_resolve_enforce_sha256() {
+        use super::super::assets::{
+            LocalFileAssetSource, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetSpec,
+        };
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let mut original = fake_valid_host_shared_library_bytes();
+        original.resize(8192, 0x11);
+        let expected_sha256 = hex::encode(Sha256::digest(&original));
+
+        let spec = VoiceAssetSpec {
+            id: ONNX_RUNTIME_ASSET_ID.to_owned(),
+            kind: VoiceAssetKind::OnnxRuntime,
+            display_name: "Test ORT".to_owned(),
+            version: "1.22.0".to_owned(),
+            license: "MIT".to_owned(),
+            relative_path: "runtime/libonnxruntime.test".to_owned(),
+            download_url:
+                "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/test.tgz"
+                    .to_owned(),
+            expected_bytes: original.len() as u64,
+            sha256: expected_sha256,
+            platform: None,
+            archive_extract: None,
+        };
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let manager = VoiceAssetManager::new(
+            root.path(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+        let target_path = manager.resolve_asset_path(ONNX_RUNTIME_ASSET_ID).unwrap();
+        std::fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+
+        // Keep exact header and exact byte size, but alter interior payload bytes.
+        let mut altered = original.clone();
+        altered[4096] ^= 0xFF;
+        std::fs::write(&target_path, &altered).unwrap();
+
+        // Lightweight browsing/polling (verify_hash = false) checks size + header without hashing.
+        let light = inspect_ort_runtime(Some(&manager), false);
+        assert!(
+            matches!(light, OrtRuntimeSource::Asset { loaded: false, .. }),
+            "expected lightweight inspection to accept matching size + header, got {light:?}"
+        );
+
+        // Explicit verification (verify_hash = true) and actual load resolution must reject SHA-256 drift.
+        let strict = inspect_ort_runtime(Some(&manager), true);
+        assert!(
+            matches!(strict, OrtRuntimeSource::Invalid { source: "asset", ref detail } if detail.contains("SHA-256")),
+            "expected strict inspection to reject altered payload, got {strict:?}"
+        );
+        let load_err = resolve_ort_dylib_path(&manager).unwrap_err();
+        assert!(
+            load_err.contains("SHA-256"),
+            "expected load-time resolve_ort_dylib_path to enforce SHA-256, got {load_err}"
         );
     }
 }

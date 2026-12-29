@@ -46,7 +46,12 @@ import {
   type SummarizedAssetGroup,
   type VoiceAssetActionResult,
 } from './dictationSettingsCore';
-import { settingsValue } from './settingsOperations';
+import { createHost, uiHost } from './host';
+import {
+  createSettingsOperations,
+  settingsValue,
+  type SettingsOperations,
+} from './settingsOperations';
 import { InlineCallout } from './Feedback';
 import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
@@ -215,10 +220,12 @@ export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
 export function DictationSettings(props: {
   draft?: DictationDraft;
+  operations?: SettingsOperations;
   addConnection?: () => void;
   managedLifecycle?: boolean;
 }): JSX.Element {
   const draft = props.draft ?? createDictationDraft();
+  const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const advancedOpen = signal(false);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -232,6 +239,8 @@ export function DictationSettings(props: {
   const assetsController = createVoiceAssetsController({
     host,
     signal,
+    operations,
+    externalBusy: () => dictation.busy(),
     extractMutationValue: (reply) => settingsValue(reply) as VoiceAssetActionResult,
     onAfterMutation: () =>
       dictation.refresh({ force: true }).then(
@@ -251,6 +260,12 @@ export function DictationSettings(props: {
     },
   });
 
+  operations.onRecovered((original) => {
+    if (original.endpoint === 'settings' && original.method === 'updateAssistantPreferences') {
+      void dictation.refresh({ force: true }).catch(() => {});
+    }
+  });
+
   cleanup(() => {
     stopPolling();
     assetsController.dispose();
@@ -268,7 +283,19 @@ export function DictationSettings(props: {
   const policy = () => dictation.policy();
   const choices = () => dictation.choices();
   const resolved = () => dictation.resolved();
-  const busy = () => dictation.busy();
+  const operationsBusy = () =>
+    operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
+  const busy = () => dictation.busy() || assetsController.mutating() || operationsBusy();
+  const runPolicyWrite = (write: () => Promise<void>) => {
+    if (busy()) return;
+    void operations.run(async () => {
+      try {
+        await write();
+      } catch {
+        // dictationPreferences records save errors directly into dictation.error().
+      }
+    });
+  };
   const isLocalMode = () => isLocalNativeTarget(policy().target);
   const voiceAssets = assetsController.status;
 
@@ -451,10 +478,10 @@ export function DictationSettings(props: {
           <SettingsFormFooter
             section={tr('Dictation')}
             saveLabel={tr('Save dictation settings')}
-            canSave={draft.canSave()}
+            canSave={!busy() && draft.canSave()}
             busy={busy()}
             discard={draft.reset}
-            save={() => void draft.save()}
+            save={() => runPolicyWrite(() => draft.save())}
           />
         }
       >
@@ -515,19 +542,22 @@ export function DictationSettings(props: {
                   { value: 'local_native', title: tr('On-device') },
                 ]}
                 change={(nextMode) => {
+                  if (busy()) return;
                   if (nextMode === 'local_native' && !isLocalMode()) {
-                    draft.confirm.leave(
-                      () =>
-                        void dictation
-                          .selectLocalNative(DEFAULT_LOCAL_VOICE_MODEL_ID)
-                          .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                    draft.confirm.leave(() =>
+                      runPolicyWrite(async () => {
+                        const outcome = await dictation.selectLocalNative(
+                          DEFAULT_LOCAL_VOICE_MODEL_ID,
+                        );
+                        draft.adoptLocalDiscreteCommit(outcome);
+                      }),
                     );
                   } else if (nextMode === 'connection' && isLocalMode()) {
-                    draft.confirm.leave(
-                      () =>
-                        void dictation
-                          .selectConnectionMode()
-                          .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                    draft.confirm.leave(() =>
+                      runPolicyWrite(async () => {
+                        const outcome = await dictation.selectConnectionMode();
+                        draft.adoptLocalDiscreteCommit(outcome);
+                      }),
                     );
                   }
                 }}
@@ -542,7 +572,7 @@ export function DictationSettings(props: {
                 value={draft.language()}
                 change={(value) => draft.language.set(value)}
                 onSubmit={() => {
-                  if (draft.canSave()) void draft.save();
+                  if (!busy() && draft.canSave()) runPolicyWrite(() => draft.save());
                 }}
                 disabled={busy()}
               />
@@ -581,8 +611,13 @@ export function DictationSettings(props: {
                     placeholder={tr('Choose a model connection')}
                     disabled={busy()}
                     change={(value) => {
+                      if (busy()) return;
                       if (value === selectedConnectionId() && policy().target !== null) return;
-                      draft.confirm.leave(() => void dictation.selectConnection(value));
+                      draft.confirm.leave(() =>
+                        runPolicyWrite(async () => {
+                          await dictation.selectConnection(value);
+                        }),
+                      );
                     }}
                   />
                   <If when={!!props.addConnection}>
@@ -606,9 +641,10 @@ export function DictationSettings(props: {
                     checked={Boolean(policy().allowLoopback)}
                     disabled={busy()}
                     onPress={() =>
-                      void dictation
-                        .setAllowLoopback(!policy().allowLoopback)
-                        .then((outcome) => draft.adoptLocalDiscreteCommit(outcome))
+                      runPolicyWrite(async () => {
+                        const outcome = await dictation.setAllowLoopback(!policy().allowLoopback);
+                        draft.adoptLocalDiscreteCommit(outcome);
+                      })
                     }
                   />
                 </SettingsAnchor>
@@ -623,7 +659,7 @@ export function DictationSettings(props: {
                     value={draft.model()}
                     change={(value) => draft.model.set(value)}
                     onSubmit={() => {
-                      if (draft.canSave()) void draft.save();
+                      if (!busy() && draft.canSave()) runPolicyWrite(() => draft.save());
                     }}
                     disabled={busy()}
                   />
@@ -642,7 +678,7 @@ export function DictationSettings(props: {
                     value={draft.language()}
                     change={(value) => draft.language.set(value)}
                     onSubmit={() => {
-                      if (draft.canSave()) void draft.save();
+                      if (!busy() && draft.canSave()) runPolicyWrite(() => draft.save());
                     }}
                     disabled={busy()}
                   />
@@ -653,7 +689,7 @@ export function DictationSettings(props: {
                     value={draft.prompt()}
                     change={(value) => draft.prompt.set(value)}
                     onSubmit={() => {
-                      if (draft.canSave()) void draft.save();
+                      if (!busy() && draft.canSave()) runPolicyWrite(() => draft.save());
                     }}
                     disabled={busy()}
                   />
@@ -709,7 +745,7 @@ export function DictationSettings(props: {
                                 <SettingsButton
                                   label={tr('Remove')}
                                   tone="danger"
-                                  disabled={assetsController.mutating()}
+                                  disabled={busy()}
                                   loading={
                                     assetsController.removingId() === DEFAULT_LOCAL_VOICE_MODEL_ID
                                   }
@@ -725,7 +761,7 @@ export function DictationSettings(props: {
                                     : tr('Install')
                                 }
                                 tone="primary"
-                                disabled={assetsController.mutating()}
+                                disabled={busy()}
                                 onPress={() =>
                                   void assetsController.install(DEFAULT_LOCAL_VOICE_MODEL_ID)
                                 }
@@ -736,7 +772,7 @@ export function DictationSettings(props: {
                           <SettingsButton
                             label={tr('Remove')}
                             tone="danger"
-                            disabled={assetsController.mutating()}
+                            disabled={busy()}
                             loading={assetsController.removingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
                             onPress={() =>
                               void assetsController.remove(DEFAULT_LOCAL_VOICE_MODEL_ID)
@@ -747,7 +783,7 @@ export function DictationSettings(props: {
                     >
                       <SettingsButton
                         label={tr('Cancel')}
-                        disabled={assetsController.cancellingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                        disabled={!assetsController.canCancel(DEFAULT_LOCAL_VOICE_MODEL_ID)}
                         loading={assetsController.cancellingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
                         onPress={() => void assetsController.cancel(DEFAULT_LOCAL_VOICE_MODEL_ID)}
                       />
@@ -788,7 +824,7 @@ export function DictationSettings(props: {
                                   <SettingsButton
                                     label={tr('Remove')}
                                     tone="danger"
-                                    disabled={assetsController.mutating()}
+                                    disabled={busy()}
                                     loading={
                                       assetsController.removingId() === ONNX_RUNTIME_ASSET_ID
                                     }
@@ -803,7 +839,7 @@ export function DictationSettings(props: {
                                       ? tr('Reinstall')
                                       : tr('Install')
                                   }
-                                  disabled={assetsController.mutating()}
+                                  disabled={busy()}
                                   onPress={() =>
                                     void assetsController.install(ONNX_RUNTIME_ASSET_ID)
                                   }
@@ -815,7 +851,7 @@ export function DictationSettings(props: {
                           <SettingsButton
                             label={tr('Remove')}
                             tone="danger"
-                            disabled={assetsController.mutating()}
+                            disabled={busy()}
                             loading={assetsController.removingId() === ONNX_RUNTIME_ASSET_ID}
                             onPress={() => void assetsController.remove(ONNX_RUNTIME_ASSET_ID)}
                           />
@@ -824,7 +860,7 @@ export function DictationSettings(props: {
                     >
                       <SettingsButton
                         label={tr('Cancel')}
-                        disabled={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
+                        disabled={!assetsController.canCancel(ONNX_RUNTIME_ASSET_ID)}
                         loading={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
                         onPress={() => void assetsController.cancel(ONNX_RUNTIME_ASSET_ID)}
                       />
@@ -842,7 +878,7 @@ export function DictationSettings(props: {
                   trailing={
                     <SettingsButton
                       label={tr('Refresh')}
-                      disabled={assetsController.loading() || assetsController.mutating()}
+                      disabled={assetsController.loading() || busy()}
                       loading={assetsController.loading()}
                       onPress={() => {
                         assetsController.clearMutationError();
