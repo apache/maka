@@ -5312,6 +5312,7 @@
   "Your call": "Your call",
   "Accept all": "Accept all",
   "Open task board": "Open task board",
+  "Close task board": "Close task board",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Accept all {section} tasks",
   "Could not accept {failed} of {total} tasks: {reason}": "Could not accept {failed} of {total} tasks: {reason}",

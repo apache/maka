@@ -179,6 +179,14 @@ export function RoomView(props: {
     if (canOpenSide()) openBeside(id);
     else input.openSession(id);
   };
+  const toggleAgentFromRoom = (id: string) => {
+    if (canOpenSide()) {
+      if (sideId() === id) void setSide(null).catch(rooms.report);
+      else openBeside(id);
+    } else {
+      input.openSession(id);
+    }
+  };
 
   const foreground = createWindowForeground();
   const rooms = createRoomWorkspace({
@@ -213,6 +221,7 @@ export function RoomView(props: {
     closeNavigation,
     inspecting: () => sideId(),
     openAgent: openAgentFromRoom,
+    toggleAgent: toggleAgentFromRoom,
     openRoom: input.openRoom,
     get openBeside() {
       return input.openRoomBeside;

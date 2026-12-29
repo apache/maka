@@ -5312,6 +5312,7 @@
   "Your call": "判断待ち",
   "Accept all": "すべて承認",
   "Open task board": "タスクボードを開く",
+  "Close task board": "タスクボードを閉じる",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "「{section}」のタスクをすべて承認",
   "Could not accept {failed} of {total} tasks: {reason}": "{total} 件中 {failed} 件のタスクを承認できませんでした: {reason}",

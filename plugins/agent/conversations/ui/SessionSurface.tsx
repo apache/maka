@@ -512,10 +512,13 @@ export function createConversationUi(
   };
   const resources = {
     shown: () => workspace()?.shown() ?? false,
+    filesOpen: (sessionId: string) => workspace()?.filesOpen?.(sessionId) ?? false,
     fullscreen: () => workspace()?.fullscreen?.() ?? false,
     setFullscreen: (value: boolean) => workspace()?.setFullscreen?.(value),
     hide: () => workspace()?.hide(),
     openFiles: (target: { sessionId: string }) => workspace()?.openFiles(target),
+    toggleFiles: (target: { sessionId: string }) =>
+      workspace()?.toggleFiles ? workspace()!.toggleFiles!(target) : workspace()?.openFiles(target),
     openChanges: (target: { sessionId: string; worktreePath?: string | null }) =>
       workspace()?.openChanges ? workspace()!.openChanges!(target) : workspace()?.openFiles(target),
     toggleStage: (target: { sessionId: string }) =>
@@ -5455,6 +5458,14 @@ export function createConversationUi(
                           })
                         : undefined
                     }
+                    toggleFiles={
+                      workspace()
+                        ? inputAction(resources.toggleFiles, {
+                            sessionId: id(),
+                          })
+                        : undefined
+                    }
+                    filesOpen={() => Boolean(workspace()) && resources.filesOpen(id())}
                     changes={
                       workspace()
                         ? inputAction(resources.openChanges, {

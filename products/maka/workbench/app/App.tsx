@@ -3033,6 +3033,10 @@ function App(
     },
     openAutomations: () => openAutomationsOn(rootId()),
     async openBoard() {
+      if (work.active() && work.isBakaSelected() && panel.current() === 'tasks') {
+        panel.close();
+        return;
+      }
       const root = managerRootId();
       if (!(work.active() && work.isBakaSelected()) && !(await openBakaOn(root))) return;
       panel.select('tasks');

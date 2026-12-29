@@ -90,6 +90,7 @@ import {
   lineWidth,
   motion,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -186,6 +187,7 @@ export function RoomHeaderControls(props: {
   link?: () => RoomLink | null;
   reconnecting?: () => boolean;
   inspectorOpen?: () => boolean;
+  connectionOpen?: () => boolean;
   onToggleInspector?: () => void;
   onOpenConnection?: () => void;
   sessionId: string;
@@ -217,6 +219,7 @@ export function RoomHeaderControls(props: {
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
+  const connectionOpen = () => Boolean(props.connectionOpen?.());
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -309,6 +312,7 @@ export function RoomHeaderControls(props: {
                 ? `${props.hostName} · ${roomLinkLabel(link())}`
                 : roomLinkLabel(link()),
             )}
+            selected={connectionOpen()}
             onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
             style={{
               flexDirection: 'row',
@@ -318,7 +322,12 @@ export function RoomHeaderControls(props: {
               paddingHorizontal: 7,
               marginRight: 2,
               borderRadius: radius(6),
+              backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
             }}
+            hoverStyle={
+              connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+            }
+            activeStyle={quietActiveStyle()}
             focusStyle={quietFocusStyle()}
           >
             <View
@@ -330,7 +339,7 @@ export function RoomHeaderControls(props: {
                 backgroundColor: roomLinkTone(link()),
               }}
             />
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.muted }}>
               {narrow() ? formatRoomLatency(link().rttMs) : roomLinkLabel(link())}
             </Text>
           </Button>
@@ -340,6 +349,7 @@ export function RoomHeaderControls(props: {
         <Button
           accessibilityLabel={tr('Reconnecting…')}
           tooltip={textTooltip(() => props.hostName ?? tr('Reconnecting…'))}
+          selected={connectionOpen()}
           onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
           style={{
             flexDirection: 'row',
@@ -349,7 +359,12 @@ export function RoomHeaderControls(props: {
             paddingHorizontal: 7,
             marginRight: 2,
             borderRadius: radius(6),
+            backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
           }}
+          hoverStyle={
+            connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+          }
+          activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
         >
           <View
@@ -361,7 +376,9 @@ export function RoomHeaderControls(props: {
               backgroundColor: C.warning,
             }}
           />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Reconnecting…')}</Text>
+          <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.secondary }}>
+            {tr('Reconnecting…')}
+          </Text>
         </Button>
       </If>
       {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
@@ -434,6 +451,7 @@ export function RoomHeaderControls(props: {
                     <Button
                       accessibilityLabel={title()}
                       tooltip={textTooltip(tip)}
+                      selected={isInspected()}
                       onPress={() => props.onOpenAgent(roomMemberId(member()))}
                       style={{
                         borderRadius: 11,
@@ -2621,6 +2639,7 @@ export function RoomInspectorPane(props: {
               ? sharedRoomsTip(member())
               : undefined,
           )}
+          selected={isInspected()}
           onPress={() => props.onOpenAgent(id())}
           style={rowStyle}
           focusStyle={quietFocusStyle()}

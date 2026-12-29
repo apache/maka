@@ -5312,6 +5312,7 @@
   "Your call": "等你决定",
   "Accept all": "全部验收",
   "Open task board": "打开任务板",
+  "Close task board": "关闭任务板",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "全部验收「{section}」任务",
   "Could not accept {failed} of {total} tasks: {reason}": "有 {failed}/{total} 个任务验收失败：{reason}",

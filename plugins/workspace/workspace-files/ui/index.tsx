@@ -77,6 +77,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
+    filesOpen: resources.filesOpen,
     fullscreen: resources.fullscreen,
     stageSessionId: resources.sessionId,
     selectionConversation: resources.selectionConversation,
@@ -92,6 +93,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
     activeContext: resources.activeStageContext,
     openFiles: resources.openFiles,
+    toggleFiles: resources.toggleFiles,
     openChanges: resources.openChanges,
     toggleStage: resources.toggleStage,
     openLaunchpad: resources.openLaunchpad,

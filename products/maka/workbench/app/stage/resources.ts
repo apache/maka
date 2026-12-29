@@ -1236,12 +1236,29 @@ export function createResources(
     options.onToggle?.(true);
   };
 
+  const filesOpen = (sessionId: string) =>
+    shown() &&
+    !options.stagePanel?.()?.hidden() &&
+    sameScope(scope(), scopeForSession(sessionId)) &&
+    active() === 'files';
+
   const openFiles = (target: { sessionId: string }) => {
     if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       inventory({ ...target, kind: 'files' });
       opener = headerOpener(target.sessionId);
       focusRequest.set(true);
     }
+  };
+
+  const toggleFiles = (target: { sessionId: string }) => {
+    if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
+    if (filesOpen(target.sessionId)) {
+      hide();
+      options.onToggle?.(false);
+      opener?.();
+      return;
+    }
+    openFiles(target);
   };
 
   const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
@@ -1618,15 +1635,9 @@ export function createResources(
       sameScope(scope(), targetScope) &&
       active() === 'terminals'
     ) {
-      const onlyTerminal =
-        openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
-      if (onlyTerminal) {
-        hide();
-        opener?.();
-      } else {
-        const cur = terminals.selected();
-        if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
-      }
+      hide();
+      options.onToggle?.(false);
+      opener?.();
       return;
     }
     inventory({ sessionId, kind: 'terminals' });
@@ -1753,7 +1764,9 @@ export function createResources(
     openOverlay,
     overlays,
     activeStageContext,
+    filesOpen,
     openFiles,
+    toggleFiles,
     openChanges,
     openFile,
     openFileRaw,

@@ -5312,6 +5312,7 @@
   "Your call": "결정 대기",
   "Accept all": "모두 승인",
   "Open task board": "작업 보드 열기",
+  "Close task board": "작업 보드 닫기",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "{section} 작업 모두 승인",
   "Could not accept {failed} of {total} tasks: {reason}": "{total}개 중 {failed}개 작업을 승인하지 못했습니다: {reason}",

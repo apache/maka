@@ -1707,3 +1707,114 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
     app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
     assert!(is_pulsing());
 }
+
+#[test]
+fn task_board_and_pending_badge_toggle_symmetry() {
+    let mut app = workbench();
+    let open_board = "id:navigation >> role:button[Open task board]";
+    let close_board = "id:navigation >> role:button[Close task board]";
+    let pending_badge = "id:navigation >> role:button[2 Baka tasks need you]";
+
+    app.wait_for(open_board).unwrap();
+    app.wait_for(pending_badge).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(open_board)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
+    let close_rest_bg = app
+        .screen()
+        .view_style(close_board)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(close_board).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(close_board)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        close_rest_bg,
+        "hovering selected task board toggle must keep selected background"
+    );
+    let badge_rest_bg = app
+        .screen()
+        .view_style(pending_badge)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(pending_badge).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(pending_badge)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        badge_rest_bg,
+        "hovering selected pending badge must keep selected background"
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(close_board)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+
+    app.press(close_board).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert!(app.screen().selected(close_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
+}

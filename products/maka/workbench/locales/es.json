@@ -5312,6 +5312,7 @@
   "Your call": "Tú decides",
   "Accept all": "Aceptar todo",
   "Open task board": "Abrir tablero de tareas",
+  "Close task board": "Cerrar tablero de tareas",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Aceptar todas las tareas de {section}",
   "Could not accept {failed} of {total} tasks: {reason}": "No se pudieron aceptar {failed} de {total} tareas: {reason}",
