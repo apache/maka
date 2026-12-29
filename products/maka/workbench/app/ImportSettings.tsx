@@ -1453,7 +1453,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       }}
                     >
                       {tr(
-                        'Choose a Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity folder to browse and import conversations.',
+                        'Choose a Claude Code, Codex, DeepSeek Harness, OpenCode, Antigravity, or Maka 0.2 folder to browse and import conversations.',
                       )}
                     </Text>
                     {renderAddToolButtons()}

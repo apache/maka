@@ -137,6 +137,8 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
         .unwrap();
     app.wait_for("text:DeepSeek Harness").unwrap();
     app.wait_for("text:Default folder: ~/.dsh").unwrap();
+    app.wait_for("text:Default folder: ~/…/Maka/workspaces/default")
+        .unwrap();
     app.wait_for("text:OpenCode database").unwrap();
     app.press("role:button[Remove source DeepSeek Harness]")
         .unwrap();

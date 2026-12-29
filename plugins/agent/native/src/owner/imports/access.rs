@@ -100,6 +100,9 @@ impl SourceRead {
             ImportLocation::DeepseekHarness { .. } => Location::DeepseekHarness {
                 root: source.path.clone(),
             },
+            ImportLocation::Maka02 { .. } => Location::Maka02 {
+                root: source.path.clone(),
+            },
         };
         Ok(Self {
             adapter: maka_session_import::source::Source {
@@ -266,6 +269,8 @@ impl maka_session_import::access::ReadSource for SourceRead {
                 ImportLocation::OpenCode { database, .. } if database == &name => {}
                 ImportLocation::Codex { .. }
                     if name.starts_with("state_") && name.ends_with(".sqlite") => {}
+                ImportLocation::Maka02 { .. }
+                    if matches!(&*name, "runtime.sqlite" | "context-offload.sqlite") => {}
                 _ => return Err(database::Error::Denied),
             }
             let names = name.clone();

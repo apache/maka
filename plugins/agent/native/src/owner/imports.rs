@@ -67,9 +67,10 @@ fn sanitize_detail(value: &str) -> Option<String> {
     (!output.is_empty()).then_some(output)
 }
 pub(super) fn safe_source_detail(error: &maka_session_import::Error) -> Option<String> {
-    use maka_capabilities::filesystem::ReadError;
+    use maka_capabilities::filesystem::{ReadError, database};
     use maka_session_import::Error;
     match error {
+        Error::Database(database::Error::NotFound) => Some("Source database was not found".into()),
         Error::Invalid(reason) => sanitize_detail(reason),
         Error::Unsupported(_) => Some("Unsupported source record or content block".into()),
         Error::Decode { line, .. } => Some(format!("Invalid JSONL record at line {line}")),
@@ -155,9 +156,41 @@ impl Failure {
         })
     }
 }
+/// A Host rejects a whole list that holds a kind it doesn't know, so later kinds have their own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceList {
+    Original,
+    DeepseekHarness,
+    Maka02,
+}
+
+impl SourceList {
+    const ALL: [Self; 3] = [Self::Original, Self::DeepseekHarness, Self::Maka02];
+
+    fn of(source: &ImportSource) -> Self {
+        match source.location {
+            ImportLocation::Codex { .. }
+            | ImportLocation::ClaudeCode { .. }
+            | ImportLocation::OpenCode { .. }
+            | ImportLocation::Antigravity { .. } => Self::Original,
+            ImportLocation::DeepseekHarness { .. } => Self::DeepseekHarness,
+            ImportLocation::Maka02 { .. } => Self::Maka02,
+        }
+    }
+
+    fn key(self, prefix: &str) -> String {
+        let suffix = match self {
+            Self::Original => "",
+            Self::DeepseekHarness => ".deepseek_harness",
+            Self::Maka02 => ".maka02",
+        };
+        format!("{prefix}import_sources{suffix}")
+    }
+}
+
+#[derive(Default)]
 struct Sources {
-    revision: u64,
-    harness_revision: Option<u64>,
+    revisions: BTreeMap<SourceList, u64>,
     sources: Vec<ImportSource>,
 }
 
@@ -168,16 +201,15 @@ impl Query for ReadSources {
 
     fn execute(self, connection: &rusqlite::Connection) -> Result<Sources, StoreError> {
         let namespace = namespace();
-        let read =
-            |key: &str| EventLog::read_plugin_data_in_transaction(connection, &namespace, key);
-        let primary = read(&self.0)?;
-        let harness = read(&format!("{}.deepseek_harness", self.0))?;
-        let mut result = Sources {
-            revision: primary.as_ref().map_or(0, |record| record.revision),
-            harness_revision: harness.as_ref().map(|record| record.revision),
-            sources: Vec::new(),
-        };
-        for record in [primary, harness].into_iter().flatten() {
+        let mut result = Sources::default();
+        for list in SourceList::ALL {
+            let key = list.key(&self.0);
+            let Some(record) =
+                EventLog::read_plugin_data_in_transaction(connection, &namespace, &key)?
+            else {
+                continue;
+            };
+            result.revisions.insert(list, record.revision);
             if let Data::Present(value) = record.data {
                 result
                     .sources
@@ -189,31 +221,32 @@ impl Query for ReadSources {
 }
 
 impl Sources {
-    fn mutations(&mut self, key: String) -> Result<Vec<Mutation>, Failure> {
-        // The .128 Host rejects the entire import_sources array on an unknown location kind.
-        let is_harness = |source: &ImportSource| {
-            matches!(source.location, ImportLocation::DeepseekHarness { .. })
-        };
-        self.sources.sort_by_key(is_harness);
-        let (primary, harness) = self
-            .sources
-            .split_at(self.sources.partition_point(|source| !is_harness(source)));
-        let encode = |sources: &[ImportSource]| {
-            serde_json::to_value(sources)
-                .map(Data::Present)
-                .map_err(|_| Failure::Invalid)
-        };
-        let mut mutations = vec![Mutation {
-            key,
-            expected_revision: (self.revision != 0).then_some(self.revision),
-            data: encode(primary)?,
-        }];
-        if !harness.is_empty() || self.harness_revision.is_some() {
-            mutations.push(Mutation {
-                key: format!("{}.deepseek_harness", mutations[0].key),
-                expected_revision: self.harness_revision,
-                data: encode(harness)?,
-            });
+    fn revision(&self) -> u64 {
+        self.revisions
+            .get(&SourceList::Original)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Always writes the original list, because its revision stands for all of them.
+    fn mutations(&self, prefix: &str) -> Result<Vec<Mutation>, Failure> {
+        let mut mutations = Vec::new();
+        for list in SourceList::ALL {
+            let expected_revision = self.revisions.get(&list).copied();
+            let sources: Vec<_> = self
+                .sources
+                .iter()
+                .filter(|source| SourceList::of(source) == list)
+                .collect();
+            if list == SourceList::Original || expected_revision.is_some() || !sources.is_empty() {
+                mutations.push(Mutation {
+                    key: list.key(prefix),
+                    expected_revision,
+                    data: Data::Present(
+                        serde_json::to_value(sources).map_err(|_| Failure::Invalid)?,
+                    ),
+                });
+            }
         }
         Ok(mutations)
     }
@@ -225,6 +258,7 @@ pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
         ImportLocation::OpenCode { .. } => "opencode",
         ImportLocation::Antigravity { .. } => "antigravity",
         ImportLocation::DeepseekHarness { .. } => "deepseek-harness",
+        ImportLocation::Maka02 { .. } => "maka02",
     }
 }
 fn namespace() -> Namespace {
@@ -260,7 +294,7 @@ impl Owner {
     async fn import_sources(&self) -> Result<Sources, Failure> {
         self.store
             .data_writer()?
-            .query(ReadSources(format!("{}import_sources", self.prefix)))
+            .query(ReadSources(self.prefix.clone()))
             .await
             .map_err(Failure::from)
     }
@@ -270,7 +304,7 @@ impl Owner {
         scope: &Scope,
     ) -> Result<SourceRead, Failure> {
         let snapshot = self.import_sources().await?;
-        if reference.revision != snapshot.revision {
+        if reference.revision != snapshot.revision() {
             return Err(Failure::Changed);
         }
         let source = snapshot
@@ -300,7 +334,7 @@ impl Owner {
             ImportsRead::Sources => {
                 let snapshot = self.import_sources().await?;
                 return Ok(ImportsPage::Sources {
-                    revision: snapshot.revision,
+                    revision: snapshot.revision(),
                     sources: snapshot.sources,
                 });
             }
@@ -612,7 +646,7 @@ impl Owner {
                         name,
                         location,
                     } => {
-                        if revision != current.revision {
+                        if revision != current.revision() {
                             return Err(Failure::Changed);
                         }
                         let name = name.trim().to_owned();
@@ -654,7 +688,7 @@ impl Owner {
                         }
                     }
                     ImportChange::RemoveSource { revision, id } => {
-                        if revision != current.revision
+                        if revision != current.revision()
                             || !current.sources.iter().any(|source| source.id == id)
                         {
                             return Err(Failure::Changed);
@@ -668,12 +702,13 @@ impl Owner {
                 if scope.cancellation.is_cancelled() {
                     return Err(Failure::Unavailable);
                 }
+                current.sources.sort_by_key(SourceList::of);
                 let writer = self.import_writer(scope)?;
                 let (records, change) = self
                     .store
                     .prepare_plugin_data_batch(
                         &namespace(),
-                        current.mutations(format!("{}import_sources", self.prefix))?,
+                        current.mutations(&self.prefix)?,
                         &writer,
                     )
                     .map_err(Failure::from)?;

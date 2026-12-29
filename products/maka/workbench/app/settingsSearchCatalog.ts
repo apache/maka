@@ -122,12 +122,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'imports',
       'Import',
-      '导入 对话 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh import',
+      '导入 对话 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh maka 0.2 import',
     ],
     [
       'sources',
       'Conversation sources',
-      '来源 目录 文件夹 claude codex opencode antigravity deepseek harness dsh sources',
+      '来源 目录 文件夹 claude codex opencode antigravity deepseek harness dsh maka 0.2 sources',
     ],
   ],
   'remote-access': [

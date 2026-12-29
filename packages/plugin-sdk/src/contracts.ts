@@ -27352,6 +27352,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'maka02',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               QuickTurn: {
@@ -27751,6 +27766,21 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'maka02',
                       },
                       path: {
                         type: 'string',
@@ -29014,6 +29044,21 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'deepseek_harness',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'maka02',
                       },
                       path: {
                         type: 'string',
