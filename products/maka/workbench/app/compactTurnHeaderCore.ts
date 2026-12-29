@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { describeBakaReplyMessages, type BakaTranscriptMessage } from './bakaTranscriptCore.ts';
+import type { BakaTranscriptMessage } from './bakaTranscriptCore.ts';
 
 export type CompactHeaderDisplayEntry =
   | { readonly kind: 'summary'; readonly key: string; readonly turnKey: string }
@@ -55,17 +55,13 @@ export type MergedSummaryHeaderMap = {
 };
 
 export type BakaReplyFirstGroupHeader = {
-  readonly groupIndex: number;
   readonly firstVisibleSequence: number;
-  readonly workerSessionId: string | undefined;
-  readonly groupHasDiscovery: boolean;
   readonly firstVisibleAt: number | undefined;
 };
 
 export type InlineSummaryEmphasis = 'muted' | 'emphasized';
 
 export type BakaHeaderLayout = {
-  readonly stackRecord: boolean;
   readonly stackSummary: boolean;
   readonly compactTrailing: boolean;
 };
@@ -79,20 +75,8 @@ export function firstVisibleBakaGroupHeader(
   messages: readonly BakaTranscriptMessage[],
   isVisible: (message: BakaTranscriptMessage) => boolean,
 ): BakaReplyFirstGroupHeader | null {
-  if (messages.length === 0) return null;
-  const layouts = describeBakaReplyMessages(messages, isVisible);
-  for (const message of messages) {
-    const layout = layouts.get(message.sequence);
-    if (!layout?.isFirstVisibleInGroup) continue;
-    return {
-      groupIndex: layout.groupIndex,
-      firstVisibleSequence: message.sequence,
-      workerSessionId: layout.workerSessionId,
-      groupHasDiscovery: layout.groupHasDiscovery,
-      firstVisibleAt: layout.groupFirstVisibleAt,
-    };
-  }
-  return null;
+  const first = messages.find(isVisible);
+  return first ? { firstVisibleSequence: first.sequence, firstVisibleAt: first.at } : null;
 }
 
 export function isTurnSummaryMergeable(input: {
@@ -189,15 +173,11 @@ export function resolveInlineSummaryEmphasis(input: {
 
 export function resolveBakaHeaderLayout(input: {
   readonly width: number;
-  readonly showRecord: boolean;
   readonly hasInlineSummary: boolean;
   readonly hasTrailing: boolean;
 }): BakaHeaderLayout {
-  const { width, showRecord, hasInlineSummary, hasTrailing } = input;
-  const recordStackThreshold =
-    hasInlineSummary && hasTrailing ? 540 : hasInlineSummary || hasTrailing ? 460 : 340;
-  const stackRecord = showRecord && width < recordStackThreshold;
+  const { width, hasInlineSummary, hasTrailing } = input;
   const stackSummary = hasInlineSummary && hasTrailing && width < 340;
   const compactTrailing = hasTrailing && (hasInlineSummary ? width < 560 : width < 480);
-  return { stackRecord, stackSummary, compactTrailing };
+  return { stackSummary, compactTrailing };
 }

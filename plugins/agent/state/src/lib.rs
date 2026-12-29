@@ -706,6 +706,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
     )
     .with_configure(maka_event_log::content::register_sql_functions)
     .with_data(migrate_v115::migrate),
+    maka_event_log::migration::Migration::sql(
+        116,
+        "remove obsolete worker attribution from Baka outbox messages",
+        include_str!("../migrations/0116_remove_outbox_worker_attribution.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

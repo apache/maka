@@ -1,0 +1,99 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  bakaReplyHeaders,
+  bakaTurnReply,
+  canReplyToBakaMessage,
+  createBakaTranscriptCore,
+  isVisibleBakaMessage,
+  replyToBakaMessage,
+} from '../app/bakaTranscriptCore.ts';
+import { exportMessageFromBakaMessage } from '../app/messageExport.ts';
+import { isBakaMessageExportable, recentBakaReply } from '../app/messageExportSelectionCore.ts';
+
+const card = {
+  sequence: 1,
+  messageId: 'm1',
+  turnId: 'turn',
+  index: 0,
+  at: 1000,
+  text: '',
+  handoff: { sessionId: 'review', title: 'Review changes', summary: 'Check the patch' },
+};
+const mixed = {
+  ...card,
+  sequence: 2,
+  messageId: 'm2',
+  at: 2000,
+  text: 'See **results**.',
+  handoff: { sessionId: 'runs', title: 'Tests' },
+};
+
+test('backfilling an earlier card moves the group header without replacing the latest reply', async (t) => {
+  const transcript = createBakaTranscriptCore(
+    {
+      async query(_endpoint, _method, input) {
+        const head = { sessionId: 'current', isBaka: true, through: 2 };
+        if (input.tail) return { ...head, messages: [mixed], nextBefore: 2 };
+        return { ...head, messages: input.before === 2 ? [card] : [] };
+      },
+    },
+    'previous',
+    () => {},
+  );
+  t.after(transcript.close);
+  await transcript.started;
+  const headerTimes = () => {
+    const messages = transcript.forTurn('turn');
+    const headers = bakaReplyHeaders(messages);
+    return messages.filter((message) => headers.has(message.sequence)).map((message) => message.at);
+  };
+  assert.deepEqual(headerTimes(), [2000]);
+  assert.equal(await transcript.loadOlder(), true);
+  assert.deepEqual(
+    transcript.forTurn('turn').map((message) => message.handoff.sessionId),
+    ['review', 'runs'],
+  );
+  assert.deepEqual(headerTimes(), [1000]);
+  assert.equal(transcript.latest().text, 'See **results**.');
+  assert.equal(transcript.hasMoreBefore(), false);
+});
+
+test('card previews and replies use the title or summary without exposing the session id', () => {
+  assert.equal(bakaTurnReply([card]), 'Review changes');
+  assert.equal(replyToBakaMessage(card, 'source', 'Baka', 3000).text, 'Review changes');
+  const summary = { ...card, handoff: { ...card.handoff, title: null } };
+  assert.equal(bakaTurnReply([summary]), 'Check the patch');
+  assert.equal(canReplyToBakaMessage(summary), true);
+  const bare = { ...card, handoff: { sessionId: 'review' } };
+  assert.equal(isVisibleBakaMessage(bare), true);
+  assert.equal(canReplyToBakaMessage(bare), false);
+  assert.equal(replyToBakaMessage(bare, 'source', 'Baka', 3000), null);
+  assert.equal(isVisibleBakaMessage({ ...card, handoff: null }), false);
+});
+
+test('handoff cards leave the copyable reply order and exported Markdown intact', () => {
+  assert.equal(isBakaMessageExportable(card), false);
+  assert.equal(recentBakaReply(1)([mixed, { ...card, sequence: 3 }]).messageId, 'm2');
+  assert.equal(bakaTurnReply([mixed]), 'See **results**.');
+  assert.equal(exportMessageFromBakaMessage(mixed).markdown, 'See **results**.');
+});

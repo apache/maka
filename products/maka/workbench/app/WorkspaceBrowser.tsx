@@ -92,7 +92,9 @@ import {
 } from './bakaAvatarState';
 import { defaultBakaAppearance } from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
+import { canHandOff } from './bakaWorkbenchCore';
 import { BakaAttention } from './BakaTaskBoard';
+import { handoffLabel } from './BakaTaskHeader';
 import type { ObservedState } from './bakaTranscriptCore';
 import { Icon } from './Icon';
 import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
@@ -1325,7 +1327,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // Highlight the open conversation only when it actually has a rendered row;
   // otherwise highlight its visible root without inserting a row.
   const highlightedId = computed(() => {
-    if (roomActive() || automationsSelected()) return null;
+    if (roomActive() || automationsSelected() || work?.active()) return null;
     const fleet = props.fleet;
     const selectedRef = fleet?.selectedRef() ?? null;
     const rendered = renderedSessionIds();
@@ -3352,13 +3354,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   if (!row || row.session.kind !== 'agent' || row.session.archived)
                     return undefined;
                   const { sessionId, rootId } = row.ref;
-                  if (!work?.enabled() || !work.online(rootId) || row.mirrored || managed())
-                    return undefined;
+                  if (!work?.enabled() || !work.online(rootId) || row.mirrored) return undefined;
+                  if (managed()) {
+                    const item = work.itemFor(row.ref);
+                    if (!item || !canHandOff(item, work.online)) return undefined;
+                    const direct = item.mode === 'direct';
+                    return {
+                      label: handoffLabel(work, item),
+                      select: () => work.setMode(item, direct ? 'delegated' : 'direct'),
+                    };
+                  }
                   const bakaId = row.isLocal
                     ? props.bakaSession?.()
                     : props.fleet?.catalog.bakaStates().get(rootId)?.sessionId;
                   if (sessionId === bakaId) return undefined;
-                  return () => work.adopt(row.ref);
+                  return {
+                    label: tr('Hand to {name}', { name: bakaName() }),
+                    select: () => work.adopt(row.ref),
+                  };
                 };
                 const selectMenuAction = (action: SessionMenuAction) => {
                   if (isRemote()) {
@@ -3391,7 +3404,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           !props.beside?.().includes(key()),
                       )
                     }
-                    onHandToBaka={handToBaka()}
+                    handoff={handToBaka()}
                     onMarkRead={canMarkRowRead() ? markRowRead : undefined}
                     markReadDisabled={
                       isRemote() ? isMarkingRead() : props.connectionLost() || isMarkingRead()

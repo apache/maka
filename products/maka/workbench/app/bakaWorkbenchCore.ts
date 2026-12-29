@@ -78,6 +78,16 @@ export function shouldOpenBaka(
   return desktop && !restored && !session && !wsl;
 }
 
+export function canHandOff(item: WorkItem, online: (root: string) => boolean): boolean {
+  let active = false;
+  for (const member of item.members) {
+    if (member.archived) continue;
+    if (!online(member.rootId)) return false;
+    active = true;
+  }
+  return active;
+}
+
 export function workRef({ rootId, sessionId }: Member): ScopedSessionRef {
   return { rootId, sessionId, kind: 'agent' };
 }

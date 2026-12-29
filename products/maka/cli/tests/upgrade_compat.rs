@@ -7771,7 +7771,7 @@ async fn activation_capsule_roundtrip() {
 }
 
 async fn start_baka_choices_compat_mock(
-    worker_session_id: Arc<std::sync::OnceLock<String>>,
+    handoff_session: Arc<std::sync::OnceLock<String>>,
 ) -> MockAiServer {
     let turn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     MockAiBuilder::new()
@@ -7819,10 +7819,9 @@ async fn start_baka_choices_compat_mock(
             }
             if latest.contains("compat choice card") {
                 let mut messages = Vec::new();
-                if let Some(worker_id) = worker_session_id.get() {
+                if let Some(handoff_id) = handoff_session.get() {
                     messages.push(json!({
-                        "text": "Worker compatibility report.",
-                        "workerSessionId": worker_id
+                        "handoff": {"sessionId": handoff_id, "title": "Review build"}
                     }));
                 }
                 messages.push(json!({
@@ -7860,8 +7859,8 @@ async fn start_baka_choices_compat_mock(
 }
 
 async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, connection_id: &str) {
-    let worker_slot = Arc::new(std::sync::OnceLock::new());
-    let server = start_baka_choices_compat_mock(worker_slot.clone()).await;
+    let handoff_slot = Arc::new(std::sync::OnceLock::new());
+    let server = start_baka_choices_compat_mock(handoff_slot.clone()).await;
     let mock_url = server.base_url();
 
     // 1. Cold-start upgraded Host from the verified capsule root, send an inline choice card,
@@ -7950,27 +7949,28 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
                 .as_array()
                 .expect("initial messages")
                 .iter()
-                .all(|m| m.get("workerSessionId").is_none() || m["workerSessionId"].is_null()),
-            "pre-existing outbox messages must default workerSessionId to absent/null: {initial_outbox}"
+                .all(|m| m.get("workerSessionId").is_none()),
+            "pre-existing outbox messages must have no obsolete attribution: {initial_outbox}"
         );
 
-        let created_worker = call(
+        let created_chat = call(
             &client,
             "agent",
             "create",
             json!({
                 "workspace": { "kind": "directory", "path": dirs.workspace.to_string_lossy() },
-                "title": "compat-worker",
+                "title": "Review build",
+                "bakaWorkMode": "direct",
                 "labels": []
             }),
             Attachments::new(),
         )
         .await;
-        let worker_id = created_worker["session"]["id"]
+        let handoff_id = created_chat["session"]["id"]
             .as_str()
-            .expect("compat worker sessionId")
+            .expect("compat handoff sessionId")
             .to_owned();
-        let _ = worker_slot.set(worker_id.clone());
+        let _ = handoff_slot.set(handoff_id.clone());
 
         let sent = call(
             &client,
@@ -8000,13 +8000,13 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
             Attachments::new(),
         )
         .await;
-        let worker_msg = after_card["messages"]
+        let handoff_msg = after_card["messages"]
             .as_array()
             .expect("messages")
             .iter()
-            .find(|m| m["workerSessionId"].as_str() == Some(worker_id.as_str()))
-            .unwrap_or_else(|| panic!("worker-attributed message missing in outbox: {after_card}"));
-        let worker_seq = worker_msg["sequence"].as_u64().expect("worker sequence");
+            .find(|m| m["handoff"]["sessionId"].as_str() == Some(handoff_id.as_str()))
+            .unwrap_or_else(|| panic!("handoff missing in outbox: {after_card}"));
+        let handoff_seq = handoff_msg["sequence"].as_u64().expect("handoff sequence");
         let card_msg = after_card["messages"]
             .as_array()
             .expect("messages")
@@ -8014,8 +8014,8 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
             .find(|m| m["choices"]["id"] == "compat_deploy")
             .unwrap_or_else(|| panic!("choice card missing in outbox: {after_card}"));
         assert!(
-            card_msg.get("workerSessionId").is_none() || card_msg["workerSessionId"].is_null(),
-            "omitted workerSessionId must stay unattributed: {card_msg}"
+            card_msg.get("handoff").is_none(),
+            "ordinary choice must not acquire a handoff: {card_msg}"
         );
         let card_seq = card_msg["sequence"].as_u64().expect("card sequence");
 
@@ -8051,7 +8051,14 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
         )
         .await;
 
-        (baka_session, worker_id, worker_seq, card_seq, resolution, res_rev)
+        (
+            baka_session,
+            handoff_id,
+            handoff_seq,
+            card_seq,
+            resolution,
+            res_rev,
+        )
     })
     .catch_unwind()
     .await;
@@ -8060,7 +8067,7 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
     if cleanup1.is_ok() {
         remove_fixture_control(&dirs.root).await;
     }
-    let (baka_session, worker_id, worker_seq, card_seq, expected_resolution, expected_rev) =
+    let (baka_session, handoff_id, handoff_seq, card_seq, expected_resolution, expected_rev) =
         match settled_state {
             Ok(state) => {
                 cleanup1.expect("Host 1 cleanup");
@@ -8087,18 +8094,18 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
             Attachments::new(),
         )
         .await;
-        let recovered_worker = recovered["messages"]
+        let recovered_handoff = recovered["messages"]
             .as_array()
             .expect("recovered messages")
             .iter()
-            .find(|m| m["sequence"].as_u64() == Some(worker_seq))
+            .find(|m| m["sequence"].as_u64() == Some(handoff_seq))
             .unwrap_or_else(|| {
-                panic!("worker seq {worker_seq} missing after restart: {recovered}")
+                panic!("handoff seq {handoff_seq} missing after restart: {recovered}")
             });
         assert_eq!(
-            recovered_worker["workerSessionId"].as_str(),
-            Some(worker_id.as_str()),
-            "persisted workerSessionId must survive cold restart: {recovered_worker}"
+            recovered_handoff["handoff"],
+            json!({"sessionId": handoff_id, "title": "Review build"}),
+            "handoff must survive cold restart: {recovered_handoff}"
         );
         let recovered_card = recovered["messages"]
             .as_array()
@@ -8107,9 +8114,8 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
             .find(|m| m["sequence"].as_u64() == Some(card_seq))
             .unwrap_or_else(|| panic!("card seq {card_seq} missing after restart: {recovered}"));
         assert!(
-            recovered_card.get("workerSessionId").is_none()
-                || recovered_card["workerSessionId"].is_null(),
-            "unattributed message must remain unattributed after restart: {recovered_card}"
+            recovered_card.get("handoff").is_none(),
+            "ordinary choice must stay separate from a handoff after restart: {recovered_card}"
         );
         assert_eq!(recovered_card["choices"]["id"], "compat_deploy");
         assert_eq!(recovered_card["choices"]["resolution"], expected_resolution);
@@ -8471,6 +8477,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
                 "messageId": "legacy-msg-1",
                 "index": 0,
                 "text": "Legacy open choice",
+                "workerSessionId": worker_session,
                 "at": now_ms,
                 "choices": {
                     "id": "legacy_open",
@@ -8820,9 +8827,12 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         )
         .unwrap();
 
-        // Remove migration 115 from ledger so next boot runs 0115 in place.
-        conn.execute("DELETE FROM _sqlx_migrations WHERE version = 115", [])
-            .unwrap();
+        // Replay both data upgrades over the legacy outbox.
+        conn.execute(
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116)",
+            [],
+        )
+        .unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     }
 
@@ -8944,6 +8954,8 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         assert_eq!(outbox["readThrough"].as_u64(), Some(1), "{outbox}");
         let msgs = outbox["messages"].as_array().expect("messages");
         assert_eq!(msgs.len(), 2, "{outbox}");
+        assert_eq!(msgs[0]["text"], "Legacy open choice");
+        assert!(msgs[0].get("workerSessionId").is_none(), "{outbox}");
         assert_eq!(
             msgs[1]["choices"]["resolution"]["dismissedBy"],
             json!("baka"),
@@ -9069,6 +9081,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
 
     let ledgers1 = verify_sqlite_integrity_and_migrations(&dirs.root);
     assert!(ledgers1["runtime-rust.sqlite"].contains(&115));
+    assert!(ledgers1["runtime-rust.sqlite"].contains(&116));
     assert!(ledgers1["configuration-rust.sqlite"].contains(&20));
     {
         let cfg = Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap();

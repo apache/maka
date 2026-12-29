@@ -96,7 +96,6 @@ import {
   lineWidth,
   PILL,
   radius,
-  sheetElevation,
   stateLayer,
   COMPOSER_CORNER,
   roomComposerColumnStyle,
@@ -158,6 +157,7 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 }
 
 export function RoomComposer(props: {
+  title?(): string;
   guest?: Output<'agent', 'joinedRooms'>['rooms'][number];
   sessionId: string;
   workspacePath?(): string | undefined;
@@ -1527,14 +1527,10 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
-              ? composerFieldStyle(editorFocused())
-              : {
-                  backgroundColor: C.sheet,
-                  borderWidth: lineWidth(),
-                  borderColor: editorFocused() ? C.line : C.lineSoft,
-                  ...sheetElevation(),
-                }),
+            ...composerFieldStyle(
+              editorFocused(),
+              !(hasFailure() || hasAttachmentWarning() || hasWaiting()),
+            ),
             borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,
@@ -1640,7 +1636,11 @@ export function RoomComposer(props: {
             accessibilityLabel={tr('Message room')}
             value={text()}
             readonly={!ready() || busy() || pending() !== null}
-            placeholder={tr('Message this room…')}
+            placeholder={
+              props.title?.()
+                ? tr('Message “{title}”…', { title: props.title() })
+                : tr('Message this room…')
+            }
             autoFocus={false}
             style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {

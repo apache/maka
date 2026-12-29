@@ -2569,8 +2569,10 @@ mod tests {
             "text": "Hello from before choices",
             "at": 1700000000000i64
         });
-        let parsed: BakaMessage = serde_json::from_value(legacy).expect("legacy BakaMessage");
+        let parsed: BakaMessage =
+            serde_json::from_value(legacy.clone()).expect("legacy BakaMessage");
         assert!(parsed.choices.is_none());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
         assert_eq!(preview_message(&parsed), "Hello from before choices");
 
         let prompt = validate_and_normalize_choice(&sample_choice_input())
@@ -2586,7 +2588,7 @@ mod tests {
             choices: Some(prompt),
             at: 1700000000001,
             turn_id: Some("turn-1".into()),
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");

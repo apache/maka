@@ -51,7 +51,7 @@ export function SessionMenuItems(props: {
   session: SessionActionTarget | undefined;
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
-  onHandToBaka?: (() => void) | undefined;
+  handoff?: { label: string; select(): void } | undefined;
   onMarkRead?: (() => void) | undefined;
   markReadDisabled?: boolean;
   onMoveToGroup?: (() => void) | undefined;
@@ -110,15 +110,15 @@ export function SessionMenuItems(props: {
           icon="split"
         />
       </If>
-      <If when={Boolean(props.onHandToBaka)}>
+      <If when={Boolean(props.handoff)}>
         <Item
-          action={props.onHandToBaka!}
-          label={tr('Hand to Baka')}
-          text={tr('Hand to Baka')}
+          action={props.handoff!.select}
+          label={props.handoff!.label}
+          text={props.handoff!.label}
           icon="baka"
         />
       </If>
-      <If when={props.besideAvailable || Boolean(props.onHandToBaka)}>
+      <If when={props.besideAvailable || Boolean(props.handoff)}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
       <Item

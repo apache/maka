@@ -20,7 +20,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  changePendingWorkspace,
   createPendingDraftStash,
+  draftCreation,
+  prepareDraftSession,
+  trackDraftCreation,
+  recordDraftReceipt,
   hasPendingDraftEdits,
   resolveNewConversationStart,
   resolvePendingWorkspaceTransition,
@@ -31,6 +36,297 @@ import { routeRootCreation, tryRouteRootCreation } from '../app/desktopMenuCore.
 const projA = { kind: 'project', projectId: 'p_a', path: '/work/proj-a' };
 const projB = { kind: 'project', projectId: 'p_b', path: '/work/proj-b' };
 const dirA = { kind: 'directory', path: '/work/proj-a' };
+
+test('only a submitted task draft asks for direct ownership at creation', () => {
+  const create = (direct) => draftCreation('New conversation', dirA, null, null, {}, direct);
+  const normal = create();
+  assert.equal(Object.hasOwn(normal, 'bakaWorkMode'), false);
+  assert.deepEqual(create(true), { ...normal, bakaWorkMode: 'direct' });
+});
+
+test('an ordinary chat never adopts and a same-computer task is created atomically', async () => {
+  const create = async (direct) => {
+    const input = draftCreation('Task', dirA, null, null, {}, direct);
+    return input.bakaWorkMode ?? 'chat';
+  };
+  const work = {
+    managerRootId: () => 'machine:1',
+    bindDirect: () => assert.fail('unexpected adoption'),
+  };
+  assert.equal(await prepareDraftSession('machine:1', null, null, create), 'chat');
+  assert.equal(await prepareDraftSession('machine:1', null, work, create), 'direct');
+});
+
+test('a remote task cannot start until its manager accepts the exact created session', async () => {
+  const receipt = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const work = {
+    managerRootId: () => 'office',
+    bindDirect(manager, ref) {
+      pending.resolve({ manager, ref });
+      return receipt.promise;
+    },
+  };
+  const sent = [];
+  const submission = prepareDraftSession('lab:a', null, work, async (direct) => {
+    assert.equal(draftCreation('Task', dirA, null, null, {}, direct).bakaWorkMode, undefined);
+    return 'same:id';
+  }).then((id) => sent.push(id));
+  assert.deepEqual(await pending.promise, {
+    manager: 'office',
+    ref: { rootId: 'lab:a', sessionId: 'same:id', kind: 'agent' },
+  });
+  assert.deepEqual(sent, []);
+  receipt.resolve();
+  await submission;
+  assert.deepEqual(sent, ['same:id']);
+});
+
+test('a rejected remote adoption keeps the unsent session for the next submission', async () => {
+  const draft = slot('first turn');
+  const calls = [];
+  const work = {
+    managerRootId: () => 'desk',
+    async bindDirect(manager, ref) {
+      calls.push([manager, ref.rootId, ref.sessionId]);
+      if (calls.length === 1) throw new Error('offline');
+    },
+  };
+  const submit = () =>
+    prepareDraftSession('lab', draft().target?.sessionId ?? null, work, async () => {
+      assert.equal(draft().target, null);
+      const value = { kind: 'created', session: { id: 'preserved' } };
+      recordDraftReceipt(draft, {
+        receipt: {
+          kind: 'recorded',
+          outcome: {
+            kind: 'returned',
+            result: { kind: 'success', value },
+          },
+        },
+      });
+      return value.session.id;
+    });
+  await assert.rejects(submit(), /offline/);
+  assert.equal(draft().text, 'first turn');
+  assert.equal(await submit(), 'preserved');
+  assert.deepEqual(calls, [
+    ['desk', 'lab', 'preserved'],
+    ['desk', 'lab', 'preserved'],
+  ]);
+});
+
+function slot(text, files = []) {
+  let current = { text, files, target: null, revision: 0 };
+  return Object.assign(() => current, {
+    set: (next) => {
+      current = next;
+    },
+  });
+}
+
+const failedCreation = {
+  receipt: {
+    kind: 'recorded',
+    outcome: {
+      kind: 'returned',
+      result: { kind: 'failure', diagnostic: 'baka_session_unavailable' },
+    },
+    cleanup: { kind: 'confirmed' },
+  },
+};
+
+test('a failed create unlocks the draft and returns the original error', async () => {
+  const files = [{ id: 'attachment-A' }];
+  const draft = slot('task draft', files);
+  const event = await trackDraftCreation(draft, {
+    operationId: 'op-A',
+    next: async () => ({ kind: 'finished', reply: failedCreation }),
+  });
+  assert.equal(event.reply, failedCreation);
+  assert.equal(draft().target, null);
+  assert.equal(draft().text, 'task draft');
+  assert.equal(draft().files, files);
+});
+
+test('recovering a failed create unlocks the original draft with its attachments intact', async () => {
+  const files = [{ id: 'attachment-B' }];
+  const draft = slot('unsent draft', files);
+  await trackDraftCreation(draft, { operationId: 'op-B', next: async () => null });
+  assert.deepEqual(draft().target, { kind: 'creating', operationId: 'op-B' });
+  recordDraftReceipt(draft, failedCreation);
+  assert.equal(draft().target, null);
+  assert.equal(draft().text, 'unsent draft');
+  assert.equal(draft().files, files);
+});
+
+test('a late direct creation receipt stays with the submitted task after returning to Chats', async () => {
+  const chat = slot('ordinary draft');
+  const task = slot('task draft');
+  const originalChat = chat();
+  let active = task;
+  const delayed = Promise.withResolvers();
+  const creating = trackDraftCreation(active, {
+    operationId: 'create-task',
+    next: () => delayed.promise,
+  });
+  active = chat;
+  const reply = {
+    receipt: {
+      kind: 'recorded',
+      outcome: {
+        kind: 'returned',
+        result: { kind: 'success', value: { kind: 'created', session: { id: 'direct-A' } } },
+      },
+    },
+  };
+  delayed.resolve({ kind: 'finished', reply });
+  await creating;
+  assert.equal(active(), originalChat);
+  assert.equal(task().text, 'task draft');
+  assert.deepEqual(task().target, { kind: 'session', sessionId: 'direct-A' });
+
+  const retry = slot('second task');
+  await trackDraftCreation(retry, { operationId: 'create-second', next: async () => null });
+  assert.equal(retry().target.operationId, 'create-second');
+  recordDraftReceipt(retry, { receipt: { kind: 'recorded', outcome: { kind: 'not_executed' } } });
+  assert.equal(retry().target, null);
+  assert.equal(active(), originalChat);
+});
+
+test('recovering an unresolved creation keeps the original task manager with its session', async () => {
+  const draft = slot('waiting');
+  await trackDraftCreation(draft, { operationId: 'create', next: async () => null }, 'desk');
+  assert.equal(draft().target.managerRootId, 'desk');
+  recordDraftReceipt(draft, {
+    receipt: {
+      kind: 'recorded',
+      outcome: {
+        kind: 'returned',
+        result: {
+          kind: 'success',
+          value: { kind: 'created', session: { id: 'remote' } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(draft().target, {
+    kind: 'session',
+    sessionId: 'remote',
+    managerRootId: 'desk',
+  });
+});
+
+test('choosing a recent folder edits only the active draft even when both session ids are null', async () => {
+  const files = [{ file: { dispose: () => assert.fail('attachment disposed') } }];
+  const task = slot('task text', files);
+  task.set({
+    ...task(),
+    workspace: projA,
+    role: { scope: 'project' },
+    access: 'read_only',
+    requests: false,
+    hostCapabilities: { desktop: false },
+  });
+  const chat = slot('chat text');
+  const role = { scope: 'user' };
+  chat.set({ ...chat(), workspace: dirA, role });
+  const originalChat = chat();
+  let active = task;
+  const choose = (sessionId, path) =>
+    changePendingWorkspace({
+      intent: 'current',
+      sessionId,
+      workspace: { kind: 'directory', path },
+      workspaceLabel: path,
+      openSession: async (id) => {
+        assert.equal(id, null);
+        active = chat;
+        return true;
+      },
+      currentSlot: () => active,
+    });
+
+  await choose(null, '/work/task');
+  assert.equal(active, task);
+  assert.equal(chat(), originalChat);
+  assert.equal(task().text, 'task text');
+  assert.equal(task().files, files);
+  assert.equal(task().role, null);
+  assert.equal(task().access, 'read_only');
+  assert.equal(task().requests, false);
+  assert.deepEqual(task().hostCapabilities, { desktop: false });
+  assert.equal(task().workspaceLabel, '/work/task');
+  const { workspace } = active();
+  const created = draftCreation('Task', workspace, null, null, {}, active === task);
+  assert.equal(created.bakaWorkMode, 'direct');
+  assert.deepEqual(created.workspace, { kind: 'directory', path: '/work/task' });
+
+  const savedTask = task();
+  active = chat;
+  await choose(null, '/work/chat');
+  assert.equal(chat().text, 'chat text');
+  assert.equal(chat().role, role);
+  assert.deepEqual(chat().workspace, { kind: 'directory', path: '/work/chat' });
+  active = task;
+  await choose('existing', '/work/next');
+  assert.equal(active, chat);
+  assert.equal(chat().workspace.path, '/work/next');
+  assert.equal(task(), savedTask);
+});
+
+test('creating a chat in a sidebar project leaves the Direct draft intact', async () => {
+  const task = slot('unsent task');
+  task.set({ ...task(), workspace: projA });
+  const original = task();
+  const chat = slot('unsent chat');
+  chat.set({ ...chat(), workspace: dirA });
+  let active = task;
+  await changePendingWorkspace({
+    intent: 'new-chat',
+    sessionId: null,
+    workspace: projB,
+    workspaceLabel: projB.path,
+    openSession: async (id) => {
+      assert.equal(id, null);
+      active = chat;
+      return true;
+    },
+    currentSlot: () => active,
+  });
+  assert.equal(active, chat);
+  assert.equal(task(), original);
+  assert.equal(chat().text, 'unsent chat');
+  assert.deepEqual(chat().workspace, projB);
+  assert.equal(
+    draftCreation('Chat', chat().workspace, null, null, {}, active === task).bakaWorkMode,
+    undefined,
+  );
+});
+
+test('a folder choice cannot follow the user to another draft while checking a created task', async () => {
+  const task = slot('task text');
+  task.set({ ...task(), workspace: projA, target: { kind: 'session', sessionId: 'task' } });
+  const chat = slot('chat text');
+  chat.set({ ...chat(), workspace: dirA });
+  const originalChat = chat();
+  let active = task;
+  const check = Promise.withResolvers();
+  const changing = changePendingWorkspace({
+    intent: 'current',
+    sessionId: null,
+    workspace: projB,
+    workspaceLabel: projB.path,
+    currentSlot: () => active,
+    readPendingSession: () => check.promise,
+  });
+  active = chat;
+  task.set({ ...task(), target: null });
+  check.resolve(null);
+  assert.equal(await changing, null);
+  assert.equal(chat(), originalChat);
+  assert.equal(task().workspace, projA);
+});
 
 test('explicit project selection from an open session updates workspace and clears project-scoped role', () => {
   assert.deepEqual(
@@ -133,6 +429,18 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
       recentWorkspacePath: null,
     }),
     { kind: 'focus-pending' },
+  );
+});
+
+test('a fresh chat slot uses the recent folder after leaving a Direct draft', () => {
+  assert.deepEqual(
+    resolveNewConversationStart({
+      sessionId: null,
+      bakaSessionId: 's_baka',
+      hasPendingWorkspace: false,
+      recentWorkspacePath: '/work/recent',
+    }),
+    { kind: 'directory', path: '/work/recent' },
   );
 });
 
@@ -256,6 +564,9 @@ test('shared pending draft stash bridges separately bundled workbench and conver
     assert.equal(workbenchCopy.hasStashedPendingDraft('remote-cross'), true);
     assert.equal(disposed, 0);
 
+    const task = { ...draft, text: 'unfinished task', files: [] };
+    assert.equal(conversationsCopy.stashPendingDraft('remote-cross', task, 'task'), true);
+    assert.equal(workbenchCopy.takePendingDraft('remote-cross', 'task'), task);
     const restored = conversationsCopy.takePendingDraft('remote-cross');
     assert.equal(restored, draft);
     assert.equal(workbenchCopy.hasStashedPendingDraft('remote-cross'), false);

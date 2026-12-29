@@ -97,6 +97,7 @@ import {
   isTouchIdiom,
   layered,
   lineWidth,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -324,6 +325,7 @@ export function createRoomWorkspace(options: {
   closeNavigation(): void;
   openAgent(id: string): void;
   openRoom(id: string): void;
+  openBeside?(id: string): void;
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
@@ -849,12 +851,17 @@ export function createRoomWorkspace(options: {
         margin={8}
         popupStyle={floatingStyle()}
         trigger={
-          <Button
+          <View
+            role="button"
+            focusable
             accessibilityLabel={unread() ? tr('{title}, unread', { title: label() }) : label()}
-            selected={active()}
-            accessibilityState={{ current: active() ? 'page' : undefined }}
+            accessibilityState={{ selected: active(), current: active() ? 'page' : undefined }}
             tooltip={textTooltip(label)}
-            onPress={() => options.openRoom(roomId(room()))}
+            onPress={({ modifiers }) => {
+              const id = roomId(room());
+              if (modifiers.alt && options.openBeside && !active()) options.openBeside(id);
+              else options.openRoom(id);
+            }}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -905,9 +912,19 @@ export function createRoomWorkspace(options: {
                 backgroundColor: unread() ? C.accent : 'transparent',
               }}
             />
-          </Button>
+          </View>
         }
       >
+        <If when={!active() && Boolean(options.openBeside)}>
+          <RoomMenuItem
+            label={tr('Open beside')}
+            hint={tr('{key}Click', {
+              key: platform.os === 'macos' || platform.os === 'ios' ? '⌥' : 'Alt+',
+            })}
+            select={() => options.openBeside!(roomId(room()))}
+          />
+          <MenuSeparator style={menuSeparatorStyle()} />
+        </If>
         {rowMenu(room())}
       </ContextMenu>
     );
@@ -1098,7 +1115,7 @@ export function createRoomWorkspace(options: {
   );
 
   const selectedRooms = computed(() => {
-    const id = selected();
+    const id = options.active() ? selected() : null;
     if (!id) return [];
     const guest = joined().get(id);
     if (!guest && qualifiedRoomSession(id)) return [];
@@ -1528,6 +1545,10 @@ export function RoomTimeline(props: {
   });
 
   const openAgent = (id: string) => {
+    if (guest && id === `guest_agent_${guest.membershipId}`) {
+      const local = props.guestLocalSessionId?.();
+      if (local) return props.openAgent(local);
+    }
     if (guest || guestMember(id)) {
       if (membersById().has(id)) composer?.mention(id);
       return;
@@ -3305,6 +3326,7 @@ export function RoomTimeline(props: {
           <MessageSelectionBar controller={batchExport} style={roomComposerColumnStyle} />
 
           <RoomComposer
+            title={props.title}
             guest={guest}
             sessionId={props.sessionId}
             avatarId={avatarId}
@@ -3583,7 +3605,7 @@ function RoomInfo(props: { host: Host; room: RoomRow; close(): void }) {
   );
 }
 
-function RoomMenuItem(props: { label: string; danger?: boolean; select(): void }) {
+function RoomMenuItem(props: { label: string; hint?: string; danger?: boolean; select(): void }) {
   return (
     <MenuItem
       accessibilityLabel={props.label}
@@ -3595,6 +3617,10 @@ function RoomMenuItem(props: { label: string; danger?: boolean; select(): void }
       <Text style={{ ...captionTextStyle, color: props.danger ? C.danger : C.text }}>
         {props.label}
       </Text>
+      <If when={props.hint}>
+        <View style={{ flex: 1 }} />
+        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{props.hint}</Text>
+      </If>
     </MenuItem>
   );
 }

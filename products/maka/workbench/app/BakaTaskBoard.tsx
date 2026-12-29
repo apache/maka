@@ -19,9 +19,16 @@
 
 import { computed, type JSX, List, platform, reduceMotion, Scroll, signal, Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
-import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
-import { type Attention, attentionItems, sameSession, workRef } from './bakaWorkbenchCore';
 import { LoadingIndicator } from './Loading';
+import { BakaComputer, handoffLabel } from './BakaTaskHeader';
+import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
+import {
+  type Attention,
+  attentionItems,
+  canHandOff,
+  sameSession,
+  workRef,
+} from './bakaWorkbenchCore';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { CARD_GAP, CONTROL_RADIUS } from './sideCardLayout';
@@ -43,9 +50,9 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  sectionHeaderTextStyle,
   sidebarLabelStyle,
   sidebarSelectedRowStyle,
+  sectionHeaderTextStyle,
   singleLineText,
   textTooltip,
   ViewSegment,
@@ -129,14 +136,16 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
     if (ref) work.openBeside(ref);
   };
   const hasActiveMember = computed(() => item().members.some((member) => !member.archived));
-  const canArchive = () =>
-    hasActiveMember() && item().members.every((m) => m.archived || work.online(m.rootId));
+  const membersAvailable = computed(() => canHandOff(item(), work.online));
+  const handoff = () => work.enabled() && membersAvailable();
   const canAccept = () => item().bucket === 'to_review';
   const canMute = () => item().bucket === 'needs_you' || item().mutedNeedsYou;
   const canManage = () =>
     work.enabled() && canOpen() && (hasActiveMember() || canAccept() || canMute());
   const status = () => sections[item().bucket];
-  const failed = () => item().bucket === 'needs_you' && item().members.some((m) => m.failed);
+  const failed = computed(
+    () => item().bucket === 'needs_you' && item().members.some((member) => member.failed),
+  );
   return (
     <ContextMenu
       disabled={!canManage() && beside() === null}
@@ -231,8 +240,8 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
             <Text
               style={{
                 ...singleLineText,
-                width: 68,
-                flexShrink: 0,
+                maxWidth: 68,
+                flexShrink: 1,
                 textAlign: 'right',
                 fontSize: fontSizes.small,
                 color: failed() ? C.danger : status().color(),
@@ -248,7 +257,7 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
               {String(item().members.length)}
             </Text>
           </If>
-          <If when={!props.compact && item().mode === 'direct'}>
+          <If when={!props.compact && hasActiveMember() && item().mode === 'direct'}>
             <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>{tr('Manual')}</Text>
           </If>
           <If when={!props.compact && item().mutedNeedsYou}>
@@ -266,9 +275,16 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
           })}
           select={openBeside}
         />
-        <If when={canManage()}>
-          <MenuSeparator style={menuSeparatorStyle()} />
-        </If>
+      </If>
+      <If when={handoff()}>
+        <Action
+          icon="baka"
+          label={handoffLabel(work, item())}
+          select={() => work.setMode(item(), item().mode === 'direct' ? 'delegated' : 'direct')}
+        />
+      </If>
+      <If when={(beside() !== null || handoff()) && canManage()}>
+        <MenuSeparator style={menuSeparatorStyle()} />
       </If>
       <If when={canAccept()}>
         <Action icon="check" label={tr('Mark as done')} select={() => work.accept(item())} />
@@ -287,7 +303,7 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
           select={() => work.mute(item())}
         />
       </If>
-      <If when={canArchive()}>
+      <If when={membersAvailable()}>
         <MenuSeparator style={menuSeparatorStyle()} />
         <Action icon="archive" label={tr('Archive')} select={() => work.archive(item())} />
       </If>
@@ -352,6 +368,7 @@ export function BakaTaskBoard(props: {
   canLeave?(): boolean;
 }) {
   const { work } = props;
+  const name = () => work.appearance().displayName || tr('Baka');
   const discovery = signal(false);
   const doneOpen = signal(false);
   const toggleDone = () => {
@@ -377,9 +394,42 @@ export function BakaTaskBoard(props: {
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <View
-        style={{ flexDirection: 'row', padding: CARD_GAP, gap: CARD_GAP, alignItems: 'center' }}
+        style={{
+          flexDirection: 'row',
+          paddingHorizontal: CARD_GAP,
+          paddingTop: CARD_GAP,
+          gap: CARD_GAP,
+          alignItems: 'center',
+        }}
       >
-        <ViewSegmentGroup accessibilityLabel={tr('Tasks and discovery')} style={{ flex: 1 }}>
+        <Icon name="queue" size={15} color={C.secondary} />
+        <Text
+          tooltip={textTooltip(name)}
+          style={{
+            ...sidebarLabelStyle,
+            ...singleLineText,
+            minWidth: 0,
+            flexShrink: 1,
+            color: C.text,
+            fontWeight: fontWeights.semibold,
+          }}
+        >
+          {name()}
+        </Text>
+        <BakaComputer work={work} rootId={work.managerRootId()} />
+        <View style={{ flex: 1 }} />
+        <If when={!discovery()}>
+          <IconButton
+            icon="plus"
+            label={tr('New task')}
+            disabled={!work.canNewTask()}
+            onPress={work.newTask}
+          />
+        </If>
+        <IconButton icon="close" label={tr('Close')} onPress={props.close} />
+      </View>
+      <View style={{ padding: CARD_GAP }}>
+        <ViewSegmentGroup accessibilityLabel={tr('Tasks and discovery')}>
           <ViewSegment
             label={tr('Tasks')}
             style={segment}
@@ -411,7 +461,6 @@ export function BakaTaskBoard(props: {
             />
           </If>
         </ViewSegmentGroup>
-        <IconButton icon="close" label={tr('Close')} onPress={props.close} />
       </View>
       <If when={!discovery()} else={props.discoveries()}>
         <Scroll
@@ -421,7 +470,7 @@ export function BakaTaskBoard(props: {
         >
           <If when={!work.items().length}>
             <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
-              {tr('Tasks Baka is tracking appear here.')}
+              {tr('Tasks {name} is tracking appear here.', { name: name() })}
             </Text>
           </If>
           <Each of={buckets} key={(bucket) => bucket}>

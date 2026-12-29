@@ -50,7 +50,12 @@ import {
   type BakaOpenChoiceLike,
 } from './bakaChoicesCore';
 import { ThemeCard } from './ThemeCard';
-import { bakaPartPrefix, describeBakaReplyMessages } from './bakaTranscriptCore';
+import {
+  bakaPartPrefix,
+  bakaReplyHeaders,
+  canReplyToBakaMessage,
+  isVisibleBakaMessage,
+} from './bakaTranscriptCore';
 import { firstVisibleBakaGroupHeader, resolveBakaHeaderLayout } from './compactTurnHeaderCore';
 import type { BakaTranscriptMessage } from './bakaTranscript';
 import { MessageTextView } from './LinkContextMenu';
@@ -61,10 +66,11 @@ import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
-import { useBakaNavigation } from './ui';
-import { useHost } from './host';
-import { defaultBakaAppearance } from './bakaAppearance';
+import { BakaComputer } from './BakaTaskHeader';
+import type { ScopedSessionRef } from './scopedRoots';
 import { BakaAvatarView } from './BakaSidebarAvatar';
+import { defaultBakaAppearance } from './bakaAppearance';
+import { useHost } from './host';
 export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
@@ -83,24 +89,23 @@ import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { SideMark } from './sideQuestions';
+import { CARD_GAP, CONTROL_RADIUS } from './sideCardLayout';
 import {
+  ActionButton,
   Button,
   C,
-  DISCLOSURE_GAP,
-  DISCLOSURE_LEADING_SLOT,
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
-  controlStyle,
-  disclosureInset,
+  controlWellRadius,
   dropdownMotionProps,
   fontSizes,
   fontWeights,
   motion,
   floatingStyle,
-  hoverRevealClass,
   isTouchIdiom,
   layered,
+  lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -110,64 +115,104 @@ import {
   radius,
   secondaryTextStyle,
   singleLineText,
-  stateLayer,
   textTooltip,
+  useBakaNavigation,
 } from './ui';
 
+export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMessage['handoff']> }) {
+  const navigation = useBakaNavigation();
+  const host = useHost();
+  const ref = (): ScopedSessionRef => ({
+    rootId: props.handoff.rootId ?? host.rootId,
+    sessionId: props.handoff.sessionId,
+    kind: 'agent',
+  });
+  const online = () => navigation!.work.online(ref().rootId);
+  const title = () => props.handoff.title?.trim() || tr('Untitled conversation');
+  const summary = computed(() => props.handoff.summary?.trim().replace(/\s+/g, ' '));
+  return (
+    <View
+      style={{
+        width: '100%',
+        backgroundColor: C.surface,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        borderRadius: controlWellRadius(radius(CONTROL_RADIUS), CARD_GAP),
+        padding: CARD_GAP - lineWidth(),
+        gap: CARD_GAP,
+      }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: CARD_GAP }}>
+        <Icon name="conversation" size={16} color={C.secondary} />
+        <View style={{ flex: 1, minWidth: 0, paddingVertical: 4 }}>
+          <Text
+            tooltip={textTooltip(title)}
+            style={{
+              ...secondaryTextStyle,
+              ...singleLineText,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+            }}
+          >
+            {title()}
+          </Text>
+          <If when={summary()}>
+            <Text
+              tooltip={textTooltip(summary)}
+              style={{ ...captionTextStyle, ...singleLineText, color: C.secondary }}
+            >
+              {summary()}
+            </Text>
+          </If>
+        </View>
+        <If when={navigation}>
+          <BakaComputer work={navigation!.work} rootId={ref().rootId} />
+        </If>
+        <If when={navigation && online() && navigation.canOpenBeside(ref())}>
+          <IconButton
+            icon="split"
+            label={tr('Open beside')}
+            onPress={() => navigation!.work.openBeside(ref())}
+          />
+        </If>
+      </View>
+      <If when={navigation}>
+        <ActionButton
+          label={tr('Open chat')}
+          tone="default"
+          style={{
+            alignSelf: 'flex-end',
+            borderRadius: radius(CONTROL_RADIUS),
+          }}
+          disabled={!online()}
+          onPress={() => navigation!.work.openMember(ref())}
+        />
+      </If>
+    </View>
+  );
+}
+
 export type MergedBakaHeaderProps = {
-  showRecord: () => boolean;
-  recordLabel: () => string;
-  workerTitle: () => string;
-  openWorker?: () => void;
   timestamp: () => string;
   timestampTooltip: () => string | undefined;
   paneWidth?: () => number;
   highlighted?: () => boolean;
 };
 
-export function isBakaReplyMessageVisible(
-  message: BakaTranscriptMessage,
-  hasSessionId: boolean,
-): boolean {
-  return (
-    isBakaMessageExportable(message) ||
-    Boolean(hasSessionId && (message.attachments?.length ?? 0) > 0) ||
-    Boolean(message.discovery) ||
-    Boolean(message.choices)
-  );
-}
-
-function formatBakaRecordLabel(title: string): string {
-  return title ? tr('View the record of {title}', { title }) : tr('View the record of the worker');
-}
-
 export function createMergedBakaHeaderProps(options: {
   messages: () => readonly BakaTranscriptMessage[];
-  hasSessionId: boolean;
-  resolveWorker?: (workerSessionId: string) => {
-    title: () => string;
-    exists: () => boolean;
-    open(): void;
-  };
+  sessionId?: string;
   paneWidth?: () => number;
   highlighted?: (firstVisibleSequence: number | null) => boolean;
 }): MergedBakaHeaderProps {
   const isVisible = (message: BakaTranscriptMessage) =>
-    isBakaReplyMessageVisible(message, options.hasSessionId);
+    isVisibleBakaMessage(message, options.sessionId);
   const firstGroup = computed(() => firstVisibleBakaGroupHeader(options.messages(), isVisible));
-  const worker = computed(() => {
-    const id = firstGroup()?.workerSessionId;
-    return id ? options.resolveWorker?.(id) : undefined;
-  });
   const timestamp = computed(() => {
     const value = firstGroup()?.firstVisibleAt;
     return isValidMessageTimestamp(value) ? messageTime(value) : '';
   });
   return {
-    showRecord: () => Boolean(worker()?.exists()) && !firstGroup()?.groupHasDiscovery,
-    recordLabel: () => formatBakaRecordLabel(worker()?.title().trim() ?? ''),
-    workerTitle: () => worker()?.title().trim() ?? '',
-    openWorker: () => worker()?.open(),
     timestamp,
     timestampTooltip: () => {
       const value = firstGroup()?.firstVisibleAt;
@@ -205,52 +250,11 @@ export function BakaReplyHeader(
   const headerLayout = computed(() =>
     resolveBakaHeaderLayout({
       width: effectiveWidth(),
-      showRecord: props.showRecord(),
       hasInlineSummary: hasInlineSummary(),
       hasTrailing: hasTrailing(),
     }),
   );
-  const recordButton = () => (
-    <Button
-      accessibilityLabel={props.recordLabel()}
-      tooltip={textTooltip(() => props.workerTitle() || props.recordLabel())}
-      onPress={() => props.openWorker?.()}
-      style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 4,
-        minHeight: 22,
-        paddingHorizontal: 5,
-        marginHorizontal: -2,
-        borderRadius: radius(6),
-        minWidth: 0,
-        flexShrink: 1,
-        maxWidth: hasInlineSummary() && !headerLayout().stackRecord ? 180 : undefined,
-        backgroundColor: 'transparent',
-      }}
-      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
-    >
-      <Icon name="split" size={14} color={C.secondary} />
-      <Text
-        style={[
-          {
-            fontSize: fontSizes.small,
-            lineHeight: 18,
-            fontWeight: fontWeights.regular,
-            color: C.secondary,
-            minWidth: 0,
-            flexShrink: 1,
-          },
-          singleLineText,
-        ]}
-      >
-        {props.workerTitle() || props.recordLabel()}
-      </Text>
-      <Icon name="right" size={14} color={C.muted} />
-    </Button>
-  );
+  const name = () => appearance().displayName || tr('Baka');
   return (
     <View
       onLayout={({ bounds }) => {
@@ -271,31 +275,25 @@ export function BakaReplyHeader(
           width: '100%',
         }}
       >
-        <View
+        <BakaAvatarView
+          appearance={appearance()}
+          state={work?.visualState(host.rootId) ?? 'idle'}
+          size={20}
+        />
+        <Text
+          tooltip={textTooltip(name)}
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            flexShrink: 0,
+            ...singleLineText,
+            flexShrink: 1,
+            minWidth: 0,
+            fontSize: fontSizes.secondary,
+            lineHeight: 18,
+            fontWeight: fontWeights.semibold,
+            color: C.text,
           }}
         >
-          <BakaAvatarView
-            appearance={appearance()}
-            state={work?.visualState(host.rootId) ?? 'idle'}
-            size={20}
-          />
-          <Text
-            style={{
-              fontSize: fontSizes.secondary,
-              lineHeight: 18,
-              fontWeight: fontWeights.semibold,
-              color: C.text,
-            }}
-          >
-            {appearance().displayName ?? tr('Baka')}
-          </Text>
-        </View>
-        <If when={props.showRecord() && !headerLayout().stackRecord}>{recordButton()}</If>
+          {name()}
+        </Text>
         <If when={Boolean(props.timestamp())}>
           <Text
             tooltip={textTooltip(props.timestampTooltip)}
@@ -336,29 +334,9 @@ export function BakaReplyHeader(
           </View>
         </If>
       </View>
-      <If when={headerLayout().stackRecord || headerLayout().stackSummary}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            width: '100%',
-            minWidth: 0,
-          }}
-        >
-          <If when={headerLayout().stackRecord}>{recordButton()}</If>
-          <If when={headerLayout().stackSummary && hasInlineSummary()}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                minWidth: 0,
-                flexShrink: 1,
-              }}
-            >
-              {props.inlineSummary!()}
-            </View>
-          </If>
+      <If when={headerLayout().stackSummary}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0 }}>
+          {props.inlineSummary!()}
         </View>
       </If>
     </View>
@@ -368,13 +346,9 @@ export function BakaReplyHeader(
 /** Messages the Baka sent with `SendUser`, shown as its reply in the Chat view. */
 export function BakaReply(props: {
   messages: () => BakaTranscriptMessage[];
-  /** Desktop main-view Baka chat layout: per-group header attribution and top task source. */
   bakaChat?(): boolean;
-  /** Suppress the first visible group header when merged into the preceding summary row. */
   hideFirstGroupHeader?(): boolean;
-  /** True when the hoisted merged header directly touches this reply (collapsed), so highlights join seamlessly. */
   mergedHeaderCollapsed?(): boolean;
-  /** Current reading pane width (px) so narrow headers avoid a first-frame layout jump. */
   paneWidth?(): number;
   retrySpec?: {
     canSend(): boolean;
@@ -389,7 +363,7 @@ export function BakaReply(props: {
   userScroll(): void;
   quote?(message: BakaTranscriptMessage, text: string): boolean | void;
   /** Reply to this specific Baka message (sets single-target reply bar in Composer). */
-  reply?(message: BakaTranscriptMessage, workerTitle?: string): boolean | void;
+  reply?(message: BakaTranscriptMessage): boolean | void;
   comment?(message: BakaTranscriptMessage, text: string): boolean | void;
   /** Sequence of a specific Baka message currently highlighted via jump-to-reply. */
   highlightedSequence?: () => number | null;
@@ -407,12 +381,6 @@ export function BakaReply(props: {
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
   scrollTick?(): number;
   openInvestigation?(sessionId: string): void;
-  /** Resolves a per-message worker session id into a live clickable worker record handle. */
-  resolveWorker?(workerSessionId: string): {
-    title: () => string;
-    exists: () => boolean;
-    open(): void;
-  };
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   highlighted?: () => boolean;
@@ -437,20 +405,8 @@ export function BakaReply(props: {
     if (matched.size === prev.size && [...matched].every((id) => prev.has(id))) return;
     marked.set(matched);
   };
-  const formatRecordLabel = formatBakaRecordLabel;
-  const isVisibleBakaMessage = (message: BakaTranscriptMessage) =>
-    isBakaReplyMessageVisible(message, Boolean(props.sessionId));
   const useBakaHeader = () => Boolean(props.bakaChat?.()) && !props.metrics;
-  const messageLayouts = computed(() =>
-    describeBakaReplyMessages(props.messages(), isVisibleBakaMessage),
-  );
-  const firstVisibleGroupIndex = computed(() => {
-    for (const message of props.messages()) {
-      const item = messageLayouts().get(message.sequence);
-      if (item?.isFirstVisibleInGroup) return item.groupIndex;
-    }
-    return null;
-  });
+  const headers = computed(() => bakaReplyHeaders(props.messages(), props.sessionId));
   return (
     <View
       class={
@@ -477,39 +433,10 @@ export function BakaReply(props: {
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
-          const layout = () => messageLayouts().get(message().sequence);
-          const groupWorker = () => {
-            const id = layout()?.workerSessionId;
-            return id ? props.resolveWorker?.(id) : undefined;
-          };
-          const hasGroupHeader = () => useBakaHeader() && Boolean(layout()?.isFirstVisibleInGroup);
-          const isGroupHeaderMerged = () =>
-            Boolean(props.hideFirstGroupHeader?.()) &&
-            layout()?.groupIndex === firstVisibleGroupIndex();
-          const showGroupHeader = () => hasGroupHeader() && !isGroupHeaderMerged();
-          const showGroupRecord = () =>
-            showGroupHeader() && Boolean(groupWorker()?.exists()) && !layout()?.groupHasDiscovery;
-          const showInlineGroupRecord = () =>
-            !useBakaHeader() &&
-            Boolean(layout()?.isLastInGroup) &&
-            Boolean(groupWorker()?.exists()) &&
-            !layout()?.groupHasDiscovery;
-          const groupHeaderTimestamp = computed(() => {
-            const value = layout()?.groupFirstVisibleAt;
-            return isValidMessageTimestamp(value) ? messageTime(value) : '';
-          });
-          const groupHeaderTimestampTooltip = () => {
-            const value = layout()?.groupFirstVisibleAt;
-            return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
-          };
-          const isSubsequentGroupStart = () =>
-            Boolean(layout()?.isGroupStart) && (layout()?.groupIndex ?? 0) > 0;
+          const header = () => useBakaHeader() && headers().get(message().sequence);
           const segments = computed(() => splitSpecMarkdown(message().text));
           const plainText = () => formatBakaMessagePlainText(message());
           const hasText = () => isBakaMessageExportable(message());
-          const hasAttachments = () =>
-            Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
-          const hasContent = () => hasText() || hasAttachments() || Boolean(message().discovery);
           const timestamp = computed(() => {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageTime(value) : '';
@@ -518,17 +445,12 @@ export function BakaReply(props: {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
           };
-          const headerShowsThisTime = () => hasGroupHeader() && Boolean(groupHeaderTimestamp());
           const showTimestamp = () =>
-            hasContent() && isValidMessageTimestamp(message().at) && !headerShowsThisTime();
+            !header() &&
+            isValidMessageTimestamp(message().at) &&
+            isVisibleBakaMessage(message(), props.sessionId);
           const canReply = () =>
-            Boolean(
-              props.reply &&
-                (hasText() ||
-                  hasAttachments() ||
-                  Boolean(message().discovery) ||
-                  Boolean(message().choices)),
-            );
+            Boolean(props.reply && canReplyToBakaMessage(message(), props.sessionId));
           const showFooter = () => hasText() || showTimestamp() || canReply();
           const isSequenceHighlighted = () => props.highlightedSequence?.() === message().sequence;
           const replyTarget = () => {
@@ -543,8 +465,7 @@ export function BakaReply(props: {
             );
           };
           const runReply = () => {
-            if (!props.reply) return;
-            props.reply(message(), groupWorker()?.title().trim() || undefined);
+            props.reply?.(message());
           };
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
@@ -1080,6 +1001,9 @@ export function BakaReply(props: {
                       userScroll={props.userScroll}
                     />
                   </If>
+                  <If when={message().handoff}>
+                    <BakaHandoffCard handoff={message().handoff!} />
+                  </If>
                   <If when={Boolean(message().choices)}>
                     {() => {
                       const cardKey = () =>
@@ -1143,7 +1067,13 @@ export function BakaReply(props: {
                 else={
                   <If when={showFooter()}>
                     <View
-                      class={hoverRevealClass({ keepVisible: exporter.menuOpen() })}
+                      class={
+                        useBakaHeader()
+                          ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                          : platform.idiom === 'terminal' || isTouchIdiom()
+                            ? undefined
+                            : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                      }
                       style={
                         useBakaHeader()
                           ? {
@@ -1216,7 +1146,7 @@ export function BakaReply(props: {
                 }
               >
                 <View
-                  class={hoverRevealClass({ keepVisible: exporter.menuOpen() })}
+                  class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   style={{ marginLeft: compactCopyInset }}
                 >
                   <CompactReplyFooter
@@ -1283,80 +1213,22 @@ export function BakaReply(props: {
           ) : (
             itemBody
           );
-          const inlineRecordLabel = () => formatRecordLabel(groupWorker()?.title().trim() ?? '');
           return (
             <View
               style={{
                 width: '100%',
-                paddingTop: useBakaHeader() && isSubsequentGroupStart() ? 8 : 0,
-                gap: showGroupHeader() ? 6 : 0,
+                paddingTop: header() === 'subsequent' ? 8 : 0,
+                gap: header() ? 6 : 0,
               }}
             >
-              <If when={showGroupHeader()}>
+              <If when={header() && !(header() === 'first' && props.hideFirstGroupHeader?.())}>
                 <BakaReplyHeader
-                  showRecord={showGroupRecord}
-                  recordLabel={inlineRecordLabel}
-                  workerTitle={() => groupWorker()?.title().trim() ?? ''}
-                  openWorker={() => groupWorker()?.open()}
-                  timestamp={groupHeaderTimestamp}
-                  timestampTooltip={groupHeaderTimestampTooltip}
                   paneWidth={props.paneWidth}
+                  timestamp={timestamp}
+                  timestampTooltip={timestampTooltip}
                 />
               </If>
               {rowContent}
-              <If when={showInlineGroupRecord()}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    minWidth: 0,
-                    marginTop: 6,
-                    marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
-                  }}
-                >
-                  <Button
-                    accessibilityLabel={inlineRecordLabel()}
-                    style={{
-                      ...controlStyle(),
-                      paddingHorizontal: disclosureInset(0),
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'row',
-                      justifyContent: 'flex-start',
-                      alignItems: 'center',
-                      gap: DISCLOSURE_GAP,
-                    }}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
-                    onPress={() => groupWorker()?.open()}
-                  >
-                    <View
-                      style={
-                        platform.idiom === 'terminal'
-                          ? { flexShrink: 0 }
-                          : {
-                              width: DISCLOSURE_LEADING_SLOT,
-                              height: DISCLOSURE_LEADING_SLOT,
-                              flexShrink: 0,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }
-                      }
-                    >
-                      <Icon name="split" color={C.accentText} />
-                    </View>
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
-                        singleLineText,
-                      ]}
-                    >
-                      {inlineRecordLabel()}
-                    </Text>
-                  </Button>
-                </View>
-              </If>
             </View>
           );
         }}

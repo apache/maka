@@ -17,8 +17,10 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
+import { mount, signal, Text, View, type JSX } from 'nsh';
 import type {
+  RoomWorkspaceHandle,
+  RoomWorkspaceInput,
   ConversationSessionHandle,
   ConversationSessionInput,
 } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -35,7 +37,8 @@ function Fixture() {
   const reads = signal(0);
   const connections = signal(0);
   const lastSend = signal('');
-  const watchFrame = () => ({ kind: 'room', through: 0, revision: ++revision });
+  const roomMain = signal(false);
+  const watchFrame = () => ({ kind: 'room', through: roomMain() ? 1 : 0, revision: ++revision });
   let publish: (frame: ReturnType<typeof watchFrame>) => void;
   const showSpace = (id: string) => {
     primary = id;
@@ -47,12 +50,31 @@ function Fixture() {
     title: 'Split room',
     workspace: { path: '/workspace' },
   };
+  const guest = {
+    sessionId: `maka://root/${'a'.repeat(64)}/session/room-b`,
+    membershipId: 'member-b',
+    title: 'Joined room',
+    hostName: 'Home',
+    homeRootId: 'a'.repeat(64),
+    roomId: 'room-b',
+    mode: 'chat_only',
+    name: 'Guest',
+  };
+  const selected = signal(room.id);
+  const status = signal('');
+  const pendingSave = signal('');
+  let finishSave: () => void;
+  let saved = '';
   const context = {
     configuration: {},
     services: {},
     runtime: {
       source: () => ({ revision: deployment() }),
       reloading: () => false,
+      ready: () => true,
+      stages: () => [],
+      handleStages: () => () => {},
+      stageForScheme: () => undefined,
       contributions: () => [],
     },
     application: {
@@ -63,12 +85,13 @@ function Fixture() {
       async query(
         _endpoint: string,
         method: string,
-        input: { token: string; payload: { type: string } },
+        input: { sessionId: string; token: string; payload: { type: string } },
       ) {
         if (method === 'roomSpaceSend') {
           lastSend.set(`${input.token}:${input.payload.type}`);
           return { ok: true };
         }
+        if (method === 'joinedRooms') return { rooms: [guest] };
         if (method === 'observe') return { session: room };
         if (method === 'roomSpaces') {
           const packages = ['first', 'second', 'rebuild']
@@ -81,6 +104,47 @@ function Fixture() {
           return { packages };
         }
         if (method === 'roomState') return { topic: '', members: [], pinned: [] };
+        if (method === 'resolveFileLink') {
+          status.set('Resolved from ' + input.sessionId);
+          return { absolute: '/workspace/guide.txt' };
+        }
+        if (method === 'history' && roomMain() && input.sessionId === room.id) {
+          return {
+            kind: 'room',
+            page: {
+              through: 1,
+              before: null,
+              after: null,
+              items: [
+                {
+                  id: 'post-1',
+                  sequence: 1,
+                  at: 1000,
+                  author: {
+                    kind: 'session',
+                    execution: { sessionId: 'writer', turnId: 't', runId: 'r' },
+                  },
+                  content: {
+                    text: '[Guide](file:///workspace/guide.txt)',
+                    attachments: [
+                      {
+                        index: 0,
+                        name: 'notes.txt',
+                        bytes: 10,
+                        mimeType: 'text/plain',
+                        kind: 'file',
+                      },
+                    ],
+                  },
+                  mentions: [],
+                  deliveries: [],
+                  reactions: [],
+                  pinned: false,
+                },
+              ],
+            },
+          };
+        }
         if (method === 'history')
           return { kind: 'room', page: { items: [], before: null, after: null } };
         if (method === 'projects')
@@ -100,8 +164,14 @@ function Fixture() {
         const outcome = { kind: 'returned', result: { kind: 'success', value } };
         return { operationId: 'read', reply: { receipt: { kind: 'recorded', outcome } } };
       },
-      async subscribe(_endpoint: string, method: string, input: { spaceId: string }) {
-        if (method === 'watch') {
+      async subscribe(
+        _endpoint: string,
+        method: string,
+        input: { spaceId: string; sessionId: string },
+      ) {
+        if (method === 'watchRoom' && input.sessionId === guest.sessionId)
+          status.set('Watching joined room');
+        if (method === 'watch' || method === 'watchRoom') {
           let first = true;
           return {
             async next() {
@@ -129,23 +199,67 @@ function Fixture() {
         ];
         return { ...idleStream(), next: async () => frames.shift() ?? new Promise(() => {}) };
       },
-      session: () => ({
+      session: (sessionId: string) => ({
         loadDraft: async () => ({ revision: 0, text: '', attachments: [] }),
+        async saveDraft(revision: number, edit: { text: string }) {
+          await new Promise<void>((resolve) => {
+            finishSave = resolve;
+            pendingSave.set(`${sessionId} ${edit.text}`);
+          });
+          saved = pendingSave();
+          pendingSave.set('');
+          return { ...edit, revision: revision + 1 };
+        },
         pending: async () => [],
         watchUploads: idleStream,
       }),
     },
   } as unknown as Parameters<typeof activate>[0];
-  const session = activate(context).exports.session;
+  const { session, rooms } = activate(context).exports;
+  const MainRoom = () => {
+    if (rooms.kind !== 'view') throw new Error('Expected rooms view');
+    const owner = signal<RoomWorkspaceHandle<JSX.Element> | null>(null);
+    const input: RoomWorkspaceInput<JSX.Element> = {
+      sessionId: () => null,
+      selectRoom: () => true,
+      agentSessionId: () => null,
+      active: () => true,
+      visible: () => true,
+      blocked: () => false,
+      sidebarExpanded: () => false,
+      setSidebarExpanded() {},
+      sidebarWidth: () => 240,
+      openSettings() {},
+      openSession() {},
+      openRoom() {},
+      attach: owner.set,
+    };
+    return (
+      <View style={{ flex: 1 }}>
+        <Button onPress={() => owner()!.openBeside!(room.id)}>Open side room</Button>
+        <If when={owner()?.previewShown()}>
+          <Text>Room stage visible</Text>
+          <Button onPress={() => owner()!.closePreview()}>Close room stage</Button>
+        </If>
+        <View style={{ flex: 1, flexDirection: 'row' }}>
+          {rooms.render({ context, runtime: context.runtime, input })}
+          <Each of={owner()?.sides() ?? []} key={(pane) => pane}>
+            {(pane) => pane().render()}
+          </Each>
+        </View>
+      </View>
+    );
+  };
   if (session.kind !== 'view') throw new Error('Expected a session view');
   const active = signal(true);
-  const status = signal('');
   let pane: ConversationSessionHandle;
   const input: ConversationSessionInput = {
     active,
     shell: {
-      sessionId: () => room.id,
+      sessionId: selected,
       visible: active,
+      paneVisible: active,
+      openInMain: (id: string) => status.set(id === guest.sessionId ? 'Joined room in main' : id),
       blocked: () => false,
       connectionLost: () => false,
       openSession: async () => false,
@@ -161,6 +275,11 @@ function Fixture() {
     attach(handle) {
       pane = handle;
     },
+  };
+  const flush = async () => {
+    status.set('Flushing');
+    const ok = await pane.flushDraft!();
+    status.set(ok && !pane.hasUnsavedDraft!() ? `Flushed ${saved}` : 'Draft pending');
   };
   const openRooms = async () => {
     if (await pane.leave()) active.set(false);
@@ -190,8 +309,20 @@ function Fixture() {
           <Text>{lastSend()}</Text>
           <Text>{() => `reads:${reads()} connections:${connections()}`}</Text>
         </View>
+        <View style={{ flexDirection: 'row' }}>
+          <Button onPress={() => selected.set(guest.sessionId)}>Joined</Button>
+          <Button onPress={() => roomMain.set(true)}>Room main</Button>
+          <If when={pendingSave()}>
+            <Button onPress={flush}>Flush</Button>
+            <Button onPress={() => finishSave()}>Finish save</Button>
+            <Text>{pendingSave()}</Text>
+          </If>
+          <Text>{status()}</Text>
+        </View>
       </If>
-      {session.render({ context, runtime: context.runtime, input })}
+      <If when={roomMain()} else={session.render({ context, runtime: context.runtime, input })}>
+        <MainRoom />
+      </If>
     </View>
   );
 }

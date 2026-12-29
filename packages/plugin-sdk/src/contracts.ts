@@ -3105,6 +3105,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
                     type: 'integer',
@@ -3113,11 +3123,6 @@ export const contracts: {
                   turnId: {
                     description:
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
-                    type: ['string', 'null'],
-                  },
-                  workerSessionId: {
-                    description:
-                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -3159,6 +3164,27 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
               },
             },
           },
@@ -38117,6 +38143,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
                     type: 'integer',
@@ -38125,11 +38161,6 @@ export const contracts: {
                   turnId: {
                     description:
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
-                    type: ['string', 'null'],
-                  },
-                  workerSessionId: {
-                    description:
-                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -38171,6 +38202,27 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
               },
             },
           },
@@ -75733,6 +75785,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  handoff: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaHandoff',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
                     type: 'integer',
@@ -75741,11 +75803,6 @@ export const contracts: {
                   turnId: {
                     description:
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
-                    type: ['string', 'null'],
-                  },
-                  workerSessionId: {
-                    description:
-                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
                   replyToMessageId: {
@@ -75787,6 +75844,27 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBakaHandoff: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  title: {
+                    type: ['string', 'null'],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
               },
             },
           },

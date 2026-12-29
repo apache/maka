@@ -190,6 +190,21 @@ impl BakaChoicePrompt {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaHandoff")]
+pub struct BakaHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub root_id: Option<String>,
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
 /// One message the Baka deliberately sent to its user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -211,16 +226,14 @@ pub struct BakaMessage {
     /// Optional non-blocking inline choice card attached to this message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<BakaChoicePrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<BakaHandoff>,
     /// Milliseconds since the Unix epoch when the message was recorded.
     pub at: i64,
     /// The Turn whose work sent this message, so clients can show it as that
     /// Turn's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
-    /// Worker Session whose completion or result this message reports, when known
-    /// from structured attribution (never guessed from text, title, or ordering).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_session_id: Option<String>,
     /// Optional user message ID in this Baka session that this message explicitly replies to.
     /// Host-validated at publish time; omitted for ordinary adjacent Q&A.
     #[serde(default, skip_serializing_if = "Option::is_none")]

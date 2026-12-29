@@ -347,7 +347,6 @@ import {
   BakaReply,
   BakaWorking,
   createMergedBakaHeaderProps,
-  isBakaReplyMessageVisible,
 } from '../../../../products/maka/workbench/app/BakaReply';
 import {
   firstVisibleBakaGroupHeader,
@@ -368,6 +367,7 @@ import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
   bakaRowOutputSources,
+  isVisibleBakaMessage,
   bakaTurnRowKey,
   parseBakaMessageSequence,
   quoteBakaMessage,
@@ -1507,9 +1507,6 @@ export function Conversation(props: ConversationProps) {
       for (const entry of queued()?.entries ?? []) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
-      }
-      for (const id of baka.workerSessionIds()) {
-        ids.add(id);
       }
       return ids;
     },
@@ -2935,7 +2932,7 @@ export function Conversation(props: ConversationProps) {
     return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
   });
   const isBakaMessageVisibleInChat = (message: BakaTranscriptMessage) =>
-    isBakaReplyMessageVisible(message, Boolean(sessionId));
+    isVisibleBakaMessage(message, sessionId);
   const mergedSummaryHeaders = computed(() =>
     resolveMergedSummaryHeaders(display(), {
       enabled: bakaMainChat(),
@@ -2957,14 +2954,7 @@ export function Conversation(props: ConversationProps) {
     if (!turnId) return undefined;
     return createMergedBakaHeaderProps({
       messages: () => baka.forTurn(turnId),
-      hasSessionId: Boolean(sessionId),
-      resolveWorker: canOpenWorker()
-        ? (workerId: string) => ({
-            title: () => senders.session(workerId)?.title ?? '',
-            exists: () => senders.session(workerId) !== null,
-            open: () => openWorker(workerId),
-          })
-        : undefined,
+      sessionId,
       paneWidth: () => readingSize().width,
       highlighted: (firstSeq) =>
         highlightedAnchor() === `baka/${turnId}` ||
@@ -5589,13 +5579,9 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
-  const replyBakaMessage = (
-    turnId: string,
-    message: BakaTranscriptMessage,
-    workerTitle?: string,
-  ): boolean => {
+  const replyBakaMessage = (turnId: string, message: BakaTranscriptMessage): boolean => {
     if (!canEditDraft()) return false;
-    const built = replyToBakaMessage(message, sessionId, tr('Baka'), Date.now(), workerTitle);
+    const built = replyToBakaMessage(message, sessionId, tr('Baka'), Date.now());
     if (!built) return false;
     const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
     const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
@@ -10609,9 +10595,7 @@ export function Conversation(props: ConversationProps) {
                     : undefined
                 }
                 quote={(message, text) => quoteDraft(buildBakaQuote(initial.turnId, message, text))}
-                reply={(message, workerTitle) =>
-                  replyBakaMessage(initial.turnId, message, workerTitle)
-                }
+                reply={(message) => replyBakaMessage(initial.turnId, message)}
                 highlightedSequence={highlightedBakaSequence}
                 resolveReplyTarget={resolveUserReplyTarget}
                 onJumpToUserMessage={(messageId) => void jumpToUserMessageById(messageId)}
@@ -10701,15 +10685,6 @@ export function Conversation(props: ConversationProps) {
                 }
                 scrollTick={selectionScrollTick}
                 openInvestigation={openWorker}
-                resolveWorker={
-                  canOpenWorker()
-                    ? (workerId: string) => ({
-                        title: () => senders.session(workerId)?.title ?? '',
-                        exists: () => senders.session(workerId) !== null,
-                        open: () => openWorker(workerId),
-                      })
-                    : undefined
-                }
                 imageSession={(target) =>
                   reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
                   sessionId
