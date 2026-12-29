@@ -307,43 +307,82 @@ pub fn normalize_qwen3_language_hint(hint: &str) -> Option<String> {
     let base = normalized.split('-').next().unwrap_or(&normalized);
 
     let mapped = match normalized.as_str() {
-        "zh-hk" | "yue" | "cantonese" => Some("Cantonese"),
+        "zh-hk" | "zh-yue" | "yue" | "cantonese" => Some("Cantonese"),
         _ => match base {
-            "zh" | "chinese" | "mandarin" => Some("Chinese"),
+            "zh" | "cmn" | "chinese" | "mandarin" => Some("Chinese"),
             "en" | "english" => Some("English"),
-            "ja" | "jp" | "japanese" => Some("Japanese"),
-            "ko" | "kr" | "korean" => Some("Korean"),
-            "fr" | "french" => Some("French"),
-            "de" | "german" => Some("German"),
-            "es" | "spanish" => Some("Spanish"),
-            "ru" | "russian" => Some("Russian"),
-            "pt" | "portuguese" => Some("Portuguese"),
-            "it" | "italian" => Some("Italian"),
-            "ar" | "arabic" => Some("Arabic"),
-            "hi" | "hindi" => Some("Hindi"),
-            "th" | "thai" => Some("Thai"),
-            "vi" | "vietnamese" => Some("Vietnamese"),
-            "id" | "indonesian" => Some("Indonesian"),
-            "tr" | "turkish" => Some("Turkish"),
-            "nl" | "dutch" => Some("Dutch"),
-            "pl" | "polish" => Some("Polish"),
-            "sv" | "swedish" => Some("Swedish"),
+            "ja" | "jp" | "jpn" | "japanese" => Some("Japanese"),
+            "ko" | "kr" | "kor" | "korean" => Some("Korean"),
+            "fr" | "fra" | "fre" | "french" => Some("French"),
+            "de" | "deu" | "ger" | "german" => Some("German"),
+            "es" | "spa" | "spanish" => Some("Spanish"),
+            "ru" | "rus" | "russian" => Some("Russian"),
+            "pt" | "por" | "portuguese" => Some("Portuguese"),
+            "it" | "ita" | "italian" => Some("Italian"),
+            "ar" | "ara" | "arabic" => Some("Arabic"),
+            "hi" | "hin" | "hindi" => Some("Hindi"),
+            "th" | "tha" | "thai" => Some("Thai"),
+            "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
+            "id" | "ind" | "indonesian" => Some("Indonesian"),
+            "tr" | "tur" | "turkish" => Some("Turkish"),
+            "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
+            "pl" | "pol" | "polish" => Some("Polish"),
+            "sv" | "swe" | "swedish" => Some("Swedish"),
+            "ms" | "msa" | "may" | "malay" => Some("Malay"),
+            "da" | "dan" | "danish" => Some("Danish"),
+            "fi" | "fin" | "finnish" => Some("Finnish"),
+            "cs" | "ces" | "cze" | "czech" => Some("Czech"),
+            "fil" | "tl" | "tgl" | "filipino" | "tagalog" => Some("Filipino"),
+            "fa" | "fas" | "per" | "persian" | "farsi" => Some("Persian"),
+            "el" | "ell" | "gre" | "greek" => Some("Greek"),
+            "ro" | "ron" | "rum" | "romanian" => Some("Romanian"),
+            "hu" | "hun" | "hungarian" => Some("Hungarian"),
+            "mk" | "mkd" | "mac" | "macedonian" => Some("Macedonian"),
             _ => None,
         },
     };
 
-    if let Some(canonical) = mapped {
-        return Some(canonical.to_owned());
-    }
+    mapped.map(str::to_owned)
+}
 
-    if trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') {
-        let mut chars = trimmed.chars();
-        if let Some(first) = chars.next() {
-            let mut out = String::with_capacity(trimmed.len());
-            out.extend(first.to_uppercase());
-            out.push_str(&chars.as_str().to_ascii_lowercase());
-            return Some(out);
+#[cfg(test)]
+mod tests {
+    use super::normalize_qwen3_language_hint;
+
+    #[test]
+    fn normalize_qwen3_language_hint_covers_official_languages_and_rejects_unknown_codes() {
+        for (input, expected) in [
+            ("zh-CN", "Chinese"),
+            ("zh_HK", "Cantonese"),
+            ("yue", "Cantonese"),
+            ("en-US", "English"),
+            ("fi", "Finnish"),
+            ("fi-FI", "Finnish"),
+            ("da", "Danish"),
+            ("cs", "Czech"),
+            ("fa", "Persian"),
+            ("farsi", "Persian"),
+            ("el", "Greek"),
+            ("ro", "Romanian"),
+            ("hu", "Hungarian"),
+            ("ms", "Malay"),
+            ("fil", "Filipino"),
+            ("tl", "Filipino"),
+            ("mk", "Macedonian"),
+        ] {
+            assert_eq!(
+                normalize_qwen3_language_hint(input).as_deref(),
+                Some(expected),
+                "unexpected mapping for '{input}'"
+            );
+        }
+
+        for unknown in ["", "   ", "auto", "AUTO", "zz", "xx-YY", "klingon", "123"] {
+            assert_eq!(
+                normalize_qwen3_language_hint(unknown),
+                None,
+                "unknown hint '{unknown}' must fall back to auto detection"
+            );
         }
     }
-    None
 }

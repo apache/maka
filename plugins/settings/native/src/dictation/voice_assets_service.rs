@@ -31,7 +31,10 @@ use super::assets::{
 use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
 };
-use super::qwen3_asr::{Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path};
+use super::qwen3_asr::{
+    Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path,
+    qwen3_derived_gguf_sha256_path,
+};
 use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime_from_status};
 use super::streaming::VoiceError;
 use crate::contract::{
@@ -671,14 +674,23 @@ impl VoiceAssetsCoordinator {
             {
                 Ok(installed) => {
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    if is_qwen3_weights && super::qwen3_asr::is_safetensors_file(&installed.path) {
+                    if is_qwen3_weights {
                         let gguf_path = qwen3_derived_gguf_path(&manager);
+                        let gguf_sha_path = qwen3_derived_gguf_sha256_path(&manager);
                         let src_path = installed.path.clone();
                         let source_sha = installed.sha256.clone();
                         let quant_cancel = download_cancel.clone();
                         let active_quant = self.active_ops.clone();
                         let asset_id_quant = id.clone();
+                        let mgr_for_quant = manager.clone();
                         let quant_res = tokio::task::spawn_blocking(move || {
+                            let cleanup_on_abort = || {
+                                let _ = std::fs::remove_file(&src_path);
+                                let _ = cleanup_stale_qwen3_gguf_temps(&gguf_path);
+                                let _ = std::fs::remove_file(&gguf_path);
+                                let _ = std::fs::remove_file(&gguf_sha_path);
+                                mgr_for_quant.prune_empty_parents_under_root(&src_path);
+                            };
                             let progress = |done: usize, total: usize| {
                                 let mut guard = active_quant
                                     .lock()
@@ -699,22 +711,47 @@ impl VoiceAssetsCoordinator {
                                     *downloaded_bytes = base.saturating_add(frac);
                                 }
                             };
-                            super::qwen3_asr::metal_model::quantize_safetensors_to_q8_gguf(
-                                &src_path,
-                                &gguf_path,
-                                Some(&source_sha),
-                                &quant_cancel,
-                                Some(&progress),
-                            )?;
-                            super::qwen3_asr::validate_qwen3_q8_gguf_header(
-                                &gguf_path,
-                                Some(&source_sha),
-                            )
-                            .map_err(VoiceError::Backend)?;
-                            // Remove the raw ~1.88 GB safetensors file now that the verified
-                            // ~950 MB Q8_0 GGUF cache is atomically published on disk.
-                            let _ = std::fs::remove_file(&src_path);
-                            Ok::<(), VoiceError>(())
+                            let step_res = (|| -> Result<(), VoiceError> {
+                                super::qwen3_asr::metal_model::quantize_safetensors_to_q8_gguf(
+                                    &src_path,
+                                    &gguf_path,
+                                    Some(&source_sha),
+                                    &quant_cancel,
+                                    Some(&progress),
+                                )?;
+                                super::qwen3_asr::validate_qwen3_q8_gguf_header(
+                                    &gguf_path,
+                                    Some(&source_sha),
+                                )
+                                .map_err(VoiceError::Backend)?;
+                                super::qwen3_asr::write_derived_gguf_sha256_sidecar(
+                                    &gguf_path,
+                                    &gguf_sha_path,
+                                )?;
+                                if quant_cancel.is_cancelled() {
+                                    return Err(VoiceError::SessionCancelled);
+                                }
+                                Ok(())
+                            })();
+                            match step_res {
+                                Ok(()) => {
+                                    // Remove the raw ~1.88 GB safetensors intermediate now that the
+                                    // verified ~950 MB Q8_0 GGUF + sidecar are published on disk.
+                                    if let Err(err) = std::fs::remove_file(&src_path)
+                                        && err.kind() != std::io::ErrorKind::NotFound
+                                    {
+                                        return Err(VoiceError::Backend(format!(
+                                            "Failed removing intermediate safetensors '{}': {err}",
+                                            src_path.display()
+                                        )));
+                                    }
+                                    Ok::<(), VoiceError>(())
+                                }
+                                Err(err) => {
+                                    cleanup_on_abort();
+                                    Err(err)
+                                }
+                            }
                         })
                         .await
                         .map_err(|_| {
@@ -823,16 +860,38 @@ impl VoiceAssetsCoordinator {
                 total_freed = total_freed.saturating_add(removed.freed_bytes);
             }
             if remove_qwen3_gguf {
+                let remove_regular = |path: &std::path::Path, label: &str| -> Result<u64, String> {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                            Err(format!(
+                                "Refusing to remove non-regular {label} '{}'",
+                                path.display()
+                            ))
+                        }
+                        Ok(meta) => {
+                            std::fs::remove_file(path).map_err(|err| {
+                                format!("Failed deleting {label} '{}': {err}", path.display())
+                            })?;
+                            Ok(meta.len())
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                        Err(err) => Err(format!(
+                            "Failed inspecting {label} '{}': {err}",
+                            path.display()
+                        )),
+                    }
+                };
                 let gguf_path = qwen3_derived_gguf_path(&manager);
-                if let Ok(meta) = std::fs::symlink_metadata(&gguf_path)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && std::fs::remove_file(&gguf_path).is_ok()
-                {
-                    total_freed = total_freed.saturating_add(meta.len());
-                }
+                let gguf_sha_path = qwen3_derived_gguf_sha256_path(&manager);
+                total_freed =
+                    total_freed.saturating_add(remove_regular(&gguf_path, "derived Q8_0 GGUF")?);
+                total_freed = total_freed.saturating_add(remove_regular(
+                    &gguf_sha_path,
+                    "derived Q8_0 GGUF checksum",
+                )?);
                 let tmp_freed = cleanup_stale_qwen3_gguf_temps(&gguf_path);
                 total_freed = total_freed.saturating_add(tmp_freed);
+                manager.prune_empty_parents_under_root(&gguf_path);
             }
             let _ = manager.cleanup_staging();
             Ok(total_freed)
@@ -1547,10 +1606,14 @@ mod tests {
             (
                 QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
                 crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
-                b"weights-bytes".as_slice(),
+                b"__MINIMAL_ST__".as_slice(),
             ),
         ] {
-            let bytes = content.to_vec();
+            let bytes = if content == b"__MINIMAL_ST__" {
+                minimal_qwen3_safetensors_bytes()
+            } else {
+                content.to_vec()
+            };
             let mut spec = test_spec(id, rel, &bytes);
             spec.license = "Apache-2.0".into();
             spec.platform = AssetPlatform::current();
@@ -1574,11 +1637,17 @@ mod tests {
         let gguf_path = root
             .path()
             .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
-        let stale_tmp = gguf_path
-            .parent()
-            .unwrap()
-            .join(".qwen3-asr-0.6b-q8_0.gguf.tmp.orphan");
-        fs::write(&gguf_path, vec![0u8; 2048]).unwrap();
+        let gguf_sha_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH);
+        let qwen_dir = gguf_path.parent().unwrap().to_path_buf();
+        let stale_tmp = qwen_dir.join(".qwen3-asr-0.6b-q8_0.gguf.tmp.orphan");
+        let existing_gguf_len = fs::metadata(&gguf_path).map(|m| m.len()).unwrap_or(0);
+        let existing_sha_len = fs::metadata(&gguf_sha_path).map(|m| m.len()).unwrap_or(0);
+        if existing_gguf_len == 0 {
+            fs::write(&gguf_path, vec![0u8; 2048]).unwrap();
+        }
+        let gguf_len = fs::metadata(&gguf_path).unwrap().len();
         fs::write(&stale_tmp, vec![1u8; 256]).unwrap();
 
         let removed = coordinator
@@ -1587,16 +1656,24 @@ mod tests {
             .unwrap();
         assert_eq!(removed.status, "removed");
         assert!(!gguf_path.exists());
+        assert!(!gguf_sha_path.exists());
         assert!(!stale_tmp.exists());
-        assert_eq!(removed.freed_bytes, 2 + 2 + 1 + 13 + 2048 + 256);
+        assert!(
+            !qwen_dir.exists(),
+            "empty asr/qwen3-asr-0.6b/ parent directory must be pruned after GGUF removal"
+        );
+        let raw_st_len = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            0
+        } else {
+            minimal_qwen3_safetensors_bytes().len() as u64
+        };
+        assert_eq!(
+            removed.freed_bytes,
+            2 + 2 + 1 + raw_st_len + gguf_len + existing_sha_len + 256
+        );
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[tokio::test]
-    async fn install_qwen3_weights_quantizes_and_deletes_raw_safetensors() {
-        let root = tempfile::tempdir().unwrap();
-
-        // Build a valid minimal safetensors payload.
+    fn minimal_qwen3_safetensors_bytes() -> Vec<u8> {
         let embed_bytes = vec![0u8; 32 * 4];
         let header = serde_json::json!({
             "thinker.model.embed_tokens.weight": {
@@ -1610,6 +1687,47 @@ mod tests {
         st_payload.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
         st_payload.extend_from_slice(&header_bytes);
         st_payload.extend_from_slice(&embed_bytes);
+        st_payload
+    }
+
+    #[tokio::test]
+    async fn remove_qwen3_surfaces_error_when_derived_gguf_is_non_regular() {
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &st_payload,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = AssetPlatform::current();
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(HashMap::new())),
+        );
+
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        fs::create_dir_all(&gguf_path).unwrap();
+
+        let err = coordinator
+            .remove(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .await
+            .expect_err("non-regular derived GGUF must surface removal error instead of ok");
+        assert!(
+            err.contains("Refusing to remove non-regular derived Q8_0 GGUF"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn install_qwen3_weights_quantizes_and_deletes_raw_safetensors() {
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
 
         let mut spec = test_spec(
             QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
@@ -1642,12 +1760,33 @@ mod tests {
         let gguf_path = root
             .path()
             .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        let gguf_sha_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH);
         assert!(
             !raw_st_path.exists(),
             "raw safetensors must be deleted after verified Q8_0 GGUF quantization"
         );
         assert!(gguf_path.exists(), "derived Q8_0 GGUF must be published");
+        assert!(
+            gguf_sha_path.exists(),
+            "derived Q8_0 GGUF checksum sidecar must be published"
+        );
 
+        // Unverified status query must report verified=false (consistent with other assets).
+        let unverified = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), false)
+            .await
+            .unwrap();
+        let unverified_item = unverified
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(unverified_item.state, VoiceAssetInstallState::Installed);
+        assert!(!unverified_item.verified);
+
+        // Verified status query hashes the derived GGUF against its sidecar and reports verified=true.
         let status = coordinator
             .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
             .await
@@ -1660,7 +1799,253 @@ mod tests {
         assert_eq!(item.state, VoiceAssetInstallState::Installed);
         assert!(item.verified);
         let gguf_len = fs::metadata(&gguf_path).unwrap().len();
+        let sha_len = fs::metadata(&gguf_sha_path).unwrap().len();
         assert_eq!(item.installed_bytes, gguf_len);
-        assert_eq!(status.total_disk_bytes, gguf_len);
+        assert_eq!(status.total_disk_bytes, gguf_len + sha_len);
+
+        // Corrupting the final payload byte of the derived GGUF must fail verified status check.
+        let mut gguf_bytes = fs::read(&gguf_path).unwrap();
+        let last = gguf_bytes.last_mut().unwrap();
+        *last ^= 0xFF;
+        fs::write(&gguf_path, &gguf_bytes).unwrap();
+
+        let corrupted = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let corrupted_item = corrupted
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(corrupted_item.state, VoiceAssetInstallState::Corrupted);
+        assert!(!corrupted_item.verified);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn cancelled_or_interrupted_qwen3_quantization_never_reports_installed_and_recovers_on_retry()
+     {
+        // Case A: Raw model.safetensors sitting alone on disk (e.g. after a hard crash
+        // before quantization) must NEVER be reported as Installed, and retrying install()
+        // must not hit already_ok and must complete quantization cleanly.
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &st_payload,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = AssetPlatform::current();
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+
+        let raw_st_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH);
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+
+        fs::create_dir_all(raw_st_path.parent().unwrap()).unwrap();
+        fs::write(&raw_st_path, &st_payload).unwrap();
+
+        let mut payloads = HashMap::new();
+        payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), st_payload);
+        let source = Arc::new(ScriptedAssetSource::new(payloads));
+        let coordinator =
+            VoiceAssetsCoordinator::with_root_and_source(root.path(), catalog, source);
+
+        let before = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let before_item = before
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(
+            before_item.state,
+            VoiceAssetInstallState::NotInstalled,
+            "raw model.safetensors without derived Q8_0 GGUF must never report Installed"
+        );
+
+        let retry_res = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_res.status, "installed");
+        assert!(!raw_st_path.exists());
+        assert!(gguf_path.exists());
+
+        let after = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let after_item = after
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(after_item.state, VoiceAssetInstallState::Installed);
+        assert!(after_item.verified);
+
+        // Case B: Invalid safetensors payload must fail quantization (never silently skip),
+        // delete raw model.safetensors, and report NotInstalled.
+        let bad_root = tempfile::tempdir().unwrap();
+        let bad_payload = b"not-valid-safetensors-bytes".to_vec();
+        let mut bad_spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &bad_payload,
+        );
+        bad_spec.license = "Apache-2.0".into();
+        bad_spec.platform = AssetPlatform::current();
+        let bad_catalog = VoiceAssetCatalog::from_specs([bad_spec]).unwrap();
+        let mut bad_payloads = HashMap::new();
+        bad_payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), bad_payload);
+        let bad_coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            bad_root.path(),
+            bad_catalog,
+            Arc::new(ScriptedAssetSource::new(bad_payloads)),
+        );
+        let bad_err = bad_coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("invalid safetensors must fail quantization instead of silently skipping");
+        assert!(!bad_err.is_empty());
+        assert!(
+            !bad_root
+                .path()
+                .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH)
+                .exists(),
+            "failed quantization must clean up raw model.safetensors"
+        );
+        let bad_status = bad_coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let bad_item = bad_status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(bad_item.state, VoiceAssetInstallState::NotInstalled);
+
+        // Case C: Real cancellation during multi-tensor quantization cleans up raw
+        // model.safetensors + partial temps, reports NotInstalled, and recovers on retry.
+        let cancel_root = tempfile::tempdir().unwrap();
+        let mut multi_header = serde_json::Map::new();
+        let mut multi_data = Vec::new();
+        for idx in 0..256usize {
+            let start = multi_data.len();
+            multi_data.extend(std::iter::repeat_n(0u8, 64 * 64 * 4));
+            let end = multi_data.len();
+            let name = if idx == 0 {
+                "thinker.model.embed_tokens.weight".to_owned()
+            } else {
+                format!("thinker.model.layers.{idx}.weight")
+            };
+            multi_header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": [64, 64],
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+        let multi_header_bytes =
+            serde_json::to_vec(&serde_json::Value::Object(multi_header)).unwrap();
+        let mut multi_st = Vec::new();
+        multi_st.extend_from_slice(&(multi_header_bytes.len() as u64).to_le_bytes());
+        multi_st.extend_from_slice(&multi_header_bytes);
+        multi_st.extend_from_slice(&multi_data);
+
+        let mut multi_spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &multi_st,
+        );
+        multi_spec.license = "Apache-2.0".into();
+        multi_spec.platform = AssetPlatform::current();
+        let multi_catalog = VoiceAssetCatalog::from_specs([multi_spec]).unwrap();
+        let mut multi_payloads = HashMap::new();
+        multi_payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), multi_st);
+        let cancel_coordinator = Arc::new(VoiceAssetsCoordinator::with_root_and_source(
+            cancel_root.path(),
+            multi_catalog,
+            Arc::new(ScriptedAssetSource::new(multi_payloads)),
+        ));
+        let cancel_raw_st = cancel_root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH);
+        let cancel_gguf = cancel_root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+
+        let tok = CancellationToken::new();
+        let tok_watcher = tok.clone();
+        let watch_raw_st = cancel_raw_st.clone();
+        let watcher = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !watch_raw_st.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            tok_watcher.cancel();
+        });
+        let cancel_res = cancel_coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                tok,
+            )
+            .await
+            .unwrap();
+        watcher.await.unwrap();
+
+        assert_eq!(
+            cancel_res.status, "cancelled",
+            "cancelling during multi-tensor quantization must deterministically return cancelled"
+        );
+        assert!(
+            !cancel_raw_st.exists(),
+            "cancelled quantization must clean up raw safetensors"
+        );
+        assert!(
+            !cancel_gguf.exists(),
+            "cancelled quantization must not publish GGUF"
+        );
+        let mid = cancel_coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let mid_item = mid
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(mid_item.state, VoiceAssetInstallState::NotInstalled);
+
+        let recovered = cancel_coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.status, "installed");
+        assert!(!cancel_raw_st.exists());
+        assert!(cancel_gguf.exists());
     }
 }

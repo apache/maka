@@ -106,6 +106,9 @@ pub const QWEN3_ASR_0_6B_LICENSE: &str = "Apache-2.0";
 /// official `Qwen/Qwen3-ASR-0.6B` safetensors weights on Apple Silicon Metal.
 pub const QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH: &str =
     "asr/qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf";
+/// Sidecar SHA-256 digest recorded atomically when the derived Q8_0 GGUF is published.
+pub const QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf.sha256";
 
 pub const QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID: &str = "qwen3-asr-0.6b-weights";
 pub const QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH: &str = "asr/qwen3-asr-0.6b/model.safetensors";
@@ -1747,9 +1750,83 @@ impl VoiceAssetManager {
         })
     }
 
+    fn read_derived_gguf_sidecar_sha256(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<Option<String>, AssetError> {
+        let sha_path = ensure_descendant_without_symlinks(
+            canonical_root,
+            QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
+            false,
+        )?;
+        match fs::symlink_metadata(&sha_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                Err(AssetError::UnsafePath(
+                    "Refusing non-regular derived Q8_0 GGUF checksum sidecar".into(),
+                ))
+            }
+            Ok(_) => {
+                let raw = fs::read_to_string(&sha_path).map_err(|err| {
+                    AssetError::Io(format!(
+                        "Failed reading derived Q8_0 GGUF checksum sidecar: {err}"
+                    ))
+                })?;
+                Ok(Some(raw.trim().to_ascii_lowercase()))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(AssetError::Io(format!(
+                "Failed inspecting derived Q8_0 GGUF checksum sidecar: {err}"
+            ))),
+        }
+    }
+
     /// Re-hash an installed asset on disk and check exact byte size and SHA-256 digest.
     pub fn verify(&self, asset_id: &str) -> Result<AssetVerification, AssetError> {
         let spec = self.spec(asset_id)?;
+        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID {
+            if !self.root_dir.exists() {
+                return Err(AssetError::Io(format!(
+                    "Voice asset '{asset_id}' is not installed"
+                )));
+            }
+            let canonical_root = fs::canonicalize(&self.root_dir)
+                .map_err(|err| AssetError::Io(format!("Failed resolving asset root: {err}")))?;
+            let gguf_path = ensure_descendant_without_symlinks(
+                &canonical_root,
+                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+                false,
+            )?;
+            let meta = fs::symlink_metadata(&gguf_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    AssetError::Io(format!("Voice asset '{asset_id}' is not installed"))
+                } else {
+                    AssetError::Io(format!("Failed inspecting derived Q8_0 cache: {err}"))
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AssetError::UnsafePath(format!(
+                    "Refusing non-regular derived Q8_0 cache for '{asset_id}'"
+                )));
+            }
+            let header_ok = crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
+                &gguf_path,
+                Some(&spec.sha256),
+            )
+            .is_ok();
+            let (size_bytes, sha256) =
+                hash_file_streaming(&gguf_path, meta.len().saturating_add(1))?;
+            let sidecar_ok = match self.read_derived_gguf_sidecar_sha256(&canonical_root)? {
+                Some(expected) => expected.len() == 64 && expected == sha256,
+                None => true,
+            };
+            return Ok(AssetVerification {
+                asset_id: spec.id.clone(),
+                path: gguf_path,
+                size_bytes,
+                sha256,
+                valid: header_ok && sidecar_ok,
+            });
+        }
         let path = self
             .installed_path(asset_id)?
             .ok_or_else(|| AssetError::Io(format!("Voice asset '{asset_id}' is not installed")))?;
@@ -1774,7 +1851,13 @@ impl VoiceAssetManager {
         verify_checksum: bool,
     ) -> Result<AssetInstallStatus, AssetError> {
         let spec = self.spec(asset_id)?;
-        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID && self.root_dir.exists() {
+        // For Qwen3-ASR weights, the locally derived Q8_0 GGUF is the single Installed
+        // source of truth. Raw `model.safetensors` is strictly an install intermediate
+        // and must never be reported as Installed on its own.
+        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID {
+            if !self.root_dir.exists() {
+                return Ok(AssetInstallStatus::NotInstalled);
+            }
             let canonical_root = fs::canonicalize(&self.root_dir)
                 .map_err(|err| AssetError::Io(format!("Failed resolving asset root: {err}")))?;
             let gguf_path = ensure_descendant_without_symlinks(
@@ -1782,46 +1865,60 @@ impl VoiceAssetManager {
                 QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
                 false,
             )?;
-            match fs::symlink_metadata(&gguf_path) {
+            let meta = match fs::symlink_metadata(&gguf_path) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(AssetError::UnsafePath(format!(
                         "Refusing symlink at derived Q8_0 cache for '{asset_id}'"
                     )));
                 }
-                Ok(meta) if meta.is_file() => {
-                    match crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
-                        &gguf_path,
-                        Some(&spec.sha256),
-                    ) {
-                        Ok(()) => {
-                            return Ok(AssetInstallStatus::Installed {
-                                path: gguf_path,
-                                size_bytes: meta.len(),
-                                verified: true,
-                            });
-                        }
-                        Err(reason) => {
-                            if self.installed_path(asset_id)?.is_none() {
-                                return Ok(AssetInstallStatus::Corrupted {
-                                    path: gguf_path,
-                                    reason,
-                                });
-                            }
-                        }
-                    }
-                }
+                Ok(meta) if meta.is_file() => meta,
                 Ok(_) => {
                     return Err(AssetError::UnsafePath(format!(
                         "Derived Q8_0 cache path for '{asset_id}' is not a regular file"
                     )));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(AssetInstallStatus::NotInstalled);
+                }
                 Err(err) => {
                     return Err(AssetError::Io(format!(
                         "Failed inspecting derived Q8_0 cache: {err}"
                     )));
                 }
+            };
+            if let Err(reason) = crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
+                &gguf_path,
+                Some(&spec.sha256),
+            ) {
+                return Ok(AssetInstallStatus::Corrupted {
+                    path: gguf_path,
+                    reason,
+                });
             }
+            if !verify_checksum {
+                return Ok(AssetInstallStatus::Installed {
+                    path: gguf_path,
+                    size_bytes: meta.len(),
+                    verified: false,
+                });
+            }
+            let (size_bytes, actual_sha256) =
+                hash_file_streaming(&gguf_path, meta.len().saturating_add(1))?;
+            if let Some(expected_sha256) = self.read_derived_gguf_sidecar_sha256(&canonical_root)?
+                && (expected_sha256.len() != 64 || expected_sha256 != actual_sha256)
+            {
+                return Ok(AssetInstallStatus::Corrupted {
+                    path: gguf_path,
+                    reason: format!(
+                        "Derived Q8_0 GGUF SHA-256 mismatch: expected {expected_sha256}, found {actual_sha256}"
+                    ),
+                });
+            }
+            return Ok(AssetInstallStatus::Installed {
+                path: gguf_path,
+                size_bytes,
+                verified: true,
+            });
         }
         let Some(path) = self.installed_path(asset_id)? else {
             return Ok(AssetInstallStatus::NotInstalled);
@@ -1906,6 +2003,18 @@ impl VoiceAssetManager {
             existed: true,
             freed_bytes,
         })
+    }
+
+    /// Prune empty intermediate directories between `file_path` and `root_dir`.
+    pub(crate) fn prune_empty_parents_under_root(&self, file_path: &Path) {
+        let Ok(canonical_root) = fs::canonicalize(&self.root_dir) else {
+            return;
+        };
+        if let Ok(rel) = file_path.strip_prefix(&self.root_dir) {
+            prune_empty_parents(&canonical_root.join(rel), &canonical_root);
+        } else {
+            prune_empty_parents(file_path, &canonical_root);
+        }
     }
 
     /// Clean up orphaned files inside `.staging/`, strictly skipping files belonging to
@@ -2001,6 +2110,16 @@ impl VoiceAssetManager {
             )
         {
             if let Ok(meta) = fs::symlink_metadata(&gguf_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                installed_bytes = installed_bytes.saturating_add(meta.len());
+            }
+            if let Ok(sha_path) = ensure_descendant_without_symlinks(
+                &canonical_root,
+                QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
+                false,
+            ) && let Ok(meta) = fs::symlink_metadata(&sha_path)
                 && !meta.file_type().is_symlink()
                 && meta.is_file()
             {

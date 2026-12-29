@@ -346,6 +346,10 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
             .map_err(|err| VoiceError::Backend(format!("Failed syncing Q8_0 GGUF cache: {err}")))?;
     }
 
+    if cancel.is_cancelled() {
+        return Err(VoiceError::SessionCancelled);
+    }
+
     fs::rename(&tmp_path, out_gguf).map_err(|err| {
         VoiceError::Backend(format!(
             "Failed publishing Q8_0 GGUF cache '{}': {err}",
@@ -1532,6 +1536,108 @@ pub(crate) struct Qwen3MetalModel {
     max_rope_pos: usize,
 }
 
+/// Advance streaming audio in fixed `chunk_size` increments (respecting the hard
+/// `max_window_samples` rollover boundary) so multi-second feeds produce the exact same
+/// step schedule as incremental 0.8s chunks and never truncate at the per-step token cap.
+pub(crate) fn feed_streaming_with<F>(
+    state: &mut Qwen3StreamingState,
+    samples: &[f32],
+    mut run_step: F,
+) -> Result<Option<String>, VoiceError>
+where
+    F: FnMut(&mut Qwen3StreamingState, usize, bool) -> Result<String, VoiceError>,
+{
+    state.buffer.extend_from_slice(samples);
+    let chunk_size = state.options.chunk_size_samples.max(1);
+    let max_window = state.options.max_window_samples.max(chunk_size);
+    if state.buffer.len() < chunk_size {
+        return Ok(None);
+    }
+
+    let mut latest_active = state.latest_text.clone();
+    while state.buffer.len() >= chunk_size {
+        let remaining_window = max_window.saturating_sub(state.audio_accum.len());
+        if remaining_window == 0 {
+            let final_max = state.options.max_new_tokens_final;
+            let committed = run_step(state, final_max, true)?;
+            state.commit_active_window_text(&committed);
+            latest_active.clear();
+            continue;
+        }
+        let drain_len = chunk_size.min(remaining_window);
+        let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
+        state.audio_accum.extend_from_slice(&chunk);
+        state.chunk_id += 1;
+
+        if state.audio_accum.len() >= max_window {
+            let final_max = state.options.max_new_tokens_final;
+            let committed = run_step(state, final_max, true)?;
+            state.commit_active_window_text(&committed);
+            latest_active.clear();
+        } else {
+            let max_new = state.options.max_new_tokens_streaming;
+            latest_active = run_step(state, max_new, false)?;
+        }
+    }
+
+    Ok(Some(state.composed_text(&latest_active)))
+}
+
+/// Drain any trailing buffered audio in fixed `chunk_size` increments, rolling windows at
+/// `max_window_samples` and applying a consistent final-step policy.
+pub(crate) fn finish_streaming_with<F>(
+    state: &mut Qwen3StreamingState,
+    mut run_step: F,
+) -> Result<String, VoiceError>
+where
+    F: FnMut(&mut Qwen3StreamingState, usize, bool) -> Result<String, VoiceError>,
+{
+    let chunk_size = state.options.chunk_size_samples.max(1);
+    let max_window = state.options.max_window_samples.max(chunk_size);
+    let mut appended_tail = false;
+    while !state.buffer.is_empty() {
+        let remaining_window = max_window.saturating_sub(state.audio_accum.len());
+        if remaining_window == 0 {
+            let final_max = state.options.max_new_tokens_final;
+            let committed = run_step(state, final_max, true)?;
+            state.commit_active_window_text(&committed);
+            appended_tail = false;
+            continue;
+        }
+        let take = state.buffer.len().min(chunk_size).min(remaining_window);
+        let rem: Vec<f32> = state.buffer.drain(..take).collect();
+        state.audio_accum.extend_from_slice(&rem);
+        state.chunk_id += 1;
+        appended_tail = true;
+        if state.audio_accum.len() >= max_window {
+            let final_max = state.options.max_new_tokens_final;
+            let committed = run_step(state, final_max, true)?;
+            state.commit_active_window_text(&committed);
+            appended_tail = false;
+        } else if state.buffer.len() >= chunk_size {
+            let max_new = state.options.max_new_tokens_streaming;
+            let _ = run_step(state, max_new, false)?;
+            appended_tail = false;
+        }
+    }
+    if state.audio_accum.is_empty() {
+        return Ok(state.composed_text(""));
+    }
+    let active_text =
+        if !state.options.enable_second_pass && !appended_tail && !state.latest_text.is_empty() {
+            state.latest_text.clone()
+        } else {
+            let is_refinement = state.options.enable_second_pass;
+            let max_new = if is_refinement {
+                state.options.max_new_tokens_final
+            } else {
+                state.options.max_new_tokens_streaming
+            };
+            run_step(state, max_new, is_refinement)?
+        };
+    Ok(state.composed_text(&active_text))
+}
+
 impl Qwen3MetalModel {
     pub(crate) fn load(
         paths: &Qwen3AsrAssetPaths,
@@ -1547,19 +1653,10 @@ impl Qwen3MetalModel {
 
         let expected_sha = paths.source_weights_sha256.as_deref();
         if !is_valid_q8_gguf(&paths.q8_gguf_path, expected_sha) {
-            let Some(ref safetensors_path) = paths.safetensors_path else {
-                return Err(VoiceError::Backend(format!(
-                    "Qwen3-ASR Q8_0 GGUF '{}' is missing or invalid and no source safetensors path was provided",
-                    paths.q8_gguf_path.display()
-                )));
-            };
-            quantize_safetensors_to_q8_gguf(
-                safetensors_path,
-                &paths.q8_gguf_path,
-                expected_sha,
-                cancel,
-                None,
-            )?;
+            return Err(VoiceError::Backend(format!(
+                "Qwen3-ASR Q8_0 GGUF '{}' is missing or invalid; reinstall Qwen3-ASR in Dictation settings",
+                paths.q8_gguf_path.display()
+            )));
         }
 
         if cancel.is_cancelled() {
@@ -1825,46 +1922,9 @@ impl Qwen3MetalModel {
         samples: &[f32],
         cancel: &CancellationToken,
     ) -> Result<Option<String>, VoiceError> {
-        state.buffer.extend_from_slice(samples);
-        let chunk_size = state.options.chunk_size_samples.max(1);
-        let max_window = state.options.max_window_samples.max(chunk_size);
-        if state.buffer.len() < chunk_size {
-            return Ok(None);
-        }
-
-        let mut latest_active = state.latest_text.clone();
-        while state.buffer.len() >= chunk_size {
-            let remaining_window = max_window.saturating_sub(state.audio_accum.len());
-            if remaining_window == 0 {
-                let final_max = state.options.max_new_tokens_final;
-                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
-                state.commit_active_window_text(&committed);
-                latest_active.clear();
-                continue;
-            }
-            let take = ((state.buffer.len() / chunk_size) * chunk_size).min(remaining_window);
-            let drain_len = if take == 0 {
-                remaining_window.min(state.buffer.len())
-            } else {
-                take
-            };
-            let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
-            let chunks_added = chunk.len().div_ceil(chunk_size);
-            state.audio_accum.extend_from_slice(&chunk);
-            state.chunk_id += chunks_added;
-
-            if state.audio_accum.len() >= max_window {
-                let final_max = state.options.max_new_tokens_final;
-                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
-                state.commit_active_window_text(&committed);
-                latest_active.clear();
-            } else {
-                let max_new = state.options.max_new_tokens_streaming;
-                latest_active = self.run_streaming_step(state, max_new, false, cancel)?;
-            }
-        }
-
-        Ok(Some(state.composed_text(&latest_active)))
+        feed_streaming_with(state, samples, |st, max_new, is_final| {
+            self.run_streaming_step(st, max_new, is_final, cancel)
+        })
     }
 
     pub(crate) fn finish_streaming(
@@ -1872,48 +1932,9 @@ impl Qwen3MetalModel {
         state: &mut Qwen3StreamingState,
         cancel: &CancellationToken,
     ) -> Result<String, VoiceError> {
-        let max_window = state
-            .options
-            .max_window_samples
-            .max(state.options.chunk_size_samples.max(1));
-        let mut appended_tail = false;
-        while !state.buffer.is_empty() {
-            let remaining_window = max_window.saturating_sub(state.audio_accum.len());
-            if remaining_window == 0 {
-                let final_max = state.options.max_new_tokens_final;
-                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
-                state.commit_active_window_text(&committed);
-                continue;
-            }
-            let take = state.buffer.len().min(remaining_window);
-            let rem: Vec<f32> = state.buffer.drain(..take).collect();
-            state.audio_accum.extend_from_slice(&rem);
-            state.chunk_id += 1;
-            appended_tail = true;
-            if state.audio_accum.len() >= max_window && !state.buffer.is_empty() {
-                let final_max = state.options.max_new_tokens_final;
-                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
-                state.commit_active_window_text(&committed);
-                appended_tail = false;
-            }
-        }
-        if state.audio_accum.is_empty() {
-            return Ok(state.composed_text(""));
-        }
-        let active_text =
-            if !state.options.enable_second_pass && !appended_tail && !state.latest_text.is_empty()
-            {
-                state.latest_text.clone()
-            } else {
-                let is_refinement = state.options.enable_second_pass;
-                let max_new = if is_refinement {
-                    state.options.max_new_tokens_final
-                } else {
-                    state.options.max_new_tokens_streaming
-                };
-                self.run_streaming_step(state, max_new, is_refinement, cancel)?
-            };
-        Ok(state.composed_text(&active_text))
+        finish_streaming_with(state, |st, max_new, is_final| {
+            self.run_streaming_step(st, max_new, is_final, cancel)
+        })
     }
 
     pub(crate) fn transcribe_pcm16(
@@ -2221,6 +2242,178 @@ languag e
         );
         assert!(ct.tensor_infos.contains_key("thinker.audio_tower.bias"));
         assert!(!ct.tensor_infos.contains_key("thinker.lm_head.weight"));
+    }
+
+    #[test]
+    fn quantize_safetensors_checks_cancellation_before_atomic_rename() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let st_path = dir.path().join("model.safetensors");
+        let gguf_path = dir.path().join("qwen3-asr-0.6b-q8_0.gguf");
+
+        let embed_bytes = vec![0u8; 32 * 4];
+        let header = serde_json::json!({
+            "thinker.model.embed_tokens.weight": {
+                "dtype": "F32",
+                "shape": [1, 32],
+                "data_offsets": [0, embed_bytes.len()]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut f = File::create(&st_path).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(&header_bytes).unwrap();
+        f.write_all(&embed_bytes).unwrap();
+        f.sync_all().unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_on_last = cancel.clone();
+        // Cancel right as the final tensor finishes quantizing — before the GGUF file write & rename.
+        let cb = move |done: usize, total: usize| {
+            if done == total {
+                cancel_on_last.cancel();
+            }
+        };
+        let res = quantize_safetensors_to_q8_gguf(
+            &st_path,
+            &gguf_path,
+            Some("deadbeef"),
+            &cancel,
+            Some(&cb),
+        );
+        assert!(
+            matches!(res, Err(VoiceError::SessionCancelled)),
+            "expected SessionCancelled before rename, got {res:?}"
+        );
+        assert!(
+            !gguf_path.exists(),
+            "GGUF must never be published when cancelled before atomic rename"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "TempFileGuard must clean up temp GGUF on cancellation: {leftover_tmps:?}"
+        );
+    }
+
+    #[test]
+    fn feed_streaming_large_chunk_matches_incremental_chunk_size_steps() {
+        let chunk_size = 12_800usize;
+        // 6.6 seconds of audio: 8 full 0.8s chunks + 3,200 trailing samples.
+        let total_samples = chunk_size * 8 + 3_200;
+        let audio: Vec<f32> = (0..total_samples)
+            .map(|i| ((i % 257) as f32) / 512.0)
+            .collect();
+
+        let run_schedule = |feeds: Vec<&[f32]>| -> (Vec<(usize, usize, usize, bool)>, String) {
+            let mut state = Qwen3StreamingState::new(Qwen3StreamingOptions {
+                chunk_size_samples: chunk_size,
+                enable_second_pass: false,
+                ..Default::default()
+            });
+            let mut steps = Vec::new();
+            let mut step_fn = |st: &mut Qwen3StreamingState, max_new: usize, is_final: bool| {
+                steps.push((st.audio_accum.len(), st.chunk_id, max_new, is_final));
+                // Simulate producing 6 tokens per chunk (48+ tokens total across 8+ chunks,
+                // which would have been silently truncated to 32 tokens if drained in one shot).
+                let text = (1..=st.chunk_id)
+                    .map(|c| format!("tok{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                st.latest_text = text.clone();
+                Ok(text)
+            };
+            for slice in feeds {
+                let _ = feed_streaming_with(&mut state, slice, &mut step_fn).unwrap();
+            }
+            let final_text = finish_streaming_with(&mut state, &mut step_fn).unwrap();
+            (steps, final_text)
+        };
+
+        // Incremental 0.8s chunk-by-chunk feeding.
+        let small_feeds: Vec<&[f32]> = audio.chunks(chunk_size).collect();
+        let (small_steps, small_text) = run_schedule(small_feeds);
+
+        // Single multi-second large feed (up to 10s allowed by streaming contract).
+        let (big_steps, big_text) = run_schedule(vec![&audio[..]]);
+
+        assert_eq!(
+            big_steps, small_steps,
+            "large single feed must advance in identical fixed chunk_size steps"
+        );
+        assert_eq!(big_text, small_text);
+        assert_eq!(
+            small_steps.len(),
+            9,
+            "8 full chunks + 1 trailing chunk must execute 9 steps without collapsing"
+        );
+        assert!(big_text.contains("tok9"));
+    }
+
+    #[test]
+    fn feed_streaming_over_30s_audio_triggers_real_window_rollover() {
+        let chunk_size = 12_800usize;
+        let max_window = DEFAULT_STREAMING_MAX_WINDOW_SAMPLES; // 480_000 (30s)
+        // Real 35s audio (560_000 samples) fed in 5s chunks without touching internal state.
+        let audio = vec![0.05f32; 16_000 * 35];
+
+        let mut state = Qwen3StreamingState::new(Qwen3StreamingOptions {
+            chunk_size_samples: chunk_size,
+            max_window_samples: max_window,
+            enable_second_pass: false,
+            ..Default::default()
+        });
+        let observed_max_accum = std::cell::Cell::new(0usize);
+        let rollover_steps = std::cell::Cell::new(0usize);
+        let window_index = std::cell::Cell::new(0usize);
+
+        let mut step_fn = |st: &mut Qwen3StreamingState, max_new: usize, is_final: bool| {
+            observed_max_accum.set(observed_max_accum.get().max(st.audio_accum.len()));
+            assert!(
+                st.audio_accum.len() <= max_window,
+                "audio_accum must stay bounded by 30s hard cap ({max_window}), got {}",
+                st.audio_accum.len()
+            );
+            let label = if is_final {
+                rollover_steps.set(rollover_steps.get() + 1);
+                let idx = window_index.get() + 1;
+                window_index.set(idx);
+                assert_eq!(max_new, st.options.max_new_tokens_final);
+                format!("第{idx}段")
+            } else {
+                "尾段".to_owned()
+            };
+            st.latest_text = label.clone();
+            Ok(label)
+        };
+
+        for feed in audio.chunks(16_000 * 5) {
+            let _ = feed_streaming_with(&mut state, feed, &mut step_fn).unwrap();
+        }
+        assert_eq!(
+            rollover_steps.get(),
+            1,
+            "feeding 35s of audio must trigger exactly one 30s window rollover"
+        );
+        assert_eq!(
+            state.committed_window_segments,
+            vec!["第1段".to_owned()],
+            "first 30s window must be committed on rollover"
+        );
+        assert!(
+            state.audio_accum.len() <= 16_000 * 5,
+            "post-rollover audio_accum must only hold remaining ~5s tail, got {}",
+            state.audio_accum.len()
+        );
+
+        let final_text = finish_streaming_with(&mut state, &mut step_fn).unwrap();
+        assert_eq!(observed_max_accum.get(), max_window);
+        assert_eq!(final_text, "第1段尾段");
     }
 
     #[test]
