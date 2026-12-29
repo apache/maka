@@ -19,9 +19,10 @@
 
 import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conversations/ui/bakaWorkspaceUi';
 import { delayed } from './delayed';
-import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
+  motion,
   radius,
   textTooltip,
   fontSizes,
@@ -4143,12 +4144,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   />
                                 }
                               >
-                                <AgentLoader
-                                  state={() => (lane() === 'waiting' ? 'waiting' : 'working')}
-                                  size={14}
-                                  surface={() => C.chrome}
-                                  nudgeY={0}
-                                />
+                                <View
+                                  style={{
+                                    width: 14,
+                                    height: 14,
+                                    animationName:
+                                      lane() === 'working' &&
+                                      (props.visible?.() ?? true) &&
+                                      !reduceMotion()
+                                        ? 'spin'
+                                        : 'none',
+                                    animationDuration: motion.spin,
+                                    animationTimingFunction: 'linear',
+                                    animationIterationCount: 'infinite',
+                                    animationFrameRate: 30,
+                                  }}
+                                >
+                                  <Icon
+                                    name={lane() === 'waiting' ? 'activity' : 'loader'}
+                                    size={14}
+                                    color={C.text}
+                                  />
+                                </View>
                               </If>
                             </View>
                           }
