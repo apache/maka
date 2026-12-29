@@ -1416,3 +1416,35 @@ fn single_computer_capsule_only_names_live_work_or_pending_decisions() {
         );
     }
 }
+
+#[test]
+fn baka_capsule_hover_styles_glass_body_without_trigger_fill() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-capsule-glass").unwrap();
+
+    let style_of = |app: &nsh_testing::Headless, selector: &str| {
+        let style = app.screen().view_style(selector).unwrap().unwrap();
+        (style.background_color, style.border_colors)
+    };
+
+    let (trigger_rest_bg, _) = style_of(&app, "id:baka-capsule");
+    let (glass_rest_bg, glass_rest_border) = style_of(&app, "id:baka-capsule-glass");
+
+    app.hover("id:baka-capsule").unwrap();
+    let (trigger_hover_bg, _) = style_of(&app, "id:baka-capsule");
+    let (glass_hover_bg, glass_hover_border) = style_of(&app, "id:baka-capsule-glass");
+    assert_eq!(
+        trigger_hover_bg, trigger_rest_bg,
+        "outer capsule trigger must stay bare on hover so the avatar area stays unpainted"
+    );
+    assert_ne!(glass_hover_bg, glass_rest_bg);
+    assert_ne!(glass_hover_border, glass_rest_border);
+
+    app.hover("id:main").unwrap();
+    let (glass_after_bg, glass_after_border) = style_of(&app, "id:baka-capsule-glass");
+    assert_eq!(glass_after_bg, glass_rest_bg);
+    assert_eq!(glass_after_border, glass_rest_border);
+}
