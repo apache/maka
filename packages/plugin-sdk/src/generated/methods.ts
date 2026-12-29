@@ -2737,6 +2737,9 @@ export type AgentRoomStateOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomStateOutput_RunId = string;
 export type AgentRoomStateOutput_AttachmentKind =
