@@ -1112,7 +1112,7 @@ impl Owner {
                         Ok(())
                     };
                     if typed {
-                        directory.child_candidates(&input.query, &cancel, emit)
+                        directory.child_candidates(&input.query, directories_only, &cancel, emit)
                     } else if directories_only {
                         directory.directory_candidates(&input.query, &cancel, emit)
                     } else {

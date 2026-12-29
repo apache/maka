@@ -172,6 +172,7 @@ export function WorkspacePicker(props: {
     const page = read.page();
     return page?.kind === 'children' ? page.directory : null;
   };
+  const currentDirectoryPath = computed(() => currentDirectory()?.path ?? null);
   const recentsEnabled = () => !props.targets;
   const recent = signal<RecentWorkspace[]>([]);
   const recentRows = computed<PickerRow[]>(() =>
@@ -320,13 +321,13 @@ export function WorkspacePicker(props: {
   effect(() => {
     void searchRetry();
     const read = location();
-    const directory = currentDirectory(read);
+    const directoryPath = currentDirectoryPath();
     const value = query().trim();
     const pasted = normalizePastedWorkspacePath(value);
     const subscribe = targetSubscribe();
     const generation = ++searchGeneration;
     recursive.set(null);
-    if (!value || pasted || !directory || typeof subscribe !== 'function') return;
+    if (!value || pasted || !directoryPath || typeof subscribe !== 'function') return;
     let live = true;
     let stream: CandidateSubscription | null = null;
     const update = (state: RecursiveSearch) => {
@@ -340,7 +341,7 @@ export function WorkspacePicker(props: {
     void (async () => {
       try {
         const sub = await subscribe({
-          target: { kind: 'draft', workspace: { kind: 'directory', path: directory.path } },
+          target: { kind: 'draft', workspace: { kind: 'directory', path: directoryPath } },
           directory: null,
           query: value,
           directoriesOnly: true,
@@ -358,7 +359,7 @@ export function WorkspacePicker(props: {
             if (entry.kind !== 'directory') continue;
             const relative = host.pathLabel(entry.path);
             if (!relative || relative.includes('\uFFFD')) continue;
-            const full = joinWorkspacePath(directory.path, relative);
+            const full = joinWorkspacePath(directoryPath, relative);
             rows.set(full, { kind: 'result', name: relative, path: full });
           }
           update({
@@ -396,13 +397,14 @@ export function WorkspacePicker(props: {
   });
   const browse = (action: BrowseAction) => {
     const read = location();
-    if (!owns(read) || action.location !== read.id || error()) return;
+    if (!owns(read) || action.location !== read.id) return;
     const directory = matches().find((entry) => entry.path === action.path);
     if (!directory) return;
     if (directory.kind === 'path') {
       navigate(workspacePathTrail(directory.path));
       return;
     }
+    if (error()) return;
     if (!read.trail.length && directory.kind === 'folder') {
       navigate([...read.trail, { name: directory.name, path: directory.path }]);
       return;
@@ -745,7 +747,7 @@ export function WorkspacePicker(props: {
               >
                 {(entry) => (
                   <Button
-                    disabled={!!error()}
+                    disabled={!!error() && entry().kind !== 'path'}
                     accessibilityLabel={
                       entry().kind === 'folder'
                         ? tr('Browse folder {name}', { name: entry().name })

@@ -55,10 +55,11 @@ impl Directory {
     pub fn child_candidates(
         &self,
         query: &str,
+        directories_only: bool,
         cancel: &AtomicBool,
         mut emit: impl FnMut(FileEntry) -> io::Result<()>,
     ) -> io::Result<()> {
-        expose(self.candidate_files(query, false, false, cancel, &mut emit))
+        expose(self.candidate_files(query, false, directories_only, cancel, &mut emit))
     }
 
     fn candidate_files(
@@ -642,5 +643,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hits, vec!["target-very-long-folder-name"]);
+
+        let mut child_hits = Vec::new();
+        dir.child_candidates("target", true, &cancel, |entry| {
+            assert_eq!(entry.kind, FileKind::Directory);
+            child_hits.push(String::from_utf8(entry.path.bytes()?).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(child_hits, vec!["target-very-long-folder-name"]);
     }
 }
