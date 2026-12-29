@@ -435,6 +435,19 @@ export function DictationSettings(props: {
     return summarizeVoiceAssetGroup(items);
   };
 
+  const joinMeta = (base: string, detail: string): string => {
+    const cleaned = base.trim().replace(/[.。]+$/u, '');
+    return cleaned ? cleaned + ' · ' + detail : detail;
+  };
+
+  const showOrtRuntimeRow = (): boolean => {
+    if (selectedLocalModelId() === DEFAULT_LOCAL_VOICE_MODEL_ID) return true;
+    if (assetsController.installingId() === ONNX_RUNTIME_ASSET_ID) return true;
+    if (ortGroup().state !== 'not_installed') return true;
+    const rtState = voiceAssets()?.ortRuntime.state;
+    return rtState === 'loaded' || rtState === 'configured' || rtState === 'invalid';
+  };
+
   const formatAssetStatus = (group: SummarizedAssetGroup): string => {
     switch (group.state) {
       case 'downloading':
@@ -792,11 +805,12 @@ export function DictationSettings(props: {
 
                 <SettingsRow
                   label={tr('Whisper Base (INT8 · MIT)')}
-                  description={
-                    tr('Multilingual on-device recognition (~153 MB).') +
-                    ' · ' +
-                    formatAssetStatus(whisperGroup())
-                  }
+                  description={joinMeta(
+                    whisperGroup().state === 'not_installed'
+                      ? tr('Multilingual on-device recognition (~153 MB).')
+                      : tr('Multilingual on-device recognition'),
+                    formatAssetStatus(whisperGroup()),
+                  )}
                   trailing={
                     <If
                       when={
@@ -838,7 +852,11 @@ export function DictationSettings(props: {
                                     ? tr('Reinstall')
                                     : tr('Install')
                                 }
-                                tone="primary"
+                                tone={
+                                  selectedLocalModelId() === DEFAULT_LOCAL_VOICE_MODEL_ID
+                                    ? 'primary'
+                                    : undefined
+                                }
                                 disabled={busy()}
                                 onPress={() =>
                                   void assetsController.install(DEFAULT_LOCAL_VOICE_MODEL_ID)
@@ -872,11 +890,12 @@ export function DictationSettings(props: {
                 <If when={qwen3Supported()}>
                   <SettingsRow
                     label={tr('Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)')}
-                    description={
-                      tr('Apple Silicon Metal GPU high-quality recognition (~1.75 GB).') +
-                      ' · ' +
-                      formatAssetStatus(qwen3Group())
-                    }
+                    description={joinMeta(
+                      qwen3Group().state === 'not_installed'
+                        ? tr('Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)')
+                        : tr('Apple Silicon Metal GPU high-quality recognition'),
+                      formatAssetStatus(qwen3Group()),
+                    )}
                     trailing={
                       <If
                         when={
@@ -919,7 +938,11 @@ export function DictationSettings(props: {
                                       ? tr('Reinstall')
                                       : tr('Install')
                                   }
-                                  tone="primary"
+                                  tone={
+                                    selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID
+                                      ? 'primary'
+                                      : undefined
+                                  }
                                   disabled={busy()}
                                   onPress={() =>
                                     void assetsController.install(QWEN3_ASR_LOCAL_VOICE_MODEL_ID)
@@ -957,90 +980,91 @@ export function DictationSettings(props: {
                   />
                 </If>
 
-                <SettingsRow
-                  label={tr('ONNX Runtime')}
-                  description={ortRuntimeDescription()}
-                  trailing={
-                    <If
-                      when={
-                        ortGroup().state === 'downloading' ||
-                        assetsController.installingId() === ONNX_RUNTIME_ASSET_ID
-                      }
-                      else={
-                        <If
-                          when={ortGroup().state === 'installed'}
-                          else={
-                            <If
-                              when={
-                                Boolean(voiceAssets()?.ortRuntime.managedAssetId) &&
-                                !(
-                                  voiceAssets()?.ortRuntime.source === 'env_override' &&
-                                  voiceAssets()?.ortRuntime.ready
-                                )
-                              }
-                            >
-                              <View
-                                style={{
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                }}
+                <If when={showOrtRuntimeRow()}>
+                  <SettingsRow
+                    label={tr('ONNX Runtime')}
+                    description={ortRuntimeDescription()}
+                    trailing={
+                      <If
+                        when={
+                          ortGroup().state === 'downloading' ||
+                          assetsController.installingId() === ONNX_RUNTIME_ASSET_ID
+                        }
+                        else={
+                          <If
+                            when={ortGroup().state === 'installed'}
+                            else={
+                              <If
+                                when={
+                                  Boolean(voiceAssets()?.ortRuntime.managedAssetId) &&
+                                  !(
+                                    voiceAssets()?.ortRuntime.source === 'env_override' &&
+                                    voiceAssets()?.ortRuntime.ready
+                                  )
+                                }
                               >
-                                <If when={ortGroup().installedBytes > 0}>
+                                <View
+                                  style={{
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <If when={ortGroup().installedBytes > 0}>
+                                    <SettingsButton
+                                      label={tr('Remove')}
+                                      tone="danger"
+                                      disabled={busy()}
+                                      loading={
+                                        assetsController.removingId() === ONNX_RUNTIME_ASSET_ID
+                                      }
+                                      onPress={() =>
+                                        void assetsController.remove(ONNX_RUNTIME_ASSET_ID)
+                                      }
+                                    />
+                                  </If>
                                   <SettingsButton
-                                    label={tr('Remove')}
-                                    tone="danger"
-                                    disabled={busy()}
-                                    loading={
-                                      assetsController.removingId() === ONNX_RUNTIME_ASSET_ID
+                                    label={
+                                      ortGroup().state === 'corrupted'
+                                        ? tr('Reinstall')
+                                        : tr('Install')
                                     }
+                                    disabled={busy()}
                                     onPress={() =>
-                                      void assetsController.remove(ONNX_RUNTIME_ASSET_ID)
+                                      void assetsController.install(ONNX_RUNTIME_ASSET_ID)
                                     }
                                   />
-                                </If>
-                                <SettingsButton
-                                  label={
-                                    ortGroup().state === 'corrupted'
-                                      ? tr('Reinstall')
-                                      : tr('Install')
-                                  }
-                                  disabled={busy()}
-                                  onPress={() =>
-                                    void assetsController.install(ONNX_RUNTIME_ASSET_ID)
-                                  }
-                                />
-                              </View>
-                            </If>
-                          }
-                        >
-                          <SettingsButton
-                            label={tr('Remove')}
-                            tone="danger"
-                            disabled={busy()}
-                            loading={assetsController.removingId() === ONNX_RUNTIME_ASSET_ID}
-                            onPress={() => void assetsController.remove(ONNX_RUNTIME_ASSET_ID)}
-                          />
-                        </If>
-                      }
-                    >
-                      <SettingsButton
-                        label={tr('Cancel')}
-                        disabled={!assetsController.canCancel(ONNX_RUNTIME_ASSET_ID)}
-                        loading={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
-                        onPress={() => void assetsController.cancel(ONNX_RUNTIME_ASSET_ID)}
-                      />
-                    </If>
-                  }
-                />
+                                </View>
+                              </If>
+                            }
+                          >
+                            <SettingsButton
+                              label={tr('Remove')}
+                              tone="danger"
+                              disabled={busy()}
+                              loading={assetsController.removingId() === ONNX_RUNTIME_ASSET_ID}
+                              onPress={() => void assetsController.remove(ONNX_RUNTIME_ASSET_ID)}
+                            />
+                          </If>
+                        }
+                      >
+                        <SettingsButton
+                          label={tr('Cancel')}
+                          disabled={!assetsController.canCancel(ONNX_RUNTIME_ASSET_ID)}
+                          loading={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
+                          onPress={() => void assetsController.cancel(ONNX_RUNTIME_ASSET_ID)}
+                        />
+                      </If>
+                    }
+                  />
+                </If>
 
                 <SettingsRow
                   label={tr('Disk usage')}
-                  description={
-                    tr('Local voice storage used on this device.') +
-                    ' · ' +
-                    formatBytes(voiceAssets()?.totalDiskBytes ?? 0)
-                  }
+                  description={joinMeta(
+                    tr('Local voice storage used on this device.'),
+                    formatBytes(voiceAssets()?.totalDiskBytes ?? 0),
+                  )}
                   trailing={
                     <SettingsButton
                       label={tr('Refresh')}

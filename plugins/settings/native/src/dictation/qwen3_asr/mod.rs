@@ -53,14 +53,22 @@ use super::streaming::{
 };
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const WORKER_QUEUE_CAPACITY: usize = 32;
+/// Unload the ~1.8 GB resident Metal model after 5 minutes of idle inactivity.
+pub const DEFAULT_WORKER_IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const GGUF_META_ARCH: &str = "general.architecture";
+pub(crate) const GGUF_META_PRESET: &str = "qwen3_asr.quant_preset";
+pub(crate) const GGUF_META_SOURCE_SHA256: &str = "qwen3_asr.source_sha256";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Qwen3AsrConfig {
@@ -351,7 +359,255 @@ pub(crate) fn join_transcript_segments<S: AsRef<str>>(segments: &[S]) -> String 
     out
 }
 
+fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("GGUF read u32: {e}"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le<R: Read>(r: &mut R) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("GGUF read u64: {e}"))?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_gguf_string<R: Read>(r: &mut R) -> Result<String, String> {
+    let len = read_u64_le(r)?;
+    if len > 16 * 1024 * 1024 {
+        return Err(format!("GGUF string length exceeds limit: {len}"));
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("GGUF read string: {e}"))?;
+    String::from_utf8(buf).map_err(|e| format!("GGUF invalid UTF-8 string: {e}"))
+}
+
+fn skip_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32, depth: usize) -> Result<(), String> {
+    if depth > 4 {
+        return Err("GGUF metadata nesting depth exceeded".into());
+    }
+    let skip_bytes: i64 = match vtype {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        10..=12 => 8,
+        8 => {
+            let len = read_u64_le(r)?;
+            if len > 64 * 1024 * 1024 {
+                return Err(format!("GGUF string value too large: {len}"));
+            }
+            len as i64
+        }
+        9 => {
+            let elem_type = read_u32_le(r)?;
+            let count = read_u64_le(r)?;
+            if count > 10_000_000 {
+                return Err(format!("GGUF array count too large: {count}"));
+            }
+            let fixed = match elem_type {
+                0 | 1 | 7 => Some(1u64),
+                2 | 3 => Some(2u64),
+                4..=6 => Some(4u64),
+                10..=12 => Some(8u64),
+                _ => None,
+            };
+            if let Some(elem_size) = fixed {
+                let total = count
+                    .checked_mul(elem_size)
+                    .ok_or_else(|| "GGUF array byte length overflow".to_owned())?;
+                r.seek(SeekFrom::Current(total as i64))
+                    .map_err(|e| format!("GGUF skip array: {e}"))?;
+            } else {
+                for _ in 0..count {
+                    skip_gguf_value(r, elem_type, depth + 1)?;
+                }
+            }
+            return Ok(());
+        }
+        other => return Err(format!("Unknown GGUF metadata value type {other}")),
+    };
+    r.seek(SeekFrom::Current(skip_bytes))
+        .map_err(|e| format!("GGUF skip value: {e}"))?;
+    Ok(())
+}
+
+fn ggml_type_bytes(ggml_type: u32, n_elems: u64) -> Option<u64> {
+    let (block_elems, block_bytes): (u64, u64) = match ggml_type {
+        0 => (1, 4),   // F32
+        1 => (1, 2),   // F16
+        2 => (32, 18), // Q4_0
+        3 => (32, 20), // Q4_1
+        6 => (32, 22), // Q5_0
+        7 => (32, 24), // Q5_1
+        8 => (32, 34), // Q8_0
+        9 => (32, 36), // Q8_1
+        28 => (1, 8),  // F64
+        30 => (1, 2),  // BF16
+        _ => return None,
+    };
+    if n_elems == 0 {
+        return Some(0);
+    }
+    let blocks = n_elems.div_ceil(block_elems);
+    blocks.checked_mul(block_bytes)
+}
+
+/// Fail-closed pure-Rust validator for a locally derived Qwen3-ASR Q8_0 GGUF file.
+///
+/// Verifies GGUF v2/v3 header, architecture (`qwen3_asr`), quantization preset (`q8_0`),
+/// optional `source_sha256` provenance, presence of `thinker.model.embed_tokens.weight`,
+/// and that the file is not truncated relative to declared tensor byte offsets.
+pub fn validate_qwen3_q8_gguf_header(
+    gguf_path: &Path,
+    expected_source_sha256: Option<&str>,
+) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(gguf_path).map_err(|e| format!("GGUF metadata unavailable: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("GGUF path is not a regular file".into());
+    }
+    let file_len = meta.len();
+    let file = File::open(gguf_path).map_err(|e| format!("Failed opening GGUF: {e}"))?;
+    let mut r = BufReader::new(file);
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)
+        .map_err(|e| format!("Failed reading GGUF magic: {e}"))?;
+    if &magic != b"GGUF" {
+        return Err("Invalid GGUF magic header".into());
+    }
+    let version = read_u32_le(&mut r)?;
+    if !(2..=3).contains(&version) {
+        return Err(format!("Unsupported GGUF version {version}"));
+    }
+    let tensor_count = read_u64_le(&mut r)?;
+    let kv_count = read_u64_le(&mut r)?;
+    if tensor_count == 0 || tensor_count > 100_000 {
+        return Err(format!("Invalid GGUF tensor count {tensor_count}"));
+    }
+    if kv_count > 100_000 {
+        return Err(format!("Invalid GGUF metadata count {kv_count}"));
+    }
+
+    let mut arch: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut source_sha: Option<String> = None;
+    let mut alignment: u64 = 32;
+
+    for _ in 0..kv_count {
+        let key = read_gguf_string(&mut r)?;
+        let vtype = read_u32_le(&mut r)?;
+        if key == GGUF_META_ARCH && vtype == 8 {
+            arch = Some(read_gguf_string(&mut r)?);
+        } else if key == GGUF_META_PRESET && vtype == 8 {
+            preset = Some(read_gguf_string(&mut r)?);
+        } else if key == GGUF_META_SOURCE_SHA256 && vtype == 8 {
+            source_sha = Some(read_gguf_string(&mut r)?);
+        } else if key == "general.alignment" && vtype == 4 {
+            let a = u64::from(read_u32_le(&mut r)?);
+            if a > 0 {
+                alignment = a;
+            }
+        } else {
+            skip_gguf_value(&mut r, vtype, 0)?;
+        }
+    }
+
+    if arch.as_deref() != Some("qwen3_asr") {
+        return Err(format!("Unexpected GGUF architecture: {arch:?}"));
+    }
+    if preset.as_deref() != Some("q8_0") {
+        return Err(format!("Unexpected GGUF quantization preset: {preset:?}"));
+    }
+    if let Some(expected) = expected_source_sha256
+        && source_sha.as_deref() != Some(expected)
+    {
+        return Err("GGUF source_sha256 missing or mismatched".into());
+    }
+
+    let mut has_embed_tokens = false;
+    let mut max_tensor_end: u64 = 0;
+    for _ in 0..tensor_count {
+        let name = read_gguf_string(&mut r)?;
+        let n_dims = read_u32_le(&mut r)?;
+        if n_dims > 8 {
+            return Err(format!("GGUF tensor '{name}' has invalid rank {n_dims}"));
+        }
+        let mut n_elems: u64 = 1;
+        for _ in 0..n_dims {
+            let dim = read_u64_le(&mut r)?;
+            n_elems = n_elems
+                .checked_mul(dim)
+                .ok_or_else(|| format!("GGUF tensor '{name}' element count overflow"))?;
+        }
+        let ggml_type = read_u32_le(&mut r)?;
+        let offset = read_u64_le(&mut r)?;
+        if name == "thinker.model.embed_tokens.weight" {
+            has_embed_tokens = true;
+        }
+        if let Some(byte_len) = ggml_type_bytes(ggml_type, n_elems) {
+            let end = offset
+                .checked_add(byte_len)
+                .ok_or_else(|| format!("GGUF tensor '{name}' offset overflow"))?;
+            if end > max_tensor_end {
+                max_tensor_end = end;
+            }
+        }
+    }
+
+    if !has_embed_tokens {
+        return Err("GGUF missing thinker.model.embed_tokens.weight".into());
+    }
+
+    let pos = r
+        .stream_position()
+        .map_err(|e| format!("Failed reading GGUF stream offset: {e}"))?;
+    let rem = pos % alignment;
+    let data_start = if rem == 0 {
+        pos
+    } else {
+        pos + (alignment - rem)
+    };
+    let required_len = data_start
+        .checked_add(max_tensor_end)
+        .ok_or_else(|| "GGUF total byte length overflow".to_owned())?;
+    if file_len < required_len {
+        return Err(format!(
+            "GGUF appears truncated ({file_len} < {required_len} bytes)"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Fast check for whether `path` starts with a valid safetensors JSON header (not a mock fixture).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn is_safetensors_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len = u64::from_le_bytes(len_buf);
+    if !(2..=64 * 1024 * 1024).contains(&header_len) || 8u64.saturating_add(header_len) > meta.len()
+    {
+        return false;
+    }
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first).is_ok() && first[0] == b'{'
+}
+
 /// Resolve all verified Qwen3-ASR asset paths from `VoiceAssetManager`.
+///
+/// When a verified derived Q8_0 GGUF cache already exists on disk, skips touching or
+/// re-hashing the raw 1.88 GB `model.safetensors` file on cold load.
 pub fn resolve_qwen3_asset_paths(
     assets: &VoiceAssetManager,
 ) -> Result<Qwen3AsrAssetPaths, VoiceError> {
@@ -380,14 +636,24 @@ pub fn resolve_qwen3_asset_paths(
     let config_path = resolve_one(QWEN3_ASR_0_6B_CONFIG_ASSET_ID)?;
     let vocab_path = resolve_one(QWEN3_ASR_0_6B_VOCAB_ASSET_ID)?;
     let merges_path = resolve_one(QWEN3_ASR_0_6B_MERGES_ASSET_ID)?;
-    let safetensors_path = resolve_one(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)?;
     let q8_gguf_path = qwen3_derived_gguf_path(assets);
+
+    let safetensors_path = if validate_qwen3_q8_gguf_header(
+        &q8_gguf_path,
+        Some(QWEN3_ASR_0_6B_WEIGHTS_SHA256),
+    )
+    .is_ok()
+    {
+        None
+    } else {
+        Some(resolve_one(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)?)
+    };
 
     Ok(Qwen3AsrAssetPaths {
         config_path,
         vocab_path,
         merges_path,
-        safetensors_path: Some(safetensors_path),
+        safetensors_path,
         q8_gguf_path,
         source_weights_sha256: Some(QWEN3_ASR_0_6B_WEIGHTS_SHA256.to_owned()),
     })
@@ -395,7 +661,12 @@ pub fn resolve_qwen3_asset_paths(
 
 /// Low-level synchronous backend executed strictly inside `Qwen3AsrWorker`'s blocking thread.
 pub trait Qwen3InferenceBackend: Send {
-    fn open_session(&mut self, session_id: u64, language_hint: Option<String>);
+    fn open_session(
+        &mut self,
+        session_id: u64,
+        language_hint: Option<String>,
+        enable_second_pass: bool,
+    );
 
     fn feed_session(
         &mut self,
@@ -448,12 +719,18 @@ impl MetalQwen3Backend {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Qwen3InferenceBackend for MetalQwen3Backend {
-    fn open_session(&mut self, session_id: u64, language_hint: Option<String>) {
+    fn open_session(
+        &mut self,
+        session_id: u64,
+        language_hint: Option<String>,
+        enable_second_pass: bool,
+    ) {
         let normalized = language_hint
             .as_deref()
             .and_then(tokenizer::normalize_qwen3_language_hint);
         let options = metal_model::Qwen3StreamingOptions {
             language: normalized,
+            enable_second_pass,
             ..Default::default()
         };
         self.sessions
@@ -536,7 +813,13 @@ struct UnsupportedMetalBackend;
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 impl Qwen3InferenceBackend for UnsupportedMetalBackend {
-    fn open_session(&mut self, _session_id: u64, _language_hint: Option<String>) {}
+    fn open_session(
+        &mut self,
+        _session_id: u64,
+        _language_hint: Option<String>,
+        _enable_second_pass: bool,
+    ) {
+    }
 
     fn feed_session(
         &mut self,
@@ -587,6 +870,7 @@ enum WorkerCommand {
     OpenSession {
         session_id: u64,
         language_hint: Option<String>,
+        enable_second_pass: bool,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<(), VoiceError>>,
     },
@@ -607,6 +891,7 @@ enum WorkerCommand {
         reply: oneshot::Sender<Result<String, VoiceError>>,
     },
     DrainCloses,
+    Unload,
     TranscribeBatch {
         samples: Vec<i16>,
         language_hint: Option<String>,
@@ -659,7 +944,18 @@ impl Qwen3AsrWorker {
         }
     }
 
-    pub fn spawn_with_loader<B, F>(mut loader: F) -> Self
+    pub fn spawn_with_loader<B, F>(loader: F) -> Self
+    where
+        B: Qwen3InferenceBackend + 'static,
+        F: FnMut(&CancellationToken) -> Result<B, VoiceError> + Send + 'static,
+    {
+        Self::spawn_with_loader_and_idle_timeout(loader, Some(DEFAULT_WORKER_IDLE_UNLOAD_TIMEOUT))
+    }
+
+    pub fn spawn_with_loader_and_idle_timeout<B, F>(
+        mut loader: F,
+        idle_timeout: Option<Duration>,
+    ) -> Self
     where
         B: Qwen3InferenceBackend + 'static,
         F: FnMut(&CancellationToken) -> Result<B, VoiceError> + Send + 'static,
@@ -667,8 +963,11 @@ impl Qwen3AsrWorker {
         let (tx, mut rx) = mpsc::channel::<WorkerCommand>(WORKER_QUEUE_CAPACITY);
         let pending_closes = Arc::new(Mutex::new(Vec::<u64>::new()));
         let worker_closes = pending_closes.clone();
+        let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let mut cached: Option<B> = None;
+            let mut active_sessions: HashSet<u64> = HashSet::new();
+            let mut pending_unload = false;
 
             fn ensure_loaded<'a, B, F>(
                 cached: &'a mut Option<B>,
@@ -688,6 +987,7 @@ impl Qwen3AsrWorker {
             fn drain_pending_closes<B: Qwen3InferenceBackend>(
                 pending: &Mutex<Vec<u64>>,
                 cached: &mut Option<B>,
+                active_sessions: &mut HashSet<u64>,
             ) {
                 let ids: Vec<u64> = {
                     let mut guard = pending
@@ -698,28 +998,65 @@ impl Qwen3AsrWorker {
                     }
                     std::mem::take(&mut *guard)
                 };
-                if let Some(backend) = cached.as_mut() {
-                    for session_id in ids {
+                for session_id in ids {
+                    active_sessions.remove(&session_id);
+                    if let Some(backend) = cached.as_mut() {
                         backend.close_session(session_id);
                     }
                 }
             }
 
-            while let Some(cmd) = rx.blocking_recv() {
-                drain_pending_closes(&worker_closes, &mut cached);
+            loop {
+                let next_cmd = if cached.is_some() && active_sessions.is_empty() {
+                    if let Some(timeout) = idle_timeout {
+                        match rt_handle.block_on(tokio::time::timeout(timeout, rx.recv())) {
+                            Ok(Some(cmd)) => Some(cmd),
+                            Ok(None) => None,
+                            Err(_) => {
+                                drain_pending_closes(
+                                    &worker_closes,
+                                    &mut cached,
+                                    &mut active_sessions,
+                                );
+                                if active_sessions.is_empty() {
+                                    cached = None;
+                                    pending_unload = false;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        rx.blocking_recv()
+                    }
+                } else {
+                    rx.blocking_recv()
+                };
+
+                let Some(cmd) = next_cmd else {
+                    break;
+                };
+
+                drain_pending_closes(&worker_closes, &mut cached, &mut active_sessions);
                 match cmd {
                     WorkerCommand::OpenSession {
                         session_id,
                         language_hint,
+                        enable_second_pass,
                         cancel,
                         reply,
                     } => {
                         if cancel.is_cancelled() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
+                            pending_unload = false;
                             let res =
                                 ensure_loaded(&mut cached, &mut loader, &cancel).map(|backend| {
-                                    backend.open_session(session_id, language_hint);
+                                    backend.open_session(
+                                        session_id,
+                                        language_hint,
+                                        enable_second_pass,
+                                    );
+                                    active_sessions.insert(session_id);
                                 });
                             let _ = reply.send(res);
                         }
@@ -758,6 +1095,7 @@ impl Qwen3AsrWorker {
                         cancel,
                         reply,
                     } => {
+                        active_sessions.remove(&session_id);
                         if cancel.is_cancelled() {
                             if let Some(backend) = cached.as_mut() {
                                 backend.close_session(session_id);
@@ -770,6 +1108,14 @@ impl Qwen3AsrWorker {
                         }
                     }
                     WorkerCommand::DrainCloses => {}
+                    WorkerCommand::Unload => {
+                        if active_sessions.is_empty() {
+                            cached = None;
+                            pending_unload = false;
+                        } else {
+                            pending_unload = true;
+                        }
+                    }
                     WorkerCommand::TranscribeBatch {
                         samples,
                         language_hint,
@@ -779,6 +1125,7 @@ impl Qwen3AsrWorker {
                         if cancel.is_cancelled() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
+                            pending_unload = false;
                             let res = ensure_loaded(&mut cached, &mut loader, &cancel).and_then(
                                 |backend| {
                                     backend.transcribe_pcm16(
@@ -792,7 +1139,11 @@ impl Qwen3AsrWorker {
                         }
                     }
                 }
-                drain_pending_closes(&worker_closes, &mut cached);
+                drain_pending_closes(&worker_closes, &mut cached, &mut active_sessions);
+                if pending_unload && active_sessions.is_empty() {
+                    cached = None;
+                    pending_unload = false;
+                }
             }
         });
         Self {
@@ -804,6 +1155,11 @@ impl Qwen3AsrWorker {
 
     pub fn is_worker_alive(&self) -> bool {
         !self.tx.is_closed()
+    }
+
+    /// Ask the worker to drop its resident model weights once no sessions are active.
+    pub fn unload(&self) {
+        let _ = self.tx.try_send(WorkerCommand::Unload);
     }
 
     fn enqueue_close(&self, session_id: u64) {
@@ -909,6 +1265,11 @@ impl Qwen3AsrEngine {
         self.worker.is_worker_alive()
     }
 
+    /// Release resident GPU/CPU weights on the worker thread once idle.
+    pub fn unload(&self) {
+        self.worker.unload();
+    }
+
     pub async fn transcribe_wav(
         &self,
         wav: Vec<u8>,
@@ -960,11 +1321,13 @@ impl VoiceEngine for Qwen3AsrEngine {
             let session_id = worker.alloc_session_id();
             let cancel = CancellationToken::new();
             let (reply_tx, reply_rx) = oneshot::channel();
+            let enable_second_pass = config.enable_second_pass;
             worker
                 .send_command(
                     WorkerCommand::OpenSession {
                         session_id,
                         language_hint: config.language_hint,
+                        enable_second_pass,
                         cancel: cancel.clone(),
                         reply: reply_tx,
                     },
@@ -977,6 +1340,7 @@ impl VoiceEngine for Qwen3AsrEngine {
                 session_id,
                 lifecycle,
                 cancel,
+                enable_second_pass,
                 committed_segments: Vec::new(),
                 has_unflushed_audio: false,
                 utterance_start_samples: 0,
@@ -993,6 +1357,7 @@ struct Qwen3AsrSession {
     session_id: u64,
     lifecycle: VoiceSessionStateMachine,
     cancel: CancellationToken,
+    enable_second_pass: bool,
     committed_segments: Vec<String>,
     has_unflushed_audio: bool,
     utterance_start_samples: usize,
@@ -1102,7 +1467,7 @@ impl VoiceSession for Qwen3AsrSession {
                     self.committed_segments.push(trimmed.to_owned());
                     let event = self.lifecycle.emit_endpoint(
                         trimmed.to_owned(),
-                        true,
+                        self.enable_second_pass,
                         UtteranceRangeMs { start_ms, end_ms },
                     )?;
                     self.latest_partial = Some(event.clone());
@@ -1134,19 +1499,22 @@ impl VoiceSession for Qwen3AsrSession {
                     &self.cancel,
                 )
                 .await;
-            self.closed_on_worker = true;
             match tail_res {
                 Ok(tail) => {
+                    self.closed_on_worker = true;
                     let text = self.compose_text(&tail);
                     self.committed_segments.clear();
                     self.has_unflushed_audio = false;
-                    self.lifecycle.complete_finish(text, true)
+                    self.lifecycle
+                        .complete_finish(text, self.enable_second_pass)
                 }
                 Err(VoiceError::SessionCancelled) => {
+                    self.close_worker_session();
                     let _ = self.lifecycle.cancel();
                     Err(VoiceError::SessionCancelled)
                 }
                 Err(err) => {
+                    self.close_worker_session();
                     self.lifecycle.fail_finish();
                     Err(err)
                 }
@@ -1187,7 +1555,12 @@ mod tests {
     }
 
     impl Qwen3InferenceBackend for ScriptedQwen3Backend {
-        fn open_session(&mut self, session_id: u64, _language_hint: Option<String>) {
+        fn open_session(
+            &mut self,
+            session_id: u64,
+            _language_hint: Option<String>,
+            _enable_second_pass: bool,
+        ) {
             self.buffered.insert(session_id, 0);
         }
 
@@ -1347,7 +1720,10 @@ languag e
         assert!(caps.second_pass_refinement);
 
         let mut session = engine
-            .start_session(VoiceSessionConfig::default())
+            .start_session(VoiceSessionConfig {
+                enable_second_pass: true,
+                ..Default::default()
+            })
             .await
             .unwrap();
         let chunk = AudioChunk::pcm_16khz_mono(vec![100i16; 1600], None).unwrap();
@@ -1744,6 +2120,66 @@ languag e
                 && final_text.contains("SQLite"),
             "Expected bilingual technical terms in streaming final transcript, got: {final_text}"
         );
+
+        // 3. Streaming with explicit language_hint ("zh-CN") past chunk 3 prefix reuse (P1-1 regression).
+        let short_samples = &pcm16[..pcm16.len().min(16_000 * 5)];
+        let zh_cfg = VoiceSessionConfig {
+            language_hint: Some("zh-CN".into()),
+            ..Default::default()
+        };
+        let mut zh_session = engine.start_session(zh_cfg).await.unwrap();
+        let mut zh_partials = 0usize;
+        for chunk in short_samples.chunks(12_800) {
+            let evs = zh_session
+                .push_audio(AudioChunk::pcm_16khz_mono(chunk.to_vec(), None).unwrap())
+                .await
+                .unwrap();
+            zh_partials += evs.len();
+        }
+        let t_zh_stop = Instant::now();
+        let zh_final = zh_session.finish().await.unwrap();
+        let zh_stop_ms = t_zh_stop.elapsed().as_secs_f64() * 1000.0;
+        let zh_text = match zh_final {
+            TranscriptEvent::Final { text, .. } => text,
+            other => panic!("expected Final event, got {other:?}"),
+        };
+        println!("STREAM_ZH_PARTIALS={zh_partials} STREAM_ZH_STOP_TO_FINAL_MS={zh_stop_ms:.2}");
+        println!("STREAM_ZH_FINAL_TEXT={zh_text}");
+        assert!(
+            zh_partials >= 4 && zh_text.contains("Rust") && zh_text.contains("语音"),
+            "Expected valid Chinese+English streaming transcript with language_hint past chunk 3, got: {zh_text}"
+        );
+
+        // 4. Short (~5s) warm batch WAV measurement matching the real Workbench dictationTranscribe entry point.
+        let mut short_wav = Vec::with_capacity(44 + short_samples.len() * 2);
+        let data_bytes = (short_samples.len() * 2) as u32;
+        short_wav.extend_from_slice(b"RIFF");
+        short_wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        short_wav.extend_from_slice(b"WAVEfmt ");
+        short_wav.extend_from_slice(&16u32.to_le_bytes());
+        short_wav.extend_from_slice(&1u16.to_le_bytes());
+        short_wav.extend_from_slice(&1u16.to_le_bytes());
+        short_wav.extend_from_slice(&16_000u32.to_le_bytes());
+        short_wav.extend_from_slice(&32_000u32.to_le_bytes());
+        short_wav.extend_from_slice(&2u16.to_le_bytes());
+        short_wav.extend_from_slice(&16u16.to_le_bytes());
+        short_wav.extend_from_slice(b"data");
+        short_wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in short_samples {
+            short_wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let t_short_batch = Instant::now();
+        let short_batch_text = engine
+            .transcribe_wav(short_wav, Some("zh-CN".into()), CancellationToken::new())
+            .await
+            .unwrap();
+        let short_batch_ms = t_short_batch.elapsed().as_secs_f64() * 1000.0;
+        println!("WORKBENCH_BATCH_5S_MS={short_batch_ms:.2}");
+        println!("WORKBENCH_BATCH_5S_TEXT={short_batch_text}");
+        assert!(
+            short_batch_text.contains("Rust"),
+            "Expected Rust in 5s Workbench batch transcript, got: {short_batch_text}"
+        );
     }
 
     #[test]
@@ -1810,7 +2246,13 @@ languag e
         }
 
         impl Qwen3InferenceBackend for BlockingBackend {
-            fn open_session(&mut self, _session_id: u64, _language_hint: Option<String>) {}
+            fn open_session(
+                &mut self,
+                _session_id: u64,
+                _language_hint: Option<String>,
+                _enable_second_pass: bool,
+            ) {
+            }
             fn feed_session(
                 &mut self,
                 _session_id: u64,
@@ -1913,7 +2355,13 @@ languag e
     async fn engine_reports_unhealthy_after_worker_disconnect() {
         struct PanickingBackend;
         impl Qwen3InferenceBackend for PanickingBackend {
-            fn open_session(&mut self, _session_id: u64, _language_hint: Option<String>) {}
+            fn open_session(
+                &mut self,
+                _session_id: u64,
+                _language_hint: Option<String>,
+                _enable_second_pass: bool,
+            ) {
+            }
             fn feed_session(
                 &mut self,
                 _session_id: u64,
@@ -1965,5 +2413,213 @@ languag e
             !engine.is_healthy(),
             "engine must report unhealthy once its worker thread disconnects"
         );
+    }
+
+    #[tokio::test]
+    async fn finish_error_always_closes_worker_session_without_leak() {
+        struct FailingFinishBackend {
+            closed: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Qwen3InferenceBackend for FailingFinishBackend {
+            fn open_session(
+                &mut self,
+                _session_id: u64,
+                _language_hint: Option<String>,
+                _enable_second_pass: bool,
+            ) {
+            }
+            fn feed_session(
+                &mut self,
+                _session_id: u64,
+                _samples_pcm16: &[i16],
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(Some("partial".into()))
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Err(VoiceError::SessionCancelled)
+            }
+            fn close_session(&mut self, session_id: u64) {
+                self.closed.lock().unwrap().push(session_id);
+            }
+            fn transcribe_pcm16(
+                &mut self,
+                _samples_pcm16: &[i16],
+                _language_hint: Option<&str>,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+        }
+
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let closed_worker = closed.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader(move |_cancel| {
+            Ok(FailingFinishBackend {
+                closed: closed_worker.clone(),
+            })
+        });
+        let engine = Qwen3AsrEngine::with_worker(worker.clone());
+
+        let mut session = engine
+            .start_session(VoiceSessionConfig::default())
+            .await
+            .unwrap();
+        let _ = session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![10; 1600], None).unwrap())
+            .await
+            .unwrap();
+        let err = session.finish().await.unwrap_err();
+        assert!(matches!(err, VoiceError::SessionCancelled));
+        drop(session);
+
+        // Flush a roundtrip so the worker drains pending_closes.
+        let _ = worker
+            .transcribe_pcm16(vec![1; 16], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            *closed.lock().unwrap(),
+            vec![1],
+            "cancelled finish() must close the worker session rather than leaking EncoderCache"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_respects_enable_second_pass_flag() {
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let closed_worker = closed.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader(move |_| {
+            Ok(ScriptedQwen3Backend::new(closed_worker.clone()))
+        });
+        let engine = Qwen3AsrEngine::with_worker(worker);
+
+        let cfg = VoiceSessionConfig {
+            enable_second_pass: false,
+            ..Default::default()
+        };
+        let mut session = engine.start_session(cfg).await.unwrap();
+        let _ = session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![10; 1600], None).unwrap())
+            .await
+            .unwrap();
+        let ep = session.flush_endpoint().await.unwrap().unwrap();
+        match ep {
+            TranscriptEvent::Endpoint { refined, .. } => assert!(!refined),
+            other => panic!("expected Endpoint, got {other:?}"),
+        }
+        let _ = session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![10; 1600], None).unwrap())
+            .await
+            .unwrap();
+        let fin = session.finish().await.unwrap();
+        match fin {
+            TranscriptEvent::Final { refined, .. } => assert!(!refined),
+            other => panic!("expected Final, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_unloads_backend_after_idle_timeout_and_reloads_on_demand() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingBackend {
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for CountingBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for CountingBackend {
+            fn open_session(
+                &mut self,
+                _session_id: u64,
+                _language_hint: Option<String>,
+                _enable_second_pass: bool,
+            ) {
+            }
+            fn feed_session(
+                &mut self,
+                _session_id: u64,
+                _samples_pcm16: &[i16],
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+            fn close_session(&mut self, _session_id: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _samples_pcm16: &[i16],
+                _language_hint: Option<&str>,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let loads_w = loads.clone();
+        let drops_w = drops.clone();
+
+        let worker = Qwen3AsrWorker::spawn_with_loader_and_idle_timeout(
+            move |_| {
+                loads_w.fetch_add(1, Ordering::SeqCst);
+                Ok(CountingBackend {
+                    drops: drops_w.clone(),
+                })
+            },
+            Some(Duration::from_millis(40)),
+        );
+
+        let _ = worker
+            .transcribe_pcm16(vec![1; 16], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Wait for idle timeout to unload the backend.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while drops.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "idle worker must unload resident backend weights"
+        );
+
+        // Next call reloads on demand.
+        let _ = worker
+            .transcribe_pcm16(vec![1; 16], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
 }

@@ -216,17 +216,55 @@ impl VoiceAssetsCoordinator {
         Ok(ids)
     }
 
-    fn invalidate_engine_cache(&self) {
+    pub fn unload_qwen3_engine(&self) {
+        let existing = {
+            let mut qwen3 = self
+                .cached_qwen3_engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            qwen3.take()
+        };
+        if let Some(engine) = existing {
+            engine.unload();
+        }
+    }
+
+    pub fn unload_whisper_engine(&self) {
         let mut whisper = self
             .cached_whisper_engine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *whisper = None;
-        let mut qwen3 = self
-            .cached_qwen3_engine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *qwen3 = None;
+    }
+
+    /// Release resident model weights when the user switches dictation target or local model.
+    pub fn reconcile_cached_engines_for_target(
+        &self,
+        target: Option<&maka_agent_facts::configuration::policy::DictationTarget>,
+    ) {
+        let active_local_model = match target {
+            Some(maka_agent_facts::configuration::policy::DictationTarget::LocalNative {
+                model_id,
+            }) => Some(
+                model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(WHISPER_BASE_INT8_MODEL_ID),
+            ),
+            _ => None,
+        };
+        if active_local_model != Some(QWEN3_ASR_0_6B_Q8_MODEL_ID) {
+            self.unload_qwen3_engine();
+        }
+        if active_local_model != Some(WHISPER_BASE_INT8_MODEL_ID) {
+            self.unload_whisper_engine();
+        }
+    }
+
+    fn invalidate_engine_cache(&self) {
+        self.unload_whisper_engine();
+        self.unload_qwen3_engine();
     }
 
     /// Inspect local ASR readiness (used by `dictationStatus`).
@@ -605,6 +643,7 @@ impl VoiceAssetsCoordinator {
                 continue;
             }
 
+            let is_qwen3_weights = id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID;
             let active_ref = self.active_ops.clone();
             let progress_cb = Arc::new(move |progress: DownloadProgress| {
                 let mut guard = active_ref
@@ -616,8 +655,13 @@ impl VoiceAssetsCoordinator {
                     ..
                 }) = guard.get_mut(&progress.asset_id)
                 {
-                    *downloaded_bytes = progress.downloaded_bytes;
                     *total_bytes = progress.total_bytes;
+                    // Reserve the final 10% of progress for on-device Q8_0 quantization.
+                    *downloaded_bytes = if is_qwen3_weights {
+                        progress.downloaded_bytes.saturating_mul(90) / 100
+                    } else {
+                        progress.downloaded_bytes
+                    };
                 }
             });
 
@@ -625,13 +669,91 @@ impl VoiceAssetsCoordinator {
                 .install(id, download_cancel.clone(), Some(progress_cb))
                 .await
             {
-                Ok(_) => {
+                Ok(installed) => {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if is_qwen3_weights && super::qwen3_asr::is_safetensors_file(&installed.path) {
+                        let gguf_path = qwen3_derived_gguf_path(&manager);
+                        let src_path = installed.path.clone();
+                        let source_sha = installed.sha256.clone();
+                        let quant_cancel = download_cancel.clone();
+                        let active_quant = self.active_ops.clone();
+                        let asset_id_quant = id.clone();
+                        let quant_res = tokio::task::spawn_blocking(move || {
+                            let progress = |done: usize, total: usize| {
+                                let mut guard = active_quant
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Some(ActiveAssetOp::Downloading {
+                                    downloaded_bytes,
+                                    total_bytes,
+                                    ..
+                                }) = guard.get_mut(&asset_id_quant)
+                                {
+                                    let base = (*total_bytes).saturating_mul(90) / 100;
+                                    let rem = (*total_bytes).saturating_sub(base);
+                                    let frac = if total > 0 {
+                                        rem.saturating_mul(done as u64) / (total as u64)
+                                    } else {
+                                        rem
+                                    };
+                                    *downloaded_bytes = base.saturating_add(frac);
+                                }
+                            };
+                            super::qwen3_asr::metal_model::quantize_safetensors_to_q8_gguf(
+                                &src_path,
+                                &gguf_path,
+                                Some(&source_sha),
+                                &quant_cancel,
+                                Some(&progress),
+                            )?;
+                            super::qwen3_asr::validate_qwen3_q8_gguf_header(
+                                &gguf_path,
+                                Some(&source_sha),
+                            )
+                            .map_err(VoiceError::Backend)?;
+                            // Remove the raw ~1.88 GB safetensors file now that the verified
+                            // ~950 MB Q8_0 GGUF cache is atomically published on disk.
+                            let _ = std::fs::remove_file(&src_path);
+                            Ok::<(), VoiceError>(())
+                        })
+                        .await
+                        .map_err(|_| {
+                            VoiceError::Backend("Qwen3-ASR quantization task panicked".into())
+                        });
+
+                        match quant_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(VoiceError::SessionCancelled)) => {
+                                outcome = Ok(VoiceAssetActionResult {
+                                    asset_id: target_id.trim().to_owned(),
+                                    status: "cancelled".into(),
+                                    freed_bytes: 0,
+                                    message: Some("Download cancelled".into()),
+                                });
+                                break;
+                            }
+                            Ok(Err(err)) | Err(err) => {
+                                outcome = Err(err.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    let _ = installed;
+
                     installed_any = true;
                     let mut guard = self
                         .active_ops
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(ActiveAssetOp::Downloading { completed, .. }) = guard.get_mut(id) {
+                    if let Some(ActiveAssetOp::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                        completed,
+                        ..
+                    }) = guard.get_mut(id)
+                    {
+                        *downloaded_bytes = *total_bytes;
                         *completed = true;
                     }
                 }
@@ -789,6 +911,7 @@ impl VoiceAssetsCoordinator {
         }
 
         let result = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+            self.unload_whisper_engine();
             let engine = {
                 let mut guard = self
                     .cached_qwen3_engine
@@ -819,6 +942,7 @@ impl VoiceAssetsCoordinator {
             }
             res
         } else {
+            self.unload_qwen3_engine();
             let engine = {
                 let mut guard = self
                     .cached_whisper_engine
@@ -1465,5 +1589,78 @@ mod tests {
         assert!(!gguf_path.exists());
         assert!(!stale_tmp.exists());
         assert_eq!(removed.freed_bytes, 2 + 2 + 1 + 13 + 2048 + 256);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn install_qwen3_weights_quantizes_and_deletes_raw_safetensors() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Build a valid minimal safetensors payload.
+        let embed_bytes = vec![0u8; 32 * 4];
+        let header = serde_json::json!({
+            "thinker.model.embed_tokens.weight": {
+                "dtype": "F32",
+                "shape": [1, 32],
+                "data_offsets": [0, embed_bytes.len()]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut st_payload = Vec::new();
+        st_payload.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st_payload.extend_from_slice(&header_bytes);
+        st_payload.extend_from_slice(&embed_bytes);
+
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &st_payload,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = AssetPlatform::current();
+
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let mut payloads = HashMap::new();
+        payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), st_payload);
+        let source = Arc::new(ScriptedAssetSource::new(payloads));
+        let coordinator =
+            VoiceAssetsCoordinator::with_root_and_source(root.path(), catalog, source);
+
+        let installed = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status, "installed");
+
+        let raw_st_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH);
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        assert!(
+            !raw_st_path.exists(),
+            "raw safetensors must be deleted after verified Q8_0 GGUF quantization"
+        );
+        assert!(gguf_path.exists(), "derived Q8_0 GGUF must be published");
+
+        let status = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let item = status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(item.state, VoiceAssetInstallState::Installed);
+        assert!(item.verified);
+        let gguf_len = fs::metadata(&gguf_path).unwrap().len();
+        assert_eq!(item.installed_bytes, gguf_len);
+        assert_eq!(status.total_disk_bytes, gguf_len);
     }
 }

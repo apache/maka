@@ -49,11 +49,11 @@ use uuid::Uuid;
 const DEFAULT_MAX_ROPE_POS: usize = 2048;
 const Q8_0_BLOCK_ELEMS: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 34; // 2-byte IEEE 754 f16 scale + 32 x i8 quants
+use super::{GGUF_META_ARCH, GGUF_META_PRESET, GGUF_META_SOURCE_SHA256};
+
 const BATCH_WINDOW_SAMPLES: usize = 16_000 * 30;
+const DEFAULT_STREAMING_MAX_WINDOW_SAMPLES: usize = 16_000 * 30;
 const BATCH_MAX_NEW_TOKENS: usize = 448;
-const GGUF_META_ARCH: &str = "general.architecture";
-const GGUF_META_PRESET: &str = "qwen3_asr.quant_preset";
-const GGUF_META_SOURCE_SHA256: &str = "qwen3_asr.source_sha256";
 
 fn map_candle_err(context: &str, err: candle_core::Error) -> VoiceError {
     VoiceError::Backend(format!("Qwen3-ASR Metal {context}: {err}"))
@@ -134,48 +134,43 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn is_valid_q8_gguf(gguf_path: &Path, expected_source_sha256: Option<&str>) -> bool {
-    let Ok(file) = File::open(gguf_path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(file);
-    let Ok(ct) = gguf_file::Content::read(&mut reader) else {
-        return false;
-    };
-    if !ct
-        .tensor_infos
-        .contains_key("thinker.model.embed_tokens.weight")
-    {
-        return false;
-    }
-    let arch_ok = matches!(
-        ct.metadata.get(GGUF_META_ARCH),
-        Some(gguf_file::Value::String(arch)) if arch == "qwen3_asr"
-    );
-    let preset_ok = matches!(
-        ct.metadata.get(GGUF_META_PRESET),
-        Some(gguf_file::Value::String(preset)) if preset == "q8_0"
-    );
-    if !arch_ok || !preset_ok {
-        return false;
-    }
-    if let Some(expected_sha) = expected_source_sha256 {
-        let sha_ok = matches!(
-            ct.metadata.get(GGUF_META_SOURCE_SHA256),
-            Some(gguf_file::Value::String(actual_sha)) if actual_sha == expected_sha
-        );
-        if !sha_ok {
-            return false;
-        }
-    }
-    true
+pub(crate) fn is_valid_q8_gguf(gguf_path: &Path, expected_source_sha256: Option<&str>) -> bool {
+    super::validate_qwen3_q8_gguf_header(gguf_path, expected_source_sha256).is_ok()
 }
 
+#[derive(serde::Deserialize)]
+struct SafetensorEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+fn parse_safetensors_dtype(name: &str) -> Result<DType, VoiceError> {
+    match name {
+        "BF16" => Ok(DType::BF16),
+        "F16" => Ok(DType::F16),
+        "F32" => Ok(DType::F32),
+        "F64" => Ok(DType::F64),
+        "I64" => Ok(DType::I64),
+        "U32" => Ok(DType::U32),
+        "U8" => Ok(DType::U8),
+        other => Err(VoiceError::Backend(format!(
+            "Unsupported safetensors dtype '{other}' during Q8_0 quantization"
+        ))),
+    }
+}
+
+/// Stream-quantize `src_safetensors` one tensor at a time into an atomic Q8_0 GGUF cache.
+///
+/// Reads only the JSON header and one tensor slice at a time via `FileExt::read_exact_at`
+/// (never loading the entire 1.88 GB safetensors buffer into RAM), skipping `thinker.lm_head.weight`
+/// without reading its bytes from disk.
 pub(crate) fn quantize_safetensors_to_q8_gguf(
     src_safetensors: &Path,
     out_gguf: &Path,
     source_sha256: Option<&str>,
     cancel: &CancellationToken,
+    on_progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<(), VoiceError> {
     if cancel.is_cancelled() {
         return Err(VoiceError::SessionCancelled);
@@ -190,24 +185,108 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
     }
     let _ = super::cleanup_stale_qwen3_gguf_temps(out_gguf);
 
-    let mut weights = candle_core::safetensors::load(src_safetensors, &Device::Cpu)
-        .map_err(|err| map_candle_err("load safetensors for Q8_0 quantization", err))?;
-    let mut keys: Vec<String> = weights.keys().cloned().collect();
-    keys.sort();
+    let file = File::open(src_safetensors).map_err(|err| {
+        VoiceError::Backend(format!(
+            "Failed opening safetensors '{}' for Q8_0 quantization: {err}",
+            src_safetensors.display()
+        ))
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| VoiceError::Backend(format!("Failed reading safetensors metadata: {err}")))?
+        .len();
+    if file_len < 8 {
+        return Err(VoiceError::Backend("Safetensors file is truncated".into()));
+    }
+    let mut len_bytes = [0u8; 8];
+    file.read_exact_at(&mut len_bytes, 0).map_err(|err| {
+        VoiceError::Backend(format!("Failed reading safetensors header length: {err}"))
+    })?;
+    let header_len = u64::from_le_bytes(len_bytes);
+    if header_len == 0 || header_len > 64 * 1024 * 1024 {
+        return Err(VoiceError::Backend(format!(
+            "Invalid safetensors header length: {header_len}"
+        )));
+    }
+    let data_base = 8u64
+        .checked_add(header_len)
+        .filter(|&end| end <= file_len)
+        .ok_or_else(|| VoiceError::Backend("Safetensors header exceeds file length".into()))?;
+    let mut header_buf = vec![0u8; header_len as usize];
+    file.read_exact_at(&mut header_buf, 8).map_err(|err| {
+        VoiceError::Backend(format!("Failed reading safetensors JSON header: {err}"))
+    })?;
+    let header_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
+        .map_err(|err| VoiceError::Backend(format!("Invalid safetensors JSON header: {err}")))?;
+    drop(header_buf);
 
-    let mut qtensors: Vec<(String, QTensor)> = Vec::with_capacity(keys.len());
-    for key in keys {
+    let mut entries: Vec<(String, SafetensorEntry)> = Vec::with_capacity(header_map.len());
+    for (key, val) in header_map {
+        if key == "__metadata__" || key == "thinker.lm_head.weight" {
+            continue;
+        }
+        let entry: SafetensorEntry = serde_json::from_value(val).map_err(|err| {
+            VoiceError::Backend(format!("Invalid safetensors entry for '{key}': {err}"))
+        })?;
+        entries.push((key, entry));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let total_tensors = entries.len();
+    let mut qtensors: Vec<(String, QTensor)> = Vec::with_capacity(total_tensors);
+    let mut raw_buf: Vec<u8> = Vec::new();
+
+    for (idx, (key, entry)) in entries.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
         }
-        let Some(tensor) = weights.remove(&key) else {
-            continue;
-        };
-        if key == "thinker.lm_head.weight" {
-            drop(tensor);
-            continue;
+        let candle_dtype = parse_safetensors_dtype(&entry.dtype)?;
+        let [start, end] = entry.data_offsets;
+        if end < start {
+            return Err(VoiceError::Backend(format!(
+                "Invalid safetensors offsets for '{key}'"
+            )));
         }
-        let dtype = if key == "thinker.model.embed_tokens.weight"
+        let byte_len_u64 = end - start;
+        let abs_start = data_base.checked_add(start).ok_or_else(|| {
+            VoiceError::Backend(format!("Safetensors offset overflow for '{key}'"))
+        })?;
+        let abs_end = data_base.checked_add(end).ok_or_else(|| {
+            VoiceError::Backend(format!("Safetensors end offset overflow for '{key}'"))
+        })?;
+        if abs_end > file_len {
+            return Err(VoiceError::Backend(format!(
+                "Safetensors tensor '{key}' exceeds file length"
+            )));
+        }
+        let expected_elems = entry
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                VoiceError::Backend(format!("Safetensors shape overflow for '{key}'"))
+            })?;
+        let expected_bytes = expected_elems
+            .checked_mul(candle_dtype.size_in_bytes())
+            .ok_or_else(|| {
+                VoiceError::Backend(format!("Safetensors byte length overflow for '{key}'"))
+            })?;
+        if byte_len_u64 != expected_bytes as u64 {
+            return Err(VoiceError::Backend(format!(
+                "Safetensors byte length mismatch for '{key}': expected {expected_bytes}, got {byte_len_u64}"
+            )));
+        }
+
+        raw_buf.resize(expected_bytes, 0);
+        if expected_bytes > 0 {
+            file.read_exact_at(&mut raw_buf, abs_start).map_err(|err| {
+                VoiceError::Backend(format!("Failed reading safetensors tensor '{key}': {err}"))
+            })?;
+        }
+
+        let tensor = Tensor::from_raw_buffer(&raw_buf, candle_dtype, &entry.shape, &Device::Cpu)
+            .map_err(|err| map_candle_err(&format!("decode tensor '{key}'"), err))?;
+        let ggml_dtype = if key == "thinker.model.embed_tokens.weight"
             || (key.starts_with("thinker.model.layers.")
                 && tensor.rank() == 2
                 && key.ends_with(".weight"))
@@ -218,12 +297,16 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         } else {
             GgmlDType::F32
         };
-        let qt = QTensor::quantize(&tensor, dtype)
+        let qt = QTensor::quantize(&tensor, ggml_dtype)
             .map_err(|err| map_candle_err(&format!("quantize tensor '{key}'"), err))?;
         drop(tensor);
         qtensors.push((key, qt));
+        if let Some(cb) = on_progress {
+            cb(idx + 1, total_tensors);
+        }
     }
-    drop(weights);
+    drop(raw_buf);
+    drop(file);
 
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -1315,7 +1398,11 @@ impl TextDecoder {
 #[derive(Clone, Debug)]
 pub(crate) struct Qwen3StreamingOptions {
     pub language: Option<String>,
+    pub enable_second_pass: bool,
     pub chunk_size_samples: usize,
+    /// Hard upper bound on a single streaming window (default 30 s) so long VAD-less
+    /// recordings never cause unbounded Mel / EncoderCache / KV-cache growth.
+    pub max_window_samples: usize,
     pub unfixed_chunk_num: usize,
     pub unfixed_token_num: usize,
     pub unfixed_token_num_final: usize,
@@ -1327,7 +1414,9 @@ impl Default for Qwen3StreamingOptions {
     fn default() -> Self {
         Self {
             language: None,
+            enable_second_pass: true,
             chunk_size_samples: 12_800,
+            max_window_samples: DEFAULT_STREAMING_MAX_WINDOW_SAMPLES,
             unfixed_chunk_num: 2,
             unfixed_token_num: 5,
             unfixed_token_num_final: 1,
@@ -1341,6 +1430,7 @@ pub(crate) struct Qwen3StreamingState {
     options: Qwen3StreamingOptions,
     buffer: Vec<f32>,
     audio_accum: Vec<f32>,
+    committed_window_segments: Vec<String>,
     chunk_id: usize,
     raw_token_ids: Vec<u32>,
     encoder_cache: EncoderCache,
@@ -1353,6 +1443,7 @@ impl Qwen3StreamingState {
             options,
             buffer: Vec::new(),
             audio_accum: Vec::new(),
+            committed_window_segments: Vec::new(),
             chunk_id: 0,
             raw_token_ids: Vec::new(),
             encoder_cache: EncoderCache::new(),
@@ -1360,8 +1451,7 @@ impl Qwen3StreamingState {
         }
     }
 
-    pub(crate) fn reset_utterance(&mut self) {
-        self.buffer.clear();
+    fn reset_active_window(&mut self) {
         self.audio_accum.clear();
         self.chunk_id = 0;
         self.raw_token_ids.clear();
@@ -1369,8 +1459,37 @@ impl Qwen3StreamingState {
         self.latest_text.clear();
     }
 
+    fn commit_active_window_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.committed_window_segments.push(trimmed.to_owned());
+        }
+        self.reset_active_window();
+    }
+
+    fn composed_text(&self, active_text: &str) -> String {
+        let mut parts: Vec<&str> = self
+            .committed_window_segments
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let trimmed = active_text.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+        super::join_transcript_segments(&parts)
+    }
+
+    pub(crate) fn reset_utterance(&mut self) {
+        self.buffer.clear();
+        self.committed_window_segments.clear();
+        self.reset_active_window();
+    }
+
     pub(crate) fn has_audio(&self) -> bool {
-        !self.buffer.is_empty() || !self.audio_accum.is_empty()
+        !self.buffer.is_empty()
+            || !self.audio_accum.is_empty()
+            || !self.committed_window_segments.is_empty()
     }
 }
 
@@ -1439,6 +1558,7 @@ impl Qwen3MetalModel {
                 &paths.q8_gguf_path,
                 expected_sha,
                 cancel,
+                None,
             )?;
         }
 
@@ -1557,36 +1677,13 @@ impl Qwen3MetalModel {
         forced_language: Option<&str>,
         prefix_ids: Option<&[u32]>,
     ) -> Result<(Vec<u32>, Vec<u32>), VoiceError> {
-        let cfg = &self.config.thinker_config;
-        let before_ids = vec![
-            IM_START_TOKEN_ID,
-            TOK_SYSTEM,
-            TOK_NEWLINE,
-            IM_END_TOKEN_ID,
-            TOK_NEWLINE,
-            IM_START_TOKEN_ID,
-            TOK_USER,
-            TOK_NEWLINE,
-            cfg.audio_start_token_id as u32,
-        ];
-        let mut after_ids = vec![
-            cfg.audio_end_token_id as u32,
-            IM_END_TOKEN_ID,
-            TOK_NEWLINE,
-            IM_START_TOKEN_ID,
-            TOK_ASSISTANT,
-            TOK_NEWLINE,
-        ];
-        if let Some(pids) = prefix_ids {
-            after_ids.extend_from_slice(pids);
-        } else if let Some(lang) = forced_language {
-            let prompt = format!("language {lang}");
-            let encoded = self.tokenizer.encode(&prompt)?;
-            after_ids.extend_from_slice(&encoded);
-            after_ids.push(ASR_TEXT_SEP_TOKEN_ID);
-        }
         let _ = num_audio_tokens;
-        Ok((before_ids, after_ids))
+        build_prompt_ids_with_tokenizer(
+            &self.config.thinker_config,
+            &self.tokenizer,
+            forced_language,
+            prefix_ids,
+        )
     }
 
     fn generate(
@@ -1729,18 +1826,45 @@ impl Qwen3MetalModel {
         cancel: &CancellationToken,
     ) -> Result<Option<String>, VoiceError> {
         state.buffer.extend_from_slice(samples);
-        if state.buffer.len() < state.options.chunk_size_samples {
+        let chunk_size = state.options.chunk_size_samples.max(1);
+        let max_window = state.options.max_window_samples.max(chunk_size);
+        if state.buffer.len() < chunk_size {
             return Ok(None);
         }
-        let whole_chunks = state.buffer.len() / state.options.chunk_size_samples;
-        let drain_len = whole_chunks * state.options.chunk_size_samples;
-        let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
-        state.audio_accum.extend_from_slice(&chunk);
-        state.chunk_id += whole_chunks;
 
-        let max_new = state.options.max_new_tokens_streaming;
-        let text = self.run_streaming_step(state, max_new, false, cancel)?;
-        Ok(Some(text))
+        let mut latest_active = state.latest_text.clone();
+        while state.buffer.len() >= chunk_size {
+            let remaining_window = max_window.saturating_sub(state.audio_accum.len());
+            if remaining_window == 0 {
+                let final_max = state.options.max_new_tokens_final;
+                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
+                state.commit_active_window_text(&committed);
+                latest_active.clear();
+                continue;
+            }
+            let take = ((state.buffer.len() / chunk_size) * chunk_size).min(remaining_window);
+            let drain_len = if take == 0 {
+                remaining_window.min(state.buffer.len())
+            } else {
+                take
+            };
+            let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
+            let chunks_added = chunk.len().div_ceil(chunk_size);
+            state.audio_accum.extend_from_slice(&chunk);
+            state.chunk_id += chunks_added;
+
+            if state.audio_accum.len() >= max_window {
+                let final_max = state.options.max_new_tokens_final;
+                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
+                state.commit_active_window_text(&committed);
+                latest_active.clear();
+            } else {
+                let max_new = state.options.max_new_tokens_streaming;
+                latest_active = self.run_streaming_step(state, max_new, false, cancel)?;
+            }
+        }
+
+        Ok(Some(state.composed_text(&latest_active)))
     }
 
     pub(crate) fn finish_streaming(
@@ -1748,16 +1872,48 @@ impl Qwen3MetalModel {
         state: &mut Qwen3StreamingState,
         cancel: &CancellationToken,
     ) -> Result<String, VoiceError> {
-        if !state.buffer.is_empty() {
-            let rem = std::mem::take(&mut state.buffer);
+        let max_window = state
+            .options
+            .max_window_samples
+            .max(state.options.chunk_size_samples.max(1));
+        let mut appended_tail = false;
+        while !state.buffer.is_empty() {
+            let remaining_window = max_window.saturating_sub(state.audio_accum.len());
+            if remaining_window == 0 {
+                let final_max = state.options.max_new_tokens_final;
+                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
+                state.commit_active_window_text(&committed);
+                continue;
+            }
+            let take = state.buffer.len().min(remaining_window);
+            let rem: Vec<f32> = state.buffer.drain(..take).collect();
             state.audio_accum.extend_from_slice(&rem);
             state.chunk_id += 1;
+            appended_tail = true;
+            if state.audio_accum.len() >= max_window && !state.buffer.is_empty() {
+                let final_max = state.options.max_new_tokens_final;
+                let committed = self.run_streaming_step(state, final_max, true, cancel)?;
+                state.commit_active_window_text(&committed);
+                appended_tail = false;
+            }
         }
         if state.audio_accum.is_empty() {
-            return Ok(String::new());
+            return Ok(state.composed_text(""));
         }
-        let max_new = state.options.max_new_tokens_final;
-        self.run_streaming_step(state, max_new, true, cancel)
+        let active_text =
+            if !state.options.enable_second_pass && !appended_tail && !state.latest_text.is_empty()
+            {
+                state.latest_text.clone()
+            } else {
+                let is_refinement = state.options.enable_second_pass;
+                let max_new = if is_refinement {
+                    state.options.max_new_tokens_final
+                } else {
+                    state.options.max_new_tokens_streaming
+                };
+                self.run_streaming_step(state, max_new, is_refinement, cancel)?
+            };
+        Ok(state.composed_text(&active_text))
     }
 
     pub(crate) fn transcribe_pcm16(
@@ -1802,6 +1958,43 @@ impl Qwen3MetalModel {
         }
         Ok(super::join_transcript_segments(&segments))
     }
+}
+
+fn build_prompt_ids_with_tokenizer(
+    cfg: &crate::dictation::qwen3_asr::ThinkerConfig,
+    tokenizer: &Qwen3Tokenizer,
+    forced_language: Option<&str>,
+    prefix_ids: Option<&[u32]>,
+) -> Result<(Vec<u32>, Vec<u32>), VoiceError> {
+    let before_ids = vec![
+        IM_START_TOKEN_ID,
+        TOK_SYSTEM,
+        TOK_NEWLINE,
+        IM_END_TOKEN_ID,
+        TOK_NEWLINE,
+        IM_START_TOKEN_ID,
+        TOK_USER,
+        TOK_NEWLINE,
+        cfg.audio_start_token_id as u32,
+    ];
+    let mut after_ids = vec![
+        cfg.audio_end_token_id as u32,
+        IM_END_TOKEN_ID,
+        TOK_NEWLINE,
+        IM_START_TOKEN_ID,
+        TOK_ASSISTANT,
+        TOK_NEWLINE,
+    ];
+    if let Some(lang) = forced_language {
+        let prompt = format!("language {lang}");
+        let encoded = tokenizer.encode(&prompt)?;
+        after_ids.extend_from_slice(&encoded);
+        after_ids.push(ASR_TEXT_SEP_TOKEN_ID);
+    }
+    if let Some(pids) = prefix_ids {
+        after_ids.extend_from_slice(pids);
+    }
+    Ok((before_ids, after_ids))
 }
 
 #[cfg(test)]
@@ -1902,5 +2095,147 @@ mod tests {
             Some("abc123"),
         );
         assert!(!is_valid_q8_gguf(&missing_embed, Some("abc123")));
+    }
+
+    #[test]
+    fn build_prompt_ids_preserves_forced_language_when_prefix_reuse_active() {
+        let vocab = r#"{
+            "language": 11528,
+            "ĠChinese": 8453,
+            "Hello": 9707,
+            "l": 1, "a": 2, "n": 3, "g": 4, "u": 5, "e": 6,
+            "Ġ": 7, "C": 8, "h": 9, "i": 10, "s": 11,
+            "la": 20, "lan": 21, "lang": 22, "langu": 23, "langua": 24, "languag": 25,
+            "ĠC": 30, "ĠCh": 31, "ĠChi": 32, "ĠChin": 33, "ĠChine": 34, "ĠChines": 35
+        }"#;
+        let merges = "l a
+la n
+lan g
+lang u
+langu a
+langua g
+languag e
+Ġ C
+ĠC h
+ĠCh i
+ĠChi n
+ĠChin e
+ĠChine s
+ĠChines e
+";
+        let tokenizer = Qwen3Tokenizer::from_str(vocab, merges).unwrap();
+        let cfg: crate::dictation::qwen3_asr::ThinkerConfig =
+            serde_json::from_str(r#"{"audio_config":{},"text_config":{}}"#).unwrap();
+
+        let (_before, after) =
+            build_prompt_ids_with_tokenizer(&cfg, &tokenizer, Some("Chinese"), Some(&[9707, 42]))
+                .unwrap();
+
+        let expected_tail = [11528u32, 8453, ASR_TEXT_SEP_TOKEN_ID, 9707, 42];
+        assert!(
+            after.ends_with(&expected_tail),
+            "expected prompt tail {expected_tail:?}, got {after:?}"
+        );
+
+        let (_before2, after2) = build_prompt_ids_with_tokenizer(
+            &cfg,
+            &tokenizer,
+            None,
+            Some(&[11528, 8453, ASR_TEXT_SEP_TOKEN_ID, 9707]),
+        )
+        .unwrap();
+        assert!(after2.ends_with(&[11528, 8453, ASR_TEXT_SEP_TOKEN_ID, 9707]));
+    }
+
+    #[test]
+    fn streaming_quantize_safetensors_to_q8_gguf_roundtrips_and_validates() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let st_path = dir.path().join("model.safetensors");
+        let gguf_path = dir.path().join("qwen3-asr-0.6b-q8_0.gguf");
+
+        let embed_vals: Vec<f32> = (0..32).map(|i| (i as f32) * 0.01).collect();
+        let mut embed_bytes = Vec::with_capacity(embed_vals.len() * 4);
+        for v in &embed_vals {
+            embed_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let audio_bytes = vec![0u8; 16 * 4];
+        let lm_head_bytes = vec![0u8; 32 * 4];
+
+        let off0 = 0usize;
+        let off1 = off0 + embed_bytes.len();
+        let off2 = off1 + audio_bytes.len();
+        let off3 = off2 + lm_head_bytes.len();
+        let header = serde_json::json!({
+            "__metadata__": { "format": "pt" },
+            "thinker.model.embed_tokens.weight": {
+                "dtype": "F32",
+                "shape": [1, 32],
+                "data_offsets": [off0, off1]
+            },
+            "thinker.audio_tower.bias": {
+                "dtype": "F32",
+                "shape": [16],
+                "data_offsets": [off1, off2]
+            },
+            "thinker.lm_head.weight": {
+                "dtype": "F32",
+                "shape": [1, 32],
+                "data_offsets": [off2, off3]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut f = File::create(&st_path).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(&header_bytes).unwrap();
+        f.write_all(&embed_bytes).unwrap();
+        f.write_all(&audio_bytes).unwrap();
+        f.write_all(&lm_head_bytes).unwrap();
+        f.sync_all().unwrap();
+
+        let progress_calls = std::sync::atomic::AtomicUsize::new(0);
+        let cb = |done: usize, total: usize| {
+            assert!(done <= total);
+            assert_eq!(total, 2, "lm_head must be skipped from quantization count");
+            progress_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        quantize_safetensors_to_q8_gguf(
+            &st_path,
+            &gguf_path,
+            Some("deadbeef"),
+            &CancellationToken::new(),
+            Some(&cb),
+        )
+        .unwrap();
+
+        assert_eq!(progress_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(is_valid_q8_gguf(&gguf_path, Some("deadbeef")));
+        assert!(!is_valid_q8_gguf(&gguf_path, Some("other")));
+
+        let mut reader = BufReader::new(File::open(&gguf_path).unwrap());
+        let ct = gguf_file::Content::read(&mut reader).unwrap();
+        assert!(
+            ct.tensor_infos
+                .contains_key("thinker.model.embed_tokens.weight")
+        );
+        assert!(ct.tensor_infos.contains_key("thinker.audio_tower.bias"));
+        assert!(!ct.tensor_infos.contains_key("thinker.lm_head.weight"));
+    }
+
+    #[test]
+    fn streaming_state_window_commit_resets_accum_and_joins_cjk_segments() {
+        let mut state = Qwen3StreamingState::new(Qwen3StreamingOptions::default());
+        state.audio_accum.resize(480_000, 0.1);
+        state.chunk_id = 37;
+        state.raw_token_ids = vec![1, 2, 3];
+        state.latest_text = "第一段文字".into();
+
+        state.commit_active_window_text("第一段文字");
+        assert!(state.audio_accum.is_empty());
+        assert_eq!(state.chunk_id, 0);
+        assert!(state.raw_token_ids.is_empty());
+        assert!(state.has_audio());
+        assert_eq!(state.composed_text("第二段文字"), "第一段文字第二段文字");
     }
 }

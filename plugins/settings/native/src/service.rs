@@ -371,7 +371,15 @@ impl Handler for Settings {
                 }
                 "updateAssistantPreferences" => {
                     context.operation().ok_or("settings_mutation_required")?;
-                    super::preferences::update(&store, input).await
+                    let res = super::preferences::update(&store, input).await;
+                    if res.is_ok()
+                        && let Ok(rp) = store.runtime_policy().await
+                    {
+                        voice_assets.reconcile_cached_engines_for_target(
+                            rp.policy.dictation.target.as_ref(),
+                        );
+                    }
+                    res
                 }
                 "connections" => {
                     let snapshot = public_catalog

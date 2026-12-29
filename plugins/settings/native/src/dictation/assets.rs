@@ -1774,6 +1774,55 @@ impl VoiceAssetManager {
         verify_checksum: bool,
     ) -> Result<AssetInstallStatus, AssetError> {
         let spec = self.spec(asset_id)?;
+        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID && self.root_dir.exists() {
+            let canonical_root = fs::canonicalize(&self.root_dir)
+                .map_err(|err| AssetError::Io(format!("Failed resolving asset root: {err}")))?;
+            let gguf_path = ensure_descendant_without_symlinks(
+                &canonical_root,
+                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+                false,
+            )?;
+            match fs::symlink_metadata(&gguf_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(AssetError::UnsafePath(format!(
+                        "Refusing symlink at derived Q8_0 cache for '{asset_id}'"
+                    )));
+                }
+                Ok(meta) if meta.is_file() => {
+                    match crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
+                        &gguf_path,
+                        Some(&spec.sha256),
+                    ) {
+                        Ok(()) => {
+                            return Ok(AssetInstallStatus::Installed {
+                                path: gguf_path,
+                                size_bytes: meta.len(),
+                                verified: true,
+                            });
+                        }
+                        Err(reason) => {
+                            if self.installed_path(asset_id)?.is_none() {
+                                return Ok(AssetInstallStatus::Corrupted {
+                                    path: gguf_path,
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    return Err(AssetError::UnsafePath(format!(
+                        "Derived Q8_0 cache path for '{asset_id}' is not a regular file"
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(AssetError::Io(format!(
+                        "Failed inspecting derived Q8_0 cache: {err}"
+                    )));
+                }
+            }
+        }
         let Some(path) = self.installed_path(asset_id)? else {
             return Ok(AssetInstallStatus::NotInstalled);
         };
