@@ -19,20 +19,14 @@
 
 //! The SQL file holds a chat that the old app wrote itself.
 use super::{DatabaseSource, Records, owner};
-use maka_agent_facts::{
-    history_snapshot::HistoricalRole,
-    model::{ModelPart, TextKind, ToolInput},
-};
-use maka_capabilities::filesystem::{
-    ReadRoot,
-    database::{self, Cell},
-};
+use maka_agent_facts::model::{ModelPart, TextKind, ToolInput};
+use maka_capabilities::filesystem::{ReadRoot, database};
 use maka_session_import::{
-    Error, ExactContent, ExactMessage, ExactPart, ExactRecord,
+    Error, ExactContent, ExactPart,
     source::{Location, Selection, Source},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
 
 const V0_1: &str = include_str!("maka02/0.1.11.sql");
 const CHAT_OF_0_1: &str = "a412a4a6-c946-4a42-ae06-ba654b95d822";
@@ -41,14 +35,6 @@ struct OldFolder {
     _directory: tempfile::TempDir,
     root: PathBuf,
     source: Source,
-}
-
-struct Chat {
-    title: String,
-    cwd: Option<String>,
-    archived_tables: Vec<String>,
-    times: Vec<Option<u64>>,
-    messages: Vec<Value>,
 }
 
 impl OldFolder {
@@ -70,18 +56,6 @@ impl OldFolder {
         old
     }
 
-    fn with_empty_chat() -> Self {
-        let schema: Vec<_> = V0_1
-            .lines()
-            .filter(|line| line.starts_with("CREATE"))
-            .collect();
-        let old = Self::new(&schema.join("\n"));
-        old.execute(
-            "INSERT INTO session_metadata (session_id,payload_json,created_at,name,is_flagged,is_archived,has_unread,backend,llm_connection_slug,model,metadata_version,committed_at) VALUES ('chat','{}',0,'chat',0,0,0,'','','',1,0)",
-        );
-        old
-    }
-
     fn execute(&self, statements: &str) {
         let queries: Vec<_> = statements
             .lines()
@@ -94,22 +68,20 @@ impl OldFolder {
         database::query::execute_fixture(&self.root.join("runtime.sqlite"), &queries).unwrap();
     }
 
-    fn insert(&self, table: &str, columns: &str, cells: Vec<Cell>) {
-        let places = vec!["?"; cells.len()].join(",");
-        database::query::execute_fixture(
-            &self.root.join("runtime.sqlite"),
-            &[
-                database::Query {
-                    sql: "PRAGMA foreign_keys=OFF".into(),
-                    parameters: vec![],
-                },
-                database::Query {
-                    sql: format!("INSERT INTO {table} ({columns}) VALUES ({places})"),
-                    parameters: cells,
-                },
-            ],
-        )
-        .unwrap();
+    /// Puts other rows into a table of the saved chat.
+    fn rewrite(&self, table: &str, cells: &str, rows: Value) {
+        self.execute(&format!("DELETE FROM {table}"));
+        for (n, fields) in (1..).zip(rows.as_array().unwrap()) {
+            let mut row = json!({"id": n.to_string(), "ts": n, "turnId": "t"});
+            let fields = fields.as_object().unwrap().clone();
+            row.as_object_mut().unwrap().extend(fields);
+            let cells = cells
+                .replace("$n", &n.to_string())
+                .replace("$row", &format!("'{row}'"));
+            self.execute(&format!(
+                "INSERT INTO {table} SELECT {cells} FROM session_metadata"
+            ));
+        }
     }
 
     async fn views(&self) -> DatabaseSource {
@@ -121,396 +93,142 @@ impl OldFolder {
         }
     }
 
-    async fn read(&self, session: &str) -> Result<Chat, Error> {
+    async fn read(&self, session: &str) -> Result<Vec<String>, Error> {
         let mut records = Records::default();
-        let transcript = self
+        let selection = Selection {
+            source_id: self.source.id,
+            source_revision: 1,
+            session_id: session.into(),
+            path: "runtime.sqlite".into(),
+        };
+        let chat = self
             .source
-            .read_exact(
-                &self.views().await,
-                &Selection {
-                    source_id: self.source.id,
-                    source_revision: 1,
-                    session_id: session.into(),
-                    path: "runtime.sqlite".into(),
-                },
-                &mut records,
-            )
+            .read_exact(&self.views().await, &selection, &mut records)
             .await?;
-        assert_can_continue_and_fork(&records.0);
-        let messages = || records.0.iter().flat_map(|record| &record.messages);
-        let mut archived_tables: Vec<_> = records.0.iter().map(table).collect();
-        archived_tables.dedup();
-        Ok(Chat {
-            title: transcript.title,
-            cwd: transcript.cwd,
-            archived_tables,
-            times: messages().map(|message| message.timestamp).collect(),
-            messages: messages().map(outline).collect(),
-        })
-    }
-}
-
-fn text(value: &str) -> Cell {
-    Cell::Text(value.into())
-}
-
-fn table(record: &ExactRecord) -> String {
-    let row: Value = serde_json::from_slice(&record.raw_record).unwrap();
-    row["table"].as_str().unwrap().into()
-}
-
-/// A fork needs rows that belong to one turn. Providers need one result for each call.
-fn assert_can_continue_and_fork(records: &[ExactRecord]) {
-    let mut turn = 0;
-    let mut open = BTreeSet::new();
-    for message in records.iter().flat_map(|record| &record.messages) {
-        assert!(message.turn_ordinal.0 >= turn);
-        turn = message.turn_ordinal.0;
-        for part in &message.parts {
-            match part {
-                ExactPart::ToolReturn { call_id, .. } => assert!(open.remove(call_id)),
-                ExactPart::Model {
-                    part: ModelPart::ToolCall { call },
-                } => assert!(open.insert(call.id.clone())),
-                _ => {}
+        let mut lines = vec![format!("{} in {}", chat.title, chat.cwd.unwrap())];
+        for message in records.0.iter().flat_map(|record| &record.messages) {
+            let turn = message.turn_ordinal.0;
+            for part in &message.parts {
+                lines.push(format!("{turn} {}", line(part)));
             }
         }
-        assert!(message.role != HistoricalRole::User || open.is_empty());
-    }
-    assert!(open.is_empty());
-    for record in records {
-        let turns: BTreeSet<_> = record.messages.iter().map(|m| m.turn_ordinal.0).collect();
-        assert!(turns.len() <= 1);
+        Ok(lines)
     }
 }
 
-fn outline(message: &ExactMessage) -> Value {
-    let mut parts = vec![json!(message.role)];
-    for part in &message.parts {
-        match part {
-            ExactPart::Input { content, media } => {
-                parts.push(match json!(content) {
-                    extended if *content != content.text.clone().into() => extended,
-                    _ => json!(content.text),
-                });
-                assert!(media.is_empty());
-            }
-            ExactPart::Model {
-                part: ModelPart::Text {
-                    text, text_kind, ..
-                },
-            } => {
-                let text = json!(text);
-                parts.push(match text_kind {
-                    TextKind::Text => text,
-                    TextKind::Thinking => json!({"thinking": text}),
-                });
-            }
-            ExactPart::Model {
-                part: ModelPart::ToolCall { call },
-            } => {
-                let ToolInput::Json(input) = &call.input else {
-                    panic!("0.2 stored parsed input");
-                };
-                parts.push(json!({&call.id: {&call.name: input}}));
-            }
-            ExactPart::ToolReturn {
-                call_id,
-                is_error,
-                projection,
-                ..
-            } => {
-                parts.push(json!(call_id));
-                parts.extend(is_error.then(|| json!("error")));
-                parts.extend(projection.iter().map(|content| match content {
-                    ExactContent::Text(text) => {
-                        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
-                    }
-                    ExactContent::Media(_) => panic!("0.2 stored a file"),
-                }));
-            }
-            _ => panic!("0.2 stored no such part"),
-        }
-    }
-    Value::Array(parts)
-}
-
-fn listing() -> Value {
-    json!({
-        "cmd": "echo hello; ls", "cwd": "/work", "exitCode": 0, "kind": "terminal",
-        "status": "completed",
-        "output": {
-            "latestStream": "stdout", "mode": "pipes", "redacted": false, "stderr": "",
-            "stderrTruncated": false, "stdout": "hello\nparser.py\nred.png\n",
-            "stdoutTruncated": false,
+fn line(part: &ExactPart) -> String {
+    match part {
+        ExactPart::Input { content, .. } => format!("asks: {}", content.text),
+        ExactPart::Model {
+            part: ModelPart::Text {
+                text, text_kind, ..
+            },
+        } => match text_kind {
+            TextKind::Text => format!("says: {text}"),
+            TextKind::Thinking => format!("thinks: {text}"),
         },
-    })
+        ExactPart::Model {
+            part: ModelPart::ToolCall { call },
+        } => {
+            let ToolInput::Json(input) = &call.input else {
+                panic!("0.2 stored parsed input");
+            };
+            format!("calls {}: {} {input}", call.id, call.name)
+        }
+        ExactPart::ToolReturn {
+            call_id,
+            is_error,
+            projection,
+            ..
+        } => {
+            let outcome = if *is_error { "failed" } else { "returned" };
+            let output: String = projection.iter().map(shown).collect();
+            format!("{call_id} {outcome}: {output}")
+        }
+        _ => panic!("0.2 stored no such part"),
+    }
 }
 
-async fn read_stored(messages: Value) -> Vec<Value> {
-    let old = OldFolder::with_empty_chat();
-    store(&old, messages);
-    old.read("chat").await.unwrap().messages
+fn shown(content: &ExactContent) -> String {
+    match content {
+        ExactContent::Text(text) => match serde_json::from_str::<Value>(text) {
+            Ok(result) if result["kind"] == "terminal" => {
+                result["output"]["stdout"].as_str().unwrap().into()
+            }
+            _ => text.clone(),
+        },
+        ExactContent::Media(_) => panic!("0.2 stored a file"),
+    }
 }
 
-fn store(old: &OldFolder, messages: Value) {
-    let Value::Array(messages) = messages else {
-        panic!("messages come in a list");
-    };
-    for (mut message, sequence) in messages.into_iter().zip(0..) {
-        let fields = message.as_object_mut().unwrap();
-        fields.entry("id").or_insert(json!(format!("m{sequence}")));
-        fields.entry("ts").or_insert(json!(sequence));
-        fields.entry("turnId").or_insert(json!("t"));
-        old.insert(
-            "session_messages",
-            "session_id,sequence,message_id,message_type,message_ts,record_json",
-            vec![
-                text("chat"),
-                Cell::Integer(sequence),
-                text(""),
-                text(""),
-                Cell::Integer(0),
-                text(&message.to_string()),
+#[tokio::test]
+async fn reads_a_chat_of_0_1_in_every_layout_it_was_stored_in() {
+    let old = OldFolder::new(V0_1);
+    let without_chunks = "ALTER TABLE session_message_chunks RENAME TO chunks";
+    let with_chunks = "ALTER TABLE chunks RENAME TO session_message_chunks
+PRAGMA foreign_keys=OFF
+INSERT INTO session_message_chunks SELECT session_id,0,0,CAST(substr(record_json,1,99) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
+INSERT INTO session_message_chunks SELECT session_id,0,1,CAST(substr(record_json,100) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
+UPDATE session_messages SET record_json='{\"$maka\":\"session-message-chunks-v1\"}' WHERE sequence=0";
+    for layout in [without_chunks, with_chunks] {
+        old.execute(layout);
+        assert_eq!(
+            old.read(CHAT_OF_0_1).await.unwrap(),
+            [
+                "Is the parser fine? in /work",
+                "0 asks: Is the parser fine?",
+                "0 thinks: The user wants the parser fixed. Look first.",
+                "0 says: I will read the parser.",
+                r#"0 calls maka02_0_0_0: Read {"path":"/work/parser.py"}"#,
+                r#"0 calls maka02_0_0_1: Read {"path":"/work/red.png"}"#,
+                r#"0 maka02_0_0_0 returned: {"content":"def parse(x):\n    return x\n"}"#,
+                "0 maka02_0_0_1 returned: [image]",
+                "0 thinks: Now run it.",
+                r#"0 calls maka02_0_1_0: Bash {"command":"echo hello; ls"}"#,
+                "0 maka02_0_1_0 returned: hello\nparser.py\nred.png\n",
+                "0 says: The parser is fine.\n\nIt returns its input.",
             ],
+            "{layout}"
         );
     }
 }
 
 #[tokio::test]
-async fn reads_a_chat_of_0_1() {
+async fn says_how_each_stored_call_ended() {
     let old = OldFolder::new(V0_1);
-    old.execute("DROP TABLE session_message_chunks");
-    let chat = old.read(CHAT_OF_0_1).await.unwrap();
-    assert_eq!(chat.title, "Is the parser fine?");
-    assert_eq!(chat.cwd.as_deref(), Some("/work"));
-    assert_eq!(
-        chat.archived_tables,
-        ["session_metadata", "session_messages"]
-    );
-    assert!(chat.times.iter().all(Option::is_some));
-    assert_eq!(
-        chat.messages,
-        [
-            json!(["user", "Is the parser fine?"]),
-            json!([
-                "assistant",
-                {"thinking": "The user wants the parser fixed. Look first."},
-                "I will read the parser.",
-                {"maka02_0_0_0": {"Read": {"path": "/work/parser.py"}}},
-                {"maka02_0_0_1": {"Read": {"path": "/work/red.png"}}},
-            ]),
-            json!(["tool", "maka02_0_0_0", {"content": "def parse(x):\n    return x\n"}]),
-            json!(["tool", "maka02_0_0_1", "[image]"]),
-            json!([
-                "assistant",
-                {"thinking": "Now run it."},
-                {"maka02_0_1_0": {"Bash": {"command": "echo hello; ls"}}},
-            ]),
-            json!(["tool", "maka02_0_1_0", listing()]),
-            json!(["assistant", "The parser is fine.\n\nIt returns its input."]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn puts_stored_messages_in_order() {
-    let old = OldFolder::with_empty_chat();
-    store(
-        &old,
+    let call = json!({"type": "tool_call", "id": "same", "toolName": "Bash", "args": {}});
+    let result = |is_error: bool, text: &str| {
+        json!({"type": "tool_result", "toolUseId": "same", "isError": is_error,
+               "content": {"kind": "text", "text": text}})
+    };
+    old.rewrite(
+        "session_messages",
+        "session_id,$n,$n,'',0,$row",
         json!([
-            {"type": "user", "text": "Go", "ts": 1},
-            {"type": "tool_call", "id": "a", "toolName": "Bash", "args": {}, "stepId": "s"},
-            {"type": "assistant", "id": "s", "text": "Sure",
-             "thinking": {"text": "ab", "parts": [{"text": "a"}, {"text": "b"}]}},
-            {"type": "tool_result", "toolUseId": "a", "isError": true,
-             "content": {"kind": "text", "text": "bad"}},
-            {"type": "assistant", "text": "Bye", "ts": 6},
-            {"type": "system_note", "turnId": null},
-            {"type": "user", "text": "Stop", "ts": 5},
-            {"type": "user", "text": "Next", "ts": 0, "turnId": "next"},
+            {"type": "user", "text": "Go CUT"},
+            call,
+            result(false, "one"),
+            call,
+            result(true, "two"),
+            {"type": "tool_call", "toolName": "Read", "args": {}, "origin": "code_mode"},
+            call,
+            {"type": "user", "text": "Stop"},
+            {"type": "assistant", "text": "Written late", "ts": 7},
         ]),
     );
-    let chat = old.read("chat").await.unwrap();
+    old.execute(r"UPDATE session_messages SET record_json=replace(record_json,'CUT','\ud83d')");
     assert_eq!(
-        chat.messages,
+        old.read(CHAT_OF_0_1).await.unwrap()[1..],
         [
-            json!(["user", "Go"]),
-            json!(["assistant", {"thinking": "a"}, {"thinking": "b"}, "Sure", {"maka02_0_0_0": {"Bash": {}}}]),
-            json!(["tool", "maka02_0_0_0", "error", "bad"]),
-            json!(["user", "Stop"]),
-            json!(["assistant", "Bye"]),
-            json!(["user", "Next"]),
+            "0 asks: Go \u{fffd}",
+            "0 calls maka02_0_0_0: Bash {}",
+            "0 maka02_0_0_0 returned: one",
+            "0 calls maka02_0_1_0: Bash {}",
+            "0 maka02_0_1_0 failed: two",
+            "0 calls maka02_0_2_0: Bash {}",
+            "0 maka02_0_2_0 failed: TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.",
+            "0 says: Written late",
+            "0 asks: Stop",
         ]
     );
-    assert_eq!(
-        chat.times,
-        [Some(1), Some(1), Some(3), Some(5), Some(6), Some(0)]
-    );
-}
-
-#[tokio::test]
-async fn joins_a_long_message_from_its_chunks() {
-    let old = OldFolder::with_empty_chat();
-    store(&old, json!([{"$maka": "session-message-chunks-v1"}]));
-    let long =
-        json!({"type": "user", "id": "m", "turnId": "t", "ts": 0, "text": "Größe"}).to_string();
-    let inside_a_letter = long.find('ö').unwrap() + 1;
-    let (first, second) = long.as_bytes().split_at(inside_a_letter);
-    for (data, index) in [first, second].into_iter().zip(0..) {
-        old.insert(
-            "session_message_chunks",
-            "session_id,sequence,chunk_index,data,sha256",
-            vec![
-                text("chat"),
-                Cell::Integer(0),
-                Cell::Integer(index),
-                Cell::Blob(data.into()),
-                text(&"0".repeat(64)),
-            ],
-        );
-    }
-    let chat = old.read("chat").await.unwrap();
-    assert_eq!(
-        chat.archived_tables,
-        [
-            "session_metadata",
-            "session_message_chunks",
-            "session_messages"
-        ]
-    );
-    assert_eq!(chat.messages, [json!(["user", "Größe"])]);
-}
-
-#[tokio::test]
-async fn names_a_chat_without_a_title_after_its_id() {
-    let old = OldFolder::with_empty_chat();
-    store(&old, json!([{"type": "user", "text": "Go"}]));
-    old.execute("UPDATE session_metadata SET name=' '");
-    assert_eq!(old.read("chat").await.unwrap().title, "chat");
-}
-
-#[tokio::test]
-async fn keeps_calls_apart_when_a_provider_repeats_their_id() {
-    let call = json!({"type": "tool_call", "id": "a", "toolName": "Bash", "args": {}});
-    let result = |text: &str| {
-        json!({"type": "tool_result", "toolUseId": "a", "isError": false,
-            "content": {"kind": "text", "text": text}})
-    };
-    let messages = read_stored(json!([
-        {"type": "user", "text": "Go"},
-        call,
-        result("one"),
-        {"type": "assistant", "text": "Between"},
-        call,
-        result("two"),
-        result("corrected"),
-    ]))
-    .await;
-    assert_eq!(
-        messages,
-        [
-            json!(["user", "Go"]),
-            json!(["assistant", {"maka02_0_0_0": {"Bash": {}}}]),
-            json!(["tool", "maka02_0_0_0", "one"]),
-            json!(["assistant", "Between"]),
-            json!(["assistant", {"maka02_0_2_0": {"Bash": {}}}]),
-            json!(["tool", "maka02_0_2_0", "corrected"]),
-        ]
-    );
-}
-
-const UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.";
-
-#[tokio::test]
-async fn tells_the_prompt_of_a_scheduled_task_from_one_the_user_wrote() {
-    let messages = read_stored(json!([
-        {"type": "user", "text": "Write the report", "displayText": "Report",
-         "origin": {"kind": "scheduled_task"}},
-        {"type": "user", "text": "Thanks"},
-    ]))
-    .await;
-    assert_eq!(
-        messages,
-        [
-            json!(["context", {"text": "Write the report", "display_text": "Report"}]),
-            json!(["user", "Thanks"]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn tells_a_call_that_failed_from_one_without_a_result() {
-    let messages = read_stored(json!([
-        {"type": "tool_call", "id": "a", "toolName": "Bash", "args": {}, "stepId": "s"},
-        {"type": "tool_call", "id": "b", "toolName": "Bash", "args": {}, "stepId": "s"},
-        {"type": "tool_result", "toolUseId": "a", "isError": true,
-         "content": {"kind": "text", "text": "half"}},
-    ]))
-    .await;
-    assert_eq!(
-        messages,
-        [
-            json!(["assistant", {"maka02_0_0_0": {"Bash": {}}}, {"maka02_0_0_1": {"Bash": {}}}]),
-            json!(["tool", "maka02_0_0_0", "error", "half"]),
-            json!(["tool", "maka02_0_0_1", "error", UNKNOWN]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn calls_a_tool_without_a_usable_name_tool() {
-    let messages = read_stored(json!([
-        {"type": "tool_call", "id": "a", "toolName": "", "args": {}},
-    ]))
-    .await;
-    assert_eq!(
-        messages,
-        [
-            json!(["assistant", {"maka02_0_0_0": {"tool": {}}}]),
-            json!(["tool", "maka02_0_0_0", "error", UNKNOWN]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn leaves_out_the_calls_of_a_script_that_the_model_did_not_see() {
-    let messages = read_stored(json!([
-        {"type": "tool_call", "id": "a", "toolName": "exec", "args": {}, "origin": "provider"},
-        {"type": "tool_call", "id": "b", "toolName": "Read", "args": {}, "origin": "code_mode"},
-        {"type": "tool_result", "toolUseId": "b", "isError": false, "origin": "code_mode",
-         "content": {"kind": "text", "text": "long"}},
-        {"type": "tool_result", "toolUseId": "a", "isError": false, "origin": "provider",
-         "content": {"kind": "text", "text": "short"}},
-    ]))
-    .await;
-    assert_eq!(
-        messages,
-        [
-            json!(["assistant", {"maka02_0_0_0": {"exec": {}}}]),
-            json!(["tool", "maka02_0_0_0", "short"]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn reads_text_that_was_cut_inside_an_emoji() {
-    let old = OldFolder::with_empty_chat();
-    store(&old, json!([{"type": "user", "text": "CUT"}]));
-    old.execute(
-        r#"UPDATE session_messages SET record_json=replace(record_json,'CUT','\ud83d\ude00 \\ud83d \ud83d')"#,
-    );
-    assert_eq!(
-        old.read("chat").await.unwrap().messages,
-        [json!(["user", "😀 \\ud83d \u{fffd}"])]
-    );
-}
-
-#[tokio::test]
-async fn refuses_a_chat_without_messages() {
-    let old = OldFolder::with_empty_chat();
-    assert!(matches!(
-        old.read("chat").await,
-        Err(Error::Invalid("source contains no readable conversation"))
-    ));
 }

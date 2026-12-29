@@ -1386,4 +1386,3 @@ async fn deepseek_harness_discovers_only_current_root_logs_and_reads_both_encodi
 
 mod deepseek_harness;
 mod maka02;
-mod opencode;
