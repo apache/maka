@@ -261,7 +261,7 @@ export function SessionTree(props: {
                         </Text>
                         <Button
                           accessibilityLabel={tr('Refresh children of {name}', {
-                            name: parent().title,
+                            name: summaryTitle(parent()),
                           })}
                           disabled={!interactive()}
                           onPress={inputAction(() => load(parent().id, true), null)}
@@ -283,7 +283,7 @@ export function SessionTree(props: {
                         >
                           <Button
                             accessibilityLabel={tr('Load more children of {name}', {
-                              name: parent().title,
+                              name: summaryTitle(parent()),
                             })}
                             disabled={!interactive()}
                             onPress={inputAction(() => load(parent().id), null)}

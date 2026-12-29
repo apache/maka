@@ -874,14 +874,19 @@ export function RecallSearch(props: {
                       const task = 'members' in subject;
                       const kind = task ? 'task' : subject.kind;
                       const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
-                      const title = () =>
-                        kind === 'agent'
-                          ? sessionTitleSummary(subject.title || '', sessionTitleLabels())
-                          : subject.title || tr('Untitled');
-                      const fullTitle = () =>
-                        kind === 'agent'
-                          ? sessionTitleFull(subject.title || '', sessionTitleLabels())
-                          : subject.title || tr('Untitled');
+                      const inheritedTaskTitle = () =>
+                        task && subject.members.some((member) => member.title === subject.title);
+                      const normalizedTitle = (summary: boolean) => {
+                        if (kind === 'agent' || inheritedTaskTitle()) {
+                          const labels = sessionTitleLabels();
+                          return summary
+                            ? sessionTitleSummary(subject.title || '', labels)
+                            : sessionTitleFull(subject.title || '', labels);
+                        }
+                        return subject.title || tr('Untitled');
+                      };
+                      const title = () => normalizedTitle(true);
+                      const fullTitle = () => normalizedTitle(false);
                       const folder = () => {
                         if (result.kind === 'task') {
                           const computer = work!.computerName(result.ref.rootId);

@@ -70,6 +70,8 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
     sessionTitleSummary('比较《论语》中的语气词【若】', labels),
     '比较《论语》中的语气词【若】',
   );
+  assert.equal(sessionTitleSummary('Fix issue # 42', labels), 'Fix issue # 42');
+  assert.equal(sessionTitleSummary('Use the # tag', labels), 'Use the # tag');
   assert.equal(
     sessionTitleFull('比较《论语》中的语气词【若】', labels),
     '比较《论语》中的语气词【若】',
@@ -140,6 +142,8 @@ test('session title summaries recognize system wrappers and bound long titles', 
     ),
     'a'.repeat(72),
   );
+  assert.equal(sessionTitleSummary('a'.repeat(77) + ' 【若', labels), 'a'.repeat(77));
+  assert.equal(sessionTitleSummary('a'.repeat(50) + ' 【若', labels), 'a'.repeat(50) + ' 【若');
   assert.equal(sessionTitleFull('<skills_instructions> ## Skills ...', labels), 'Skills');
   assert.equal(
     sessionTitleFull(

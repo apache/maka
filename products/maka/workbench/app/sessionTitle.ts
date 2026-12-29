@@ -44,11 +44,11 @@ function normalizeRaw(raw: string): string {
     .trim();
 }
 
-function matchesPromptSuffix(content: string, unclosed: boolean): boolean {
+function matchesPromptSuffix(content: string, unclosed: boolean, truncated = false): boolean {
   const trimmed = content.trim();
   if (!trimmed) return false;
   if (!unclosed) return PROMPT_SUFFIX_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
-  if (Array.from(trimmed).length < 4) return false;
+  if (!truncated && Array.from(trimmed).length < 4) return false;
   return PROMPT_SUFFIX_PREFIXES.some(
     (prefix) => trimmed.startsWith(prefix) || prefix.startsWith(trimmed),
   );
@@ -67,7 +67,7 @@ function stripPromptSuffix(text: string): string {
   if (
     open >= 0 &&
     !value.includes('】', open) &&
-    matchesPromptSuffix(value.slice(open + 1), true)
+    matchesPromptSuffix(value.slice(open + 1), true, Array.from(value).length >= SUMMARY_LIMIT)
   ) {
     value = value.slice(0, open).trim();
   }
@@ -77,7 +77,7 @@ function stripPromptSuffix(text: string): string {
 function stripMarkup(text: string): string {
   return text
     .replace(PROMPT_WRAPPER_TAGS, ' ')
-    .replace(/(^|\s)#{1,6}\s+/g, '$1')
+    .replace(/^#{1,6}\s+/, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
