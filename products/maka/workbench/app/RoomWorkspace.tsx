@@ -2051,8 +2051,8 @@ export function RoomTimeline(props: {
     }
   };
 
-  const loadState = async (): Promise<void> => {
-    const state = await props.host.query('agent', 'roomState', { sessionId: props.sessionId });
+  const readState = () => props.host.query('agent', 'roomState', { sessionId: props.sessionId });
+  const publishState = (state: Output<'agent', 'roomState'>) => {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
@@ -2068,14 +2068,7 @@ export function RoomTimeline(props: {
     if (remote.length) void props.resolveNames(remote.map(roomMemberId));
   };
 
-  const refreshState = async (): Promise<boolean> => {
-    try {
-      await loadState();
-      return alive;
-    } catch {
-      return false;
-    }
-  };
+  const loadState = async () => publishState(await readState());
 
   const loadedSequence = () => messages().at(-1)?.sequence ?? 0;
 
@@ -2301,10 +2294,11 @@ export function RoomTimeline(props: {
       await loadState();
       return alive;
     }
-    const [initial] = await Promise.all([
+    const [initial, state] = await Promise.all([
       read({ kind: 'message', messageId: first.id }),
-      loadState(),
+      readState(),
     ]);
+    publishState(state);
     const stopSeq = upToSequence ?? last.sequence;
     const updated = new Map<string, AgentRoomMessage>();
     let page = initial;
@@ -2370,7 +2364,7 @@ export function RoomTimeline(props: {
       await runTimeline(async () => {
         atEnd.set(true);
         publish(await read({ kind: 'tail' }), 'replace');
-        await refreshState();
+        await loadState();
       });
       if (alive) scroll?.scrollToEnd({ animated: !reduceMotion() });
     } catch (reason) {
@@ -2591,10 +2585,11 @@ export function RoomTimeline(props: {
           return resolved.page;
         };
         // Knowing the visit's read position before the first layout keeps the tail from flashing.
-        const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
+        const [page, state] = await Promise.all([loadInitialPage(), readState(), boundaryReady]);
         if (!alive) return true;
         if (!pendingRestore) initialScrollDone = true;
         batch(() => {
+          publishState(state);
           publish(page, 'replace');
           error.set('');
           streamBroken.set(false);
@@ -2751,12 +2746,14 @@ export function RoomTimeline(props: {
       })
       .then(({ reply }) => {
         roomResult(reply);
-        return refreshState();
+        return runTimeline(loadState);
       })
       .catch((reason) => {
         if (alive) {
           error.set(reasonText(reason));
-          void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
+          void runTimeline(() => refreshVisibleMetadata()).catch((refreshError) => {
+            if (alive) error.set(reasonText(refreshError));
+          });
         }
       });
   };
@@ -2780,7 +2777,7 @@ export function RoomTimeline(props: {
       editDraft.set('');
       // Re-read inside the serial queue instead of patching from the RPC snapshot so a late
       // edit receipt can never overwrite a newer concurrent retraction or edit.
-      void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
+      await runTimeline(() => refreshVisibleMetadata());
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -2814,7 +2811,7 @@ export function RoomTimeline(props: {
         ).reply,
       );
       editingTopic.set(false);
-      void refreshState();
+      await runTimeline(loadState);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     }
