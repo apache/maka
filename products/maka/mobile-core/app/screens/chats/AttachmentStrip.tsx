@@ -530,32 +530,136 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   source: (item: T, index: number) => AgentAttachmentImageSource | undefined;
   onPreview?: OnAttachmentPreview;
   sheet?: boolean;
+  thumbnails?: { visible: boolean; inlineAttachment: AttachmentPreview['inlineAttachment'] };
 }) {
   return (
     <If when={props.items.length}>
-      <View style={{ gap: 4 }}>
+      <View
+        style={props.thumbnails ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }}
+      >
         <Each of={props.items}>
           {(item, index) => {
             const source = () => props.source(item(), index());
             return (
-              <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
-                {(location) => (
-                  <AttachmentChip
-                    item={item()}
-                    sheet={props.sheet}
-                    onPress={(source) =>
-                      props.onPreview!.open(item(), location(), source, props.items)
-                    }
-                    duration={() => props.onPreview!.duration(location())}
-                    cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
-                  />
-                )}
+              <If
+                when={
+                  props.thumbnails &&
+                  props.onPreview &&
+                  source() &&
+                  isPreviewableImage(item().mimeType)
+                }
+                else={
+                  <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
+                    {(location) => (
+                      <AttachmentChip
+                        item={item()}
+                        sheet={props.sheet}
+                        onPress={(source) =>
+                          props.onPreview!.open(item(), location(), source, props.items)
+                        }
+                        duration={() => props.onPreview!.duration(location())}
+                        cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
+                      />
+                    )}
+                  </If>
+                }
+              >
+                <HistoryImage
+                  item={item()}
+                  source={source()!}
+                  visible={props.thumbnails!.visible}
+                  multiple={
+                    props.items.filter((entry) => isPreviewableImage(entry.mimeType)).length > 1
+                  }
+                  inlineAttachment={props.thumbnails!.inlineAttachment}
+                  open={(zoom) => props.onPreview!.open(item(), source()!, zoom, props.items)}
+                />
               </If>
             );
           }}
         </Each>
       </View>
     </If>
+  );
+}
+
+function HistoryImage(props: {
+  item: AttachmentInfo;
+  source: AgentAttachmentImageSource;
+  visible: boolean;
+  multiple: boolean;
+  inlineAttachment: AttachmentPreview['inlineAttachment'];
+  open: (zoom?: string) => void;
+}) {
+  const loaded = props.inlineAttachment(() =>
+    props.visible ? { source: props.source, info: props.item } : undefined,
+  );
+  const zoom = 'chat-attachment-' + ++nextPreviewSource;
+  const failed = signal<string>();
+  const url = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const zoomSource = () => (url() ? zoom : undefined);
+  const size = () => {
+    const image = loaded()?.size;
+    if (props.multiple) return { width: 104, height: 104 };
+    if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
+    const scale = Math.min(1, 240 / image.width, 240 / image.height);
+    return { width: image.width * scale, height: image.height * scale };
+  };
+  const file = () => {
+    const value = url();
+    if (value) return { url: value, name: props.item.name };
+  };
+  return (
+    <AttachmentMenu
+      name={props.item.name}
+      image={url()}
+      file={file()}
+      open={() => props.open(zoomSource())}
+    >
+      <Button
+        testID="chat-history-image"
+        accessibilityLabel={tr('Preview {name}', { name: props.item.name })}
+        onPress={() => props.open(zoomSource())}
+        style={{
+          ...size(),
+          minWidth: 44,
+          minHeight: 44,
+          maxWidth: '100%',
+          overflow: 'hidden',
+          borderRadius: 10,
+          backgroundColor: token('inline-card'),
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <If
+          when={url()}
+          else={
+            <Text style={{ ...type.footnote, color: token('glass-foreground'), numberOfLines: 2 }}>
+              {props.item.name}
+            </Text>
+          }
+        >
+          {(url) => (
+            <Image
+              sharedElement={zoomSource()}
+              src={url()}
+              accessibilityLabel={props.item.name}
+              onError={({ message }) => {
+                console.warn('Could not display attachment image', message);
+                failed.set(url());
+              }}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: props.multiple ? 'cover' : 'contain',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+        </If>
+      </Button>
+    </AttachmentMenu>
   );
 }
 

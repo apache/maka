@@ -333,7 +333,8 @@ export function createAttachmentPreview(
   };
   type Row = {
     epoch: number;
-    source: ReplyImageSource;
+    source: PreviewSource;
+    info?: AttachmentInfo;
     listeners: Set<(entry?: Entry) => void>;
     bytes: number;
     failed: boolean;
@@ -347,7 +348,7 @@ export function createAttachmentPreview(
   const ownerOf = (source: PreviewSource) =>
     source.kind === 'artifact' ? (source.sessionId ?? sessionId) : sessionId;
   const keyFor = (source: PreviewSource) =>
-    JSON.stringify([rootId, ownerOf(source), ...sourceKey(source, false)]);
+    JSON.stringify([rootId, ownerOf(source), ...sourceKey(source)]);
 
   const evict = (key: string) => {
     const entry = cache.get(key)!;
@@ -394,6 +395,7 @@ export function createAttachmentPreview(
   type Read = Download & {
     key: string;
     preview?: Preview;
+    info?: AttachmentInfo;
     done?: Promise<void>;
     abandoned?: boolean;
   };
@@ -424,15 +426,35 @@ export function createAttachmentPreview(
       const cached = cache.get(key);
       if (cached) {
         // A remounted path needs a version check, but not at the expense of a visible URL.
-        if (row.source.kind !== 'workspace' || row.bytes > 0) continue;
+        if (
+          (row.source.kind !== 'workspace' || row.bytes > 0) &&
+          (!row.info || verifiedEntry(key, JSON.stringify(sourceKey(row.source)), row.info))
+        )
+          continue;
         if (preview?.kind === 'ready' && preview.url === cached.url) continue;
       } else if (!slots || !bytes || row.bytes > bytes) continue;
-      start(key, row.source, epoch);
+      start(key, row.source, epoch, undefined, row.info);
       return;
     }
   }
 
   function inlineImage(address: Accessor<ReplyImageSource | undefined>) {
+    return inline(address);
+  }
+
+  function inlineAttachment(
+    address: Accessor<{ source: AgentAttachmentImageSource; info: AttachmentInfo } | undefined>,
+  ) {
+    return inline(
+      () => address()?.source,
+      () => address()?.info,
+    );
+  }
+
+  function inline(
+    address: Accessor<PreviewSource | undefined>,
+    info?: Accessor<AttachmentInfo | undefined>,
+  ) {
     const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
       undefined,
     );
@@ -445,7 +467,7 @@ export function createAttachmentPreview(
       const key = keyFor(source);
       let row = rows.get(key);
       if (row?.epoch !== epoch) {
-        row = { epoch, source, listeners: new Set(), bytes: 0, failed: false };
+        row = { epoch, source, info: info?.(), listeners: new Set(), bytes: 0, failed: false };
         rows.set(key, row);
       }
       const notify = (entry?: Entry) => {
@@ -462,7 +484,10 @@ export function createAttachmentPreview(
         );
       };
       row.listeners.add(notify);
-      const cached = cache.get(key);
+      const details = info?.();
+      const cached = details
+        ? verifiedEntry(key, JSON.stringify(sourceKey(source)), details)
+        : cache.get(key);
       if (cached && (source.kind !== 'workspace' || row.bytes)) notify(cached);
       else untracked(pump);
       cleanup(() => {
@@ -481,8 +506,14 @@ export function createAttachmentPreview(
     return image;
   }
 
-  function start(key: string, source: PreviewSource, epoch: number, preview?: Preview) {
-    const job: Read = { key, preview };
+  function start(
+    key: string,
+    source: PreviewSource,
+    epoch: number,
+    preview?: Preview,
+    info?: AttachmentInfo,
+  ) {
+    const job: Read = { key, preview, info };
     reading = job;
     job.done = load(job, source, epoch);
     return job.done;
@@ -496,7 +527,7 @@ export function createAttachmentPreview(
     const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
     const expectedSource = JSON.stringify(sourceKey(source));
     try {
-      const input = await queryPage(rootId, owner, source, epoch, 0, job.preview?.info);
+      const input = await queryPage(rootId, owner, source, epoch, 0, job.preview?.info ?? job.info);
       if (!current()) return;
       const info =
         source.kind === 'workspace'
@@ -505,7 +536,7 @@ export function createAttachmentPreview(
               mimeType: input.mimeType,
               bytes: input.totalBytes,
             }
-          : (job.preview?.info ?? replyImageInfo(input));
+          : (job.preview?.info ?? job.info ?? replyImageInfo(input));
       const row = rows.get(key);
       if (source.kind === 'workspace') {
         const imageOnly = !job.preview || job.preview.imageOnly;
@@ -761,6 +792,7 @@ export function createAttachmentPreview(
     state,
     documentGallery,
     inlineImage,
+    inlineAttachment,
     cachedReplyImage,
     cachedUrl(info: AttachmentInfo, source: AgentAttachmentImageSource) {
       cacheRevision();

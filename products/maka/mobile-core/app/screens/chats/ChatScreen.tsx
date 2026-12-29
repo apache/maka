@@ -3149,6 +3149,14 @@ export function ChatScreen(
                   }
                 }}
                 onPreview={openRemotePreview}
+                thumbnails={
+                  platform.os === 'ios'
+                    ? {
+                        visible: visibleRows().some(({ key }) => key === props.turn.key),
+                        inlineAttachment: attachmentPreview.inlineAttachment,
+                      }
+                    : undefined
+                }
               />
             )}
           </If>
