@@ -2483,7 +2483,10 @@ export function RoomTimeline(props: {
   };
 
   const readState = () => props.host.query('agent', 'roomState', { sessionId: props.sessionId });
-  const publishState = (state: Output<'agent', 'roomState'>, options?: { reloadLayout?: boolean }) => {
+  const publishState = (
+    state: Output<'agent', 'roomState'>,
+    options?: { reloadLayout?: boolean },
+  ) => {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
