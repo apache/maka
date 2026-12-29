@@ -44,6 +44,8 @@ mod desktop_restart_menus;
 mod dictation_settings_page;
 #[path = "workbench_ui/docx_document_viewer.rs"]
 mod docx_document_viewer;
+#[path = "workbench_ui/frontend_list_parse.rs"]
+mod frontend_list_parse;
 #[path = "workbench_ui/gpu_canvas_e2e.rs"]
 mod gpu_canvas_e2e;
 #[path = "workbench_ui/hold_dictation.rs"]

@@ -870,7 +870,7 @@ export function HistoryAttachments(props: {
             sourceKey: sourceIdentity(),
           }))}
           key={(attachment) =>
-            `${attachment.sourceKey}:${attachment.index}:${attachment.name}:${attachment.bytes}:${attachment.mimeType}:${attachment.kind}`
+            `${props.sessionId}\0${attachment.sourceKey}:${attachment.index}:${attachment.name}:${attachment.bytes}:${attachment.mimeType}:${attachment.kind}`
           }
         >
           {(attachment) => {
@@ -888,62 +888,59 @@ export function HistoryAttachments(props: {
                     attachmentIndex: attachment().index,
                   };
             const HistoryImage = () => {
-              const original = attachment();
-              const read = {
+              const read = () => ({
                 sessionId: props.sessionId,
                 offset: 0,
                 source: attachmentSource(),
-              };
+              });
               return (
                 <ImageThumbnail
                   compact
-                  source={{ kind: 'attachment-image', read }}
-                  uri={host.assetUri(immutableAsset('attachment-image', read))}
-                  title={original.name}
-                  label={tr('Open attachment {name}', { name: original.name })}
-                  tooltip={`${original.name}\n${size(original.bytes)}`}
+                  source={{ kind: 'attachment-image', read: read() }}
+                  uri={host.assetUri(immutableAsset('attachment-image', read()))}
+                  title={attachment().name}
+                  label={tr('Open attachment {name}', { name: attachment().name })}
+                  tooltip={`${attachment().name}\n${size(attachment().bytes)}`}
                   preview={props.preview}
                 />
               );
             };
+            const canPlay = () =>
+              playableMedia(attachment().mimeType, attachment().kind) && hasSource();
             return (
               <If
                 when={image(attachment().mimeType, attachment().kind) && hasSource()}
-                else={(() => {
-                  const original = attachment();
-                  const canPlay = playableMedia(original.mimeType, original.kind) && hasSource();
-                  return (
-                    <FileTile
-                      name={original.name}
-                      bytes={original.bytes}
-                      mimeType={original.mimeType}
-                      kind={original.kind}
-                      media={
-                        canPlay
-                          ? {
-                              kind: 'attachment',
+                else={
+                  <FileTile
+                    name={attachment().name}
+                    bytes={attachment().bytes}
+                    mimeType={attachment().mimeType}
+                    kind={attachment().kind}
+                    media={
+                      canPlay()
+                        ? {
+                            kind: 'attachment',
+                            sessionId: props.sessionId,
+                            source: attachmentSource(),
+                            name: attachment().name,
+                            mimeType: attachment().mimeType,
+                            bytes: attachment().bytes,
+                          }
+                        : undefined
+                    }
+                    onOpen={
+                      !canPlay() && hasSource() && props.openAttachment
+                        ? (restoreFocus) =>
+                            props.openAttachment!({
                               sessionId: props.sessionId,
                               source: attachmentSource(),
-                              name: original.name,
-                              mimeType: original.mimeType,
-                              bytes: original.bytes,
-                            }
-                          : undefined
-                      }
-                      onOpen={
-                        !canPlay && hasSource() && props.openAttachment
-                          ? (restoreFocus) =>
-                              props.openAttachment!({
-                                sessionId: props.sessionId,
-                                source: attachmentSource(),
-                                name: original.name,
-                                restoreFocus,
-                              })
-                          : undefined
-                      }
-                    />
-                  );
-                })()}
+                              name: attachment().name,
+                              restoreFocus,
+                            })
+                        : undefined
+                    }
+                  />
+                }
               >
                 <HistoryImage />
               </If>

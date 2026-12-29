@@ -2840,13 +2840,21 @@ export function ChatScreen(
     turn: DisplayTurn;
     onLocate: (target: SentTarget) => void;
   }) => {
-    const key = props.turn.key;
+    const key = () => props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
-    let row: ViewRef;
+    const rowNode = signal<ViewRef | null>(null);
     let mounted = true;
     cleanup(() => {
       mounted = false;
-      if (messageRows.get(key) === row) messageRows.delete(key);
+    });
+    effect(() => {
+      const node = rowNode();
+      const rowKey = key();
+      if (!node) return;
+      messageRows.set(rowKey, node);
+      cleanup(() => {
+        if (messageRows.get(rowKey) === node) messageRows.delete(rowKey);
+      });
     });
     const share = computed(() => {
       if (ctrl.isRoom() || editingLayout() || props.turn.role !== 'assistant') return;
@@ -2882,8 +2890,7 @@ export function ChatScreen(
     return (
       <View
         ref={(view) => {
-          row = view;
-          messageRows.set(key, view);
+          rowNode.set(view);
         }}
         style={{ flexDirection: 'row' }}
       >
@@ -2891,7 +2898,7 @@ export function ChatScreen(
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : assistantName()}
-              position={selection.index(key)! + 1}
+              position={selection.index(key())! + 1}
               overlay={!editingLayout()}
               selected={selection.selected(message())}
               disabled={selection.busy()}
@@ -5209,68 +5216,77 @@ export function ChatScreen(
             </View>
           }
         >
-          {(item, index) => (
-            <Each of={[item()]} key={(row) => row.key}>
-              {(row) => (
-                <View testID={'chat-row:' + index() + ':' + row().key}>
-                  <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
-                    <View
-                      accessible
-                      accessibilityLabel={
-                        searchHit()?.rowKey === row().key
-                          ? matchLabel(searchHit(), hasMoreBefore())
-                          : tr('Original message')
-                      }
-                      accessibilityState={{ selected: true }}
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        top: -5,
-                        bottom: -5,
-                        left: -6,
-                        right: -6,
-                        borderColor: token('glass-accent'),
-                        borderRadius: spacing.groupRadius,
-                        borderWidth: 2,
-                        borderLeftWidth: 4,
-                      }}
-                    />
-                  </If>
-                  <If
-                    when={row().kind === 'room'}
-                    else={
-                      <If
-                        when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={
-                          <If
-                            when={(row() as DisplayTurn).bakaText}
-                            else={
-                              <AgentTranscriptItem
-                                turn={row() as DisplayTurn}
-                                onLocate={locateQuote}
-                              />
-                            }
-                          >
-                            {(text) => (
-                              <ReplyMarkdown
-                                body={text()}
-                                selectable
-                                options={{ preserveLineBreaks: true }}
-                                styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onShareFile={shareWorkspaceFile}
-                                media={imagesFor((row() as DisplayTurn).first)}
-                                onLink={onLink}
-                              />
-                            )}
-                          </If>
-                        }
-                      >
-                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                      </If>
+          {(row, index) => {
+            const roomRow = () => {
+              const current = row();
+              return current.kind === 'room' ? current : null;
+            };
+            const turnRow = () => {
+              const current = row();
+              return current.kind === 'room' ? null : current;
+            };
+            return (
+              <View testID={'chat-row:' + index() + ':' + row().key}>
+                <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
+                  <View
+                    accessible
+                    accessibilityLabel={
+                      searchHit()?.rowKey === row().key
+                        ? matchLabel(searchHit(), hasMoreBefore())
+                        : tr('Original message')
                     }
-                  >
+                    accessibilityState={{ selected: true }}
+                    style={{
+                      pointerEvents: 'none',
+                      position: 'absolute',
+                      top: -5,
+                      bottom: -5,
+                      left: -6,
+                      right: -6,
+                      borderColor: token('glass-accent'),
+                      borderRadius: spacing.groupRadius,
+                      borderWidth: 2,
+                      borderLeftWidth: 4,
+                    }}
+                  />
+                </If>
+                <If
+                  when={roomRow()}
+                  else={
+                    <If when={turnRow()}>
+                      {(turn) => (
+                        <If
+                          when={turn().goalObjective !== undefined}
+                          else={
+                            <If
+                              when={turn().bakaText}
+                              else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
+                            >
+                              {(text) => (
+                                <ReplyMarkdown
+                                  body={text()}
+                                  selectable
+                                  options={{ preserveLineBreaks: true }}
+                                  styles={{
+                                    paragraph: { ...type.body, color: token('foreground') },
+                                  }}
+                                  onShareFile={shareWorkspaceFile}
+                                  media={imagesFor(turn().first)}
+                                  onLink={onLink}
+                                />
+                              )}
+                            </If>
+                          }
+                        >
+                          <GoalContinuation objective={turn().goalObjective!} />
+                        </If>
+                      )}
+                    </If>
+                  }
+                >
+                  {(room) => (
                     <View>
-                      <If when={firstUnread() === row().key}>
+                      <If when={firstUnread() === room().key}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -5298,11 +5314,9 @@ export function ChatScreen(
                         </View>
                       </If>
                       <SwipeReply
-                        at={(row() as RoomTranscriptRow).message.at}
-                        canReply={
-                          !roomDisabled() && (row() as RoomTranscriptRow).message.deletedAt == null
-                        }
-                        onReply={() => startReply((row() as RoomTranscriptRow).message)}
+                        at={room().message.at}
+                        canReply={!roomDisabled() && room().message.deletedAt == null}
+                        onReply={() => startReply(room().message)}
                       >
                         <RoomTranscriptItem
                           rootId={rootId}
@@ -5310,33 +5324,31 @@ export function ChatScreen(
                           ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                           onLink={onLink}
                           onShareFile={shareWorkspaceFile}
-                          motionKey={sendMotionKey(rootId, sessionId, row().key)}
-                          details={detailsAction(row().key)}
-                          message={(row() as RoomTranscriptRow).message}
+                          motionKey={sendMotionKey(rootId, sessionId, room().key)}
+                          details={detailsAction(room().key)}
+                          message={room().message}
                           members={transcriptMembers()}
                           pinned={
-                            ctrl.roomState()
-                              ? pinIds().has(row().key)
-                              : !!(row() as RoomTranscriptRow).message.pinned
+                            ctrl.roomState() ? pinIds().has(room().key) : !!room().message.pinned
                           }
                           disabled={roomDisabled()}
-                          reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                          reply={replyFor(room().message.replyTo)}
                           replyName={replyName}
                           onJump={(id) => void jumpTo(id)}
                           onReply={startReply}
                           change={(action) => void ctrl.changeRoom(action)}
                           onPreview={openRemotePreview}
-                          expanded={expandedUserMessages().has(row().key)}
-                          onToggle={() => toggleUserMessage(row().key)}
+                          expanded={expandedUserMessages().has(room().key)}
+                          onToggle={() => toggleUserMessage(room().key)}
                         />
                       </SwipeReply>
                     </View>
-                  </If>
-                  <MessageCaption row={row()} />
-                </View>
-              )}
-            </Each>
-          )}
+                  )}
+                </If>
+                <MessageCaption row={row()} />
+              </View>
+            );
+          }}
         </List>
 
         <If when={searching()}>

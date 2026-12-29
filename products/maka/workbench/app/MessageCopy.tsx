@@ -170,17 +170,23 @@ export function MessageCopy(props: {
     // do not replace the original copy target while another turn streams.
     { equals: sameMessage },
   );
+  let copyGeneration = 0;
   effect(() => {
     void target();
+    copyGeneration += 1;
     if (resetTimer !== null) {
       clearTimeout(resetTimer);
       resetTimer = null;
     }
-    if (untracked(copied)) copied.set(false);
+    untracked(() => {
+      if (busy()) busy.set(false);
+      if (copied()) copied.set(false);
+    });
   });
   const owns = (original: OriginalMessage) => alive && sameMessage(target(), original);
   const copy = async (original: OriginalMessage | null) => {
     if (original === null || !owns(original) || busy()) return;
+    const generation = ++copyGeneration;
     busy.set(true);
     try {
       const content = await readOriginal(host, original, () => owns(original));
@@ -200,7 +206,7 @@ export function MessageCopy(props: {
         reportClipboardError(reason);
       }
     } finally {
-      if (owns(original)) busy.set(false);
+      if (alive && generation === copyGeneration) busy.set(false);
     }
   };
   const label = () => (props.row().role === 'user' ? tr('Copy user message') : tr('Copy message'));

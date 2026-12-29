@@ -179,17 +179,15 @@ export function Palette(props: {
             </View>
           }
         >
-          {(id) => (
-            <Each of={[id()]} key={(key: string) => key}>
-              {(key) => {
-                const initial = byId().get(key());
-                if (!initial) return <View />;
-                const entry = () => byId().get(key()) ?? initial;
-                return (
+          {(id) => {
+            const entry = () => byId().get(id());
+            return (
+              <If when={entry()} else={<View />}>
+                {(current) => (
                   <Button
-                    accessibilityLabel={entry().title}
-                    selected={matches()[index()]?.id === entry().id}
-                    onPress={entry().run}
+                    accessibilityLabel={current().title}
+                    selected={matches()[index()]?.id === current().id}
+                    onPress={() => current().run()}
                     style={rowStyle()}
                     selectedStyle={selectedRowStyle()}
                     disabledStyle={controlDisabledStyle}
@@ -207,20 +205,20 @@ export function Palette(props: {
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
                       >
-                        {entry().title}
+                        {current().title}
                       </Text>
-                      <If when={entry().detail}>
+                      <If when={current().detail}>
                         <Text
                           style={[
                             { fontSize: fontSizes.small, lineHeight: 16, color: C.muted },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
-                          {entry().detail}
+                          {current().detail}
                         </Text>
                       </If>
                     </View>
-                    <If when={entry().hint}>
+                    <If when={current().hint}>
                       <Text
                         style={[
                           {
@@ -239,14 +237,14 @@ export function Palette(props: {
                           { pointerEvents: 'none' },
                         ]}
                       >
-                        {entry().hint}
+                        {current().hint}
                       </Text>
                     </If>
                   </Button>
-                );
-              }}
-            </Each>
-          )}
+                )}
+              </If>
+            );
+          }}
         </List>
       </View>
     </ModalDialog>

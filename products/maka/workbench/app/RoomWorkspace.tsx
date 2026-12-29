@@ -43,6 +43,7 @@ import {
 import { Checkbox, Menu, MenuItem, MenuSeparator, Presence } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import { ChoiceIndicator } from './ChoiceIndicator';
+import { draftWriteQueue } from './draftWriteQueue';
 import { openRoomJoin } from './roomInviteNavigation';
 import { appUpdater } from './appUpdater';
 import type {
@@ -941,9 +942,12 @@ export function createRoomWorkspace(options: {
       joined.set(remaining);
       leaving.set(null);
       clearSessionReadingPosition(sessionId);
+      const roomDraftKey = 'maka.room.draft.' + membershipId;
+      await draftWriteQueue.drain(host, roomDraftKey).catch(() => {});
+      draftWriteQueue.clear(host, roomDraftKey);
       await Promise.all([
         Storage.removeItem('maka.room.read.' + membershipId),
-        Storage.removeItem('maka.room.draft.' + membershipId),
+        Storage.removeItem(roomDraftKey),
       ]);
     } catch (reason) {
       if (leaving()) error.set(reasonText(reason));
@@ -1802,6 +1806,8 @@ export function createRoomWorkspace(options: {
     overlays,
     content,
     flush: () => activeComposer()?.flush() ?? Promise.resolve(),
+    flushBackground: () => activeComposer()?.flushBackground(),
+    flushForLeave: () => activeComposer()?.flushForLeave() ?? Promise.resolve(),
     deliverPrompt: (action: RoomComposerPromptAction) =>
       activeComposer()?.deliverPrompt(action) ?? false,
     directory: () => (selected() ? known().get(selected()!)?.workspace.path : undefined),
@@ -4093,6 +4099,14 @@ export function RoomTimeline(props: {
                       async flush() {
                         await persistRoomScrollPosition();
                         await handle.flush();
+                      },
+                      flushBackground() {
+                        void persistRoomScrollPosition();
+                        handle.flushBackground();
+                      },
+                      flushForLeave() {
+                        void persistRoomScrollPosition();
+                        return handle.flushForLeave();
                       },
                     }
                   : null,

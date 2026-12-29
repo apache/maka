@@ -181,6 +181,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     const pane = {
       id,
       flush: () => composer?.flush() ?? Promise.resolve(),
+      flushForLeave: () => composer?.flushForLeave() ?? Promise.resolve(),
       deliverPrompt: (action: Parameters<typeof views.deliverPrompt>[0]) =>
         composer?.deliverPrompt(action) ?? false,
     };
@@ -202,7 +203,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       async leave(current = () => true) {
         if (!rooms().includes(pane)) return current();
-        await pane.flush();
+        await pane.flushForLeave();
         const valid = () => current() && rooms().includes(pane) && !hasUnsavedDraft();
         if (!valid()) return false;
         const confirmed = await props.workspace()?.confirmLeaveSession?.(id, valid);

@@ -458,6 +458,16 @@ function describeTarget(
   };
 }
 
+const EMPTY_DOCUMENT_TARGETS: readonly DocumentTarget[] = Object.freeze([]);
+const MARKDOWN_TARGET_HINT_RE = /\][(:]|https?:\/\/|www\.|<(?:[a-z][a-z0-9+.-]*:|a\s|img\s)/i;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT = 512;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_CHARS = 512 * 1024;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_ENTRY_CHARS = 64 * 1024;
+
+export function mayContainMarkdownTarget(text: string): boolean {
+  return text.length > 0 && MARKDOWN_TARGET_HINT_RE.test(text);
+}
+
 export function documentTargets(document: TextViewDocument): DocumentTarget[] {
   const targets: DocumentTarget[] = [];
   visitDocumentLinks(document, (node) => {
@@ -466,6 +476,54 @@ export function documentTargets(document: TextViewDocument): DocumentTarget[] {
     else targets.push(describeTarget(node.src, node.alt ?? '', node.title, true));
   });
   return targets;
+}
+
+export function createDocumentTargetsCache(
+  options:
+    | number
+    | {
+        maxEntries?: number;
+        maxChars?: number;
+        maxEntryChars?: number;
+      } = DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT,
+) {
+  const resolved = typeof options === 'number' ? { maxEntries: options } : options;
+  const limit = Math.max(1, resolved.maxEntries ?? DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT);
+  const maxChars = Math.max(1, resolved.maxChars ?? DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_CHARS);
+  const maxEntryChars = Math.max(
+    1,
+    Math.min(maxChars, resolved.maxEntryChars ?? DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_ENTRY_CHARS),
+  );
+  const cache = new Map<string, readonly DocumentTarget[]>();
+  let totalChars = 0;
+  return {
+    get(text: string, parse: (source: string) => TextViewDocument): readonly DocumentTarget[] {
+      if (!mayContainMarkdownTarget(text)) return EMPTY_DOCUMENT_TARGETS;
+      if (text.length > maxEntryChars) {
+        return documentTargets(parse(text));
+      }
+      const hit = cache.get(text);
+      if (hit !== undefined) {
+        cache.delete(text);
+        cache.set(text, hit);
+        return hit;
+      }
+      const parsed = documentTargets(parse(text));
+      while (cache.size >= limit || (cache.size > 0 && totalChars + text.length > maxChars)) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+        totalChars -= oldest.length;
+      }
+      cache.set(text, parsed);
+      totalChars += text.length;
+      return parsed;
+    },
+    clear() {
+      cache.clear();
+      totalChars = 0;
+    },
+  };
 }
 
 export function normalizeAssetTarget(

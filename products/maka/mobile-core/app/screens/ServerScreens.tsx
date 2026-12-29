@@ -516,38 +516,37 @@ function MirrorTranscriptList(props: { rootId: string; ctx: MirrorTranscriptCont
         </View>
       }
     >
-      {(item) => (
-        <Each of={[item()]} key={(entry) => entry.key}>
-          {(entry) => (
-            <If
-              when={entry().kind === 'activity'}
-              else={
-                <MirrorMessageView
-                  rootId={props.rootId}
-                  message={() =>
-                    (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
-                  }
-                />
-              }
+      {(item) => {
+        const message = () => {
+          const current = item();
+          return current.kind === 'message' ? current.message : null;
+        };
+        return (
+          <If
+            when={item().kind === 'activity'}
+            else={
+              <If when={message()}>
+                {(current) => <MirrorMessageView rootId={props.rootId} message={current} />}
+              </If>
+            }
+          >
+            <View
+              style={{
+                alignSelf: 'flex-start',
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 10,
+                borderCurve: 'continuous',
+                backgroundColor: token('inline-card'),
+              }}
             >
-              <View
-                style={{
-                  alignSelf: 'flex-start',
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 10,
-                  borderCurve: 'continuous',
-                  backgroundColor: token('inline-card'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {activityLabel(entry())}
-                </Text>
-              </View>
-            </If>
-          )}
-        </Each>
-      )}
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {item().kind === 'activity' ? activityLabel(item()) : ''}
+              </Text>
+            </View>
+          </If>
+        );
+      }}
     </List>
   );
 }
