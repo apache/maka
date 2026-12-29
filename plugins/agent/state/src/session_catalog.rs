@@ -45,6 +45,7 @@ pub use composition::ControlledStatement;
 mod index;
 mod planned;
 mod query;
+pub use index::mark_archived_worker_read_in_tx;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
     refresh_snapshot_activity, run_status,
@@ -188,7 +189,7 @@ pub struct ControlCommand {
 )]
 enum Event {
     ReadThrough {
-        message_id: String,
+        message_id: Option<String>,
         through_sequence: u64,
     },
     LineageEstablished {
