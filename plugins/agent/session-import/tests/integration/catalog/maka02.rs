@@ -18,7 +18,7 @@
  */
 
 //! The SQL files hold chats that the old apps wrote themselves.
-use super::{DatabaseSource, Records, owner};
+use super::{DatabaseSource, Records, owner, query};
 use maka_agent_facts::{
     history_snapshot::HistoricalRole,
     model::{ModelPart, TextKind, ToolInput},
@@ -29,6 +29,7 @@ use maka_capabilities::filesystem::{
 };
 use maka_session_import::{
     Error, ExactContent, ExactMessage, ExactPart, ExactRecord, MediaBody,
+    catalog::{Page, Query},
     source::{Location, Selection, Source},
 };
 use serde_json::{Value, json};
@@ -76,15 +77,17 @@ impl OldFolder {
         old
     }
 
-    fn with_empty_chat() -> Self {
+    fn empty() -> Self {
         let schema: Vec<_> = V0_2
             .lines()
             .filter(|line| line.starts_with("CREATE"))
             .collect();
-        let old = Self::new(&schema.join("\n"));
-        old.execute(
-            "INSERT INTO session_metadata (session_id,payload_json,created_at,name,is_flagged,is_archived,has_unread,backend,llm_connection_slug,model,metadata_version,committed_at) VALUES ('chat','{}',0,'chat',0,0,0,'','','',1,0)",
-        );
+        Self::new(&schema.join("\n"))
+    }
+
+    fn with_empty_chat() -> Self {
+        let old = Self::empty();
+        old.session("chat", 1, None, json!({}));
         old
     }
 
@@ -128,6 +131,31 @@ impl OldFolder {
         std::fs::write(path, bytes).unwrap();
     }
 
+    fn session(&self, id: &str, last_message_at: i64, root: Option<&str>, header: Value) {
+        self.insert(
+            "session_metadata",
+            "session_id,payload_json,created_at,last_message_at,name,is_flagged,is_archived,
+             revision_root_session_id,has_unread,backend,llm_connection_slug,model,
+             metadata_version,committed_at",
+            vec![
+                text(id),
+                text(&header.to_string()),
+                Cell::Integer(last_message_at - 1),
+                Cell::Integer(last_message_at),
+                text(id),
+                Cell::Integer(0),
+                Cell::Integer(header["isArchived"].as_bool().unwrap_or(false).into()),
+                root.map_or(Cell::Null, text),
+                Cell::Integer(0),
+                text(""),
+                text(""),
+                text(""),
+                Cell::Integer(1),
+                Cell::Integer(0),
+            ],
+        );
+    }
+
     async fn views(&self) -> DatabaseSource {
         DatabaseSource {
             view: ReadRoot::open(&self.root)
@@ -135,6 +163,13 @@ impl OldFolder {
                 .unwrap()
                 .bind_scope(&owner()),
         }
+    }
+
+    async fn list(&self, query: Query) -> Page {
+        self.source
+            .catalog(&self.views().await, query)
+            .await
+            .unwrap()
     }
 
     async fn read(&self, session: &str) -> Result<Chat, Error> {
@@ -653,6 +688,97 @@ async fn opens_only_files_inside_the_data_folder() {
     }
     old.execute("UPDATE artifact_records SET relative_path='../secret'");
     assert!(matches!(old.read(CHAT_OF_0_1).await, Err(Error::Read(_))));
+}
+
+fn ids(page: &Page) -> Vec<&str> {
+    page.entries.iter().map(|entry| entry.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn lists_and_reads_only_chats_that_0_2_listed() {
+    let old = OldFolder::empty();
+    old.session("plain", 10, None, json!({}));
+    old.session("subagent", 20, None, json!({}));
+    old.execute(
+        "UPDATE session_metadata SET subagent_parent_session_id='plain' WHERE session_id='subagent'",
+    );
+    assert!(matches!(
+        old.read("subagent").await,
+        Err(Error::Invalid("Maka 0.2 session is missing"))
+    ));
+    for (id, header) in [
+        ("importing", json!({"transcriptLedgerVersion": 0})),
+        (
+            "copying",
+            json!({"conversationCopy": {"state": "preparing"}}),
+        ),
+        ("side", json!({"labels": ["mode:side_conversation"]})),
+        ("assistant", json!({"labels": ["personal-assistant"]})),
+        (
+            "background",
+            json!({"labels": ["personal-assistant-background"]}),
+        ),
+        ("workhub", json!({"role": "workhub_coordination"})),
+    ] {
+        old.session(id, 60, None, header);
+        assert!(matches!(old.read(id).await, Err(Error::Unsupported(_))));
+    }
+    assert_eq!(ids(&old.list(query()).await), ["plain"]);
+}
+
+#[tokio::test]
+async fn lists_the_newest_finished_version_of_an_edited_chat() {
+    let old = OldFolder::empty();
+    let copied = json!({"conversationCopy": {"state": "committed"}});
+    for (id, last, header) in [
+        ("edited", 30, json!({})),
+        ("edited-2", 40, json!({"revisionState": "committed"})),
+        ("edited-3", 50, json!({"revisionState": "preparing"})),
+        ("edited-4", 70, copied.clone()),
+    ] {
+        old.session(id, last, Some("edited"), header);
+    }
+    old.session("branch", 3, None, copied);
+    old.session("empty", 80, None, json!({}));
+    old.execute(
+        "UPDATE session_metadata SET last_message_at=NULL WHERE session_id IN ('branch','edited-4','empty')",
+    );
+    let page = old.list(query()).await;
+    assert_eq!(ids(&page), ["edited-2", "branch"]);
+    assert_eq!(page.entries[1].updated_at, Some(2));
+}
+
+#[tokio::test]
+async fn pages_through_chats_and_keeps_a_damaged_one() {
+    let old = OldFolder::empty();
+    old.session("first", 30, None, json!({"cwd": "/work"}));
+    old.session("archived", 20, None, json!({"isArchived": true}));
+    old.session("damaged", 10, None, json!({}));
+    old.execute("UPDATE session_metadata SET payload_json='{' WHERE session_id='damaged'");
+    let one = || Query {
+        limit: 1,
+        ..query()
+    };
+    let page = old.list(one()).await;
+    assert_eq!(ids(&page), ["first"]);
+    assert_eq!(page.entries[0].cwd.as_deref(), Some("/work"));
+    let page = old
+        .list(Query {
+            cursor: page.next,
+            ..one()
+        })
+        .await;
+    assert_eq!(ids(&page), ["damaged"]);
+    assert!(page.next.is_none());
+    assert!(matches!(old.read("damaged").await, Err(Error::Json(_))));
+    let page = old
+        .list(Query {
+            include_archived: true,
+            ..query()
+        })
+        .await;
+    assert_eq!(ids(&page), ["first", "archived", "damaged"]);
+    assert!(page.entries[1].archived);
 }
 
 const NOT_STARTED: &str = "TOOL_NOT_STARTED: The session was interrupted before the tool started.";

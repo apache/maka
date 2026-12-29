@@ -22,6 +22,7 @@
 mod claude_desktop;
 mod codex;
 mod database;
+mod maka02;
 mod summary;
 use crate::{Error, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
@@ -34,6 +35,7 @@ use maka_capabilities::filesystem::ReadError;
 use maka_capabilities::filesystem::Reader;
 use maka_capabilities::filesystem::Symlinks;
 use maka_capabilities::filesystem::entries::Kind;
+pub(crate) use maka02::list as maka02;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

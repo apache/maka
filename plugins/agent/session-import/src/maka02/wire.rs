@@ -31,7 +31,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-pub(super) fn decode<T: DeserializeOwned>(json: &str) -> Result<T, Error> {
+pub(crate) fn decode<T: DeserializeOwned>(json: &str) -> Result<T, Error> {
     serde_json::from_str(json)
         .or_else(|error| serde_json::from_str(&mend_surrogates(json)).map_err(|_| error.into()))
 }

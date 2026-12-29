@@ -151,7 +151,7 @@ impl Source {
                 )
                 .await
             }
-            Location::Maka02 { .. } => Err(Error::Unsupported("list of Maka 0.2 chats".into())),
+            Location::Maka02 { root } => catalog::maka02(views, root, query).await,
         }
     }
 
