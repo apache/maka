@@ -239,6 +239,12 @@ async fn claude_exact_keeps_only_advice_that_can_be_read() {
             "srvtoolu_2",
             json!({"type": "advisor_tool_result_error", "error_code": "overloaded"}),
         ),
+        call("a-4-1", "srvtoolu_empty"),
+        result(
+            "a-4-2",
+            "srvtoolu_empty",
+            json!({"type": "advisor_result", "text": ""}),
+        ),
         call("a-5", "srvtoolu_3"),
         result(
             "a-6",
@@ -280,4 +286,72 @@ async fn claude_exact_keeps_only_advice_that_can_be_read() {
             if call_id == "srvtoolu_3"
                 && matches!(&projection[..], [ExactContent::Text(text)] if text == "Measure first.")
     ));
+}
+
+#[tokio::test]
+async fn claude_exact_refuses_advisor_blocks_that_do_not_fit() {
+    let call =
+        |id: &str| json!({"type": "server_tool_use", "id": id, "name": "advisor", "input": {}});
+    let result = |id: &str, content: Value| json!({"type": "advisor_tool_result", "tool_use_id": id, "content": content});
+    let advice = |id: &str| {
+        result(
+            id,
+            json!({"type": "advisor_result", "text": "Measure first."}),
+        )
+    };
+    let tool = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {}});
+    let search = json!({"type": "server_tool_use", "id": "a", "name": "web_search", "input": {"query": "x"}});
+
+    for (blocks, reason) in [
+        (vec![search], "assistant block server_tool_use"),
+        (
+            vec![call("a"), result("a", json!({"type": "advisor_result"}))],
+            "missing source text",
+        ),
+        (
+            vec![
+                call("a"),
+                result("a", json!({"type": "advisor_result", "text": null})),
+            ],
+            "missing source text",
+        ),
+        (
+            vec![
+                call("a"),
+                result("a", json!({"type": "advisor_result", "text": ["x"]})),
+            ],
+            "missing source text",
+        ),
+        (vec![advice("a")], "has no original call a"),
+        (
+            vec![call("a"), advice("a"), advice("a")],
+            "has no original call a",
+        ),
+        (vec![tool("a"), advice("a")], "has no original call a"),
+        (vec![call("a"), call("a")], "repeated Claude call id a"),
+        (
+            vec![call("a"), advice("a"), call("a")],
+            "repeated Claude call id a",
+        ),
+        (vec![tool("a"), call("a")], "repeated Claude call id a"),
+        (vec![call("a"), tool("a")], "repeated Claude call id a"),
+        (
+            vec![tool("b"), call("a"), advice("a")],
+            "advisor result a inside an open tool call",
+        ),
+    ] {
+        let error = read(vec![json!({
+            "type": "assistant",
+            "sessionId": "session-1",
+            "uuid": "a-1",
+            "message": {"role": "assistant", "content": blocks}
+        })])
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("accepted, expected: {reason}"));
+        assert!(
+            matches!(&error, Error::Unsupported(text) if text.contains(reason)),
+            "{error:?}, expected: {reason}"
+        );
+    }
 }

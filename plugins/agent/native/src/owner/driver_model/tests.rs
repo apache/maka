@@ -2853,9 +2853,22 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .unwrap();
 }
 
-/// Copies a Codex chat into Maka, sends one more message there and returns the request that
-/// the provider gets for it.
-async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> Value {
+/// Copies a chat of another app into Maka, sends one more message there and returns the
+/// request that the provider gets for it.
+async fn continue_imported_chat(
+    app: &str,
+    rows: &[Value],
+    provider: &str,
+    protocol: &str,
+) -> Value {
+    let (root, file, chat_id) = match app {
+        "codex" => (
+            ".codex",
+            "sessions/rollout-chat.jsonl",
+            &rows[0]["payload"]["id"],
+        ),
+        _ => (".claude", "projects/demo/chat.jsonl", &rows[0]["sessionId"]),
+    };
     let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
     let requests = sent.clone();
     let mock = MockAiBuilder::new()
@@ -2872,11 +2885,11 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let ws_path = dir.path().join("ws");
-    let source = dir.path().join("sources/.codex");
+    let source = dir.path().join("sources").join(root);
     std::fs::create_dir_all(&ws_path).unwrap();
-    std::fs::create_dir_all(source.join("sessions")).unwrap();
+    std::fs::create_dir_all(source.join(file).parent().unwrap()).unwrap();
     let chat: String = rows.iter().map(|row| format!("{row}\n")).collect();
-    std::fs::write(source.join("sessions/rollout-chat.jsonl"), chat).unwrap();
+    std::fs::write(source.join(file), chat).unwrap();
     let conn_ids = setup_protocol_connections(
         dir.path(),
         &mock.base_url(),
@@ -2900,8 +2913,8 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
             "kind": "save_source",
             "revision": 0,
             "id": null,
-            "name": "Codex",
-            "location": {"kind": "codex", "path": source.to_string_lossy()}
+            "name": app,
+            "location": {"kind": app, "path": source.to_string_lossy()}
         }),
     )
     .await;
@@ -2911,7 +2924,7 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
         json!({
             "kind": "preview",
             "source": {"id": saved["sources"][0]["id"], "revision": saved["revision"]},
-            "entry": {"sessionId": rows[0]["payload"]["id"], "path": "sessions/rollout-chat.jsonl"},
+            "entry": {"sessionId": chat_id, "path": file},
             "digest": null,
             "after": 0
         }),
@@ -2956,9 +2969,83 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
 }
 
 #[tokio::test]
+async fn imported_claude_thinking_is_sent_without_its_signature() {
+    let mut parent = Value::Null;
+    let chat: Vec<Value> = [
+        ("user", json!({"type": "text", "text": "Plan the cache"})),
+        (
+            "assistant",
+            json!({"type": "thinking", "thinking": "I should ask.", "signature": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}}),
+        ),
+        (
+            "assistant",
+            json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {"type": "advisor_result", "text": "Measure first."}
+            }),
+        ),
+        (
+            "assistant",
+            json!({"type": "redacted_thinking", "data": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "text", "text": "I will measure first."}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (role, block))| {
+        let id = format!("row-{index}");
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:00:{index:02}.000Z"),
+            "message": {"id": id, "role": role, "content": [block]},
+        });
+        parent = json!(id);
+        row
+    })
+    .collect();
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    let blocks: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocks[..4], ["text", "tool_use", "tool_result", "text"]);
+    assert!(!blocks.iter().any(|kind| kind.contains("thinking")));
+    assert!(!body.to_string().contains("SIGNED"));
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await
+    .to_string();
+    assert!(body.contains("I should ask.") && !body.contains("SIGNED"));
+}
+
+#[tokio::test]
 async fn imported_custom_calls_are_sent_as_custom_calls() {
     let item = |payload: Value| json!({"type": "response_item", "payload": payload});
-    let request = continue_codex_chat(
+    let request = continue_imported_chat(
+        "codex",
         &[
             json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
             item(json!({
@@ -3014,7 +3101,8 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
 #[tokio::test]
 async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids() {
     let item = |payload: Value| json!({"type": "response_item", "payload": payload});
-    let request = continue_codex_chat(
+    let request = continue_imported_chat(
+        "codex",
         &[
             json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
             item(json!({
