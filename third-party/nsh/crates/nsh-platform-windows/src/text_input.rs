@@ -4967,12 +4967,28 @@ pub(crate) fn char_input_now(surface: &Rc<Surface>, text: &str) {
     if text.is_empty() || !input.config.borrow().editable {
         return;
     }
-    input.follow(&view);
-    let fit = input.fit(&text);
-    within_limit(&input, || type_text(&input, fit));
-    let changed = process(surface, &view, &input);
-    if changed {
-        key_press(surface, &view, key_of(fit));
+    let edit = || {
+        input.follow(&view);
+        let fit = input.fit(&text);
+        within_limit(&input, || type_text(&input, fit));
+        if process(surface, &view, &input) {
+            key_press(surface, &view, key_of(fit));
+        }
+    };
+    if crate::access::is_editor_sink(&view.state())
+        && input.narrow()
+        && input.config.borrow().caret_hidden
+        && alpha(
+            input
+                .anim_color
+                .get()
+                .unwrap_or(input.config.borrow().style.color),
+        ) == 0.0
+        && !input.is_composing()
+    {
+        surface.typing_in_sink(&view, edit);
+    } else {
+        edit();
     }
 }
 
