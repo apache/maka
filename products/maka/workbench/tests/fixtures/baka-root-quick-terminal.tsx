@@ -128,6 +128,7 @@ mount(() => {
   currentLocale.set(rawLocale);
   installWorkbenchLocaleCatalog();
 
+  const hidden = signal(false);
   const mode = signal<Mode>('baka');
   const bakaReady = signal(true);
   const localHost = signal(true);
@@ -492,6 +493,9 @@ mount(() => {
                 <Text style={{ ...captionTextStyle, color: C.text }}>Toggle Root Term</Text>
               </Button>
             </View>
+            <Button accessibilityLabel="Switch destination" onPress={() => hidden.set(!hidden())}>
+              <Text>Switch destination</Text>
+            </Button>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{startLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{watchLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -513,7 +517,18 @@ mount(() => {
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Each of={resources.scope() ? [resources.scope()!] : []} key={(scope) => scope}>
-              {() => <ResourcePane resources={resources} docked={true} />}
+              {() => (
+                <View
+                  style={{ flex: 1, flexDirection: 'column', display: hidden() ? 'none' : 'flex' }}
+                >
+                  <ResourcePane
+                    resources={resources}
+                    compact={mode() === 'baka'}
+                    hidden={hidden()}
+                    docked={true}
+                  />
+                </View>
+              )}
             </Each>
           </View>
         </View>

@@ -400,6 +400,7 @@ export function Workbench(props: {
   closeSide?(index: number): void;
   visible?(): boolean;
   navigationLabel?: string;
+  compactPreview?(): boolean;
   previewShown(): boolean;
   previewFullscreen?(): boolean;
   togglePreviewFullscreen?(): void;
@@ -421,14 +422,18 @@ export function Workbench(props: {
 }) {
   const terminalWidth = signal(48 * CELL);
   const preferredPreviewWidth = () =>
-    terminal ? terminalWidth() : sidebarPreferences.stage.value().width;
+    terminal
+      ? terminalWidth()
+      : props.compactPreview?.()
+        ? SECOND_WIDTH
+        : sidebarPreferences.stage.value().width;
   const fullscreen = () => props.previewFullscreen?.() ?? false;
   const card = () => props.card?.() ?? null;
   const layout = computed(() =>
     workbenchLayout(
       props.sidebarWidth(),
       fullscreen() || props.visible?.() === false ? 0 : (props.sides?.().length ?? 0),
-      props.previewShown() && !fullscreen(),
+      props.previewShown() && !fullscreen() && (!props.compactPreview?.() || canDockPreview()),
     ),
   );
   const preview = () => fullscreen() || layout().previewDocked;
@@ -525,6 +530,7 @@ export function Workbench(props: {
           backgroundColor: C.panel,
         };
   const overlayWidth = () => Math.min(SECOND_WIDTH, available());
+  const floatingWidth = () => (props.compactPreview?.() ? overlayWidth() : available());
   const SideCardDragProvider = sideCardDragContext().Provider;
   const sideCardVisible = () => !fullscreen() && !covered();
   const floatingCard = () => (
@@ -684,6 +690,24 @@ export function Workbench(props: {
         <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
         {terminal ? floatingCard() : null}
       </View>
+      <If when={props.compactPreview?.() && !stageDocked() && stageMounted()}>
+        <View
+          role="button"
+          accessibilityLabel={tr('Close side pane')}
+          disabled={!previewOverlay()}
+          onPress={props.closePreview}
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+            pointerEvents: previewOverlay() ? 'auto' : 'none',
+            backgroundColor: C.scrim,
+            opacity: stageOpacity.mul(0.5),
+          }}
+        />
+      </If>
       <If when={sideOverlay() && !previewOverlay()}>
         <View
           role="button"
@@ -783,7 +807,8 @@ export function Workbench(props: {
       }
       onResize={({ size }) => {
         if (terminal) terminalWidth.set(size);
-        else if (!fullscreen() && preview()) void sidebarPreferences.stage.set({ width: size });
+        else if (!fullscreen() && preview() && !props.compactPreview?.())
+          void sidebarPreferences.stage.set({ width: size });
       }}
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
@@ -812,13 +837,22 @@ export function Workbench(props: {
               position: 'absolute' as const,
               top: 0,
               bottom: 0,
-              [rtl() ? 'right' : 'left']:
-                props.previewShown() || motionless() ? 0 : available() + PANEL_INSET,
-              width: '100%' as const,
+              [rtl() ? 'left' : 'right']: 0,
+              transform:
+                motionless() || fullscreen()
+                  ? []
+                  : [
+                      {
+                        translateX: stageOpacity
+                          .sub(1)
+                          .mul((rtl() ? 1 : -1) * (floatingWidth() + PANEL_INSET)),
+                      },
+                    ],
+              width: !fullscreen() && props.compactPreview?.() ? overlayWidth() : ('100%' as const),
               zIndex: fullscreen() ? 0 : 11,
             }),
         pointerEvents: props.previewShown() ? 'box-none' : 'none',
-        opacity: motionless() ? stageOpacity : 1,
+        opacity: stageDocked() || motionless() ? stageOpacity : 1,
       }}
     >
       <If when={stageMounted()}>
@@ -882,6 +916,7 @@ export function Workbench(props: {
   let lastLayout = untracked(paneLayout);
   const stageMounted = signal(lastLayout.preview);
   const stageOpacity = createAnimatedValue(lastLayout.preview ? 1 : 0);
+  const stageCurve = Easing.bezier(...motion.easeCurve);
   const stageDocked = computed(() => fullscreen() || canDockPreview());
   const stageInRow = () =>
     stageDocked() && !fullscreen() && (!motionless() || props.previewShown());
@@ -895,22 +930,30 @@ export function Workbench(props: {
     const direct =
       from.fullscreen !== to.fullscreen || from.sides !== to.sides || !(props.visible?.() ?? true);
     // The fullscreen composer and the primary pane change visibility in the same commit.
-    if (!direct && !motionless() && (toggleStage || toggleSidebar)) {
+    const reduced = motionless();
+    const duration = stageDocked()
+      ? to.preview
+        ? motion.panelEnter
+        : motion.panelExit
+      : to.preview
+        ? motion.sheetEnter
+        : motion.sheetExit;
+    if (!direct && !reduced && ((toggleStage && stageDocked()) || toggleSidebar)) {
       pageFrame?.animateLayout({
         type: 'bezier',
-        bezier: [0.32, 0.72, 0, 1],
-        duration: dockDuration,
+        bezier: toggleStage ? [...motion.easeCurve] : [0.32, 0.72, 0, 1],
+        duration: toggleStage ? duration : dockDuration,
       });
     }
-    if (from.fullscreen !== to.fullscreen || (toggleStage && direct)) {
+    if (reduced || from.fullscreen !== to.fullscreen || (toggleStage && direct)) {
       stageOpacity.set(to.preview ? 1 : 0);
       stageMounted.set(to.preview);
     } else if (toggleStage) {
       if (to.preview) stageMounted.set(true);
       void stageOpacity
-        .timing(to.preview ? 1 : 0, { duration: motionless() ? 150 : dockDuration, easing: curve })
+        .timing(to.preview ? 1 : 0, { duration, easing: stageCurve })
         .then(({ finished }) => {
-          if (finished && !to.preview) stageMounted.set(false);
+          if (finished && !to.preview && !props.previewShown()) stageMounted.set(false);
         });
     }
   });

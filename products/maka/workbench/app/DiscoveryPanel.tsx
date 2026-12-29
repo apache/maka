@@ -18,6 +18,7 @@
  */
 import { BrandIcon } from './BrandIcon';
 import {
+  type JSX,
   cleanup,
   computed,
   effect,
@@ -91,6 +92,7 @@ import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
   Button,
+  IconButton,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -125,7 +127,8 @@ type Props = {
 
 type WorkspaceProps = Omit<Props, 'selection'> & {
   close(): void;
-  attach?(canLeave: () => boolean): void;
+  attach(leave?: (proceed?: () => void) => boolean): void;
+  header(action: JSX.Element): JSX.Element;
 };
 
 const formRow = {
@@ -931,7 +934,6 @@ export function DiscoveryDialog(
         label={tr('New discovery plan')}
         icon="plus"
         tone="quiet"
-        style={props.workspace ? { alignSelf: 'flex-start' } : undefined}
         disabled={busy() || deleting()}
         onPress={() => void edit(true)}
       />
@@ -1072,7 +1074,6 @@ export function DiscoveryDialog(
             </Each>
           </View>
         </If>
-        <If when={props.workspace}>{newPlan()}</If>
         <If when={!editing() && tasks().some((task) => task.backgroundFollowup)}>
           {action(
             showFollowups() ? 'Hide background follow-ups' : 'View background follow-ups',
@@ -1439,6 +1440,7 @@ export function DiscoveryDialog(
             {action('Keep editing', cancel)}
             <SettingsButton
               label={tr('Discard changes')}
+              fill={C.panel}
               tone="danger"
               onPress={() => {
                 const proceed = exit();
@@ -1520,28 +1522,41 @@ export function DiscoveryDialog(
   );
   if (props.workspace) {
     const attach = props.attach;
-    attach?.(() => leave());
-    cleanup(() => attach?.(() => true));
+    attach(leave);
+    cleanup(() => attach());
     const focused = signal(false);
     effect(() => {
       if (focused() && !hasOpenModalSurface())
         return keymap.bind('escape', cancel, { when: 'always' });
     });
     return (
-      <View
-        onFocusIn={() => focused.set(true)}
-        onFocusOut={() => focused.set(false)}
-        style={{
-          flex: 1,
-          minWidth: 0,
-          minHeight: 0,
-          paddingHorizontal: CARD_GAP,
-          paddingBottom: 2 * CARD_GAP,
-          gap: 12,
-        }}
-      >
-        {content()}
-      </View>
+      <>
+        {props.header(
+          <If when={!editing() && tasks().length > 0}>
+            <IconButton
+              icon="plus"
+              label={tr('New discovery plan')}
+              disabled={busy() || deleting()}
+              onPress={() => void edit(true)}
+            />
+          </If>,
+        )}
+        <View
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            paddingHorizontal: CARD_GAP,
+            paddingTop: CARD_GAP,
+            paddingBottom: 2 * CARD_GAP,
+            gap: 12,
+          }}
+        >
+          {content()}
+        </View>
+      </>
     );
   }
   return (

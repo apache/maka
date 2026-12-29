@@ -18,6 +18,7 @@
  */
 
 import test from 'node:test';
+import { bakaCapsuleLayout } from '../app/bakaCapsuleLayout.ts';
 import { workbenchAvatar, bakaAvatarStatusKey } from '../app/bakaAvatarState.ts';
 import {
   browserOrder,
@@ -42,6 +43,7 @@ import {
   observeBakaStream,
   prunePendingAccepted,
   sameSession,
+  selectedBakaRoot,
   selectAcceptTargets,
   shouldOpenBaka,
   SIDEBAR_WORK_BUCKETS,
@@ -51,6 +53,36 @@ import {
   workItemsOn,
   workMember,
 } from '../app/bakaWorkbenchCore.ts';
+
+test('a notification selects the Baka on its own computer once its catalog arrives', () => {
+  const sessions = new Map([['desk', 'inbox']]);
+  const sessionOn = (root) => sessions.get(root) ?? null;
+  const target = { rootId: 'lab', sessionId: 'inbox', kind: 'agent' };
+  assert.equal(selectedBakaRoot(target, sessionOn), null);
+  sessions.set('lab', 'inbox');
+  assert.equal(selectedBakaRoot(target, sessionOn), 'lab');
+  assert.equal(selectedBakaRoot({ ...target, sessionId: 'worker' }, sessionOn), null);
+  assert.equal(selectedBakaRoot({ ...target, kind: 'room' }, sessionOn), null);
+  assert.equal(selectedBakaRoot(null, sessionOn), null);
+});
+
+test('Baka reserves the whole capsule for reading targets on the selected computer', () => {
+  const computers = [{ rootId: 'desk', name: 'Desktop', online: true }];
+  const work = {
+    computers: () => computers,
+    appearance: (rootId) => ({ showCapsuleAvatar: rootId === 'desk' }),
+  };
+  const bounds = (rootId) => {
+    const layout = bakaCapsuleLayout(work, rootId);
+    return [layout.top + layout.height, layout.inset];
+  };
+  assert.deepEqual(bounds('desk'), [76, 82]);
+  computers.push({ rootId: 'lab', name: 'Laptop', online: false });
+  assert.deepEqual(bounds('desk'), [84, 90]);
+  assert.deepEqual(bounds('lab'), [54, 60]);
+  computers.shift();
+  assert.deepEqual(bounds('lab'), [44, 50]);
+});
 
 test('desktop startup respects session targets, explicit restores and WSL launches', () => {
   assert.equal(shouldOpenBaka(true, undefined, null, null), true);

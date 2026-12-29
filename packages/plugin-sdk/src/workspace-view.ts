@@ -117,6 +117,12 @@ export interface WorkspaceFileDropTarget {
 }
 
 export interface WorkspaceViewInput {
+  readonly stagePanel?: {
+    hidden(): boolean;
+    reveal(): void;
+    close(): void;
+    run(action: () => void): void;
+  };
   fileDropTarget?(sessionId: string): WorkspaceFileDropTarget | null;
   selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */

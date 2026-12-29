@@ -120,6 +120,7 @@ function actorLabel(actor: SessionAssetActor): string {
 }
 
 export function SessionInspector(props: {
+  embedded?: boolean;
   sessionId: string;
   workspacePath?: string;
   visible?(): boolean;
@@ -1229,35 +1230,44 @@ export function SessionInspector(props: {
       accessibilityLabel={tr('Session details')}
       style={{
         position: 'relative',
-        width: 272,
-        maxHeight: '100%',
-        flexShrink: 1,
-        minHeight: 0,
-        marginTop: props.floating ? 4 : 8,
-        marginBottom: 12,
-        marginRight: 12,
-        borderRadius: radius(12),
-        backgroundColor: panelColor(),
-        ...(props.floating
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              boxShadow: floatingElevation(),
-            }
-          : sheetStyle(12)),
-        overflow: 'hidden',
+        ...(props.embedded
+          ? { flex: 1, minHeight: 0 }
+          : {
+              width: 272,
+              maxHeight: '100%',
+              flexShrink: 1,
+              minHeight: 0,
+              marginTop: props.floating ? 4 : 8,
+              marginBottom: 12,
+              marginRight: 12,
+              borderRadius: radius(12),
+              backgroundColor: panelColor(),
+              ...(props.floating
+                ? {
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                    boxShadow: floatingElevation(),
+                  }
+                : sheetStyle(12)),
+              overflow: 'hidden',
+            }),
       }}
     >
-      <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
-        <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
-          <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
-          <If when={hasWorkspaceTab()}>
-            <InspectorTabButton id="workspace" label={tr('Workspace')} />
-          </If>
-        </ViewSegmentGroup>
-      </View>
-      <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
-
+      <If when={!props.embedded}>
+        <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
+          <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
+            <InspectorTabButton
+              id="assets"
+              label={tr('Assets')}
+              count={() => props.links().length}
+            />
+            <If when={hasWorkspaceTab()}>
+              <InspectorTabButton id="workspace" label={tr('Workspace')} />
+            </If>
+          </ViewSegmentGroup>
+        </View>
+        <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
+      </If>
       <View
         onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
         style={{ position: 'relative', flexShrink: 1, minHeight: 0 }}

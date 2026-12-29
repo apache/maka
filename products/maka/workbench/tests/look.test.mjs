@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
   PILL,
   contrast,
@@ -172,6 +173,17 @@ function compositeOver(rgbaHex, background) {
   };
   return `#${blend(0)}${blend(2)}${blend(4)}`;
 }
+
+test('Baka labels keep AA contrast over bright images and dark code', () => {
+  for (const dark of [false, true]) {
+    const { text, tint, labelBackground } = bakaCapsuleColors(dark);
+    for (const content of ['#ffffff', '#000000', '#ffef62', '#1b1f28']) {
+      const label = compositeOver(labelBackground, compositeOver(tint, content));
+      const ratio = contrast(compositeOver(text, label), label);
+      assert.ok(ratio >= 4.5, `${text} over ${content} has contrast ${ratio}`);
+    }
+  }
+});
 
 test('sideMarkPalette preserves composited contrast across all preset looks and avoids yellow link collisions', () => {
   for (const id of lookIds) {

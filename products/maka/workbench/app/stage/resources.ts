@@ -47,6 +47,7 @@ import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
+  WorkspaceViewInput,
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   createCurrentDiff,
@@ -174,6 +175,7 @@ export function createResources(
     runtime?: UiRuntime<JSX.Element> | null;
     sessions(): readonly string[];
     onToggle?(open: boolean): void;
+    stagePanel?(): WorkspaceViewInput['stagePanel'];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
     bakaSession?(): string | null;
@@ -428,6 +430,7 @@ export function createResources(
       focusRequest.set(true);
     }
     shown.set(true);
+    options.stagePanel?.()?.reveal();
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
@@ -990,6 +993,7 @@ export function createResources(
     fullscreen.set(false);
     shown.set(false);
     focusRequest.set(false);
+    options.stagePanel?.()?.close();
   };
 
   const openOverlay = (
@@ -1608,7 +1612,12 @@ export function createResources(
     const targetScope = scopeForSession(sessionId);
     if (!admitsScope(targetScope)) return;
     if (!canOpenTerminalFor(sessionId)) return;
-    if (shown() && sameScope(scope(), targetScope) && active() === 'terminals') {
+    if (
+      shown() &&
+      !options.stagePanel?.()?.hidden() &&
+      sameScope(scope(), targetScope) &&
+      active() === 'terminals'
+    ) {
       const onlyTerminal =
         openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
       if (onlyTerminal) {

@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { computed, type JSX, List, platform, reduceMotion, signal, Text, View } from 'nsh';
+import { computed, List, platform, reduceMotion, signal, Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
 import { LoadingIndicator } from './Loading';
-import { BakaComputer, handoffLabel } from './BakaTaskHeader';
+import { handoffLabel } from './BakaTaskHeader';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
 import {
   BOARD_WORK_BUCKETS,
@@ -50,7 +50,6 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
-  IconButton,
   isTouchIdiom,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -66,8 +65,6 @@ import {
   singleLineText,
   stateLayer,
   textTooltip,
-  ViewSegment,
-  ViewSegmentGroup,
 } from './ui';
 import { ContextMenu } from './Workbench';
 
@@ -587,16 +584,9 @@ function WorkBucketList(props: {
   );
 }
 
-export function BakaTaskBoard(props: {
-  work: BakaWorkbench;
-  close(): void;
-  discoveries(): JSX.Element;
-  newDiscovery?(): boolean;
-  canLeave?(): boolean;
-}) {
+export function BakaTaskBoard(props: { work: BakaWorkbench }) {
   const { work } = props;
   const name = () => work.appearance().displayName || tr('Baka');
-  const discovery = signal(false);
   const toggleBucket = (bucket: WorkBucket) => {
     animateDisclosure();
     work.toggleBoardBucket(bucket);
@@ -606,108 +596,29 @@ export function BakaTaskBoard(props: {
     buildWorkListModel(groups(), BOARD_WORK_BUCKETS, work.boardCollapsedBuckets()),
   );
   const reviewTargets = computed(() => visibleBucketItems(groups(), 'to_review'));
-  const segment = { height: 28, flex: 1, minWidth: 0, alignItems: 'center' } as const;
-  const segmentText = {
-    ...singleLineText,
-    fontSize: fontSizes.small,
-    fontWeight: fontWeights.medium,
-  };
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
-      <View
-        style={{
-          flexDirection: 'row',
-          paddingHorizontal: CARD_GAP,
-          paddingTop: CARD_GAP,
-          gap: CARD_GAP,
-          alignItems: 'center',
-        }}
-      >
-        <Icon name="inspector" size={15} color={C.secondary} />
-        <Text
-          tooltip={textTooltip(name)}
-          style={{
-            ...sidebarLabelStyle,
-            ...singleLineText,
-            minWidth: 0,
-            flexShrink: 1,
-            color: C.text,
-            fontWeight: fontWeights.semibold,
-          }}
-        >
-          {name()}
-        </Text>
-        <BakaComputer work={work} rootId={work.managerRootId()} />
-        <View style={{ flex: 1 }} />
-        <If when={!discovery()}>
-          <IconButton
-            icon="plus"
-            label={tr('New task')}
-            disabled={!work.canNewTask()}
-            onPress={work.newTask}
-          />
-        </If>
-        <IconButton icon="close" label={tr('Close')} onPress={props.close} />
-      </View>
-      <View style={{ padding: CARD_GAP }}>
-        <ViewSegmentGroup accessibilityLabel={tr('Tasks and discovery')}>
-          <ViewSegment
-            label={tr('Tasks')}
-            style={segment}
-            textStyle={segmentText}
-            selected={!discovery()}
-            onPress={() => {
-              if (discovery() && props.canLeave?.() !== false) discovery.set(false);
-            }}
-          />
-          <ViewSegment
-            label={tr('Discovery')}
-            style={segment}
-            textStyle={segmentText}
-            selected={discovery()}
-            onPress={() => discovery.set(true)}
-          />
-          <If when={props.newDiscovery?.()}>
-            <View
-              style={{
-                position: 'absolute',
-                end: 10,
-                top: 7,
-                width: 6,
-                height: 6,
-                borderRadius: 999,
-                backgroundColor: C.accent,
-                pointerEvents: 'none',
-              }}
-            />
-          </If>
-        </ViewSegmentGroup>
-      </View>
-      <If when={!discovery()} else={props.discoveries()}>
-        <If
-          when={model().rows.length > 0}
-          else={
-            <View style={{ flex: 1, minHeight: 0, paddingHorizontal: CARD_GAP }}>
-              <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
-                {tr('Tasks {name} is tracking appear here.', { name: name() })}
-              </Text>
-            </View>
-          }
-        >
-          <WorkBucketList
-            work={work}
-            model={model}
-            reviewTargets={reviewTargets}
-            collapsed={work.boardCollapsedBuckets}
-            toggleBucket={toggleBucket}
-            onAcceptAll={() => void work.acceptAllReview(reviewTargets())}
-            surface="card"
-            style={{ flex: 1, minHeight: 0 }}
-            contentStyle={{ paddingHorizontal: CARD_GAP, paddingBottom: CARD_GAP }}
-          />
-        </If>
-      </If>
-    </View>
+    <If
+      when={model().rows.length > 0}
+      else={
+        <View style={{ flex: 1, minHeight: 0, paddingHorizontal: CARD_GAP }}>
+          <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
+            {tr('Tasks {name} is tracking appear here.', { name: name() })}
+          </Text>
+        </View>
+      }
+    >
+      <WorkBucketList
+        work={work}
+        model={model}
+        reviewTargets={reviewTargets}
+        collapsed={work.boardCollapsedBuckets}
+        toggleBucket={toggleBucket}
+        onAcceptAll={() => void work.acceptAllReview(reviewTargets())}
+        surface="card"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingHorizontal: CARD_GAP, paddingBottom: CARD_GAP }}
+      />
+    </If>
   );
 }
 

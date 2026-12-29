@@ -179,6 +179,7 @@ import {
   captionTextStyle,
   controlStyle,
   inspectorLayoutTransition,
+  readingMotion,
   inspectorPanelMotionProps,
   toolbarControlStyle,
   type BrowserHeader,
@@ -272,7 +273,6 @@ import {
   routeKey,
   nativeModelSelection,
   backendName,
-  modelCaption,
 } from '../../../../products/maka/workbench/app/modelSelection';
 import type {
   BackendIdentity,
@@ -359,10 +359,7 @@ import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import type { BakaChatActions } from '../../../../products/maka/workbench/app/BakaCapsule';
-import {
-  DiscoveryDialog,
-  DiscoveryPanel,
-} from '../../../../products/maka/workbench/app/DiscoveryPanel';
+import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
@@ -602,7 +599,8 @@ export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
-  bakaChat(): BakaChatActions | null;
+  bakaCapsule(): BakaChatActions | null;
+  details(): JSX.Element;
   inspectorInset(): number;
   inspectorSideBySide(): boolean;
   trajectoryWideDrawerOpen?(): boolean;
@@ -751,6 +749,7 @@ type ConversationProps = {
   restartBaka?(): Promise<void>;
   /** Replaces the plain title on Baka conversations when multiple computers are available. */
   bakaHeaderSlot?(): JSX.Element | undefined;
+  bakaPanel?: import('../../../../products/maka/workbench/app/bakaWorkbench').BakaWorkbench['panel'];
   bakaCapsuleInset?: number;
   chooseModel?(): void;
   /** Opens the Automations workspace scoped to this conversation. */
@@ -1111,13 +1110,13 @@ export function Conversation(props: ConversationProps) {
   // Memoize by value so watchBakaOutbox readThrough ticks do not restart inspector effects.
   const stableBakaView = computed(() => bakaView());
   const stableBakaTurns = computed(() => baka.turns());
-  const bakaMainChat = () =>
+  const bakaMain = () =>
     bakaView() === 'baka' &&
-    reading() === 'chat' &&
     !props.compact &&
     !props.side &&
     (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
     platform.os !== 'web';
+  const bakaMainChat = () => bakaMain() && reading() === 'chat';
   const historyEnd = createHistoryEnd({ signal, untracked });
   const { readingSize, readingSizeMeasured, historyBelow, historyAwayFromEnd } = historyEnd;
   const readingRowWidth = () =>
@@ -1854,8 +1853,9 @@ export function Conversation(props: ConversationProps) {
       Boolean(props.restartBaka) &&
       props.bakaSession?.() === sessionId,
   );
-  const historyInset = () => (isBakaHeader() && bakaMainChat() ? (props.bakaCapsuleInset ?? 0) : 0);
-  const floatingBaka = () => historyInset() > 0;
+  const capsuleInset = () => (isBakaHeader() && bakaMain() ? (props.bakaCapsuleInset ?? 0) : 0);
+  const floatingBaka = () => capsuleInset() > 0;
+  const historyInset = () => (reading() === 'chat' ? capsuleInset() : 0);
   const historyViewport = (frame: { pagePosition: Point; bounds: Bounds }) => ({
     top: frame.pagePosition.y + historyInset(),
     height: frame.bounds.size.height - historyInset(),
@@ -3133,7 +3133,7 @@ export function Conversation(props: ConversationProps) {
   let pendingTrajectoryAnchor: string | null = null;
   const selectTrajectory = (key: string) => {
     if (selectedTrajectory() === null && !trajectorySideBySide()) pendingTrajectoryAnchor = key;
-    if (inspectorOpen()) inspectorOpen.set(false);
+    if (inspectorOpen()) setInspectorOpen(false);
     trajectorySelection.set(key);
   };
   const openTrajectoryRequestExpanded = (key: string) => {
@@ -5262,7 +5262,12 @@ export function Conversation(props: ConversationProps) {
       if (!(await resetHistory({ kind: 'start' }, null, undefined, () => navigation() === target)))
         return;
       if (navigation() === target)
-        list?.scrollToIndex({ index: 0, viewPosition: 0, animated: false });
+        list?.scrollToIndex({
+          index: 0,
+          viewPosition: 0,
+          viewOffset: historyInset(),
+          animated: false,
+        });
     } finally {
       if (navigation() === target) navigation.set(null);
     }
@@ -7422,7 +7427,16 @@ export function Conversation(props: ConversationProps) {
   });
   const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
   const SCAN_PUBLISH_THROTTLE_MS = 250;
-  const inspectorOpen = signal(false);
+  const standaloneInspector = signal(false);
+  const panel = () => (floatingBaka() ? props.bakaPanel : undefined);
+  const inspectorOpen = () => (panel() ? panel()!.current() === 'details' : standaloneInspector());
+  const inspectorVisible = () => props.visible() || panel()?.current() === 'details';
+  const setInspectorOpen = (open: boolean) => {
+    const owner = panel();
+    if (!owner) standaloneInspector.set(open);
+    else if (open) owner.select('details');
+    else if (owner.current() === 'details') owner.close();
+  };
   const inspectorMounted = signal(false);
   const assetsFocusTick = signal(0);
   const olderScanComplete = signal(false);
@@ -7738,7 +7752,7 @@ export function Conversation(props: ConversationProps) {
     clearStreamingFlushTimer();
     streamingFlushTimer = setTimeout(() => {
       streamingFlushTimer = undefined;
-      if (alive && inspectorOpen() && props.visible()) flushDeferredStreamingRows();
+      if (alive && inspectorOpen() && inspectorVisible()) flushDeferredStreamingRows();
     }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
@@ -7920,7 +7934,7 @@ export function Conversation(props: ConversationProps) {
       if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
-    if (!props.visible()) {
+    if (!inspectorVisible()) {
       clearStreamingFlushTimer();
       return;
     }
@@ -7936,13 +7950,13 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen() || !props.visible()) return;
+    if (!inspectorOpen() || !inspectorVisible()) return;
     const activeTurn = runTurn();
     untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
-    if (!inspectorOpen() || !props.visible() || stableBakaView() !== 'baka') return;
+    if (!inspectorOpen() || !inspectorVisible() || stableBakaView() !== 'baka') return;
     void stableBakaTurns();
     void olderScanComplete();
     untracked(() => {
@@ -7958,7 +7972,7 @@ export function Conversation(props: ConversationProps) {
       olderScanComplete.set(false);
       return;
     }
-    if (!props.visible()) return;
+    if (!inspectorVisible()) return;
     const view = stableBakaView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
@@ -8111,7 +8125,7 @@ export function Conversation(props: ConversationProps) {
   const jumpToAsset = (link: SessionLink) => {
     if (!alive) return;
     const anchor = link.latestAnchor;
-    const isFloating = floatingInspector();
+    const isFloating = panel()?.floating() ?? floatingInspector();
     const scanDone = olderScanComplete();
     const notifyUnavailable = () => {
       toast.show({
@@ -8147,7 +8161,7 @@ export function Conversation(props: ConversationProps) {
       turnToc.cancelPendingJump();
       const seq = ++assetJumpSeq;
       const isCurrent = () => alive && seq === assetJumpSeq;
-      if (isFloating) inspectorOpen.set(false);
+      if (isFloating) setInspectorOpen(false);
       reading.set('chat');
       if (resolved.kind === 'loaded') {
         showAnchor(resolved.entryKey, true);
@@ -8216,7 +8230,7 @@ export function Conversation(props: ConversationProps) {
     turnToc.cancelPendingJump();
     const seq = ++assetJumpSeq;
     const isCurrent = () => alive && seq === assetJumpSeq;
-    if (isFloating) inspectorOpen.set(false);
+    if (isFloating) setInspectorOpen(false);
     if (loaded) {
       if (reading() === 'chat' && showAnchor(anchor.entryKey, true)) return;
       try {
@@ -8748,11 +8762,11 @@ export function Conversation(props: ConversationProps) {
     if (item?.kind !== 'row' && item?.kind !== 'sources') return;
     selectedSourceKey.set(item.sources === latestAnswerSources() ? null : key);
     assetsFocusTick.set(assetsFocusTick() + 1);
-    inspectorOpen.set(true);
+    setInspectorOpen(true);
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
-  const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  const floatingInspector = () => !panel() && inspectorOpen() && !inspectorSideBySide();
   type OrderedExportableItem =
     | { kind: 'row'; rowId: string; row: Row }
     | { kind: 'baka'; message: BakaTranscriptMessage };
@@ -8926,7 +8940,7 @@ export function Conversation(props: ConversationProps) {
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
     if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
-      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+      return keymap.bind('escape', () => setInspectorOpen(false), { when: 'always' });
     }
   });
   effect(() => {
@@ -9059,36 +9073,46 @@ export function Conversation(props: ConversationProps) {
   };
   const toggleInspector = () => {
     selectedSourceKey.set(null);
-    inspectorOpen.set(!inspectorOpen());
+    setInspectorOpen(!inspectorOpen());
   };
-  const bakaChat: BakaChatActions = {
+  const backToChat = () => chooseReading({ owner: sessionId, mode: 'chat' });
+  const capsuleActions: BakaChatActions = {
     empty: isSessionEmpty,
-    model: () => {
-      const current = backend();
-      const details = modelDetails();
-      const caption = modelCaption(current, details);
-      const runtime = current?.kind === 'executor' && current.selection.settings.runtime;
-      if (!runtime || (details.kind === 'ready' && details.choice.sourceName === runtime))
-        return caption;
-      return `${caption} · ${runtime}`;
-    },
-    chooseModel: () => props.chooseModel?.(),
-    role: appliedRole,
-    toggleInspector,
+    reading,
     trajectory: () => chooseReading({ owner: sessionId, mode: 'trajectory' }),
-    discovery: (close) => (
-      <DiscoveryDialog
-        host={host}
-        sessionId={sessionId}
-        selection={discoverySelection}
-        openWorker={openWorker}
-        chooseModel={() => props.chooseModel?.()}
-        close={close}
-      />
-    ),
+    backToChat,
   };
+  const renderInspector = (embedded: boolean) => (
+    <SessionInspector
+      embedded={embedded}
+      sessionId={sessionId}
+      workspacePath={isBakaHeader() ? undefined : workspace() || undefined}
+      visible={inspectorVisible}
+      floating={!inspectorSideBySide()}
+      assetsFocusTick={assetsFocusTick}
+      activeWorktree={isBakaHeader() ? undefined : props.activeWorktree}
+      selectWorktree={isBakaHeader() ? undefined : props.selectWorktree}
+      sources={isBakaHeader() ? undefined : props.sources}
+      answerSources={inspectorSources}
+      links={inspectorLinks}
+      scanError={assetsScanError}
+      openSessionLink={props.openLink}
+      openHistoryAttachment={openHistoryAttachment}
+      jumpToAsset={jumpToAsset}
+      openLink={openLink}
+      openChanges={
+        isBakaHeader()
+          ? undefined
+          : (props.openChangesWithWorktree ?? (props.changes ? () => props.changes!() : undefined))
+      }
+      openFiles={isBakaHeader() ? undefined : props.files}
+      openLaunchpad={isBakaHeader() ? undefined : props.openLaunchpad}
+      openPullRequest={isBakaHeader() ? undefined : props.openPullRequest}
+    />
+  );
   const ownHandle: ConversationHandle = {
-    bakaChat: () => (floatingBaka() && !floatingInspector() ? bakaChat : null),
+    details: () => renderInspector(true),
+    bakaCapsule: () => (floatingBaka() && !floatingInspector() ? capsuleActions : null),
     navigateAdjacentTurn,
     newDiscovery: () => {
       const latest = baka.latest();
@@ -9104,7 +9128,7 @@ export function Conversation(props: ConversationProps) {
         const layout = trajectoryContainerLayout();
         if (layout.kind === 'docked') return layout.width;
       }
-      return inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
+      return !panel() && inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
     },
     inspectorSideBySide: () =>
       (reading() === 'trajectory' &&
@@ -11132,7 +11156,7 @@ export function Conversation(props: ConversationProps) {
   );
   let inspectorSlot: ViewRef | undefined;
   const inspectorShown = () =>
-    inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
+    !panel() && inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
   const inspectorDocked = () => inspectorShown() && inspectorSideBySide();
   const inspectorMotion = computed(() =>
     inspectorPanelMotionProps(inspectorSideBySide() ? 'docked' : 'floating'),
@@ -11166,6 +11190,7 @@ export function Conversation(props: ConversationProps) {
   const header = () => {
     return (
       <Header
+        backToChat={reading() === 'trajectory' ? backToChat : undefined}
         title={
           displayTitle() === null
             ? tr('New conversation')
@@ -11385,8 +11410,17 @@ export function Conversation(props: ConversationProps) {
             width: '100%',
           }}
         >
-          <If when={reading() === 'trajectory'}>
+          <Presence
+            when={reading() === 'trajectory'}
+            {...readingMotion}
+            style={
+              reading() === 'trajectory'
+                ? { flexShrink: 0 }
+                : { position: 'absolute', top: 0, left: 0, right: 0, pointerEvents: 'none' }
+            }
+          >
             <TrajectoryToolbar
+              capsuleInset={capsuleInset()}
               query={trajectoryQuery}
               search={(value) => trajectoryQuery.set(value)}
               durationMode={trajectoryDurationMode}
@@ -11421,7 +11455,7 @@ export function Conversation(props: ConversationProps) {
               selectedKey={trajectorySelection}
               searchMatches={trajectorySearchKeys}
             />
-          </If>
+          </Presence>
           <View
             onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
             style={{
@@ -11520,7 +11554,7 @@ export function Conversation(props: ConversationProps) {
                   ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}
               }
-              fadingEdgeLength={floatingBaka() ? { start: historyInset() } : undefined}
+              fadingEdgeLength={historyInset() ? { start: 32 } : undefined}
               // The list spans the margins too, so the wheel scrolls it anywhere
               // beside the reading column; the opposite content inset keeps that
               // column centered in the window.
@@ -11598,7 +11632,7 @@ export function Conversation(props: ConversationProps) {
             >
               {entryRow}
             </List>
-            <If when={platform.idiom !== 'terminal' && historyAbove()}>
+            <If when={platform.idiom !== 'terminal' && !historyInset() && historyAbove()}>
               <HistoryEdgeFade inset={railInset} />
             </If>
             <If when={platform.idiom !== 'terminal' && historyBelow()}>
@@ -11861,7 +11895,7 @@ export function Conversation(props: ConversationProps) {
         <If when={inspectorShown() && !inspectorSideBySide()}>
           <View
             accessibilityElementsHidden
-            onPress={() => inspectorOpen.set(false)}
+            onPress={() => setInspectorOpen(false)}
             style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
           />
         </If>
@@ -11918,32 +11952,7 @@ export function Conversation(props: ConversationProps) {
                     ]
               }
             >
-              <SessionInspector
-                sessionId={sessionId}
-                workspacePath={isBakaHeader() ? undefined : workspace() || undefined}
-                visible={props.visible}
-                floating={!inspectorSideBySide()}
-                assetsFocusTick={assetsFocusTick}
-                activeWorktree={isBakaHeader() ? undefined : props.activeWorktree}
-                selectWorktree={isBakaHeader() ? undefined : props.selectWorktree}
-                sources={isBakaHeader() ? undefined : props.sources}
-                answerSources={inspectorSources}
-                links={inspectorLinks}
-                scanError={assetsScanError}
-                openSessionLink={props.openLink}
-                openHistoryAttachment={openHistoryAttachment}
-                jumpToAsset={jumpToAsset}
-                openLink={openLink}
-                openChanges={
-                  isBakaHeader()
-                    ? undefined
-                    : (props.openChangesWithWorktree ??
-                      (props.changes ? () => props.changes!() : undefined))
-                }
-                openFiles={isBakaHeader() ? undefined : props.files}
-                openLaunchpad={isBakaHeader() ? undefined : props.openLaunchpad}
-                openPullRequest={isBakaHeader() ? undefined : props.openPullRequest}
-              />
+              {renderInspector(false)}
             </Presence>
           </View>
         </If>

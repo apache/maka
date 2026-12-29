@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, View } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentFileEntry,
@@ -704,7 +704,21 @@ export function StageLaunchpad(props: {
                   activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Icon name={card().icon} size={16} color={C.secondary} />
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignSelf: 'stretch',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <Icon name={card().icon} size={16} color={C.secondary} />
+                    <If when={card().id === 'root-quick-terminal'}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {keymap.label('ctrl+`')}
+                      </Text>
+                    </If>
+                  </View>
                   <Text
                     style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
                   >
