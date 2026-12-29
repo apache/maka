@@ -120,27 +120,9 @@ async fn pending_remote_work(
 }
 
 #[tokio::test]
-async fn rejected_remote_archive_stays_in_progress_and_retries_until_handoff() {
-    use futures_util::future::BoxFuture;
+async fn settling_remote_worker_marks_done_and_enqueues_mark_read_without_archiving() {
     use maka_agent_state::cross_root::NextOutgoingPerRoot;
-    use maka_capabilities::call::Attachments;
-    use maka_host_runtime::application::{RootCallError, RootRouter};
 
-    struct BusyWorker;
-    impl RootRouter for BusyWorker {
-        fn call<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a str,
-            _: &'a str,
-            request: Value,
-            _: Attachments,
-            _: Option<Uuid>,
-        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
-            assert_eq!(request["operation"]["action"]["binding"]["kind"], "archive");
-            Box::pin(async { Err(RootCallError::Rejected("busy".into())) })
-        }
-    }
     let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
     let fx = Boundary::open(mock, true).await;
     fx.owner.stop_baka_wake().await;
@@ -151,32 +133,31 @@ async fn rejected_remote_archive_stays_in_progress_and_retries_until_handoff() {
     let (rev, mut watch) = fx.owner.work_watch(&member).await.unwrap();
     let run = watch.remote.as_ref().unwrap().snapshot.run.unwrap();
     watch.notified = Some(run);
+    watch.report = Report::Pending;
     fx.owner
-        .settle_worker(manager, &worker, rev, watch, run, true)
+        .settle_worker(manager, &worker, rev, watch, Some((worker.clone(), run)))
         .await
         .unwrap();
     let writer = fx.owner.store.data_writer().unwrap();
-    let due = async || {
-        writer
-            .query(NextOutgoingPerRoot {
-                owner: fx.owner.run_owner(),
-                now: i64::MAX,
-                exclude_roots: vec![],
-                limit: 1,
-            })
-            .await
-            .unwrap()
-            .ready
-    };
-    let dispatch = async |entry| {
-        fx.owner
-            .dispatch_outbox_entry(&BusyWorker, writer.clone(), entry, &fx.owner.stop)
-            .await
-            .unwrap();
-    };
-    let entry = due().await.pop().unwrap();
-    let id = entry.op_id.clone();
-    dispatch(entry).await;
+    let due = writer
+        .query(NextOutgoingPerRoot {
+            owner: fx.owner.run_owner(),
+            now: i64::MAX,
+            exclude_roots: vec![],
+            limit: 4,
+        })
+        .await
+        .unwrap()
+        .ready;
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        due[0].request["operation"]["action"]["binding"]["kind"],
+        "mark_read"
+    );
+    assert_eq!(
+        due[0].request["operation"]["action"]["binding"]["run"],
+        json!(run)
+    );
     let item = fx
         .owner
         .baka_work_items()
@@ -185,21 +166,141 @@ async fn rejected_remote_archive_stays_in_progress_and_retries_until_handoff() {
         .items
         .pop()
         .unwrap();
-    assert_eq!(item.bucket, WorkBucket::InProgress);
+    assert_eq!(item.bucket, WorkBucket::Done);
     assert!(!item.members[0].archived);
-    let retry = due()
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn work_write_isolates_revision_conflict_in_concurrent_batch_and_does_not_swallow_rollback_failed()
+ {
+    let revision_err = RootError::RevisionConflict {
+        expected: "1".into(),
+        actual: "2".into(),
+    };
+    assert!(WorkWrite::isolated_rejection(&revision_err));
+    assert!(is_watch_revision_conflict(&revision_err));
+    assert!(is_watch_revision_conflict(&RootError::StatementRejected {
+        cause: Arc::new(RootError::RevisionConflict {
+            expected: "1".into(),
+            actual: "2".into(),
+        }),
+        diagnostic: String::new(),
+    }));
+    let rollback_err = RootError::RollbackFailed {
+        cause: Arc::new(RootError::RevisionConflict {
+            expected: "1".into(),
+            actual: "2".into(),
+        }),
+        cleanup: rusqlite::Error::InvalidQuery,
+    };
+    assert!(!is_watch_revision_conflict(&rollback_err));
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let member = pending_remote_work(&fx, manager, WorkMode::Delegated, false).await;
+    let worker = member.qualified_id();
+    let (rev, mut watch) = fx.owner.work_watch(&member).await.unwrap();
+    let run = watch.remote.as_ref().unwrap().snapshot.run.unwrap();
+    watch.notified = Some(run);
+    watch.report = Report::Pending;
+    // Advance watch revision so the stale WorkWrite will hit RevisionConflict.
+    fx.owner
+        .baka
+        .storage
+        .batch(vec![
+            Baka::mutation(watch_key(&worker), rev, &watch).unwrap(),
+        ])
         .await
-        .pop()
-        .expect("rejection must not retire the archive");
-    assert_eq!(retry.op_id, id);
-    assert!(retry.next_attempt > 0);
-    fx.mutate(
-        "changeBakaWorkItem",
-        json!({"kind":"set_mode","mode":"direct","id":worker}),
-    )
-    .await;
-    dispatch(retry).await;
-    assert!(due().await.is_empty());
+        .unwrap();
+
+    let mut stale = fx.owner.work_write().unwrap();
+    let mut settled = watch;
+    settled.report = Report::Idle;
+    stale.put(watch_key(&worker), rev, &settled).unwrap();
+
+    let writer = fx.owner.store.data_writer().unwrap();
+    let sibling_key = "concurrent_sibling_marker".to_owned();
+    let sibling = fx
+        .owner
+        .baka
+        .storage
+        .prepare_statement(
+            vec![Baka::mutation(sibling_key.clone(), None, &json!({"ok": true})).unwrap()],
+            &writer,
+        )
+        .unwrap();
+
+    // Submit the stale WorkWrite and an unrelated sibling write concurrently on the same writer.
+    let (stale_res, sibling_res) = tokio::join!(writer.write(stale), writer.write(sibling));
+    assert!(
+        is_watch_revision_conflict(&stale_res.unwrap_err()),
+        "stale WorkWrite must fail with RevisionConflict"
+    );
+    sibling_res.expect("sibling write in the same batch must commit cleanly");
+    let (_, stored) = fx.owner.baka.read::<Value>(&sibling_key).await.unwrap();
+    assert_eq!(stored, Some(json!({"ok": true})));
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgraded_standalone_archived_done_work_item_survives_wake_pass() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let worker = fx.create_session_with_tools("Historical Done", &[]).await;
+    let root_id = fx.owner.data_source.state_domain.clone();
+    let item_id = format!("maka://root/{root_id}/session/{worker}");
+
+    // Archive the worker and seed the post-v121 materialized standalone WorkItemRecord + Watch.
+    fx.owner
+        .store
+        .set_session_archived::<Value>(&worker, true, now())
+        .await
+        .unwrap();
+    let mut write = fx.owner.work_write().unwrap();
+    let record = WorkItemRecord {
+        id: item_id.clone(),
+        mode: WorkMode::Delegated,
+        members: BTreeSet::from([WorkMemberRef {
+            root_id: root_id.clone(),
+            session_id: worker.clone(),
+        }]),
+        updated_at: now(),
+        ..Default::default()
+    };
+    let watch = Watch {
+        mode: WorkMode::Delegated,
+        adopted: false,
+        work_item_id: Some(item_id.clone()),
+        notified: Some(RunId::new()),
+        report: Report::Idle,
+        remote: None,
+    };
+    write
+        .put(format!("{ITEMS}{item_id}"), None, &record)
+        .unwrap();
+    write.put(watch_key(&worker), None, &watch).unwrap();
+    write.writer.clone().write(write).await.unwrap();
+
+    // Running wake pass must keep the historical standalone Done work item on the board.
+    fx.owner.run_baka_wake_pass().await.unwrap();
+    let board = fx.owner.baka_work_items().await.unwrap();
+    assert_eq!(board.session_id.as_deref(), Some(manager));
+    let item = board
+        .items
+        .iter()
+        .find(|i| i.id == item_id)
+        .expect("historical standalone Done item must survive wake pass");
+    assert_eq!(item.bucket, WorkBucket::Done);
+    assert_eq!(item.members.len(), 1);
+    assert_eq!(item.members[0].session_id, worker);
+    assert!(item.members[0].archived);
     fx.shutdown().await;
 }
 

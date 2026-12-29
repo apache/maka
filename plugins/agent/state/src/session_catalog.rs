@@ -45,11 +45,11 @@ pub use composition::ControlledStatement;
 mod index;
 mod planned;
 mod query;
-pub use index::mark_archived_worker_read_in_tx;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
     refresh_snapshot_activity, run_status,
 };
+pub use index::{mark_archived_worker_read_in_tx, mark_worker_run_read_in_tx};
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
 pub(crate) use query::{member_activity_sql, read_member_activity, records_in_snapshot};

@@ -477,6 +477,10 @@
       "plugins/agent/state/migrations/0120_remove_work_acceptance.sql": {
         "version": 120,
         "sha384": "65c349b5f0c27b884e69898e44cc796cbbf0ae6bab0a1151aa0ead8bae805e2e2c0f14e4eb73b3d798286ea1362a70da"
+      },
+      "plugins/agent/state/migrations/0121_restore_scheduled_baka_workers.sql": {
+        "version": 121,
+        "sha384": "47ea2a717156b7153aa635b9aa16e7d8f565a417aaf9e42a08aa4150aace8a88ee37498811655cac4abb42620b3c3a02"
       }
     },
     "checkpoint-repository": {

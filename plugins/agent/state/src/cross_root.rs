@@ -781,6 +781,29 @@ impl WorkTarget {
         Ok(())
     }
 
+    pub fn verify_native(&self, db: &Connection) -> Result<bool, StoreError> {
+        let adopted: Option<i64> = db
+            .query_row(
+                "SELECT coalesce(json_extract(route_json,'$.adopted'), 0)
+                 FROM agent_cross_root_watches
+                 WHERE owner=? AND session=? AND message=?
+                   AND json_extract(route_json,'$.bindingId')=?",
+                params![
+                    serde_json::to_string(&self.owner)?,
+                    self.session,
+                    work_key(&self.root, &self.manager),
+                    self.binding_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match adopted {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Err(crate::store::invalid("cross_root_worker_not_bound")),
+        }
+    }
+
     pub fn is_rejection(error: &StoreError) -> bool {
         matches!(error.underlying(), StoreError::InvalidTransition(reason)
             if matches!(reason.as_str(), "baka_work_binding_conflict" | "cross_root_worker_not_bound"))

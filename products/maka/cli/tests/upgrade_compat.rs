@@ -8337,9 +8337,12 @@ async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
         maka_event_log::content::register_sql_functions(&db).unwrap();
         revert_room_agent_migration(&db);
         assert_eq!(
-            db.execute("DELETE FROM _sqlx_migrations WHERE version=120", [])
-                .unwrap(),
-            1
+            db.execute(
+                "DELETE FROM _sqlx_migrations WHERE version IN (120,121)",
+                []
+            )
+            .unwrap(),
+            2
         );
         db.execute(
             "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json)
@@ -8653,7 +8656,7 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
             }
             revert_room_agent_migration(&db);
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120)",
+                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120,121)",
                 [],
             )
             .unwrap();
@@ -9343,7 +9346,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         revert_room_agent_migration(&conn);
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120, 121)",
             [],
         )
         .unwrap();

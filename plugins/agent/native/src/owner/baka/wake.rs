@@ -63,8 +63,6 @@ pub(super) enum Report {
     #[default]
     Idle,
     Pending,
-    Archiving(Uuid),
-    Archived,
 }
 
 #[derive(Deserialize)]
@@ -552,10 +550,16 @@ impl Owner {
                     && watch.report == Report::Pending
                     && !snapshot.member.working
                 {
-                    let archive = !snapshot.member.archived
+                    let mark_read = (!watch.adopted
+                        && !snapshot.member.archived
                         && !snapshot.member.failed
-                        && !snapshot.member.waiting;
-                    self.settle_worker(&baka, &worker, revision, watch, run, archive)
+                        && !snapshot.member.waiting
+                        && snapshot
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|t| *t != Terminal::Failed))
+                    .then(|| (worker.clone(), run));
+                    self.settle_worker(&baka, &worker, revision, watch, mark_read)
                         .await?;
                     continue;
                 }
@@ -583,9 +587,7 @@ impl Owner {
                 continue;
             }
             let stored = sessions.remove(&worker);
-            if stored.as_ref().is_some_and(|s| s.archived)
-                && (watch.work_item_id.is_some() || watch.report == Report::Archived)
-            {
+            if stored.as_ref().is_some_and(|s| s.archived) && watch.work_item_id.is_some() {
                 continue;
             }
             let Some(stored) = stored.filter(|s| !s.archived) else {
@@ -639,15 +641,12 @@ impl Owner {
             };
             if watch.notified == Some(latest.run) {
                 if watch.report == Report::Pending && consumed.contains(&latest.run) {
-                    self.settle_worker(
-                        &baka,
-                        &worker,
-                        Some(revision),
-                        watch,
-                        latest.run,
-                        latest.terminal != Some(Terminal::Failed),
-                    )
-                    .await?;
+                    let mark_read = (!watch.adopted
+                        && latest.terminal.is_some()
+                        && latest.terminal != Some(Terminal::Failed))
+                    .then(|| (worker.clone(), latest.run));
+                    self.settle_worker(&baka, &worker, Some(revision), watch, mark_read)
+                        .await?;
                 }
                 continue;
             }
