@@ -37,6 +37,7 @@
 | `maka-process` | [`process/`](process/src/lib.rs) | Child process groups, pipes, ConPTY/Unix PTY streams, and physical cleanup tracking |
 | `maka-network` | [`network/`](network/src/lib.rs) | TLS/HTTP client pool, proxy routing, and destination-restricted gateways |
 | `maka-computer-use` | [`computer-use/`](computer-use/README.md) | Independent JavaScript REPL driving native desktop accessibility and browser connectors |
+| `maka-desktop-script` | [`desktop-script/`](desktop-script/src/lib.rs) | Script engine that takes a desktop goal to its answer in one model reply (macOS Accessibility) |
 | `maka-transport` | [`transport/`](transport/src/lib.rs) | Framed local IPC and RPC streams between shells/CLIs and the Host |
 | `maka-background-health` | [`background-health/`](background-health/src/lib.rs) | Liveness and resource probes for background tasks |
 | `maka-presentation` | [`presentation/`](presentation/src/lib.rs) | Shared tool-activity and transcript presentation descriptors |

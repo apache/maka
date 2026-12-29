@@ -113881,6 +113881,278 @@ export const contracts: {
     interface: {
       kind: 'service',
       methods: {
+        bakadive: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              goal: {
+                type: 'string',
+                description: "The user's whole request, unchanged.",
+              },
+            },
+            required: ['goal'],
+            title: 'BakadiveRequest',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              target: {
+                type: ['string', 'null'],
+              },
+              observation: {
+                type: ['string', 'null'],
+              },
+              executed: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              stop: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerStop',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              unknownStep: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              elements: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ComputerElement',
+                },
+              },
+              frame: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerFrame',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              results: {
+                type: 'array',
+                items: true,
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['executed', 'elements', 'results'],
+            title: 'ComputerReply',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              ComputerStop: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  reason: {
+                    type: 'string',
+                  },
+                  nextStep: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                required: ['reason', 'nextStep'],
+              },
+              ComputerElement: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      id: {
+                        type: ['string', 'null'],
+                      },
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      point: {
+                        type: 'array',
+                        items: {
+                          type: 'number',
+                          format: 'double',
+                        },
+                        minItems: 2,
+                        maxItems: 2,
+                      },
+                      value: {
+                        type: ['string', 'null'],
+                      },
+                      checked: {
+                        type: ['boolean', 'null'],
+                      },
+                      focused: {
+                        type: ['boolean', 'null'],
+                      },
+                      bounds: {
+                        type: ['array', 'null'],
+                        items: {
+                          type: 'integer',
+                          format: 'int32',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                      },
+                    },
+                    required: ['role', 'name', 'point'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      type: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['role', 'name', 'type'],
+                  },
+                ],
+              },
+              ComputerFrame: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  width: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  image: {
+                    $ref: '#/$defs/ImageOutput',
+                  },
+                },
+                required: ['width', 'height', 'image'],
+              },
+              ImageOutput: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  detail: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ImageDetail',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  ref: {
+                    $ref: '#/$defs/StorageRef',
+                  },
+                },
+                required: ['mimeType', 'ref'],
+                description:
+                  'Host-issued image evidence keeps bytes out of the canonical execution log.',
+              },
+              ImageDetail: {
+                type: 'string',
+                enum: ['auto', 'low', 'high', 'original'],
+              },
+              StorageRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_context',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      refId: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'refId'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_file',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace_file',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external_file',
+                      },
+                      absolutePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'absolutePath'],
+                  },
+                ],
+                description:
+                  'Canonical references; client admission must reject host-owned Session context.',
+              },
+            },
+          },
+          resources: {},
+        },
         browser: {
           mode: 'mutation',
           input: {

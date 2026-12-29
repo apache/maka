@@ -1051,10 +1051,15 @@ impl Handler for Agent {
                 let deltas = Arc::new(crate::owner::sample::DeltaBuffer::default());
                 let generation = owner.sample(
                     decode(input)?,
+                    Vec::new(),
                     context.scope(),
                     operation,
                     dispatch,
-                    deltas.clone(),
+                    None,
+                    {
+                        let deltas = deltas.clone();
+                        move |chunk| deltas.push(chunk)
+                    },
                 );
                 tokio::pin!(generation);
                 let mut emit_open = true;

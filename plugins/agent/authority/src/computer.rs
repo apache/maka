@@ -139,6 +139,18 @@ pub trait ComputerAccess: NativeCallAccess {
         context: &'a Context,
         cancel: &'a tokio_util::sync::CancellationToken,
     ) -> BoxFuture<'a, Result<Option<f64>, ToolError>>;
+    /// One streamed reply from the Session's model at its least thinking level, accounted to
+    /// this call's original operation. `attempt` tells the replies of one call apart.
+    /// `pictures` are JPEG files for the last message; a model without image input gets none.
+    fn sample<'a>(
+        &'a self,
+        input: maka_agent_api::contract::SampleInput,
+        pictures: Vec<Vec<u8>>,
+        attempt: std::num::NonZeroU32,
+        text: Arc<dyn Fn(&str) + std::marker::Send + Sync>,
+        context: &'a Context,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::SampleOutput, ToolError>>;
     /// Observe the creating Run's lifetime, never its settled input obligation.
     fn run_current(&self) -> BoxFuture<'_, Result<(), ToolError>>;
     fn retain_preview<'a>(

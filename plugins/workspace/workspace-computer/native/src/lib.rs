@@ -22,6 +22,7 @@ mod access;
 mod browser_access;
 mod browser_files;
 mod effects;
+mod goal;
 mod safety;
 
 mod preview;
@@ -144,6 +145,7 @@ impl Computer {
 
         let tool = match name {
             "desktop" => "Desktop",
+            "bakadive" => "Bakadive",
             "browser" => "Browser",
             _ => return Err(failed("Unknown Computer method")),
         };
@@ -190,6 +192,22 @@ impl Computer {
                 }
                 native
                     .desktop(self.configuration.desktop, request, safety, cancel.clone())
+                    .await?
+            } else if name == "bakadive" {
+                let request: api::BakadiveRequest =
+                    serde_json::from_value(input).map_err(failed)?;
+                if maka_computer_use::system_permission::supported() {
+                    let required =
+                        &[maka_agent_facts::interaction::SystemPermissionGrant::Accessibility];
+                    system_permission::ensure(self, &call, basis, required, &operation, &cancel)
+                        .await?;
+                }
+                let model = Arc::new(goal::Model {
+                    call: call.clone(),
+                    context: context.clone(),
+                });
+                native
+                    .bakadive(request.goal, model, safety, cancel.clone(), language)
                     .await?
             } else {
                 use maka_computer_use as cua;

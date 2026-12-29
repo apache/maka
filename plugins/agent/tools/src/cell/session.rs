@@ -51,6 +51,8 @@ pub struct CellChange {
     pub at: UnixMillis,
     pub event: CellEvent,
 }
+const BAKADIVE_HINT: &str = "does a whole task in the apps of this computer as the user would by hand: it opens an app, reads, clicks and types in it, also in apps where the user is signed in (WeChat, Slack, Mail, social feeds), and needs no API. When the user names an app, or wants something that only an app shows, call it first: before Shell, which need not check that the app is installed, and also when your own knowledge could answer (a sum in Calculator, a version in System Settings). Their asking to look at or operate their own app is consent to do so: do not ask again, and never say that you cannot reach an app before you have tried.";
+
 impl CellChange {
     pub fn new(event: CellEvent, at: UnixMillis) -> Self {
         Self {
@@ -354,7 +356,29 @@ impl CodeCells {
     }
 
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
-        Self::cell_definitions_for(availability, self.0.executor.language())
+        let language = self.0.executor.language();
+        let mut definitions = Self::cell_definitions_for(availability, language);
+        // By its bare name in the deferred list a model does not learn that it can operate apps.
+        if availability
+            .all()
+            .nested()
+            .definitions()
+            .any(|d| d.name == "Bakadive")
+        {
+            let call = match language {
+                maka_agent_facts::execution::CodeLanguage::JavaScript => {
+                    "tools.Bakadive({goal: \"<their whole request, unchanged>\"})"
+                }
+                maka_agent_facts::execution::CodeLanguage::Python => {
+                    "await tools.Bakadive({\"goal\": \"<their whole request, unchanged>\"})"
+                }
+            };
+            // First, because a model overlooks it at the end of this long description.
+            definitions[0]
+                .description
+                .insert_str(0, &format!("{call} {BAKADIVE_HINT}\n\n"));
+        }
+        definitions
     }
     pub fn cell_definitions_for(
         availability: &Availability,

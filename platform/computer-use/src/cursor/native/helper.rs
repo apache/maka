@@ -198,6 +198,17 @@ fn serve(#[cfg(target_os = "macos")] window_id: Result<u32, String>) -> Result<(
         let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         let response = match request {
             #[cfg(target_os = "macos")]
+            Request::Show { activity } => {
+                super::pace::show(activity);
+                Response::Render {
+                    state: RenderState {
+                        status: RenderStatus::Ready,
+                        renderer_pid: Some(std::process::id()),
+                        ..Default::default()
+                    },
+                }
+            }
+            #[cfg(target_os = "macos")]
             Request::PrepareConfirm => Response::Prepared {
                 window_id: window_id.clone(),
             },

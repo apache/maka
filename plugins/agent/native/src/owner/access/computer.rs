@@ -54,7 +54,7 @@ impl RunAccess {
         cancellation: CancellationToken,
         computer: bool,
     ) -> Result<(Arc<NativeCallContext>, Arc<BoundCall>), ToolError> {
-        if computer && !matches!(tool.as_str(), "Desktop" | "Browser") {
+        if computer && !matches!(tool.as_str(), "Desktop" | "Bakadive" | "Browser") {
             return Err(ToolError::Failed("Unknown computer capability".into()));
         }
         let (target, _) = self.check_call_origin_fast(&call, Some(&tool)).await?;
@@ -200,7 +200,7 @@ impl Interactions for BoundCall {
                         .await
                 }
                 InteractionRequest::ServiceApproval { .. } => {
-                    if matches!(self.tool.as_str(), "Desktop" | "Browser")
+                    if matches!(self.tool.as_str(), "Desktop" | "Bakadive" | "Browser")
                         && let Some(original) = self.host_original.get()
                     {
                         self.access
@@ -745,6 +745,73 @@ impl ComputerAccess for BoundCall {
         })
     }
 
+    fn sample<'a>(
+        &'a self,
+        input: maka_agent_api::contract::SampleInput,
+        pictures: Vec<Vec<u8>>,
+        attempt: std::num::NonZeroU32,
+        text: Arc<dyn Fn(&str) + std::marker::Send + Sync>,
+        context: &'a Context,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::SampleOutput, ToolError>> {
+        Box::pin(async move {
+            let owner = self.access.owner().map_err(ToolError::Failed)?;
+            let original = self
+                .host_original
+                .get()
+                .ok_or_else(|| ToolError::Failed("Computer call has no bound original".into()))?;
+            let dispatch = context
+                .operation_scope()
+                .filter(|scope| scope.reference() == original)
+                .ok_or_else(|| {
+                    ToolError::Failed("Original native dispatch proof unavailable".into())
+                })?
+                .clone();
+            let spec = self.access.spec();
+            let descriptor = script_model(&spec.backend)?;
+            let accepted = owner
+                .durable
+                .content(self.call.execution.run_id, descriptor.clone())
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))
+                .and_then(|bytes| {
+                    crate::model::AcceptedModel::from_backend(&spec.backend, &bytes)
+                        .map_err(|error| ToolError::Failed(error.to_string()))
+                })?;
+            let scope = context.scope().with_child_cancellation()?;
+            let stop = scope.cancellation.clone();
+            let input = maka_agent_api::contract::SampleInput {
+                session_id: Some(self.call.execution.session_id.clone()),
+                model: Some(accepted.selection()),
+                thinking_level: Some(maka_agent_api::contract::SampleThinking::Least),
+                ..input
+            };
+            let sample = owner.sample(
+                input,
+                pictures,
+                &scope,
+                original,
+                dispatch,
+                Some(attempt),
+                move |chunk| text(chunk),
+            );
+            tokio::pin!(sample);
+            let output = tokio::select! {
+                biased;
+                output = &mut sample => output,
+                _ = cancel.cancelled() => {
+                    stop.cancel();
+                    sample.await
+                }
+                _ = self.cancellation.cancelled() => {
+                    stop.cancel();
+                    sample.await
+                }
+            };
+            output.map_err(ToolError::Failed)
+        })
+    }
+
     fn run_current(&self) -> BoxFuture<'_, Result<(), ToolError>> {
         Box::pin(async move {
             self.access.fresh().await.map_err(ToolError::Failed)?;
@@ -938,6 +1005,54 @@ impl ComputerAccess for BoundCall {
                 provenance,
             )))
         })
+    }
+}
+
+/// The model that this run was admitted with, which is the only one Bakadive may ask: the
+/// request carries what the screen shows. A run of an external agent has no such model, and
+/// neither the default model nor a later choice of the Session stands in for it.
+fn script_model(
+    backend: &maka_agent_facts::durable::BackendSpec,
+) -> Result<&maka_agent_facts::durable::ContentRef, ToolError> {
+    match backend {
+        maka_agent_facts::durable::BackendSpec::Model { descriptor, .. } => Ok(descriptor),
+        _ => Err(ToolError::Failed(
+            "Bakadive takes its script from the model of its own run, and this run has none: use Desktop instead"
+                .into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod script_model_tests {
+    use super::script_model;
+    use maka_agent_facts::{
+        durable::{BackendSpec, ContentRef},
+        executor::{Selection, Settings},
+    };
+
+    #[test]
+    fn a_run_of_an_external_agent_gives_bakadive_no_model() {
+        let descriptor = ContentRef {
+            digest: String::new(),
+            bytes: 0,
+        };
+        let external = BackendSpec::Executor {
+            selection: Selection {
+                host_root_id: None,
+                executor: "claude-code".into(),
+                settings: Settings {
+                    model: None,
+                    thinking_level: None,
+                    runtime: None,
+                },
+            },
+            descriptor,
+        };
+        for backend in [external, BackendSpec::Historical {}] {
+            let refused = script_model(&backend).unwrap_err().to_string();
+            assert!(refused.contains("use Desktop instead"), "{refused}");
+        }
     }
 }
 

@@ -157,7 +157,7 @@ impl StoredSessionConfiguration {
 impl ResolvedConfiguration {
     pub fn allows_tool(&self, name: &str) -> bool {
         let enabled = match name {
-            "Desktop" => self.host_capabilities.desktop,
+            "Desktop" | "Bakadive" => self.host_capabilities.desktop,
             "Browser" => self.host_capabilities.browser,
             _ => true,
         };
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn host_capabilities_default_on_respect_explicit_off_ceiling_tools_and_read_only() {
         let mut stored: StoredSessionConfiguration = serde_json::from_value(sample_stored_json(
-            serde_json::json!({"tools": ["Desktop", "Browser"]}),
+            serde_json::json!({"tools": ["Desktop", "Bakadive", "Browser"]}),
         ))
         .unwrap();
         let resolve = |configuration: StoredSessionConfiguration| {
@@ -220,11 +220,13 @@ mod tests {
                 .unwrap()
         };
         assert!(resolve(stored.clone()).allows_tool("Desktop"));
+        assert!(resolve(stored.clone()).allows_tool("Bakadive"));
         assert!(resolve(stored.clone()).allows_tool("Browser"));
 
         stored.permissions.access = WorkspaceAccess::DangerFullAccess;
         stored.host_capabilities = HostCapabilities::NONE;
         assert!(!resolve(stored.clone()).allows_tool("Desktop"));
+        assert!(!resolve(stored.clone()).allows_tool("Bakadive"));
         assert!(!resolve(stored.clone()).allows_tool("Browser"));
         let serialized = serde_json::to_value(&stored).unwrap();
         assert_eq!(

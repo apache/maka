@@ -166,6 +166,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+mod goal;
+#[cfg(all(feature = "native-desktop", target_os = "macos"))]
 mod steps;
 #[cfg(all(feature = "native-desktop", any(windows, target_os = "linux")))]
 #[path = "desktop/native.rs"]
@@ -296,6 +298,47 @@ impl Session {
             Err(failed(
                 "Native desktop steps are unavailable on this platform",
             ))
+        }
+    }
+    /// Runs a whole task in the apps of this Mac.
+    pub async fn bakadive(
+        &self,
+        goal: String,
+        model: Arc<dyn crate::Completion>,
+        safety: Arc<dyn crate::Safety>,
+        cancel: CancellationToken,
+        language: Language,
+    ) -> Result<Value, ToolError> {
+        #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
+        {
+            let _ = (goal, model, safety, cancel, language);
+            Err(failed("Bakadive runs on macOS only"))
+        }
+        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+        {
+            if goal.trim().is_empty() {
+                return Err(failed("goal is empty"));
+            }
+            let Some(device) = goal::Device::take(&cancel).await else {
+                return Ok(goal::cancelled());
+            };
+            let replies = tokio_util::task::TaskTracker::new();
+            let host = self.desktop.lock().map_err(failed)?.cursor.clone();
+            let job = goal::Job {
+                show: goal::Show::new(host, language, &goal),
+                goal,
+                model,
+                safety,
+                cancel,
+                runtime: tokio::runtime::Handle::current(),
+                replies: replies.clone(),
+            };
+            let result = goal::submit(job, self.desktop.clone(), device)?
+                .await
+                .map_err(|_| failed("The bakadive worker stopped"));
+            replies.close();
+            replies.wait().await;
+            result?
         }
     }
     pub async fn close(&mut self) -> Result<(), ToolError> {

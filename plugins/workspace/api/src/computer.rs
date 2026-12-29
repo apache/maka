@@ -33,6 +33,9 @@ pub fn validate(name: &str, input: &Value) -> Result<(), String> {
         "Desktop" => {
             serde_json::from_value::<DesktopRequest>(input.clone()).map_err(|e| e.to_string())?;
         }
+        "Bakadive" => {
+            serde_json::from_value::<BakadiveRequest>(input.clone()).map_err(|e| e.to_string())?;
+        }
         "Browser" => {
             serde_json::from_value::<BrowserRequest>(input.clone()).map_err(|e| e.to_string())?;
         }
@@ -203,6 +206,7 @@ pub fn contract() -> Contract {
                 ),
                 stage::method::<DesktopRequest, ComputerReply>("desktop", MethodMode::Mutation),
                 stage::method::<BrowserRequest, ComputerReply>("browser", MethodMode::Mutation),
+                stage::method::<BakadiveRequest, ComputerReply>("bakadive", MethodMode::Mutation),
             ]),
         },
     }

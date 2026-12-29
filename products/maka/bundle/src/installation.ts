@@ -111,6 +111,13 @@ export function installation(
   );
   add(
     'computer',
+    'bakadive',
+    'Bakadive',
+    'Do a whole task in the apps of this Mac: open an app, read, click and type in it as the user would, also where the user is signed in. Pass their whole request unchanged as goal. One call runs it to its end: results[0].answer has the answer, results[0].lines the steps that ran, and error what went wrong. It has no screen recorder of its own, and needs no setup or command line.',
+    'computer',
+  );
+  add(
+    'computer',
     'browser',
     'Browser',
     'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass target from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
