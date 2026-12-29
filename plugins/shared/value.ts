@@ -17,19 +17,20 @@
  * under the License.
  */
 
+export function canonicalValue(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalValue).join(',') + ']';
+  if (value && typeof value === 'object')
+    return (
+      '{' +
+      Object.entries(value)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => JSON.stringify(key) + ':' + canonicalValue(value))
+        .join(',') +
+      '}'
+    );
+  return JSON.stringify(value);
+}
+
 export function sameValue(a: unknown, b: unknown): boolean {
-  function canonical(value: unknown): string {
-    if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-    if (value && typeof value === 'object')
-      return (
-        '{' +
-        Object.entries(value)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, value]) => JSON.stringify(key) + ':' + canonical(value))
-          .join(',') +
-        '}'
-      );
-    return JSON.stringify(value);
-  }
-  return canonical(a) === canonical(b);
+  return canonicalValue(a) === canonicalValue(b);
 }

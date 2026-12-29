@@ -572,6 +572,87 @@ test('superseded probe reloads the latest connection without overwriting its con
   );
 });
 
+test('a refreshed model override hides badges verified on the previous protocol', async (t) => {
+  const responses = editing({
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-responses' } },
+  });
+  const completions = editing({
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-chat-completions' } },
+  });
+  let currentFacts = responses;
+  const h = createHarness(t, {
+    editor: editorState(1, responses),
+    mutate({ endpoint, method, setDetail }) {
+      if (endpoint === 'setup' && method === 'discoverModels') {
+        setDetail(detail(2, currentFacts));
+        return { kind: 'ready', connection: { connectionId, revision: 2 } };
+      }
+      if (endpoint === 'setup' && method === 'testConnection') {
+        return committedTest();
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.discover(h.owner.action());
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'verified');
+  assert.equal(h.owner.representativeTest(connectionId)?.kind, 'verified');
+
+  currentFacts = completions;
+  h.setDetail(detail(4, completions));
+  h.owner.refresh();
+  await flush();
+
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 4);
+  assert.deepEqual(h.owner.editor()?.baseline?.editing?.modelOverrides, completions.modelOverrides);
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model'), undefined);
+  assert.equal(h.owner.representativeTest(connectionId), undefined);
+});
+
+test('a superseded probe keeps its feedback when newer settings arrive before the reply', async (t) => {
+  const ids = ['existing-model', 'secondary-model'];
+  const responses = editing({
+    discoveredModelIds: ids,
+    enabledModelIds: ids,
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-responses' } },
+  });
+  const completions = editing({
+    discoveredModelIds: ids,
+    enabledModelIds: ids,
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-chat-completions' } },
+  });
+  let finishProbe;
+  const probeReply = new Promise((resolve) => {
+    finishProbe = resolve;
+  });
+  const h = createHarness(t, {
+    editor: editorState(1, responses),
+    mutate({ endpoint, method }) {
+      if (endpoint === 'setup' && method === 'testConnection') return probeReply;
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  const probing = h.owner.testModel({ ...h.owner.action(), modelId: 'existing-model' });
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'testing');
+
+  h.setDetail(detail(4, completions));
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 4);
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model'), undefined);
+
+  finishProbe({ kind: 'superseded' });
+  await probing;
+  await flush();
+
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'superseded');
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 4);
+  assert.deepEqual(h.owner.editor()?.baseline?.editing?.modelOverrides, completions.modelOverrides);
+});
+
 test('an unavailable model produces not-applicable state without a persisted test result', async (t) => {
   const h = createHarness(t, {
     mutate({ endpoint, method }) {

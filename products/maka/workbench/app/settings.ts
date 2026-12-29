@@ -21,7 +21,7 @@ import { cleanup, computed, signal } from 'nsh';
 import type { Host } from './host';
 import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
-import { sameValue } from '../../../../plugins/shared/value';
+import { canonicalValue, sameValue } from '../../../../plugins/shared/value';
 import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
 import { isLoopbackBaseUrl } from './dictationSettingsCore';
 import { providerLabel } from './settingsLabels';
@@ -332,9 +332,15 @@ export function createModelSettings(
     const detail = editor()?.baseline;
     if (!detail) return '';
     const status = credential();
-    return JSON.stringify([
+    const facts = detail.editing;
+    return canonicalValue([
+      detail.target.provider,
       detail.target.configuration,
-      detail.editing?.requestBodyOverlay ?? null,
+      detail.enabled,
+      facts?.enabledModelIds ?? [],
+      facts?.discoveredModelIds ?? [],
+      facts?.modelOverrides ?? null,
+      facts?.requestBodyOverlay ?? null,
       status?.configured ?? false,
       status?.credentialId ?? null,
       status?.revision ?? null,
@@ -1018,8 +1024,11 @@ export function createModelSettings(
       return;
     }
     if (result.kind === 'superseded') {
-      if (replyIsCurrent()) setModelTest(connectionId, modelId, { kind: 'superseded' }, scope);
-      else clearModelTest(connectionId, modelId, scope);
+      clearModelTest(connectionId, modelId, scope);
+      const reportSuperseded = () => {
+        if (alive && editor()?.instance === instance)
+          setModelTest(connectionId, modelId, { kind: 'superseded' }, connectionTestScope());
+      };
       try {
         const latest = await readDetail({ connectionId }, true);
         if (alive && editor()?.instance === instance) {
@@ -1028,9 +1037,12 @@ export function createModelSettings(
             baseline: latest,
             ...fields(latest, editor()!.provider),
           });
+          reportSuperseded();
           await loadConnections();
         }
-      } catch {}
+      } catch {
+        reportSuperseded();
+      }
       return;
     }
     if (!replyIsCurrent()) {
