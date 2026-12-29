@@ -19,12 +19,26 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileTrashDescriptor, isSameOrChildPath } from './paths.ts';
+import { fileTrashDescriptor, isSameOrChildPath, pathLabel } from './paths.ts';
+
+const tr = (key, params = {}) => key.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''));
+
+test('macOS search results and Trash confirmations identify the actual parent directory', () => {
+  for (const parent of ['/Users/alice/Reports', '/Users/Shared/Reports', '/Users/bob/Reports']) {
+    const path = `${parent}/weekly.pdf`;
+    assert.deepEqual(pathLabel(path, 'macos'), { title: 'weekly.pdf', detail: parent });
+    assert.equal(
+      fileTrashDescriptor(path, 'macos', tr).confirm,
+      `Move weekly.pdf (${parent}) to the Trash?`,
+    );
+  }
+});
+
+test('Windows drive roots retain the separator', () => {
+  assert.deepEqual(pathLabel('C:\\report.pdf', 'windows'), { title: 'report.pdf', detail: 'C:\\' });
+});
 
 test('fileTrashDescriptor is macOS-only and isSameOrChildPath avoids prefix collisions', () => {
-  const tr = (key, params = {}) =>
-    key.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''));
-
   assert.equal(fileTrashDescriptor('C:\\Users\\alice\\report.pdf', 'windows', tr), null);
   assert.ok(fileTrashDescriptor('/Users/alice/Documents/report.pdf', 'macos', tr));
 
