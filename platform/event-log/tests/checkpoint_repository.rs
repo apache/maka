@@ -602,6 +602,68 @@ async fn independent_processes_arbitrate_and_replay_the_original_commit() {
 }
 
 #[tokio::test]
+async fn local_restore_rechecks_head_before_creating_a_destination() {
+    use cap_std::{ambient_authority, fs::Dir};
+    use maka_event_log::checkpoints::{RestoreOperation, WorkspaceCapture, WorkspaceConsistency};
+    use maka_sandbox::workspace::DirectoryIdentity;
+
+    let base = tempfile::tempdir().unwrap();
+    let store = open(base.path(), true, None).await;
+    session(&store).await;
+    let history = store.history_checkpoints("session", scope()).await.unwrap();
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("proof"), b"r1").unwrap();
+    let workspace = store
+        .workspace(Dir::open_ambient_dir(source.path(), ambient_authority()).unwrap())
+        .await
+        .unwrap();
+    let fence = store.fence_workspace(&workspace).await.unwrap();
+    let mut publication = request();
+    publication.workspace = Some(WorkspaceCapture {
+        root: source.path().to_owned(),
+        include_git: false,
+        consistency: WorkspaceConsistency::Unverified,
+    });
+    let first = head(
+        history
+            .publish_fenced(publication, material(), &fence)
+            .await
+            .unwrap()
+            .state,
+    );
+    drop(fence);
+    let (start, _) = history
+        .checkout_workspace_restore(first.revision, false)
+        .await
+        .unwrap();
+    let mut next = request();
+    next.expected_revision = Some(first.revision);
+    let second = head(history.publish(next, material()).await.unwrap().state);
+    assert_ne!(first.revision, second.revision);
+
+    let parent = tempfile::tempdir().unwrap();
+    let directory = Dir::open_ambient_dir(parent.path(), ambient_authority()).unwrap();
+    let operation = RestoreOperation {
+        operation: Uuid::new_v4(),
+        fingerprint: "d".repeat(64),
+        revision: first.revision,
+        include_git: false,
+        parent: parent.path().to_owned(),
+        parent_identity: DirectoryIdentity::capture(&directory).unwrap(),
+    };
+    let destination = store.workspace(directory).await.unwrap();
+    let Err(error) = history
+        .prepare_workspace_restore(operation, &destination, start)
+        .await
+    else {
+        panic!("restored a superseded checkpoint");
+    };
+    assert!(error.to_string().contains("head moved"), "{error}");
+    assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_closure_survives_source_removal_and_missing_objects_are_rejected() {
     use maka_event_log::checkpoints::{WorkspaceCapture, WorkspaceConsistency};
     let base = tempfile::tempdir().unwrap();
@@ -1209,7 +1271,8 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
         assert!(output.status.success(), "{output:?}");
     };
     git(&["init", "--template=", "-b", "main"]);
-    fs::write(source.join("proof"), "file").unwrap();
+    git(&["config", "core.autocrlf", "false"]);
+    fs::write(source.join("proof"), "file\n").unwrap();
     git(&["add", "proof"]);
     git(&["commit", "-m", "local"]);
     let workspace = store
@@ -1229,6 +1292,34 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
         });
         publication
     };
+    let attributes = source.join(".git/info/attributes");
+    fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    fs::write(&attributes, "proof text eol=crlf\n").unwrap();
+    fs::write(source.join("proof"), b"file\r\n").unwrap();
+    git(&["diff", "--quiet"]);
+    git(&["diff", "--cached", "--quiet"]);
+    {
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        let error = history
+            .publish_fenced(publish(), material(), &fence)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.underlying(),
+                StoreError::CheckpointGitAttributesUnsupported
+            ),
+            "{error}"
+        );
+        assert!(
+            repo.read_head(binding.identity.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    fs::remove_file(attributes).unwrap();
+    fs::write(source.join("proof"), "file\n").unwrap();
     for marker in [
         ".git/MERGE_HEAD",
         ".git/shallow",

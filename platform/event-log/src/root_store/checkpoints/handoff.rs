@@ -400,13 +400,7 @@ async fn materialize_handoff(
     slot.create(gates)?;
     let fence = slot.fence();
     let destination = fence.directory()?;
-    let mut packs = start.workspace.packs;
-    workspace::materialize_entries(start.workspace.entries, destination, |object| {
-        match packs.remove(&object.digest) {
-            Some(file) => Ok(file),
-            None => objects.read(object),
-        }
-    })?;
+    workspace::materialize_verified(start.workspace, destination, objects)?;
     parent.directory().open(".")?.sync_all()?;
     let inode = serde_json::to_string(&DirectoryIdentity::capture(destination)?)?;
     log.connection.run(move |db| {

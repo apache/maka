@@ -81,8 +81,12 @@ populating the target workspace or sending the stimulus. The CLI reports
 `git_checkpoint_requires_include_git` or `checkpoint_does_not_include_git`.
 
 Direct Host callers set `includeGit` on `publishCheckpoint`, `prepareCheckpoint`
-and `restoreSessionCheckpoint` for Git workspaces. For portable checkpoints,
-supply `--include-git` separately to `maka checkpoint export` and
+and `restoreSessionCheckpoint` for Git workspaces. Local restore checks both
+mismatches before reading workspace objects or importing history. The Host
+returns `agent_checkpoint_git_not_requested` for a Git checkpoint without
+opt-in and `agent_checkpoint_git_missing` for a file-only checkpoint with opt-in.
+
+For portable checkpoints, supply `--include-git` separately to `maka checkpoint export` and
 `maka checkpoint open`. Treat archives containing repository history as sensitive.
 
 Opt in only for a trusted repository whose complete local branch and tag
@@ -97,7 +101,10 @@ Use a complete SHA-1 clone with a committed HEAD and a regular stage-zero index.
 A shallow or partial clone, linked worktree, submodule, nested repository in the
 selected tree, unresolved merge, in-progress rebase or unsupported index entry
 prevents publication. Symbolic branch and tag refs, replacement refs and active
-bisection are also unsupported.
+bisection are also unsupported. Git capture rejects a repository containing
+`.git/info/attributes` (`git_checkpoint_attributes_unsupported`). Losing local
+conversion rules can turn clean files into unstaged changes. A tracked
+`.gitattributes` file remains part of the workspace.
 
 The sanitized config keeps supported repository-local values of `core.filemode`,
 `core.autocrlf` and `core.eol`, defaulting to `true`, `false` and `native`.

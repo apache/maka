@@ -126,6 +126,29 @@ pub(crate) struct VerifiedWorkspace {
     pub entries: Vec<WorkspaceEntry>,
     pub packs: std::collections::BTreeMap<String, File>,
 }
+impl VerifiedWorkspace {
+    pub(crate) fn verify(
+        entries: Vec<WorkspaceEntry>,
+        usage: InventoryUse,
+        open: impl Fn(&ObjectRef) -> Result<File, StoreError>,
+    ) -> Result<Self, StoreError> {
+        let mut packs = std::collections::BTreeMap::new();
+        for entry in &entries {
+            if let WorkspaceEntry::File { object, path, .. } = entry {
+                let file = open(object)?;
+                if path == ".git/config" {
+                    validate_config(file)?;
+                } else if matches!(usage, InventoryUse::Workspace { .. })
+                    && path.starts_with(".git/objects/pack/")
+                {
+                    packs.insert(object.digest.clone(), file);
+                }
+            }
+        }
+        Ok(Self { entries, packs })
+    }
+}
+
 type VerifiedFiles = (VerifiedCheckpoint, File, VerifiedWorkspace);
 
 impl VerifiedCheckpoint {
@@ -157,23 +180,11 @@ impl VerifiedCheckpoint {
             Vec::new()
         };
         let snapshot = objects.read(&manifest.history.object)?;
-        let mut packs = std::collections::BTreeMap::new();
-        for entry in &entries {
-            if let WorkspaceEntry::File { object, path, .. } = entry {
-                let file = objects.read(object)?;
-                if path == ".git/config" {
-                    validate_config(file)?;
-                } else if matches!(usage, InventoryUse::Workspace { .. })
-                    && path.starts_with(".git/objects/pack/")
-                {
-                    packs.insert(object.digest.clone(), file);
-                }
-            }
-        }
+        let workspace = VerifiedWorkspace::verify(entries, usage, |object| objects.read(object))?;
         Ok((
             Self::captured(objects.identity(), reference, manifest),
             snapshot,
-            VerifiedWorkspace { entries, packs },
+            workspace,
         ))
     }
     // Only the Root capture pipeline can attest newly written, durable local material.

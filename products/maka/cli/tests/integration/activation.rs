@@ -1202,6 +1202,63 @@ async fn activation_publication_replay_never_certifies_an_unconfirmed_environmen
     assert_eq!(terminal(&stopped), result);
 }
 
+fn git(dir: &Path, args: &[&str]) -> String {
+    let result = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "user.name=Source",
+            "-c",
+            "user.email=source@example.org",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_reports_local_git_attributes_as_a_permanent_rejection() {
+    let mock = start_mock_ai(|_, _| {
+        TurnPlan::new()
+            .push_text("ready")
+            .with_usage(Usage::new(100, 20))
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let source = env.base_dir().join("project");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--template=", "-b", "main"]);
+    std::fs::write(source.join("proof"), "tracked").unwrap();
+    git(&source, &["add", "proof"]);
+    git(&source, &["commit", "-m", "base"]);
+    std::fs::create_dir_all(source.join(".git/info")).unwrap();
+    std::fs::write(source.join(".git/info/attributes"), "proof text").unwrap();
+    let mut input = request();
+    input["includeGit"] = json!(true);
+    let output = run(
+        command(
+            &env,
+            &env.base_dir().join("state"),
+            &source,
+            &config,
+            &env.base_dir().join("repository"),
+        ),
+        &input,
+    )
+    .await;
+    assert_eq!(
+        terminal(&output),
+        json!({"status":"fatal_failure","reason":"git_checkpoint_attributes_unsupported"})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
     use std::fs;
@@ -1231,24 +1288,6 @@ async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
     let repository = env.base_dir().join("repository");
     let source = env.base_dir().join("project-0");
     fs::create_dir(&source).unwrap();
-    let git = |dir: &Path, args: &[&str]| {
-        let result = std::process::Command::new("git")
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "--no-optional-locks",
-                "-c",
-                "user.name=Source",
-                "-c",
-                "user.email=source@example.org",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{args:?}: {result:?}");
-        String::from_utf8(result.stdout).unwrap()
-    };
     git(&source, &["init", "--template=", "-b", "main"]);
     git(&source, &["config", "core.filemode", "false"]);
     git(&source, &["config", "core.autocrlf", "true"]);

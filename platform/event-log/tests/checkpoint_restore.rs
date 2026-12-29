@@ -138,8 +138,12 @@ async fn prepare_in_child(base: &Path) {
         parent_identity: directory_identity(&directory),
     };
     let parent = store.workspace(directory).await.unwrap();
+    let (start, _) = handle
+        .checkout_workspace_restore(operation.revision, operation.include_git)
+        .await
+        .unwrap();
     let (prepared, _restore_fence) = handle
-        .prepare_workspace_restore(operation.clone(), &parent)
+        .prepare_workspace_restore(operation.clone(), &parent, start)
         .await
         .unwrap();
     let binding = store
@@ -189,8 +193,12 @@ async fn recover_and_commit(base: &Path) {
         .workspace(open_directory(&operation.parent))
         .await
         .unwrap();
+    let (start, _) = handle
+        .checkout_workspace_restore(operation.revision, operation.include_git)
+        .await
+        .unwrap();
     let (retried, fence) = handle
-        .prepare_workspace_restore(operation.clone(), &parent)
+        .prepare_workspace_restore(operation.clone(), &parent, start)
         .await
         .unwrap();
     assert_eq!(retried, prepared);

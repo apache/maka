@@ -48,7 +48,15 @@ fn inspect(dir: &Dir, prefix: &str, stamps: &mut Stamps) -> Result<(), StoreErro
             .file_name()
             .into_string()
             .map_err(|_| invalid("invalid Git metadata path"))?;
-        let path = format!("{prefix}{name}");
+        // Git can read a differently cased info directory on case-insensitive volumes.
+        let path = if prefix.is_empty() && name.eq_ignore_ascii_case("info") {
+            "info".to_owned()
+        } else {
+            format!("{prefix}{name}")
+        };
+        if path.eq_ignore_ascii_case("info/attributes") {
+            return Err(StoreError::CheckpointGitAttributesUnsupported);
+        }
         if matches!(
             path.as_str(),
             "MERGE_HEAD"
@@ -76,7 +84,7 @@ fn inspect(dir: &Dir, prefix: &str, stamps: &mut Stamps) -> Result<(), StoreErro
         }
         if prefix.is_empty()
             && !matches!(
-                name.as_str(),
+                path.as_str(),
                 "config" | "index" | "HEAD" | "packed-refs" | "refs" | "info" | "objects"
             )
         {

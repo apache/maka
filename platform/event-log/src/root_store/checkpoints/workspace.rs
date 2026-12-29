@@ -408,23 +408,34 @@ pub(super) fn capture(
 pub(super) fn inventory(
     objects: &Objects,
     snapshot: &WorkspaceSnapshot,
+    usage: InventoryUse,
 ) -> Result<Vec<WorkspaceEntry>, StoreError> {
     read_inventory(
         std::io::BufReader::new(objects.read(&snapshot.inventory)?),
-        InventoryUse::Verify,
+        usage,
     )
 }
 
-pub(super) fn verify(objects: &Objects, snapshot: &WorkspaceSnapshot) -> Result<(), StoreError> {
-    for entry in inventory(objects, snapshot)? {
-        if let WorkspaceEntry::File { object, path, .. } = entry {
-            let file = objects.read(&object)?;
-            if path == ".git/config" {
-                validate_config(file)?;
-            }
+pub(super) fn verify(
+    objects: &Objects,
+    snapshot: &WorkspaceSnapshot,
+    usage: InventoryUse,
+) -> Result<VerifiedWorkspace, StoreError> {
+    let entries = inventory(objects, snapshot, usage)?;
+    VerifiedWorkspace::verify(entries, usage, |object| objects.read(object))
+}
+
+pub(super) fn materialize_verified(
+    mut workspace: VerifiedWorkspace,
+    dir: &Dir,
+    objects: &Objects,
+) -> Result<(), StoreError> {
+    materialize_entries(workspace.entries, dir, |object| {
+        match workspace.packs.remove(&object.digest) {
+            Some(file) => Ok(file),
+            None => objects.read(object),
         }
-    }
-    Ok(())
+    })
 }
 
 /// The caller supplies an exclusively owned, empty destination.

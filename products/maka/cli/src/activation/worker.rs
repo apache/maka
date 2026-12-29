@@ -425,6 +425,7 @@ async fn start(
                     Some("agent_checkpoint_source_not_independently_resumable") => Outcome::Blocked { reason: BlockedReason::RecoveryRequired, checkpoint: None },
                     Some("agent_checkpoint_git_missing") => Outcome::FatalFailure { reason: "checkpoint_does_not_include_git".into() },
                     Some("agent_checkpoint_git_not_requested") => Outcome::FatalFailure { reason: "git_checkpoint_requires_include_git".into() },
+                    Some("agent_checkpoint_git_attributes_unsupported") => Outcome::FatalFailure { reason: "git_checkpoint_attributes_unsupported".into() },
                     Some("agent_checkpoint_busy") => Outcome::RetryableFailure { reason: "checkpoint_busy".into() },
                     _ => Outcome::RetryableFailure { reason: "runtime_or_publication_failed".into() },
                 },
