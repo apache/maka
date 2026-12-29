@@ -19,6 +19,7 @@
 
 //! Chats of Maka 0.1 and 0.2, the TypeScript app that came before this one.
 mod publish;
+mod runtime_events;
 mod session_messages;
 mod turn;
 mod wire;
@@ -28,24 +29,52 @@ use crate::{
 };
 use maka_capabilities::filesystem::database::{Cell, Query, Read, Table};
 use serde::Deserialize;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
+use turn::Record;
 use wire::decode;
 
 pub(crate) const DATABASE: &str = "runtime.sqlite";
+const SESSION: &str = "SELECT * FROM session_metadata WHERE session_id=?1";
 /// A query must use every parameter that comes with it.
 const NO_ROWS: &str = "SELECT NULL WHERE ?1 IS NULL";
 
+struct Store {
+    table: &'static str,
+    select: &'static str,
+    extra_table: &'static str,
+    select_extra: &'static str,
+    read: fn(&Table, &Table) -> Result<Vec<Record>, Error>,
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Header {
     cwd: Option<String>,
+    transcript_ledger_version: Option<u64>,
+}
+
+impl Header {
+    fn of(session: Row<'_>) -> Result<Self, Error> {
+        decode(session.text("payload_json")?)
+    }
+
+    fn store(&self, has_openings: bool) -> Store {
+        // 0.1 wrote version 1 too, but only 0.2 keeps the openings that say which runs to show.
+        if self.transcript_ledger_version == Some(1) && has_openings {
+            runtime_events::STORE
+        } else {
+            session_messages::STORE
+        }
+    }
 }
 
 struct Chat {
     title: String,
     cwd: Option<String>,
     session: Table,
+    store: Store,
     rows: Table,
-    chunks: Table,
+    extra_rows: Table,
 }
 
 pub(crate) async fn read_exact(
@@ -71,35 +100,39 @@ impl Chat {
             sql: sql.into(),
             parameters: vec![Cell::Text(session_id.into())],
         };
-        let [probed] = tables(
-            views,
-            root,
-            vec![Query {
-                sql: "SELECT name FROM sqlite_schema WHERE name=?1".into(),
-                parameters: vec![Cell::Text(session_messages::CHUNKS.into())],
-            }],
-        )
-        .await?;
-        let has_chunks = !probed.rows.is_empty();
-        let [session, rows, chunks] = tables(
+        let [probed, schema] = tables(
             views,
             root,
             vec![
-                of_session("SELECT * FROM session_metadata WHERE session_id=?1"),
-                of_session("SELECT * FROM session_messages WHERE session_id=?1 ORDER BY sequence"),
-                of_session(if has_chunks {
-                    "SELECT * FROM session_message_chunks
-                     WHERE session_id=?1 ORDER BY sequence,chunk_index"
+                of_session(SESSION),
+                Query {
+                    sql: "SELECT name FROM sqlite_schema".into(),
+                    parameters: vec![],
+                },
+            ],
+        )
+        .await?;
+        let present = Row::all(&schema)
+            .map(|row| row.text("name"))
+            .collect::<Result<HashSet<_>, _>>()?;
+        let store =
+            Header::of(session_row(&probed)?)?.store(present.contains(runtime_events::OPENINGS));
+        let [session, rows, extra_rows] = tables(
+            views,
+            root,
+            vec![
+                of_session(SESSION),
+                of_session(store.select),
+                of_session(if present.contains(store.extra_table) {
+                    store.select_extra
                 } else {
                     NO_ROWS
                 }),
             ],
         )
         .await?;
-        let metadata = Row::all(&session)
-            .next()
-            .ok_or(Error::Invalid("Maka 0.2 session is missing"))?;
-        let header: Header = decode(metadata.text("payload_json")?)?;
+        let metadata = session_row(&session)?;
+        let header = Header::of(metadata)?;
         Ok(Self {
             title: metadata
                 .optional_text("name")?
@@ -108,10 +141,17 @@ impl Chat {
                 .into(),
             cwd: source_cwd(header.cwd),
             session,
+            store,
             rows,
-            chunks,
+            extra_rows,
         })
     }
+}
+
+fn session_row(session: &Table) -> Result<Row<'_>, Error> {
+    Row::all(session)
+        .next()
+        .ok_or(Error::Invalid("Maka 0.2 session is missing"))
 }
 
 async fn tables<const N: usize>(

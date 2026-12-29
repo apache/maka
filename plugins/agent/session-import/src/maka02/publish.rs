@@ -18,15 +18,12 @@
  */
 
 use super::{
-    Chat, session_messages,
+    Chat,
     turn::{Body, Message, Turn},
 };
 use crate::{
     Error, ExactContent, ExactMessage, ExactPart, ExactSink, ExactTranscript,
-    exact::{
-        content::Interrupted,
-        rows::{Evidence, Row},
-    },
+    exact::rows::{Evidence, Row},
 };
 use maka_agent_facts::{history_snapshot::ImportedTurnOrdinal, import::Source};
 use serde_json::Value;
@@ -40,15 +37,15 @@ impl Chat {
         let mut evidence = Evidence::new(sink);
         for (name, table) in [
             ("session_metadata", &self.session),
-            (session_messages::CHUNKS, &self.chunks),
+            (self.store.extra_table, &self.extra_rows),
         ] {
             for row in Row::all(table) {
                 evidence.record(name, row, vec![]).await?;
             }
         }
-        let (table, chunks) = (self.rows, self.chunks);
+        let (table, extra_rows) = (self.rows, self.extra_rows);
         let (table, turns) = tokio::task::spawn_blocking(move || {
-            let turns = Turn::group(session_messages::read(&table, &chunks)?);
+            let turns = Turn::group((self.store.read)(&table, &extra_rows)?);
             Ok::<_, Error>((table, turns))
         })
         .await??;
@@ -72,7 +69,7 @@ impl Chat {
                     });
                 }
                 let row = Row::new(&table.columns, &table.rows[turn_row.row]);
-                evidence.record("session_messages", row, messages).await?;
+                evidence.record(self.store.table, row, messages).await?;
             }
         }
         Ok(ExactTranscript {
@@ -106,10 +103,12 @@ fn parts(body: Body) -> Vec<ExactPart> {
             name,
             output: result.output,
             is_error: result.is_error,
-            projection: vec![ExactContent::Text(result.shown)],
+            projection: result.shown.into_iter().map(ExactContent::Text).collect(),
         }],
-        Body::Interrupted { call_id, name } => {
-            vec![Interrupted::Unknown.tool_return(call_id, name)]
-        }
+        Body::Interrupted {
+            call_id,
+            name,
+            reason,
+        } => vec![reason.tool_return(call_id, name)],
     }
 }

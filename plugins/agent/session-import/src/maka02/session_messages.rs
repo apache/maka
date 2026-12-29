@@ -18,6 +18,7 @@
  */
 
 use super::{
+    Store,
     turn::{Event, Record},
     wire::{Caller, Text, ToolResponse, decode},
 };
@@ -64,9 +65,20 @@ enum StoredBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Answer {
     text: String,
     thinking: Option<Thinking>,
+    #[serde(default)]
+    content_order: Vec<StepContent>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum StepContent {
+    Thinking,
+    Text,
+    Tools,
 }
 
 #[derive(Deserialize)]
@@ -81,9 +93,18 @@ struct ThinkingPart {
 }
 
 /// Versions before 0.1.11 have no such table.
-pub(super) const CHUNKS: &str = "session_message_chunks";
+const CHUNKS: &str = "session_message_chunks";
 
-pub(super) fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Error> {
+pub(super) const STORE: Store = Store {
+    table: "session_messages",
+    select: "SELECT * FROM session_messages WHERE session_id=?1 ORDER BY sequence",
+    extra_table: CHUNKS,
+    select_extra: "SELECT * FROM session_message_chunks
+                   WHERE session_id=?1 ORDER BY sequence,chunk_index",
+    read,
+};
+
+fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Error> {
     let chunked = join(chunks)?;
     let mut first_rows = HashMap::new();
     let mut records = Vec::with_capacity(messages.rows.len());
@@ -131,6 +152,7 @@ impl StoredMessage {
                 call_id: self.id.clone(),
                 name: tool_name,
                 input: args,
+                starts_recorded: false,
             }],
             StoredBody::ToolResult {
                 tool_use_id,
@@ -153,6 +175,8 @@ impl StoredMessage {
 
 impl Answer {
     fn into_events(self, step: &str) -> Vec<Event> {
+        let thought_before_calls = self.is_before_calls(StepContent::Thinking);
+        let said_before_calls = self.is_before_calls(StepContent::Text);
         let thoughts = match self.thinking {
             Some(Thinking {
                 parts: Some(parts), ..
@@ -162,13 +186,22 @@ impl Answer {
         };
         thoughts
             .into_iter()
-            .map(|thought| (TextKind::Thinking, thought))
-            .chain([(TextKind::Text, self.text)])
-            .map(|(kind, text)| Event::Said {
+            .map(|thought| (TextKind::Thinking, thought, thought_before_calls))
+            .chain([(TextKind::Text, self.text, said_before_calls)])
+            .map(|(kind, text, before_calls)| Event::Said {
                 step: Some(step.into()),
                 kind,
                 text,
+                before_calls,
             })
             .collect()
+    }
+
+    fn is_before_calls(&self, content: StepContent) -> bool {
+        let place = |wanted| self.content_order.iter().position(|kind| *kind == wanted);
+        match (place(content), place(StepContent::Tools)) {
+            (Some(said), Some(called)) => said < called,
+            _ => true,
+        }
     }
 }
