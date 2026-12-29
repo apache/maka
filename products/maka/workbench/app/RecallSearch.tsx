@@ -59,6 +59,8 @@ import { RoomHomeLabel } from './RoomAgentLabels';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
+import { sessionTitleFull, sessionTitleSummary } from './sessionTitle';
+import { sessionTitleLabels } from './sessionTitleUi';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { DialogClose, ModalDialog } from './ModalDialog';
@@ -83,6 +85,7 @@ import {
   ViewSegment,
   ViewSegmentGroup,
   stateLayer,
+  textTooltip,
   lineWidth,
   radius,
   fontSizes,
@@ -872,8 +875,13 @@ export function RecallSearch(props: {
                       const kind = task ? 'task' : subject.kind;
                       const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
                       const title = () =>
-                        subject.title ||
-                        (kind === 'agent' ? tr('Untitled conversation') : tr('Untitled'));
+                        kind === 'agent'
+                          ? sessionTitleSummary(subject.title || '', sessionTitleLabels())
+                          : subject.title || tr('Untitled');
+                      const fullTitle = () =>
+                        kind === 'agent'
+                          ? sessionTitleFull(subject.title || '', sessionTitleLabels())
+                          : subject.title || tr('Untitled');
                       const folder = () => {
                         if (result.kind === 'task') {
                           const computer = work!.computerName(result.ref.rootId);
@@ -908,6 +916,7 @@ export function RecallSearch(props: {
                                   })
                                 : tr('Open {name}', { name: title() })
                           }
+                          tooltip={textTooltip(() => fullTitle())}
                           onPress={inputAction(choose, {
                             id: row.id,
                             index: row.index,

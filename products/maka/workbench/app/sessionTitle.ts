@@ -46,6 +46,23 @@ function stripPromptSuffix(text: string): string {
     if (!next || next === value) break;
     value = next;
   }
+  // Stored titles are cut to a fixed budget, so an appended bracketed
+  // instruction can arrive without its closing bracket.
+  let depth = 0;
+  let start = -1;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === '【') {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (char === '】' && depth > 0) {
+      depth -= 1;
+    }
+  }
+  if (depth > 0 && start >= 0) {
+    const tail = Array.from(value.slice(start + 1).trim());
+    if (tail.length >= 16) value = value.slice(0, start).trim();
+  }
   return value;
 }
 
@@ -67,7 +84,9 @@ export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): st
   const normalized = normalizeRaw(raw);
   if (!normalized) return labels.untitled;
   const command = /<command-name>\s*([^<]*?)\s*<\/command-name>/i.exec(normalized);
-  if (command) return truncateSummary(command[1].trim() || labels.command);
+  const partialCommand = /^<command-name>\s*([^<]*)$/i.exec(normalized);
+  if (command || partialCommand)
+    return truncateSummary((command?.[1] ?? partialCommand?.[1] ?? '').trim() || labels.command);
   if (/^<skills_instructions\b/i.test(normalized)) return labels.skills;
   if (/^<(?:environment_context|app-context)\b/i.test(normalized)) return labels.context;
   if (/^<user_instructions\b/i.test(normalized)) return labels.instructions;

@@ -43,6 +43,17 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
     'Fix the parser with tests',
   );
   assert.equal(
+    sessionTitleSummary(
+      '继续 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。只标记最终交付物，不要标记中间文件；引用仓库里已有的文件时用普通路径或',
+      labels,
+    ),
+    '继续',
+  );
+  assert.equal(
+    sessionTitleSummary('还是未通过审核，排查原因 【若你生成了要交付给用户的文件或图片', labels),
+    '还是未通过审核，排查原因',
+  );
+  assert.equal(
     sessionTitleSummary('  <app-context>  # Context  </app-context> ', labels),
     'Context',
   );
@@ -59,6 +70,7 @@ test('session title summaries recognize system wrappers and bound long titles', 
     ),
     '/clear',
   );
+  assert.equal(sessionTitleSummary('<command-name>/compact', labels), '/compact');
   assert.equal(
     sessionTitleSummary(
       'You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate.',
