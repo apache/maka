@@ -1599,12 +1599,24 @@ test('shared history and Room changes select iOS without selecting it for unrela
       assert.deepEqual(new Set(paths), shared, name + ' ' + eventName);
     }
   }
+  const suiteShared = new Set(
+    suites.root.extraInputPackages
+      .filter((entry) => entry.packages.includes('maka-mobile-core'))
+      .flatMap((entry) => entry.inputs)
+      .filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+      ),
+  );
+  assert.deepEqual(shared, suiteShared, 'mobile workflows and suites.mjs shared TS inputs');
   for (const file of [
     'bakaChoicesCore.ts',
     'bakaTranscriptCore.ts',
     'bakaWorkerStatus.ts',
     'modelGroupingCore.ts',
     'modelSelectionCore.ts',
+    'roleSettingsCore.ts',
   ]) {
     assert.ok(shared.has('products/maka/workbench/app/' + file), 'missing mobile input: ' + file);
   }
@@ -1694,6 +1706,7 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
   }
   for (const input of [
     'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomMessage.ts',
     'plugins/shared/userMessagePreview.ts',
     'products/maka/workbench/app/messageExportSelectionCore.ts',
@@ -1811,6 +1824,7 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     'plugins/shared/makaServer.ts',
     'products/maka/workbench/app/bakaChoicesCore.ts',
     'products/maka/workbench/app/queueOrder.ts',
+    'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomSpacesCore.ts',
     'products/maka/workbench/app/workerProgress.ts',
     'scripts/rust/package-android.mjs',
