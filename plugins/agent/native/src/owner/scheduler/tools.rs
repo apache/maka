@@ -3258,6 +3258,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_schedule_on_room_without_chat_settles_blocked_immediately() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("unexpected") }).await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let created = fx
+            .mutate(
+                "create",
+                json!({
+                    "title": "No Chat Room",
+                    "kind": "room",
+                    "labels": [],
+                    "workspace": {"kind": "directory", "path": fx.ws_path},
+                    "layout": {
+                        "primary": "watch",
+                        "spaces": [
+                            {"id": "watch", "package": "test.automation", "entry": "watch", "config": {}, "authority": "home"}
+                        ],
+                        "bindings": []
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "created", "{created}");
+        let room = created["session"]["id"].as_str().unwrap().to_owned();
+        let scheduled = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "No chat mounted",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        Vec::new()
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(scheduled["kind"], "committed", "{scheduled}");
+        let task_id = scheduled["taskId"].as_str().unwrap().to_owned();
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        let revision = detail["detail"]["revision"].as_u64().unwrap();
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "trigger_now", "taskId": task_id, "revision": revision}),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
+        let detail = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detail = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                if detail["detail"]["task"]["runs"][0]["outcome"].is_string() {
+                    break detail;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("a Room without Chat should settle immediately");
+        assert_eq!(
+            detail["detail"]["task"]["runs"][0]["outcome"], "blocked",
+            "{detail}"
+        );
+        assert_eq!(
+            detail["detail"]["task"]["runs"][0]["message"], "agent_room_chat_not_mounted",
+            "{detail}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn room_schedule_recovery_reconciles_already_posted_message_before_expiry() {
         use maka_agent_facts::durable::UnixMillis;
         use maka_agent_facts::room::RoomAuthor;

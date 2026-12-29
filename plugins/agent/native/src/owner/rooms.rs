@@ -1389,10 +1389,18 @@ impl Owner {
             targets,
         };
         if scheduled {
-            let result = writer
-                .write(statement)
-                .await
-                .map_err(|error| error.to_string())?;
+            let result =
+                writer
+                    .write(statement)
+                    .await
+                    .map_err(|error| match error.underlying() {
+                        StoreError::InvalidTransition(reason)
+                            if reason == "Chat is not mounted in this Room" =>
+                        {
+                            "agent_room_chat_not_mounted".to_owned()
+                        }
+                        _ => error.to_string(),
+                    })?;
             return Ok(NativeMutation::Returned(result));
         }
         let change = writer

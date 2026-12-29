@@ -770,11 +770,11 @@ impl Owner {
                 None,
             )));
         }
-        if !active {
-            return Ok(Some(blocked("Automation stopped")));
-        }
         if expired {
             return Ok(Some(blocked("Automation expired before delivery")));
+        }
+        if !active {
+            return Ok(Some(blocked("Automation stopped")));
         }
         let Some(Approval::RoomMessage { target, .. }) = &fire.authorization else {
             return Ok(Some(blocked(
@@ -891,7 +891,7 @@ impl Owner {
         }
         if matches!(fire.effect, ScheduledEffect::RoomMessage { .. }) {
             return self
-                .dispatch_room_message(fire, active && !expired, expired, retries_exhausted)
+                .dispatch_room_message(fire, active, expired, retries_exhausted)
                 .await;
         }
         let Some(Approval::Execution { approval }) = &fire.authorization else {
@@ -1230,7 +1230,7 @@ fn permanent_room_post_error(error: &str) -> bool {
             | "agent_message_invalid"
             | "agent_room_delivery_invalid"
             | "agent_room_scheduled_commit_missing"
-            | "Chat is not mounted in this Room"
+            | "agent_room_chat_not_mounted"
             | "scheduler_room_unavailable"
             | "scheduler_room_mention_invalid"
             | "scheduler_authorization_changed"
