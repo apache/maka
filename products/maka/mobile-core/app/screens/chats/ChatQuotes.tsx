@@ -111,11 +111,14 @@ function ReplyImage(
     name: string;
     context?: TextViewImageContext;
     visible?: boolean;
-    maxHeight?: number;
     initialWidth?: number;
+    strip?: boolean;
   },
 ) {
-  const loaded = props.inlineImage(() => (props.visible === false ? undefined : props.source));
+  const address = props.strip
+    ? computed(() => (props.visible === false ? undefined : props.source))
+    : () => props.source;
+  const loaded = props.inlineImage(address);
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
   const linked = () => props.context?.link != null;
@@ -125,7 +128,7 @@ function ReplyImage(
       ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
       : undefined;
   const block = platform.os === 'ios' && props.context?.flow !== 'inline';
-  const available = signal(props.initialWidth ?? windowSize().width);
+  const available = signal(props.strip ? 104 : (props.initialWidth ?? windowSize().width));
   const failed = signal<string | undefined>(undefined);
   const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
   const frame = computed(() => {
@@ -134,7 +137,7 @@ function ReplyImage(
       const fitted = fitReplyImage(
         image,
         available(),
-        props.maxHeight ?? windowSize().height * 0.45,
+        props.strip ? 128 : windowSize().height * 0.45,
       );
       if (fitted) return { ...fitted, maxWidth: '100%' as const };
     }
@@ -150,7 +153,7 @@ function ReplyImage(
     if (url && url === loaded()?.url && !linked()) return { image: url };
   });
   const border = () =>
-    block && imageUrl()
+    block && !props.strip && imageUrl()
       ? {
           borderWidth: spacing.hairline,
           borderColor: token('border'),
@@ -176,15 +179,38 @@ function ReplyImage(
     <If
       when={imageUrl()}
       else={
-        <Text
-          style={{
-            ...type.body,
-            color: token('primary'),
-            numberOfLines: thumbnail() ? 1 : undefined,
-          }}
+        <If
+          when={props.strip}
+          else={
+            <Text
+              style={{
+                ...type.body,
+                color: token('primary'),
+                numberOfLines: thumbnail() ? 1 : undefined,
+              }}
+            >
+              {props.name}
+            </Text>
+          }
         >
-          {props.name}
-        </Text>
+          <If
+            when={failed() && failed() === loaded()?.url}
+            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
+          >
+            <Text
+              style={{
+                ...type.caption,
+                color: token('muted-foreground'),
+                textAlign: 'center',
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+                maxWidth: 96,
+              }}
+            >
+              {props.name}
+            </Text>
+          </If>
+        </If>
       }
     >
       {(url) => (
@@ -204,7 +230,8 @@ function ReplyImage(
             height: frame().height,
             aspectRatio:
               !block && !thumbnail() && size() ? size()!.width / size()!.height : undefined,
-            borderRadius: block ? 12 : 0,
+            borderRadius: block && !props.strip ? 12 : 0,
+            ...border(),
             objectFit: 'contain',
             pointerEvents: 'none',
           }}
@@ -223,16 +250,23 @@ function ReplyImage(
           : undefined
       }
       style={{
-        width: block ? '100%' : undefined,
+        width: props.strip ? 104 : block ? '100%' : undefined,
+        height: props.strip ? 128 : undefined,
         maxWidth: '100%',
-        alignItems: 'flex-start',
+        alignItems: props.strip ? 'center' : 'flex-start',
+        justifyContent: props.strip ? 'center' : undefined,
+        backgroundColor: props.strip ? token('inline-card') : undefined,
+        borderWidth: props.strip ? spacing.hairline : undefined,
+        borderColor: props.strip ? token('border') : undefined,
+        borderRadius: props.strip ? 12 : undefined,
+        overflow: props.strip ? 'hidden' : undefined,
         pointerEvents: linked() ? 'none' : undefined,
       }}
     >
       <If
         when={!linked()}
         else={
-          <View style={{ ...frame(), ...border() }}>
+          <View style={frame()}>
             {content()}
             <If
               when={
@@ -266,10 +300,12 @@ function ReplyImage(
             accessibilityLabel={tr('Preview {name}', { name: props.name })}
             style={{
               ...frame(),
-              ...border(),
+              width: props.strip ? '100%' : frame().width,
+              height: props.strip ? '100%' : frame().height,
               minHeight: spacing.rowMinHeight,
               minWidth: block ? Math.min(available(), spacing.rowMinHeight) : undefined,
-              alignItems: 'flex-start',
+              alignItems: props.strip ? 'center' : 'flex-start',
+              justifyContent: props.strip ? 'center' : undefined,
             }}
             onPress={open}
           >
@@ -326,7 +362,6 @@ function GalleryThumbnail(props: {
   open: () => void;
   onShareFile?: (path: string) => void;
 }) {
-  const label = () => props.tile.label || tr('Original image');
   const address = computed(() => (props.visible ? props.tile.source : undefined));
   const loaded = props.media.inlineImage(address);
   const file = () => {
@@ -342,9 +377,9 @@ function GalleryThumbnail(props: {
     if (actions) return { url, ...actions };
   };
   return (
-    <AttachmentMenu name={label()} image={loaded()?.url} file={file()} open={props.open}>
+    <AttachmentMenu name={props.tile.label} image={loaded()?.url} file={file()} open={props.open}>
       <Button
-        accessibilityLabel={tr('Preview {name}', { name: label() })}
+        accessibilityLabel={tr('Preview {name}', { name: props.tile.label })}
         onPress={props.open}
         style={{ width: 104, gap: 5 }}
       >
@@ -379,7 +414,7 @@ function GalleryThumbnail(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {label()}
+          {props.tile.label}
         </Text>
       </Button>
     </AttachmentMenu>
@@ -508,8 +543,7 @@ export function ReplyMarkdown(
                         source={item().source}
                         name={item().label || tr('Original image')}
                         visible={visible().has(index())}
-                        initialWidth={104}
-                        maxHeight={128}
+                        strip
                         inlineImage={props.media!.inlineImage}
                         imageActions={props.media!.imageActions}
                         onPreviewImage={(request) => open(item().source, request.zoomSource)}
