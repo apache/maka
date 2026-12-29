@@ -18,7 +18,18 @@
  */
 
 import { iosAttachments } from 'maka/host';
-import { fontScale, Image, resource, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import {
+  computed,
+  fontScale,
+  Image,
+  resource,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  type JSX,
+} from 'nsh';
 import { ContextMenu, type MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource, AttachmentPreview } from '../../state/attachmentPreview';
@@ -532,6 +543,10 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   sheet?: boolean;
   thumbnails?: { visible: boolean; inlineAttachment: AttachmentPreview['inlineAttachment'] };
 }) {
+  const multipleImages = computed(() => {
+    let count = 0;
+    return props.items.some((item) => isPreviewableImage(item.mimeType) && ++count > 1);
+  });
   return (
     <If when={props.items.length}>
       <View
@@ -568,9 +583,7 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                   item={item()}
                   source={source()!}
                   visible={props.thumbnails!.visible}
-                  multiple={
-                    props.items.filter((entry) => isPreviewableImage(entry.mimeType)).length > 1
-                  }
+                  multiple={multipleImages()}
                   inlineAttachment={props.thumbnails!.inlineAttachment}
                   open={(zoom) => props.onPreview!.open(item(), source()!, zoom, props.items)}
                 />

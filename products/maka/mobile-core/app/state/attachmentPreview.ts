@@ -348,7 +348,7 @@ export function createAttachmentPreview(
   const ownerOf = (source: PreviewSource) =>
     source.kind === 'artifact' ? (source.sessionId ?? sessionId) : sessionId;
   const keyFor = (source: PreviewSource) =>
-    JSON.stringify([rootId, ownerOf(source), ...sourceKey(source)]);
+    JSON.stringify([rootId, ownerOf(source), ...sourceKey(source, false)]);
 
   const evict = (key: string) => {
     const entry = cache.get(key)!;

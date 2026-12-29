@@ -2168,6 +2168,7 @@ export function ChatScreen(
   });
 
   const visibleRows = signal<readonly { key: string; index: number }[]>([]);
+  const visibleRowKeys = computed(() => new Set(visibleRows().map(({ key }) => key)));
   const visibleRange = (): readonly [number, number] | undefined => {
     const rows = visibleRows();
     if (rows.length) return [rows[0].index, rows.at(-1)!.index];
@@ -3152,7 +3153,7 @@ export function ChatScreen(
                 thumbnails={
                   platform.os === 'ios'
                     ? {
-                        visible: visibleRows().some(({ key }) => key === props.turn.key),
+                        visible: visibleRowKeys().has(props.turn.key),
                         inlineAttachment: attachmentPreview.inlineAttachment,
                       }
                     : undefined
