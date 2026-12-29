@@ -553,85 +553,130 @@ type UnreadPage = { generation: number } & (
   | { kind: 'idle'; items: ScopedSession[] }
 );
 
-export function watchUnreadChats(enabled: () => boolean) {
+export function watchUnreadChats(enabled: () => boolean, active: () => boolean) {
   const pages = signal(new Map<string, UnreadPage>());
-  const reload = signal(0);
-  const batches = new Map<string, { pause: () => void; resume: () => void }>();
+  const watches = new Map<
+    string,
+    {
+      generation: number;
+      hostName: string;
+      stop: () => void;
+      setAvailable: (value: boolean) => void;
+      pause: () => void;
+      resume: () => void;
+    }
+  >();
   let batchActive = false;
+  let available = false;
   const roots = computed(
     () =>
-      enabled()
-        ? scopedHosts().flatMap(({ rootId, hostName }) => {
-            const host = activeHostInfo(rootId);
-            return host && hasAgentEndpoint(host)
-              ? [{ rootId, hostName, generation: host.generation }]
-              : [];
-          })
-        : [],
+      scopedHosts().flatMap(({ rootId, hostName }) => {
+        const host = activeHostInfo(rootId);
+        return host && hasAgentEndpoint(host)
+          ? [{ rootId, hostName, generation: host.generation }]
+          : [];
+      }),
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
-  effect(() => {
-    reload();
-    const targets = roots();
-    pages.set(
-      new Map(targets.map(({ rootId, generation }) => [rootId, { generation, kind: 'syncing' }])),
-    );
-    for (const { rootId, hostName, generation } of targets) {
-      let request = 0;
-      const publish = (page: UnreadPage) => pages.update((prev) => new Map(prev).set(rootId, page));
-      const retained = () => {
-        const page = pages().get(rootId);
-        return page?.generation === generation ? page.items : undefined;
-      };
-      const fail = (cause: unknown) => {
-        request++;
-        gate.reset();
-        publish({ generation, kind: 'failed', error: errorMessage(cause), items: retained() });
-      };
-      const gate = catalogWatchGate((page: AgentSessionPage) => {
-        if (activeHostInfo(rootId)?.generation !== generation) return;
-        const id = ++request;
-        if (page.after != null) publish({ generation, kind: 'syncing', items: retained() });
-        const current = () => id === request && activeHostInfo(rootId)?.generation === generation;
-        void readCatalog(rootId, 'active_or_unread', current, { kind: 'head', page }).then(
-          (catalog) => {
-            if (!catalog || !current()) return;
-            gate.complete(catalog.revision);
-            const { items } = sessionSnapshot(rootId, hostName, generation, catalog);
-            publish({ generation, kind: 'idle', items });
-          },
-          (cause) => {
-            if (current()) fail(cause);
-          },
-        );
-      });
-      if (batchActive) gate.pause();
-      batches.set(rootId, gate);
-      const stop = watchHost<AgentSessionPage>(
-        rootId,
-        generation,
-        'unread:' + ++subSeq,
-        'catalog',
-        catalogInput('active_or_unread'),
-        (page) => {
-          if (activeHostInfo(rootId)?.generation === generation) gate.receive(page);
+  const start = ({
+    rootId,
+    hostName,
+    generation,
+  }: {
+    rootId: string;
+    hostName: string;
+    generation: number;
+  }) => {
+    let request = 0;
+    let stopped = false;
+    const publish = (page: UnreadPage) => pages.update((prev) => new Map(prev).set(rootId, page));
+    const retained = () => pages().get(rootId)?.items;
+    publish({ generation, kind: 'syncing', items: retained() });
+    const fail = (cause: unknown) => {
+      if (stopped) return;
+      request++;
+      gate.reset();
+      publish({ generation, kind: 'failed', error: errorMessage(cause), items: retained() });
+    };
+    const gate = catalogWatchGate((page: AgentSessionPage) => {
+      if (stopped || activeHostInfo(rootId)?.generation !== generation) return;
+      const id = ++request;
+      if (page.after != null) publish({ generation, kind: 'syncing', items: retained() });
+      const current = () =>
+        !stopped && id === request && activeHostInfo(rootId)?.generation === generation;
+      void readCatalog(rootId, 'active_or_unread', current, { kind: 'head', page }).then(
+        (catalog) => {
+          if (!catalog || !current()) return;
+          gate.complete(catalog.revision);
+          const { items } = sessionSnapshot(rootId, hostName, generation, catalog);
+          publish({ generation, kind: 'idle', items });
         },
-        fail,
+        (cause) => {
+          if (current()) fail(cause);
+        },
       );
-      onWatchAvailability(stop.setAvailable);
-      cleanup(() => {
+    });
+    if (batchActive) gate.pause();
+    const watch = watchHost<AgentSessionPage>(
+      rootId,
+      generation,
+      'unread:' + ++subSeq,
+      'catalog',
+      catalogInput('active_or_unread'),
+      (page) => {
+        if (!stopped && activeHostInfo(rootId)?.generation === generation) gate.receive(page);
+      },
+      fail,
+    );
+    watch.setAvailable(available);
+    watches.set(rootId, {
+      generation,
+      hostName,
+      setAvailable: watch.setAvailable,
+      pause: gate.pause,
+      resume: gate.resume,
+      stop: () => {
+        stopped = true;
         request++;
-        batches.delete(rootId);
-        stop();
-      });
-    }
+        watch();
+      },
+    });
+  };
+  onWatchAvailability((value) => {
+    available = value;
+    for (const watch of watches.values()) watch.setAvailable(value);
+  });
+  effect(() => {
+    const targets = roots();
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
+    const watching = enabled() && active();
+    untracked(() => {
+      pages.update((prev) => new Map([...prev].filter(([rootId]) => scoped.has(rootId))));
+      for (const [rootId, watch] of watches) {
+        const target = targets.find((item) => item.rootId === rootId);
+        if (
+          !watching ||
+          !target ||
+          target.generation !== watch.generation ||
+          target.hostName !== watch.hostName
+        ) {
+          watch.stop();
+          watches.delete(rootId);
+        }
+      }
+      if (watching) for (const target of targets) if (!watches.has(target.rootId)) start(target);
+    });
+  });
+  cleanup(() => {
+    for (const watch of watches.values()) watch.stop();
   });
   const rows = computed(() => {
     const base = catalogSessions();
     if (!enabled()) return base;
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
     const loaded = new Map<string, ScopedSession[]>();
     for (const [rootId, page] of pages()) {
-      if (page.items && activeHostInfo(rootId)?.generation === page.generation)
+      if (scoped.has(rootId) && page.items)
         loaded.set(
           rootId,
           page.items.filter(
@@ -643,22 +688,40 @@ export function watchUnreadChats(enabled: () => boolean) {
   });
   return {
     rows,
-    sync: (rootId: string) => pages().get(rootId) ?? { kind: 'idle' as const },
+    sync: (rootId: string) => {
+      const host = activeHostInfo(rootId);
+      const page = pages().get(rootId);
+      return host && hasAgentEndpoint(host) && page?.generation === host.generation
+        ? page
+        : { kind: 'idle' as const };
+    },
     ready: () =>
-      scopedHosts().length > 0 &&
-      roots().length === scopedHosts().length &&
-      roots().every(({ rootId, generation }) => {
+      scopedHosts().every(({ rootId }) => {
+        const host = activeHostInfo(rootId);
+        if (host && !hasAgentEndpoint(host) && !sessionsByHost()[rootId]?.snapshot) return true;
         const page = pages().get(rootId);
-        return page?.kind === 'idle' && page.generation === generation;
+        return (
+          !!host &&
+          hasAgentEndpoint(host) &&
+          page?.kind === 'idle' &&
+          page.generation === host.generation
+        );
       }),
-    retry: () => reload.update((n) => n + 1),
+    retry: (rootId?: string) => {
+      for (const target of roots()) {
+        if (rootId && target.rootId !== rootId) continue;
+        watches.get(target.rootId)?.stop();
+        watches.delete(target.rootId);
+        if (enabled() && active()) start(target);
+      }
+    },
     pause: () => {
       batchActive = true;
-      for (const batch of batches.values()) batch.pause();
+      for (const watch of watches.values()) watch.pause();
     },
     resume: () => {
       batchActive = false;
-      for (const batch of batches.values()) batch.resume();
+      for (const watch of watches.values()) watch.resume();
     },
   };
 }
@@ -781,7 +844,7 @@ export function findScopedSession(rootId: string, sessionId: string): ScopedSess
   return hostSessions(rootId).find((s) => s.session.id === sessionId);
 }
 
-export async function markSessionRead(
+async function submitRead(
   rootId: string,
   generation: number,
   sessionId: string,
@@ -795,26 +858,76 @@ export async function markSessionRead(
   );
   if (result.kind === 'rejected')
     throw new Error('Host rejected markRead', { cause: result.reason });
-  if (activeHostInfo(rootId)?.generation !== generation) return;
   const { session } = result;
-  if (session.id !== sessionId || session.hasUnread || session.lastReadMessageId !== messageId)
-    return;
-  // A scrolled catalog defers new heads. Update only the acknowledged tail,
-  // keeping the cursor, row order and any newer pending head intact.
+  return session.id === sessionId && !session.hasUnread && session.lastReadMessageId === messageId;
+}
+
+function applyReadConfirmations(
+  rootId: string,
+  generation: number,
+  confirmed: ReadonlyMap<string, string>,
+) {
+  if (!confirmed.size || activeHostInfo(rootId)?.generation !== generation) return;
   const window = sessionsByHost()[rootId];
   const snapshot = window?.snapshot;
   if (!snapshot || snapshot.generation !== generation || window.kind === 'extending') return;
-  const index = snapshot.catalog.sessions.findIndex((row) => row.id === sessionId);
-  const row = snapshot.catalog.sessions[index];
-  if (!row?.hasUnread || row.tailMessageId !== messageId) return;
-  const sessions = snapshot.catalog.sessions.slice();
-  sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
-  const items = snapshot.items.slice();
-  items[index] = { ...items[index], session: sessions[index] };
-  setWindow(rootId, {
-    ...window,
-    snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
-  });
+  let sessions: typeof snapshot.catalog.sessions | undefined;
+  let items: typeof snapshot.items | undefined;
+  for (let index = 0; index < snapshot.catalog.sessions.length; index++) {
+    const row = snapshot.catalog.sessions[index];
+    const messageId = confirmed.get(row.id);
+    if (!messageId || !row.hasUnread || row.tailMessageId !== messageId) continue;
+    sessions ??= snapshot.catalog.sessions.slice();
+    items ??= snapshot.items.slice();
+    sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
+    items[index] = { ...items[index], session: sessions[index] };
+  }
+  if (sessions && items)
+    setWindow(rootId, {
+      ...window,
+      snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
+    });
+}
+
+export async function markSessionRead(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  messageId: string,
+) {
+  if (await submitRead(rootId, generation, sessionId, messageId))
+    applyReadConfirmations(rootId, generation, new Map([[sessionId, messageId]]));
+}
+
+export async function markSessionsRead(
+  rootId: string,
+  generation: number,
+  messages: readonly { sessionId: string; messageId: string }[],
+) {
+  const confirmed = new Map<string, string>();
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(4, messages.length) }, async () => {
+      while (next < messages.length) {
+        if (activeHostInfo(rootId)?.generation !== generation) {
+          failed = true;
+          return;
+        }
+        const { sessionId, messageId } = messages[next++];
+        try {
+          if (await submitRead(rootId, generation, sessionId, messageId))
+            confirmed.set(sessionId, messageId);
+          else failed = true;
+        } catch (cause) {
+          failed = true;
+          console.warn('Could not mark chat as read', cause);
+        }
+      }
+    }),
+  );
+  applyReadConfirmations(rootId, generation, confirmed);
+  return !failed && activeHostInfo(rootId)?.generation === generation;
 }
 
 const sessionFilter = () => (showArchived() ? 'archived' : 'all');
