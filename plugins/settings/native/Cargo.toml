@@ -50,6 +50,9 @@ maka-sandbox.workspace = true
 maka-providers.workspace = true
 maka-model.workspace = true
 maka-network.workspace = true
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+tar = { version = "0.4.47", default-features = false }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 ort.workspace = true
 futures-util.workspace = true
 schemars.workspace = true

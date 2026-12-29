@@ -379,6 +379,7 @@ impl<'a> ReadOnlySettings<'a> {
                 Some(*protocol),
                 model.is_some(),
             ),
+            Some(DictationTarget::LocalNative { model_id }) => (None, None, model_id.is_some()),
             None => (None, None, false),
         };
         let (mode, image_id, remote_image) = match &policy.image_generation {

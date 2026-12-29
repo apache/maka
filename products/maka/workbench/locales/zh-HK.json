@@ -646,5 +646,7 @@
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "呢部電腦已加入其他伺服器。請先喺「{computer}」揀「{disconnect}」。",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "呢條連結要求你將呢部電腦共享為主機。如果只想連線而唔共享，請對方改發裝置邀請連結。",
   "Back to Remote Access": "返回遙距連線",
-  "This link requires sharing this computer as a host.": "呢條連結要求你將呢部電腦共享為主機。"
+  "This link requires sharing this computer as a host.": "呢條連結要求你將呢部電腦共享為主機。",
+  "Local voice assets": "本機語音資源",
+  "On-device": "本機裝置"
 }

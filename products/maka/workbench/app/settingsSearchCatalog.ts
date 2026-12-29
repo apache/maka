@@ -169,9 +169,19 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
     ['hold-input-to-dictate', 'Hold input to dictate', '按住 输入框 语音 听写 长按 hold'],
     ['microphone', 'Microphone', '麦克风'],
+    [
+      'dictation-mode',
+      'Transcription mode',
+      '本地语音 离线 端侧 语音模式 on-device local asr whisper',
+    ],
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],
     ['dictation-model', 'Model', '语音转写 模型 whisper'],
+    [
+      'dictation-local-assets',
+      'Local voice assets',
+      '本地模型 语音资产 下载 磁盘空间 whisper onnx runtime',
+    ],
   ],
   screenshot: [
     ['color', 'Color', '颜色'],

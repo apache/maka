@@ -89668,6 +89668,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               DictationProtocol: {
@@ -92882,6 +92896,16 @@ export const contracts: {
                   },
                 ],
               },
+              localNative: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationLocalNativeStatus',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['revision', 'policy', 'choices', 'resolved'],
@@ -92932,6 +92956,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                 ],
               },
@@ -93021,7 +93059,7 @@ export const contracts: {
               },
               DictationAudioDestination: {
                 type: 'string',
-                enum: ['host_loopback', 'remote_endpoint'],
+                enum: ['host_loopback', 'remote_endpoint', 'on_device'],
               },
               SettingsDictationResolved: {
                 type: 'object',
@@ -93083,6 +93121,38 @@ export const contracts: {
                   'endpointHost',
                   'ready',
                   'blockedReason',
+                ],
+              },
+              SettingsDictationLocalNativeStatus: {
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  assetsReady: {
+                    type: 'boolean',
+                  },
+                  ortReady: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelId',
+                  'ready',
+                  'assetsReady',
+                  'ortReady',
+                  'blockedReason',
+                  'detail',
                 ],
               },
             },
@@ -97354,7 +97424,18 @@ export const contracts: {
             type: 'object',
             properties: {
               connection: {
-                $ref: '#/$defs/ConnectionVersionBasis',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              localNative: {
+                type: 'boolean',
+                default: false,
               },
               audio: {
                 type: 'string',
@@ -97381,7 +97462,7 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['connection', 'audio'],
+            required: ['audio'],
             $defs: {
               ConnectionVersionBasis: {
                 type: 'object',
@@ -98433,6 +98514,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                 ],
               },
@@ -101439,6 +101534,276 @@ export const contracts: {
           },
           resources: {},
         },
+        voiceAssetInstall: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionInput',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionResult',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+              status: {
+                type: 'string',
+              },
+              freedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              message: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId', 'status', 'freedBytes', 'message'],
+          },
+          resources: {},
+        },
+        voiceAssetRemove: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionInput',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetActionResult',
+            type: 'object',
+            properties: {
+              assetId: {
+                type: 'string',
+              },
+              status: {
+                type: 'string',
+              },
+              freedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              message: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['assetId', 'status', 'freedBytes', 'message'],
+          },
+          resources: {},
+        },
+        voiceAssetsStatus: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetsStatusInput',
+            type: 'object',
+            properties: {
+              verify: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsVoiceAssetsStatus',
+            type: 'object',
+            properties: {
+              assetsDir: {
+                type: ['string', 'null'],
+              },
+              totalDiskBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              installedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              stagingBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              ortRuntime: {
+                $ref: '#/$defs/SettingsVoiceRuntimeStatus',
+              },
+              localAsr: {
+                $ref: '#/$defs/SettingsDictationLocalNativeStatus',
+              },
+              assets: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsVoiceAssetItemSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'assetsDir',
+              'totalDiskBytes',
+              'installedBytes',
+              'stagingBytes',
+              'ortRuntime',
+              'localAsr',
+              'assets',
+            ],
+            $defs: {
+              SettingsVoiceRuntimeStatus: {
+                type: 'object',
+                properties: {
+                  state: {
+                    $ref: '#/$defs/SettingsVoiceRuntimeState',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  loaded: {
+                    type: 'boolean',
+                  },
+                  source: {
+                    $ref: '#/$defs/SettingsVoiceRuntimeSourceKind',
+                  },
+                  managedAssetId: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['state', 'ready', 'loaded', 'source', 'managedAssetId', 'detail'],
+              },
+              SettingsVoiceRuntimeState: {
+                type: 'string',
+                enum: ['missing', 'configured', 'loaded', 'invalid'],
+              },
+              SettingsVoiceRuntimeSourceKind: {
+                type: 'string',
+                enum: ['asset', 'env_override', 'missing'],
+              },
+              SettingsDictationLocalNativeStatus: {
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  assetsReady: {
+                    type: 'boolean',
+                  },
+                  ortReady: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelId',
+                  'ready',
+                  'assetsReady',
+                  'ortReady',
+                  'blockedReason',
+                  'detail',
+                ],
+              },
+              SettingsVoiceAssetItemSummary: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  version: {
+                    type: 'string',
+                  },
+                  license: {
+                    type: 'string',
+                  },
+                  expectedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  installedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  downloadedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  state: {
+                    $ref: '#/$defs/SettingsVoiceAssetInstallState',
+                  },
+                  verified: {
+                    type: 'boolean',
+                  },
+                  error: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'kind',
+                  'displayName',
+                  'version',
+                  'license',
+                  'expectedBytes',
+                  'installedBytes',
+                  'downloadedBytes',
+                  'state',
+                  'verified',
+                  'error',
+                ],
+              },
+              SettingsVoiceAssetInstallState: {
+                type: 'string',
+                enum: ['not_installed', 'downloading', 'installed', 'corrupted'],
+              },
+            },
+          },
+          resources: {},
+        },
         watchAssistantPreferences: {
           mode: 'subscription',
           input: {
@@ -101922,6 +102287,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'connectionId', 'protocol'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local_native',
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                 ],
               },

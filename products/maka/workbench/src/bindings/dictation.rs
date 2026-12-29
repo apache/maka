@@ -435,15 +435,36 @@ impl MessageDictation {
                 },
                 |wav| async move {
                     if let Some((client, connection)) = model {
-                        let result = client
-                            .query(
-                                "settings",
-                                "transcribeDictation",
+                        let payload = tokio::task::spawn_blocking(move || {
+                            let encoded = STANDARD.encode(wav);
+                            if connection
+                                .get("localNative")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                            {
+                                let mut obj = serde_json::json!({
+                                    "localNative": true,
+                                    "audio": encoded,
+                                });
+                                if let Some(model_id) = connection
+                                    .get("modelId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    obj["model"] = serde_json::Value::String(model_id.to_owned());
+                                }
+                                obj
+                            } else {
                                 serde_json::json!({
                                     "connection": connection,
-                                    "audio": STANDARD.encode(wav),
-                                }),
-                            )
+                                    "audio": encoded,
+                                })
+                            }
+                        })
+                        .await
+                        .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
+                        let result = client
+                            .query("settings", "transcribeDictation", payload)
                             .await
                             .map_err(|e| e.to_string())?;
                         result

@@ -29,7 +29,15 @@ import type { Output } from './host';
 export type DictationStatus = Output<'settings', 'dictationStatus'>;
 export type DictationChoice = DictationStatus['choices'][number];
 export type DictationResolved = NonNullable<DictationStatus['resolved']>;
+export type DictationLocalNativeStatus = NonNullable<DictationStatus['localNative']>;
 export type DictationAudioDestination = DictationChoice['audioDestination'];
+export type VoiceAssetsStatus = Output<'settings', 'voiceAssetsStatus'>;
+export type VoiceAssetItemSummary = VoiceAssetsStatus['assets'][number];
+export type DictationRecordingTarget =
+  | ConnectionVersionBasis
+  | { localNative: true; modelId: string };
+
+export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
 
 export type DictationPolicyPatch = {
   target?: DictationTarget | null;
@@ -110,10 +118,28 @@ export function emptyDictationPolicy(): DictationPolicy {
   };
 }
 
+export function isLocalNativeTarget(target?: DictationTarget | null): boolean {
+  return target?.kind === 'local_native';
+}
+
+export function buildLocalNativeTarget(modelId?: string | null): DictationTarget {
+  return {
+    kind: 'local_native',
+    modelId: normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID,
+  };
+}
+
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
   if (!policy) return emptyDictationPolicy();
-  const target: DictationTarget | null = policy.target
-    ? {
+  let target: DictationTarget | null = null;
+  if (policy.target) {
+    if (policy.target.kind === 'local_native') {
+      target = {
+        kind: 'local_native',
+        modelId: normalizeOptionalText(policy.target.modelId),
+      };
+    } else {
+      target = {
         kind: 'connection',
         connectionId: policy.target.connectionId.trim(),
         protocol: policy.target.protocol,
@@ -121,8 +147,9 @@ export function normalizeDictationPolicy(policy?: DictationPolicy | null): Dicta
           policy.target.protocol === 'deepseek_tools_asr'
             ? null
             : normalizeOptionalText(policy.target.model),
-      }
-    : null;
+      };
+    }
+  }
   return {
     target,
     allowLoopback: Boolean(policy.allowLoopback),
@@ -205,6 +232,7 @@ export function buildConnectionTarget(
   const protocol: DictationProtocol = choice.defaultProtocol;
   const preservedModel =
     previousTarget &&
+    previousTarget.kind === 'connection' &&
     previousTarget.connectionId === choice.basis.connectionId &&
     previousTarget.protocol === protocol
       ? normalizeOptionalText(previousTarget.model)
@@ -228,7 +256,11 @@ export type DictationBlockedMessageKey =
   | 'The selected connection is disabled. Re-enable it in Models or choose another.'
   | 'The selected connection was removed. Choose another connection.'
   | 'The selected connection no longer supports transcription. Choose another connection.'
-  | 'The selected transcription connection is unavailable.';
+  | 'The selected transcription connection is unavailable.'
+  | 'Download the local voice model below to use on-device dictation.'
+  | 'Local voice model failed verification. Reinstall it below.'
+  | 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.'
+  | 'The selected local voice model is not supported.';
 
 export function blockedReasonMessageKey(
   reason: string | null | undefined,
@@ -249,6 +281,14 @@ export function blockedReasonMessageKey(
     case 'connection_not_eligible':
     case 'unsupported_protocol':
       return 'The selected connection no longer supports transcription. Choose another connection.';
+    case 'local_assets_not_installed':
+      return 'Download the local voice model below to use on-device dictation.';
+    case 'local_assets_corrupted':
+      return 'Local voice model failed verification. Reinstall it below.';
+    case 'local_runtime_missing':
+      return 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.';
+    case 'local_model_unknown':
+      return 'The selected local voice model is not supported.';
     case null:
     case undefined:
     case '':
@@ -261,8 +301,9 @@ export function blockedReasonMessageKey(
 export function savedTextDraft(status: DictationStatus | null): DictationTextDraft {
   const policy = normalizeDictationPolicy(status?.policy);
   const resolved = status?.resolved ?? null;
-  const model = protocolSupportsModelAndHints(policy.target?.protocol)
-    ? (policy.target?.model ?? resolved?.model ?? '')
+  const connTarget = policy.target?.kind === 'connection' ? policy.target : null;
+  const model = protocolSupportsModelAndHints(connTarget?.protocol)
+    ? (connTarget?.model ?? resolved?.model ?? '')
     : protocolSupportsModelAndHints(resolved?.protocol)
       ? (resolved?.model ?? '')
       : '';
@@ -381,6 +422,7 @@ export function applyLegacyConnectionFallback(
  */
 export type RecordingResolution =
   | { kind: 'ready'; basis: DictationChoice['basis'] }
+  | { kind: 'local_native'; modelId: string }
   | { kind: 'legacy' }
   | { kind: 'blocked'; messageKey: DictationBlockedMessageKey }
   | { kind: 'unconfigured' };
@@ -391,6 +433,21 @@ export function resolveRecordingTarget(
   legacyConnection?: string | null,
 ): RecordingResolution {
   const effective = applyLegacyConnectionFallback(status, legacyConnection);
+  if (effective.policy.target?.kind === 'local_native') {
+    const local = effective.localNative;
+    if (local?.ready) {
+      return {
+        kind: 'local_native',
+        modelId: local.modelId || DEFAULT_LOCAL_VOICE_MODEL_ID,
+      };
+    }
+    return {
+      kind: 'blocked',
+      messageKey:
+        blockedReasonMessageKey(local?.blockedReason ?? 'local_assets_not_installed') ??
+        'Download the local voice model below to use on-device dictation.',
+    };
+  }
   const legacyId = normalizeOptionalText(legacyConnection);
   if (
     (effective.policy.target === null || effective.policy.target === undefined) &&
@@ -641,6 +698,18 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       (latest) => !latest.choices.some((item) => item.basis.connectionId === connectionId),
     );
 
+  const selectLocalNative = (modelId?: string | null) =>
+    patchDiscreteField(() => ({ target: buildLocalNativeTarget(modelId) }));
+
+  const selectConnectionMode = () =>
+    patchDiscreteField((latest) => {
+      if (latest.policy.target?.kind !== 'local_native') return null;
+      const runnable = latest.choices.find((item) => item.ready) ?? latest.choices[0] ?? null;
+      return {
+        target: runnable ? buildConnectionTarget(runnable, latest.policy.target) : null,
+      };
+    });
+
   const setAllowLoopback = (allowLoopback: boolean) =>
     patchDiscreteField(() => ({ allowLoopback }));
 
@@ -671,7 +740,11 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       const basePolicy = normalizeDictationPolicy(currentRaw.policy);
       let nextTarget = basePolicy.target;
       if (fields.model !== undefined) {
-        if (nextTarget && protocolSupportsModelAndHints(nextTarget.protocol)) {
+        if (
+          nextTarget &&
+          nextTarget.kind === 'connection' &&
+          protocolSupportsModelAndHints(nextTarget.protocol)
+        ) {
           nextTarget = {
             ...nextTarget,
             model: normalizeOptionalText(fields.model),
@@ -758,6 +831,16 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         setError(String(e), 'save');
         return null;
       }),
+    selectLocalNative: (modelId?: string | null): Promise<DiscreteCommitOutcome | null> =>
+      selectLocalNative(modelId).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    selectConnectionMode: (): Promise<DiscreteCommitOutcome | null> =>
+      selectConnectionMode().catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
     setAllowLoopback: (allowed: boolean): Promise<DiscreteCommitOutcome | null> =>
       setAllowLoopback(allowed).catch((e) => {
         setError(String(e), 'save');
@@ -765,7 +848,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       }),
     saveTextFields,
     enableForConnection,
-    async recordingConnection(): Promise<ConnectionVersionBasis | undefined> {
+    async recordingConnection(): Promise<DictationRecordingTarget | undefined> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
       const latest = await refresh({ force: true });
@@ -779,6 +862,8 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       switch (outcome.kind) {
         case 'ready':
           return outcome.basis;
+        case 'local_native':
+          return { localNative: true, modelId: outcome.modelId };
         case 'legacy':
           return undefined;
         case 'blocked':
@@ -832,3 +917,500 @@ export function proprietaryProtocolLabelKey(
       return null;
   }
 }
+
+export const ONNX_RUNTIME_ASSET_ID = 'onnxruntime';
+
+export type AssetDisplayState =
+  | 'not_installed'
+  | 'partial'
+  | 'downloading'
+  | 'installed'
+  | 'corrupted';
+
+export interface SummarizedAssetGroup {
+  state: AssetDisplayState;
+  verified: boolean;
+  installedBytes: number;
+  downloadedBytes: number;
+  expectedBytes: number;
+  percent: number;
+}
+
+export function summarizeVoiceAssetGroup(items: VoiceAssetItemSummary[]): SummarizedAssetGroup {
+  if (items.length === 0) {
+    return {
+      state: 'not_installed',
+      verified: false,
+      installedBytes: 0,
+      downloadedBytes: 0,
+      expectedBytes: 0,
+      percent: 0,
+    };
+  }
+  const expectedBytes = items.reduce((sum, item) => sum + (item.expectedBytes || 0), 0);
+  const installedBytes = items.reduce((sum, item) => sum + (item.installedBytes || 0), 0);
+  const downloadedBytes = items.reduce((sum, item) => sum + (item.downloadedBytes || 0), 0);
+  const percent =
+    expectedBytes > 0
+      ? Math.min(100, Math.max(0, Math.round((downloadedBytes / expectedBytes) * 100)))
+      : 0;
+  if (items.some((item) => item.state === 'downloading')) {
+    return {
+      state: 'downloading',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.some((item) => item.state === 'corrupted')) {
+    return {
+      state: 'corrupted',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.every((item) => item.state === 'installed')) {
+    return {
+      state: 'installed',
+      verified: items.every((item) => item.verified),
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent: 100,
+    };
+  }
+  if (installedBytes > 0 || items.some((item) => item.state === 'installed')) {
+    return {
+      state: 'partial',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  return {
+    state: 'not_installed',
+    verified: false,
+    installedBytes,
+    downloadedBytes,
+    expectedBytes,
+    percent,
+  };
+}
+
+export type VoiceAssetActionResult = Output<'settings', 'voiceAssetInstall'>;
+
+export type VoiceAssetOriginalMutationEvent =
+  | { kind: 'progress'; value: unknown }
+  | { kind: 'not_dispatched' }
+  | { kind: 'finished'; reply: unknown; cleanupError: string | null };
+
+export type VoiceAssetOriginalMutation = {
+  readonly operationId: string;
+  next(): Promise<unknown>;
+  cancel(): void;
+};
+
+export type VoiceAssetsHost = {
+  query(
+    endpoint: 'settings',
+    method: 'voiceAssetsStatus',
+    input: { verify: boolean },
+  ): Promise<unknown>;
+  beginSetting(
+    endpoint: 'settings',
+    method: 'voiceAssetInstall',
+    input: { assetId: string },
+    secret?: string | null,
+  ): Promise<VoiceAssetOriginalMutation>;
+  settingsMutation(
+    endpoint: 'settings',
+    method: 'voiceAssetRemove',
+    input: { assetId: string },
+  ): Promise<unknown>;
+};
+
+export type VoiceAssetRecoveredOperation = {
+  endpoint: string;
+  method: string;
+};
+
+export type VoiceAssetSettingsOperations = {
+  busy(): boolean;
+  pending(): readonly unknown[];
+  pendingKnown(): boolean;
+  run(operation: () => Promise<void>, options?: { background?: boolean }): Promise<void>;
+  onRecovered?(
+    listener: (original: VoiceAssetRecoveredOperation, value: unknown) => Promise<void> | void,
+  ): () => void;
+  onRecoveryError?(
+    listener: (reason: unknown, original?: VoiceAssetRecoveredOperation) => void,
+  ): () => void;
+};
+
+export type VoiceAssetsControllerBinding = {
+  operations?: VoiceAssetSettingsOperations;
+  externalBusy?: () => boolean;
+  onAfterMutation?: () => Promise<void> | void;
+  onDownloadingChange?: (downloading: boolean) => void;
+};
+
+export type VoiceAssetsControllerDeps = VoiceAssetsControllerBinding & {
+  host: VoiceAssetsHost;
+  signal: <T>(initial: T) => DictationSignal<T>;
+  extractMutationValue?: (reply: unknown) => VoiceAssetActionResult | null;
+};
+
+/**
+ * Shared controller for on-device voice asset status, install, cancel, and remove.
+ *
+ * Guarantees:
+ * - Runs `install` and `remove` inside `SettingsOperations.run(..., { background: true })`
+ *   so Settings navigation stays responsive (`navigationBusy() === false`) while
+ *   `operations.busy()` still disables conflicting writes across Settings.
+ * - Owns the in-flight `OriginalMutation` Call independently of page mount/unmount:
+ *   pages call `attach(...)` / `detach()` so leaving Settings mid-download keeps the
+ *   download running (pausing UI polling) and returning re-subscribes with working Cancel.
+ * - Subscribes to `SettingsOperations.onRecovered` / `onRecoveryError` so reconnected
+ *   recovery of `voiceAssetInstall` / `voiceAssetRemove` refreshes status cleanly.
+ * - Uses `host.beginSetting('settings', 'voiceAssetInstall', ...)` so mid-download
+ *   cancellation cancels the original reserved Settings call directly and consumes its
+ *   final receipt (never colliding with the single-owner Settings journal reservation).
+ * - Checks both `install` and `remove` receipts via `extractMutationValue` (`settingsValue`)
+ *   so resolved promises carrying failed operation receipts always surface errors.
+ * - Separate `loadError` vs `mutationError` so a succeeding status refresh never
+ *   swallows an operation error; `mutationError` clears only on a new user action.
+ * - Independent `installingId`, `removingId`, and `cancellingId` states so clicking
+ *   Cancel disables only the Cancel button without prematurely unlocking other actions.
+ * - `verify: true` is requested ONLY when an install actually finishes with
+ *   `status === 'installed'` (skipping redundant 153 MB SHA-256 passes on cancel/error).
+ * - Deduplicates overlapping non-forced `refresh()` calls and guards against stale
+ *   responses overwriting newer snapshots via a monotonic request sequence number.
+ */
+export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
+  const {
+    host,
+    signal,
+    operations: baseOperations,
+    externalBusy: baseExternalBusy,
+    extractMutationValue,
+    onAfterMutation: baseOnAfterMutation,
+    onDownloadingChange: baseOnDownloadingChange,
+  } = deps;
+  const status = signal<VoiceAssetsStatus | null>(null);
+  const loading = signal(false);
+  const loadError = signal('');
+  const mutationError = signal('');
+  const installingId = signal<string | null>(null);
+  const removingId = signal<string | null>(null);
+  const cancellingId = signal<string | null>(null);
+
+  type AttachmentEntry = {
+    binding: VoiceAssetsControllerBinding;
+    stopRecovered?: () => void;
+    stopRecoveryError?: () => void;
+  };
+
+  let alive = true;
+  let requestSeq = 0;
+  let inFlightRefresh: Promise<VoiceAssetsStatus | null> | null = null;
+  let inFlightVerify = false;
+  let activeInstallMutation: VoiceAssetOriginalMutation | null = null;
+  let cancelRequestedFor: string | null = null;
+  const attachments = new Set<AttachmentEntry>();
+
+  const activeOperations = (): VoiceAssetSettingsOperations | undefined => {
+    let latest: VoiceAssetSettingsOperations | undefined = baseOperations;
+    for (const entry of attachments) {
+      if (entry.binding.operations) latest = entry.binding.operations;
+    }
+    return latest;
+  };
+
+  const hasExternalBusy = (): boolean => {
+    if (baseExternalBusy?.()) return true;
+    for (const entry of attachments) {
+      if (entry.binding.externalBusy?.()) return true;
+    }
+    return false;
+  };
+
+  const notifyDownloading = (downloading: boolean) => {
+    baseOnDownloadingChange?.(downloading);
+    for (const entry of attachments) {
+      entry.binding.onDownloadingChange?.(downloading);
+    }
+  };
+
+  const notifyAfterMutation = async () => {
+    await baseOnAfterMutation?.();
+    for (const entry of [...attachments]) {
+      await entry.binding.onAfterMutation?.();
+    }
+  };
+
+  const hasActiveDownload = (snapshot: VoiceAssetsStatus | null = status()): boolean =>
+    installingId() !== null ||
+    Boolean(snapshot?.assets.some((item) => item.state === 'downloading'));
+
+  const parseActionResult = (raw: unknown): VoiceAssetActionResult | null => {
+    const reply =
+      raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
+    if (extractMutationValue) {
+      return extractMutationValue(reply);
+    }
+    if (
+      reply &&
+      typeof reply === 'object' &&
+      'status' in reply &&
+      typeof (reply as { status: unknown }).status === 'string'
+    ) {
+      return reply as VoiceAssetActionResult;
+    }
+    return null;
+  };
+
+  const refresh = (options?: {
+    verify?: boolean;
+    force?: boolean;
+  }): Promise<VoiceAssetsStatus | null> => {
+    if (!alive) return Promise.resolve(null);
+    const verify = Boolean(options?.verify);
+    const force = Boolean(options?.force);
+    if (inFlightRefresh && !force && (!verify || inFlightVerify)) {
+      return inFlightRefresh;
+    }
+    const seq = ++requestSeq;
+    loading.set(true);
+    inFlightVerify = verify;
+
+    let task: Promise<VoiceAssetsStatus | null> | null = null;
+    task = (async (): Promise<VoiceAssetsStatus | null> => {
+      try {
+        const next = (await host.query('settings', 'voiceAssetsStatus', {
+          verify,
+        })) as VoiceAssetsStatus;
+        if (!alive || seq !== requestSeq) return status();
+        status.set(next);
+        loadError.set('');
+        notifyDownloading(hasActiveDownload(next));
+        return next;
+      } catch (reason) {
+        if (alive && seq === requestSeq) {
+          loadError.set(reason instanceof Error ? reason.message : String(reason));
+        }
+        return null;
+      } finally {
+        if (alive && seq === requestSeq) {
+          loading.set(false);
+        }
+        if (inFlightRefresh === task) {
+          inFlightRefresh = null;
+          inFlightVerify = false;
+        }
+      }
+    })();
+
+    inFlightRefresh = task;
+    return task;
+  };
+
+  const operationsBlocked = () => {
+    const ops = activeOperations();
+    return Boolean(ops && (ops.busy() || !ops.pendingKnown() || ops.pending().length > 0));
+  };
+  const mutating = () => installingId() !== null || removingId() !== null;
+  const blocked = () => mutating() || operationsBlocked() || hasExternalBusy();
+  const canCancel = (assetId: string) => installingId() === assetId && cancellingId() === null;
+
+  const isVoiceAssetOperation = (original?: VoiceAssetRecoveredOperation): boolean =>
+    original?.endpoint === 'settings' &&
+    (original.method === 'voiceAssetInstall' || original.method === 'voiceAssetRemove');
+
+  const subscribeOperations = (ops?: VoiceAssetSettingsOperations) => {
+    const stopRecovered = ops?.onRecovered?.((original) => {
+      if (!alive || !isVoiceAssetOperation(original)) return;
+      void refresh({ verify: false, force: true });
+      void notifyAfterMutation();
+    });
+    const stopRecoveryError = ops?.onRecoveryError?.((reason, original) => {
+      if (!alive || !isVoiceAssetOperation(original)) return;
+      mutationError.set(reason instanceof Error ? reason.message : String(reason));
+    });
+    return { stopRecovered, stopRecoveryError };
+  };
+
+  const baseSubscriptions = subscribeOperations(baseOperations);
+
+  const attach = (binding: VoiceAssetsControllerBinding): (() => void) => {
+    if (!alive) return () => {};
+    const subs: { stopRecovered?: () => void; stopRecoveryError?: () => void } =
+      binding.operations && binding.operations !== baseOperations
+        ? subscribeOperations(binding.operations)
+        : {};
+    const entry: AttachmentEntry = {
+      binding,
+      stopRecovered: subs.stopRecovered,
+      stopRecoveryError: subs.stopRecoveryError,
+    };
+    attachments.add(entry);
+    binding.onDownloadingChange?.(hasActiveDownload());
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      attachments.delete(entry);
+      entry.stopRecovered?.();
+      entry.stopRecoveryError?.();
+      entry.binding.onDownloadingChange?.(false);
+    };
+  };
+
+  const runWithOperations = (work: () => Promise<void>): Promise<void> => {
+    const ops = activeOperations();
+    return ops ? ops.run(work, { background: true }) : work();
+  };
+
+  const install = async (assetId: string): Promise<void> => {
+    if (!alive || blocked()) return;
+    await runWithOperations(async () => {
+      if (!alive || mutating()) return;
+      mutationError.set('');
+      installingId.set(assetId);
+      cancelRequestedFor = null;
+      notifyDownloading(true);
+      let installedOk = false;
+      try {
+        const mutation = await host.beginSetting(
+          'settings',
+          'voiceAssetInstall',
+          { assetId },
+          null,
+        );
+        activeInstallMutation = mutation;
+        if (!alive || cancelRequestedFor === assetId) {
+          mutation.cancel();
+        }
+        for (;;) {
+          const event = (await mutation.next()) as VoiceAssetOriginalMutationEvent | null;
+          if (!event || typeof event !== 'object' || !('kind' in event)) {
+            throw new Error('The download did not finish cleanly.');
+          }
+          if (event.kind === 'not_dispatched') {
+            break;
+          }
+          if (event.kind === 'progress') {
+            continue;
+          }
+          if (event.kind !== 'finished') {
+            throw new Error('The download did not finish cleanly.');
+          }
+          const parsed = parseActionResult(event.reply);
+          if (event.cleanupError) {
+            throw new Error(event.cleanupError);
+          }
+          if (parsed?.status === 'installed') {
+            installedOk = true;
+          } else if (parsed?.status === 'failed') {
+            throw new Error(parsed.message || 'Voice asset installation failed.');
+          }
+          break;
+        }
+      } catch (reason) {
+        if (alive) {
+          mutationError.set(reason instanceof Error ? reason.message : String(reason));
+        }
+      } finally {
+        activeInstallMutation = null;
+        cancelRequestedFor = null;
+        if (alive) {
+          installingId.set(null);
+          cancellingId.set(null);
+          await refresh({ verify: installedOk, force: true });
+          await notifyAfterMutation();
+        }
+      }
+    });
+  };
+
+  const cancel = async (assetId: string): Promise<void> => {
+    if (!alive || !canCancel(assetId)) return;
+    cancellingId.set(assetId);
+    cancelRequestedFor = assetId;
+    activeInstallMutation?.cancel();
+  };
+
+  const remove = async (assetId: string): Promise<void> => {
+    if (!alive || blocked()) return;
+    await runWithOperations(async () => {
+      if (!alive || mutating()) return;
+      mutationError.set('');
+      removingId.set(assetId);
+      try {
+        const reply = await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
+        const parsed = parseActionResult(reply);
+        if (parsed?.status === 'failed') {
+          throw new Error(parsed.message || 'Failed to remove voice asset.');
+        }
+      } catch (reason) {
+        if (alive) {
+          mutationError.set(reason instanceof Error ? reason.message : String(reason));
+        }
+      } finally {
+        if (alive) {
+          removingId.set(null);
+          await refresh({ verify: false, force: true });
+          await notifyAfterMutation();
+        }
+      }
+    });
+  };
+
+  const displayError = () => mutationError() || loadError();
+  const clearMutationError = () => mutationError.set('');
+  const dispose = () => {
+    alive = false;
+    baseSubscriptions.stopRecovered?.();
+    baseSubscriptions.stopRecoveryError?.();
+    for (const entry of [...attachments]) {
+      entry.stopRecovered?.();
+      entry.stopRecoveryError?.();
+      entry.binding.onDownloadingChange?.(false);
+    }
+    attachments.clear();
+    activeInstallMutation?.cancel();
+    activeInstallMutation = null;
+    cancelRequestedFor = null;
+    inFlightRefresh = null;
+    baseOnDownloadingChange?.(false);
+  };
+
+  return {
+    status,
+    loading,
+    loadError,
+    mutationError,
+    displayError,
+    installingId,
+    removingId,
+    cancellingId,
+    mutating,
+    blocked,
+    canCancel,
+    attach,
+    refresh,
+    install,
+    cancel,
+    remove,
+    clearMutationError,
+    dispose,
+  };
+}
+
+export type VoiceAssetsController = ReturnType<typeof createVoiceAssetsController>;
