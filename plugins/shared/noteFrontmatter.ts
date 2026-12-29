@@ -87,9 +87,9 @@ function isQuoteTokenBoundary(text: string, idx: number): boolean {
   );
 }
 
-function splitYamlInlineComment(valuePart: string): { value: string; comment: string } {
-  let inSingle = false;
-  let inDouble = false;
+function splitYamlInlineComment(valuePart: string, quote = '') {
+  let inSingle = quote === "'";
+  let inDouble = quote === '"';
   for (let i = 0; i < valuePart.length; i += 1) {
     const ch = valuePart[i]!;
     if (inSingle) {
@@ -123,10 +123,11 @@ function splitYamlInlineComment(valuePart: string): { value: string; comment: st
       return {
         value: valuePart.slice(0, start),
         comment: valuePart.slice(start),
+        quote: '',
       };
     }
   }
-  return { value: valuePart.trimEnd(), comment: '' };
+  return { value: valuePart.trimEnd(), comment: '', quote: inSingle ? "'" : inDouble ? '"' : '' };
 }
 
 function splitYamlFlowListItems(inner: string): string[] {
@@ -551,13 +552,17 @@ interface TopLevelTagsSpan {
   readonly tags: string[];
 }
 
-function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsSpan[] {
+function findTopLevelTagsSpans(
+  lines: readonly FrontmatterLine[],
+  flowComments?: Map<number, string>,
+): TopLevelTagsSpan[] | null {
   const spans: TopLevelTagsSpan[] = [];
   for (let i = 0; i < lines.length; i += 1) {
     const match = matchTopLevelField(lines[i]!.text, 'tags');
     if (!match) continue;
     const keyName = match[1]!;
-    const { value, comment } = splitYamlInlineComment(match[2] ?? '');
+    let line = splitYamlInlineComment(match[2] ?? '');
+    const { value, comment } = line;
     const tags: string[] = [];
     let endIdx = i;
 
@@ -565,6 +570,12 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
       for (let j = i + 1; j < lines.length; j += 1) {
         const lineText = lines[j]!.text;
         if (/^[ \t]*(?:#|$)/.test(lineText)) continue;
+        if (endIdx === i && /^[ \t]+\[/.test(lineText)) {
+          line = splitYamlInlineComment(lineText.trimStart());
+          flowComments?.set(j, line.comment.trimStart());
+          endIdx = j;
+          break;
+        }
         const itemMatch = /^[ \t]*-[ \t]+(.*)$/.exec(lineText);
         if (!itemMatch) break;
         const itemVal = splitYamlInlineComment(itemMatch[1] ?? '').value;
@@ -572,12 +583,22 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
         if (clean) tags.push(clean);
         endIdx = j;
       }
-    } else if (value.startsWith('[') && value.endsWith(']')) {
-      for (const part of splitYamlFlowListItems(value.slice(1, -1))) {
+    }
+    if (line.value.startsWith('[')) {
+      const pieces = [line.value];
+      while (line.quote || !line.value.endsWith(']')) {
+        const text = lines[++endIdx]?.text;
+        // Never consume the next top-level field when the list is unterminated.
+        if (text === undefined || !/^(?:[ \t#\]]|$)/.test(text)) return null;
+        line = splitYamlInlineComment(text.trimStart(), line.quote);
+        pieces.push(line.value);
+        flowComments?.set(endIdx, line.value ? line.comment.trimStart() : line.comment ? text : '');
+      }
+      for (const part of splitYamlFlowListItems(pieces.join(' ').slice(1, -1))) {
         const clean = unquoteYamlScalar(part).trim();
         if (clean) tags.push(clean);
       }
-    } else {
+    } else if (value) {
       const trimmedVal = value.trim();
       const wasQuoted =
         trimmedVal.length >= 2 &&
@@ -696,7 +717,7 @@ export function parseFrontmatterMeta(markdown: string): NoteFrontmatterMeta {
   const lastPriority = prioritySpans[prioritySpans.length - 1]?.parsedValue;
   if (lastPriority) meta.priority = lastPriority;
 
-  for (const tagSpan of findTopLevelTagsSpans(block.lines)) {
+  for (const tagSpan of findTopLevelTagsSpans(block.lines) ?? []) {
     meta.tags.push(...tagSpan.tags);
   }
   return meta;
@@ -748,14 +769,18 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
     return `${block.bom}---${block.openEol}${rendered}${block.openEol}${block.closeDelim}${block.afterCloseEol}${block.body}`;
   }
 
-  const spans = findTopLevelTagsSpans(block.lines);
+  const flowComments = new Map<number, string>();
+  const spans = findTopLevelTagsSpans(block.lines, flowComments);
+  if (!spans) return markdown;
   if (spans.length > 0) {
     const lastSpan = spans[spans.length - 1]!;
     const dropSet = new Set<number>();
     for (const span of spans) {
       if (unique.length === 0 || span !== lastSpan) dropSet.add(span.startIdx);
       for (let idx = span.startIdx + 1; idx <= span.endIdx; idx += 1) {
-        if (!block.lines[idx]!.text.trimStart().startsWith('#')) dropSet.add(idx);
+        const text = flowComments.get(idx) ?? block.lines[idx]!.text;
+        if (!text.trimStart().startsWith('#')) dropSet.add(idx);
+        else block.lines[idx]!.text = text;
       }
     }
 

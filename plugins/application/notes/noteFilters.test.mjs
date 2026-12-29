@@ -605,6 +605,32 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.deepEqual(parsed.tags, ['重要']);
 });
 
+test('editing multiline flow tags replaces the whole list without changing adjacent fields', () => {
+  const end = 'priority: high\r\n---\r\n# Body\r\n';
+  const raw = '---\r\ntags: [alpha,\r\n  beta]\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'gamma']),
+    '---\r\ntags: [alpha, beta, gamma]\r\n' + end,
+  );
+  assert.deepEqual(tags, ['alpha', 'beta']);
+  assert.equal(updateFrontmatterTags(raw, []), '---\r\n' + end);
+});
+
+test('multiline flow tags respect quotes, comments and the next top-level field', () => {
+  const raw = '---\ntags: [alpha, # ]\n  # keep\n  \'a, b\',\n  "x # ]"] # tags\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'a, b', 'x # ]']);
+  assert.equal(
+    updateFrontmatterTags(raw, ['beta']),
+    '---\ntags: [beta] # ]\n  # keep\n# tags\n---\nBody',
+  );
+  const nested = '---\ntags:\n  ["a]\n  #b",\n  beta\n]\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(nested).tags, ['a] #b', 'beta']);
+  assert.equal(updateFrontmatterTags(nested, ['beta']), '---\ntags: [beta]\n---\nBody');
+  const broken = '---\ntags: [alpha,\npriority: [high]\n---\nBody';
+  assert.equal(updateFrontmatterTags(broken, ['beta']), broken);
+});
+
 test('editing block tags across comments preserves the comments and the rest of the note', () => {
   const start = '\uFEFF---\r\ntitle: Keep\r\n';
   const end = 'priority: high\r\n...\r\n# Body\r\n';

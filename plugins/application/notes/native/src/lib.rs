@@ -2738,9 +2738,13 @@ fn is_quote_token_boundary(bytes: &[u8], idx: usize) -> bool {
 }
 
 fn strip_yaml_inline_comment(raw: &str) -> &str {
+    yaml_line(raw, None).0
+}
+
+fn yaml_line(raw: &str, quote: Option<u8>) -> (&str, Option<u8>) {
     let bytes = raw.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
+    let mut in_single = quote == Some(b'\'');
+    let mut in_double = quote == Some(b'"');
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -2777,11 +2781,39 @@ fn strip_yaml_inline_comment(raw: &str) -> &str {
             continue;
         }
         if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
-            return raw[..i].trim_end();
+            return (raw[..i].trim_end(), None);
         }
         i += 1;
     }
-    raw.trim_end()
+    let quote = if in_single {
+        Some(b'\'')
+    } else if in_double {
+        Some(b'"')
+    } else {
+        None
+    };
+    (raw.trim_end(), quote)
+}
+
+fn flow_tags(
+    lines: &[&str],
+    mut i: usize,
+    first: &str,
+    mut quote: Option<u8>,
+) -> Option<(String, usize)> {
+    let mut value = first.to_owned();
+    while quote.is_some() || !value.ends_with(']') {
+        i += 1;
+        let line = *lines.get(i)?;
+        if !line.is_empty() && !line.starts_with([' ', '\t', '#', ']']) {
+            return None;
+        }
+        let (piece, next) = yaml_line(line.trim_start(), quote);
+        value.push(' ');
+        value.push_str(piece);
+        quote = next;
+    }
+    Some((value, i))
 }
 
 fn split_yaml_flow_list(inner: &str) -> Vec<&str> {
@@ -2961,7 +2993,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
             }
             if let Some((key, val)) = line.split_once(':') {
                 let k = key.trim().to_ascii_lowercase();
-                let v = strip_yaml_inline_comment(val.trim());
+                let (v, quote) = yaml_line(val.trim(), None);
                 match k.as_str() {
                     "title" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
@@ -3116,12 +3148,30 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         }
                     }
                     "tags" | "'tags'" | "\"tags\"" => {
+                        let (mut v, mut quote) = (v, quote);
+                        if v.is_empty() {
+                            while let Some(next) = lines.get(i + 1) {
+                                let trimmed = next.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('#') {
+                                    i += 1;
+                                    continue;
+                                }
+                                if next.starts_with([' ', '\t']) && trimmed.starts_with('[') {
+                                    i += 1;
+                                    (v, quote) = yaml_line(trimmed, None);
+                                }
+                                break;
+                            }
+                        }
                         if v.is_empty() {
                             in_tags = true;
-                        } else if let Some(inner) =
-                            v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                        {
-                            for part in split_yaml_flow_list(inner) {
+                        } else if v.starts_with('[') {
+                            let Some((list, end)) = flow_tags(&lines, i, v, quote) else {
+                                i += 1;
+                                continue;
+                            };
+                            i = end;
+                            for part in split_yaml_flow_list(&list[1..list.len() - 1]) {
                                 let (clean, _) = unquote_yaml_scalar(part);
                                 let clean = clean.trim();
                                 if !clean.is_empty() {
@@ -3850,6 +3900,20 @@ mod tests {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
         }
+    }
+
+    #[test]
+    fn parse_frontmatter_reads_multiline_flow_tags() {
+        let parsed = parse_frontmatter(
+            "---\ntags: [alpha, # ]\n  'a, b',\n  \"x # ]\"] # tags\npriority: high\n---\nBody",
+        );
+        assert_eq!(parsed.tags, ["alpha", "a, b", "x # ]"]);
+        assert_eq!(parsed.priority.as_deref(), Some("high"));
+        let nested = parse_frontmatter("---\ntags:\n  [\"a]\n  #b\",\n  beta\n]\n---\nBody");
+        assert_eq!(nested.tags, ["a] #b", "beta"]);
+        let broken = parse_frontmatter("---\ntags: [alpha,\npriority: high\n---\nBody");
+        assert!(broken.tags.is_empty());
+        assert_eq!(broken.priority.as_deref(), Some("high"));
     }
 
     #[test]
