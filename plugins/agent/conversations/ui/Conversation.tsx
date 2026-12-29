@@ -72,7 +72,6 @@ import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import {
@@ -564,7 +563,6 @@ import {
   clearSessionReadingPosition,
   isConversationReadingPositionKnown,
   isMissingHistoryAnchorError,
-  isTransientHistoryReadError,
   loadConversationReadingPosition,
   needsPrefixFillForRestore,
   peekConversationReadingPosition,
@@ -572,7 +570,13 @@ import {
   saveSessionReadingPosition,
   type ConversationReadingPosition,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
-import type { SessionHistoryCache } from './sessionPoolCore';
+import {
+  createTranscriptRecovery,
+  transcriptErrorMessage,
+  type SessionHistoryCache,
+  type TranscriptRecoveryRun,
+  type TranscriptState,
+} from './sessionPoolCore';
 
 type HistoryNavigation =
   | { kind: 'start' | 'tail' }
@@ -611,7 +615,7 @@ export type ConversationHandle = Omit<
   compact(prompt?: string): Promise<void>;
   interactions(): AgentPendingInteractions;
   executionWaitMessage(): string;
-  reconnecting(): boolean;
+  transcriptError(): string | null;
   reconnect(): void;
   attachmentMetadataFailed(): boolean;
   retryAttachmentMetadata(): void;
@@ -903,8 +907,8 @@ export function Conversation(props: ConversationProps) {
   let interactionsFromStream = false;
   const error = createText();
   const ready = signal(false);
-  const showHistoryLoading = delayed(() => !ready());
-  const transcriptStatus = signal<'loading' | 'live' | 'closing' | 'failed'>('loading');
+  const transcriptStatus = signal<TranscriptState<UiText>>({ kind: 'loading' });
+  const showHistoryLoading = delayed(() => !ready() && transcriptStatus().kind !== 'failed');
   const historyWindow = signal<HistoryWindow | null>(null);
   const atHistoryTail = () => historyWindow()?.after === null;
   const visibleRows = signal<ReadonlySet<string>>(new Set());
@@ -3275,7 +3279,6 @@ export function Conversation(props: ConversationProps) {
   const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
   const opensAwayFromTail = !readingPositionKnown || Boolean(peekedRestore);
   let pendingRestore: ConversationReadingPosition | null = null;
-  let degradedToTail = false;
   let initialScrollDone = props.side === true;
   // Mirrors initialScrollDone for the New line, which waits for the first scroll to settle.
   const initialScrolled = signal(initialScrollDone);
@@ -3387,7 +3390,7 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     if (visualReadySettled()) return;
     if (!isActiveOrStaging()) return;
-    if (transcriptStatus() === 'failed') {
+    if (transcriptStatus().kind === 'failed') {
       untracked(notifyVisualReady);
       return;
     }
@@ -3401,7 +3404,6 @@ export function Conversation(props: ConversationProps) {
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
-    degradedToTail = false;
     markInitialScrollDone();
   };
   const cancelScrollSave = () => {
@@ -3417,7 +3419,6 @@ export function Conversation(props: ConversationProps) {
   const canOpenAtUnread = () =>
     !props.side &&
     pendingRestore === null &&
-    !degradedToTail &&
     !historyFollowPaused() &&
     atHistoryTail() &&
     navigation() === null &&
@@ -3495,11 +3496,11 @@ export function Conversation(props: ConversationProps) {
     if (!read) return null;
     return { kind: 'after', rowId: stableRowId(read), turn: read.turnId ?? undefined };
   };
-  const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
+  const resumeHistoryFollowing = (animated = false) => {
     cancelPendingRestore();
     cancelScrollSave();
     cancelPlacing();
-    if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
+    if (!props.compact) clearSessionReadingPosition(sessionId);
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
@@ -3533,8 +3534,6 @@ export function Conversation(props: ConversationProps) {
   };
   let alive = true;
   let subscription: Subscription | null = null;
-  let transcriptTask: Promise<void> | null = null;
-  let wakeReconnect: (() => void) | null = null;
   let readFailure: { stream: Subscription; reason: unknown } | null = null;
   let refreshFrom: { position: HistoryRowAddress; order: HistoryOrder; field: string } | null =
     null;
@@ -3669,7 +3668,7 @@ export function Conversation(props: ConversationProps) {
     if (refreshFrom === null || order(next, refreshFrom) < 0) refreshFrom = next;
     followAgain = true;
   };
-  const publishMetadata = (chunks: AgentHistoryChunk[], through: number) => {
+  const publishMetadata = (chunks: AgentHistoryChunk[], through: number): boolean => {
     const current = historyRows();
     const changed = new Map<string, Row>();
     for (const chunk of chunks) {
@@ -3686,6 +3685,7 @@ export function Conversation(props: ConversationProps) {
       mergeInspectorRows(updated);
     }
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
+    return changed.size > 0;
   };
   const chatHistoryView = (): HistoryListView =>
     platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
@@ -3717,32 +3717,34 @@ export function Conversation(props: ConversationProps) {
     thought?: HistoryCursor,
     workThrough?: number,
   ) => {
+    const read = async () => {
+      const page = await host.query('agent', 'history', {
+        sessionId,
+        through,
+        position,
+        includeThinking: true,
+        view,
+        ...(thought ? { thought } : {}),
+        ...(workThrough !== undefined ? { workThrough } : {}),
+      });
+      if (page.kind !== 'ready') throw new Error('Expected conversation history.');
+      if (page.through === null || (through !== null && page.through !== through))
+        throw new UiError('History changed its requested fence.');
+      return { ...page, through: page.through };
+    };
     if (
+      props.historyCache &&
       through === null &&
       position.kind === 'tail' &&
       thought === undefined &&
       workThrough === undefined &&
       (view === 'chat' || view === 'conversation')
     ) {
-      const inflight = props.historyCache?.getInFlight(sessionId, view);
-      if (inflight) {
-        const prefetched = await inflight;
-        if (prefetched !== null) return prefetched;
-      }
+      const page = await props.historyCache.readTail(sessionId, view, read);
+      if (page !== null) return page;
+      if (!alive) throw new Error('agent_observation_cancelled');
     }
-    const page = await host.query('agent', 'history', {
-      sessionId,
-      through,
-      position,
-      includeThinking: true,
-      view,
-      ...(thought ? { thought } : {}),
-      ...(workThrough !== undefined ? { workThrough } : {}),
-    });
-    if (page.kind !== 'ready') throw new Error('Expected conversation history.');
-    if (page.through === null || (through !== null && page.through !== through))
-      throw new UiError('History changed its requested fence.');
-    return { ...page, through: page.through };
+    return read();
   };
   const ownsWindow = (identity: object) => alive && historyIdentity === identity;
   // Tail, recall, Home and turn navigation open the same bidirectional window.
@@ -4262,6 +4264,9 @@ export function Conversation(props: ConversationProps) {
     if (!owner || !ownsWindow(owner.identity)) return Promise.resolve();
     const stream = subscription;
     const task = (async () => {
+      let previousThrough: number | null = null;
+      let nextThrough: number | null = null;
+      let metadataChanged = false;
       do {
         followAgain = false;
         const fence = latestKnown;
@@ -4269,6 +4274,7 @@ export function Conversation(props: ConversationProps) {
         refreshFrom = null;
         const currentWindow = historyWindow();
         if (currentWindow?.after === null) {
+          if (previousThrough === null) previousThrough = currentWindow.through;
           const tail = historyFollowTail(rows(), owner.view, bakaView() !== 'ordinary');
           const changedRows = [...executorTextChanges].flatMap((id) => {
             const row = historyRows().byMessage.get(id);
@@ -4347,6 +4353,7 @@ export function Conversation(props: ConversationProps) {
               }
             }
           });
+          nextThrough = fence;
           toolSettlements.prune(fence, true);
           if (reconcilePendingOnTail) {
             reconcilePendingOnTail = false;
@@ -4388,7 +4395,7 @@ export function Conversation(props: ConversationProps) {
             for (;;) {
               const page = await history(fence, cursor, owner.view);
               if (!ownsWindow(owner.identity)) return;
-              publishMetadata(page.chunks, page.through);
+              if (publishMetadata(page.chunks, page.through)) metadataChanged = true;
               // Metadata beyond the loaded viewport grants no reason to fetch
               // the rest of an anchored history window.
               if (
@@ -4410,13 +4417,16 @@ export function Conversation(props: ConversationProps) {
           }
         }
       } while (ownsWindow(owner.identity) && followAgain);
+      if (stream !== null && subscription === stream) {
+        transcriptRecovery.noteHistoryFollow({ previousThrough, nextThrough, metadataChanged });
+      }
     })()
       .catch((reason) => {
         if (!ownsWindow(owner.identity)) return;
         followAgain = false;
         if (stream !== null && subscription === stream) {
           readFailure = { stream, reason };
-          transcriptStatus.set('closing');
+          transcriptStatus.set({ kind: 'closing' });
           void stream.close().catch(report);
         }
         throw reason;
@@ -4430,26 +4440,28 @@ export function Conversation(props: ConversationProps) {
     return task;
   };
 
-  const deliver = (page: any) => {
+  const deliver = (page: any): { advanced: boolean; changed: boolean } => {
     if (page.kind === 'queue') {
       if (page.queue.revision >= (queued()?.revision ?? -1)) queued.set(page.queue);
-      return;
+      return { advanced: false, changed: false };
     }
     if (page.kind === 'interactions') {
       interactionsFromStream = true;
       if (page.pending.revision >= interactions().revision) interactions.set(page.pending);
-      return;
+      return { advanced: false, changed: false };
     }
     if (page.kind === 'preview') {
       overlay.page(page.page);
       publishOverlay();
-      return;
+      return { advanced: false, changed: false };
     }
-    if (page.kind !== 'events') return;
+    if (page.kind !== 'events') return { advanced: false, changed: false };
     latestKnown = Math.max(latestKnown, page.through);
     let changed = false;
+    let advanced = false;
     for (const event of page.events) {
       if (event.sequence <= watchLast) continue;
+      advanced = true;
       const fact = event.fact;
       overlay.event(event);
       switch (fact.kind) {
@@ -4537,6 +4549,7 @@ export function Conversation(props: ConversationProps) {
     publishOverlay();
     watchLast = Math.max(watchLast, page.nextAfter);
     if (changed) void follow().catch(report);
+    return { advanced, changed };
   };
 
   const rowAnchor = (
@@ -4652,14 +4665,7 @@ export function Conversation(props: ConversationProps) {
     !atHistoryTail() ||
     (historyFollowPaused() && historyEnd.maxOffset - historyEnd.offset > historyEndTolerance);
   const captureScrollPosition = async (): Promise<void> => {
-    if (
-      props.compact ||
-      !alive ||
-      !ready() ||
-      !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
-    )
+    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
       return;
     cancelScrollSave();
     if (!historyLayoutMeasured && historyFollowPaused()) return;
@@ -4669,15 +4675,7 @@ export function Conversation(props: ConversationProps) {
     }
     if (!list) return;
     const measured = await list.measureScrollPosition().catch(() => null);
-    if (
-      !alive ||
-      !measured ||
-      !ready() ||
-      !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
-    )
-      return;
+    if (!alive || !measured || !ready() || !initialScrollDone || pendingRestore !== null) return;
     if (!awayFromHistoryEnd()) {
       clearSessionReadingPosition(sessionId);
       return;
@@ -4723,8 +4721,7 @@ export function Conversation(props: ConversationProps) {
       !props.visible() ||
       !ready() ||
       !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
+      pendingRestore !== null
     )
       return;
     if (!awayFromHistoryEnd()) {
@@ -4880,7 +4877,7 @@ export function Conversation(props: ConversationProps) {
     resumeHistoryFollowing(false);
   };
 
-  const openTranscript = async () => {
+  const openTranscript = async (recoveryRun: TranscriptRecoveryRun) => {
     if (followTask) await followTask.catch(() => {});
     if (!alive) return;
     // A turn may have ended while its watch was offline. Earlier accepted
@@ -4992,6 +4989,7 @@ export function Conversation(props: ConversationProps) {
             list?.scrollToEnd({ animated: false });
           }
         } else {
+          historyDestination.failed = false;
           opening = resetHistory(historyDestination.position, null).then((opened) =>
             finishInitialScroll(opened),
           );
@@ -5053,30 +5051,23 @@ export function Conversation(props: ConversationProps) {
           try {
             opened = await resetHistory(savedDestination.position, observed.through);
           } catch (reason) {
-            const missingAnchor = isMissingHistoryAnchorError(reason);
             if (
-              openingRow &&
-              alive &&
-              !historyDestination.explicit &&
-              (missingAnchor ||
-                (!isObservationCancelled(reason) && !isTransientHistoryReadError(reason)))
-            ) {
-              historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
-              try {
-                opened = await resetHistory(historyDestination.position, observed.through);
-              } catch {
-                if (!historyDestination.explicit) {
-                  historyDestination = { ...savedDestination, failed: false };
-                }
-                throw reason;
-              }
-              if (opened && alive && !historyDestination.explicit) {
-                resumeHistoryFollowing(false, missingAnchor);
-                degradedToTail = !missingAnchor;
-              }
-            } else {
+              !openingRow ||
+              !alive ||
+              historyDestination.explicit ||
+              !isMissingHistoryAnchorError(reason)
+            )
               throw reason;
+            historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+            try {
+              opened = await resetHistory(historyDestination.position, observed.through);
+            } catch (tailError) {
+              if (!historyDestination.explicit) {
+                historyDestination = { ...savedDestination, failed: false };
+              }
+              throw tailError;
             }
+            if (opened && alive && !historyDestination.explicit) resumeHistoryFollowing();
           }
           if (opened) {
             await finishInitialScroll(true, observed.through);
@@ -5085,17 +5076,20 @@ export function Conversation(props: ConversationProps) {
       }
       if (!alive) return;
       if (!preserveNavigationError && !historyDestination.failed) error.set('');
-      transcriptStatus.set('live');
+      transcriptStatus.set({ kind: 'live' });
       // Replay from the older of the observed fence and the first visible page.
       for (;;) {
         const page = await stream.next();
         if (!alive) return;
         if (page === null)
-          throw immediateTranscriptRetry
+          throw recoveryRun.retryBudget() === 'immediate'
             ? new Error('client subscription cancelled')
             : new UiError('Live updates ended.');
-        immediateTranscriptRetry = true;
-        batch(() => deliver(page));
+        let outcome = { advanced: false, changed: false };
+        batch(() => {
+          outcome = deliver(page);
+        });
+        recoveryRun.noteWatchPage(page.kind, outcome.advanced, outcome.changed);
       }
     } catch (reason) {
       failure = {
@@ -5103,7 +5097,7 @@ export function Conversation(props: ConversationProps) {
       };
       throw failure.reason;
     } finally {
-      if (alive) transcriptStatus.set('closing');
+      if (alive) transcriptStatus.set({ kind: 'closing' });
       try {
         await stream.close();
       } catch (reason) {
@@ -5117,56 +5111,29 @@ export function Conversation(props: ConversationProps) {
       }
     }
   };
-  let immediateTranscriptRetry = true;
-  const startTranscript = () => {
-    if (!alive || transcriptTask !== null) return;
-    transcriptStatus.set('loading');
-    error.set('');
-    const task: Promise<void> = (async () => {
-      for (;;) {
-        if (!alive) return;
-        transcriptStatus.set('loading');
-        try {
-          await openTranscript();
-          return;
-        } catch (reason) {
-          if (!alive) return;
-          overlay.disconnect();
-          publishOverlay();
-          if (immediateTranscriptRetry && isObservationCancelled(reason)) {
-            immediateTranscriptRetry = false;
-            continue;
-          }
-          report(reason);
-          // Match the desktop catalog's quiet two-second reconnect pause.
-          // Only observations repeat; original mutations remain in the journal.
-          transcriptStatus.set('failed');
-          await new Promise<void>((resolve) => {
-            const done = () => {
-              wakeReconnect = null;
-              resolve();
-            };
-            const timer = setTimeout(done, 2000);
-            wakeReconnect = () => {
-              clearTimeout(timer);
-              done();
-            };
-          });
-          if (!alive) return;
-        }
-      }
-    })().finally(() => {
-      if (transcriptTask !== task) return;
-      transcriptTask = null;
-      if (alive) transcriptStatus.set('failed');
-    });
-    transcriptTask = task;
-  };
+  const transcriptRecovery = createTranscriptRecovery<UiText>({
+    open: openTranscript,
+    onStatus: (state) => {
+      if (alive) transcriptStatus.set(state);
+    },
+    onDisconnect: () => {
+      overlay.disconnect();
+      publishOverlay();
+    },
+    onStart: () => {
+      if (alive) error.set('');
+    },
+    onFailure: (message) => {
+      if (alive) error.set(message);
+    },
+    isCancelled: isObservationCancelled,
+    formatError: (reason) => errorText(reason, 'Could not load conversation history.'),
+    endedMessage: () => ({ key: 'Live updates ended.' }),
+  });
+  const startTranscript = () => transcriptRecovery.start();
   const retryTranscript = (owner: string) => {
-    if (!alive || owner !== sessionId || transcriptStatus() !== 'failed') return;
-    // Retry wakes the sole observer task; it never starts a parallel loop.
-    if (wakeReconnect) wakeReconnect();
-    else if (transcriptTask === null) startTranscript();
+    if (!alive || owner !== sessionId) return;
+    transcriptRecovery.retry();
   };
 
   const extendHistory = (direction: 'before' | 'after'): Promise<boolean> => {
@@ -6188,7 +6155,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !ready() ||
       archived() ||
-      transcriptStatus() !== 'live' ||
+      transcriptStatus().kind !== 'live' ||
       props.connectionLost() ||
       runnableQueued() ||
       runId() !== null ||
@@ -6392,12 +6359,14 @@ export function Conversation(props: ConversationProps) {
     };
   };
 
+  const transcriptError = () => {
+    const failure = transcriptErrorMessage(transcriptStatus());
+    return failure === null ? null : renderText(failure);
+  };
   const sendBlockFor = (includeAutoSend: boolean): ComposerSendBlock | null => {
-    if (
-      transcriptStatus() === 'closing' ||
-      transcriptStatus() === 'failed' ||
-      (ready() && transcriptStatus() !== 'live')
-    )
+    const failure = transcriptError();
+    if (failure !== null) return { kind: 'transcript', message: failure };
+    if (transcriptStatus().kind === 'closing' || (ready() && transcriptStatus().kind !== 'live'))
       return { kind: 'transcript', message: tr('Reconnecting updates… Your draft is kept.') };
     if (!ready())
       return {
@@ -7070,7 +7039,7 @@ export function Conversation(props: ConversationProps) {
       queue?.revision,
       accepted.map((item) => item.id),
       [...activeSends().keys()],
-      transcriptStatus(),
+      transcriptStatus().kind,
       props.connectionLost(),
     ]);
     if (key === checkedDeliveryKey) return;
@@ -7233,7 +7202,7 @@ export function Conversation(props: ConversationProps) {
     if (props.compact || (pausedAtUnread && atHistoryTail())) resumeHistoryFollowing();
     return 'sent';
   };
-  const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
+  const connected = () => transcriptStatus().kind === 'live' && !props.connectionLost();
   const canRetrySpec = () => ready() && connected() && !archived();
   const retrySpecBusy = () => sending() || activeSends().size > 0;
   const sendSpecRetry = (prompt: string, quote?: QuoteRef): boolean => {
@@ -9115,8 +9084,7 @@ export function Conversation(props: ConversationProps) {
     queue: queueSession,
     interactions,
     executionWaitMessage,
-    reconnecting: () =>
-      transcriptStatus() === 'failed' && !props.connectionLost() && !appUpdater.isInstalling(),
+    transcriptError,
     reconnect: () => retryTranscript(sessionId),
     attachmentMetadataFailed,
     retryAttachmentMetadata: () => retryAttachmentMetadata(sessionId),
@@ -9636,7 +9604,7 @@ export function Conversation(props: ConversationProps) {
     baka.close();
     historyIdentity = {};
     navigation.set(null);
-    wakeReconnect?.();
+    transcriptRecovery.dispose();
     modelGeneration += 1;
     modelRead = null;
     overlay.disconnect();
@@ -11573,7 +11541,7 @@ export function Conversation(props: ConversationProps) {
                 <If
                   when={showHistoryLoading()}
                   else={
-                    <If when={reading() === 'trajectory'}>
+                    <If when={ready() && reading() === 'trajectory'}>
                       <View style={{ ...readingColumn, paddingVertical: 12 }}>
                         <Text style={{ ...captionTextStyle, color: C.muted }}>
                           {trajectoryFiltering()

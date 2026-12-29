@@ -675,28 +675,32 @@ export function createConversationUi(
     if (untracked(hotPool).mounted.includes(sessionId)) return;
     void loadConversationReadingPosition(sessionId).catch(() => {});
     const peeked = peekConversationReadingPosition(sessionId);
+    if (peeked && !peeked.nearTail) return;
     const view =
       platform.idiom === 'terminal' || peeked?.reading === 'trajectory' ? 'conversation' : 'chat';
-    void historyCache.prefetch(
-      sessionId,
-      view,
-      async () => {
-        const page = await host.query('agent', 'history', {
-          sessionId,
-          through: null,
-          position: { kind: 'tail' },
-          includeThinking: true,
-          view,
-        });
-        if (page.kind !== 'ready' || page.through === null) return null;
-        return { ...page, through: page.through };
-      },
-      (page) => {
-        let chars = 0;
-        for (const chunk of page.chunks) chars += chunk.text.length;
-        return chars;
-      },
-    );
+    void historyCache
+      .prefetch(
+        sessionId,
+        view,
+        async () => {
+          const page = await host.query('agent', 'history', {
+            sessionId,
+            through: null,
+            position: { kind: 'tail' },
+            includeThinking: true,
+            view,
+          });
+          if (page.kind !== 'ready' || page.through === null)
+            throw new Error('Expected conversation history.');
+          return { ...page, through: page.through };
+        },
+        (page) => {
+          let chars = 0;
+          for (const chunk of page.chunks) chars += chunk.text.length;
+          return chars;
+        },
+      )
+      .catch((reason) => console.warn('Conversation history prefetch failed:', reason));
   };
   const selectedCatalogRevision = computed(
     () => browsing.sessions().find((session) => session.id === selected())?.revision,
@@ -4813,10 +4817,11 @@ export function createConversationUi(
           };
         }
         if (!current) return null;
-        if (current.reconnecting()) {
+        const transcriptError = current.transcriptError();
+        if (transcriptError !== null) {
           return {
             tone: 'warning',
-            message: tr('Reconnecting updates… Your draft is kept.'),
+            message: transcriptError,
             action: {
               label: tr('Retry'),
               primary: true,

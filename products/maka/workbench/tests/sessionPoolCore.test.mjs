@@ -22,6 +22,9 @@ import test from 'node:test';
 import {
   createSessionHistoryCache,
   createStableProjectionCache,
+  createTranscriptRecovery,
+  nextTranscriptRetryAfterHistoryFollow,
+  transcriptErrorMessage,
   EMPTY_HOT_POOL,
   evictHotSession,
   evictRevealSession,
@@ -148,7 +151,6 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   clock += 6000;
   assert.equal(cache.get('s1', 'chat'), null);
 
-  // Prefetch deduplicates concurrent loads and exposes getInFlight.
   let loads = 0;
   let resolveLoad;
   const loadPromise = () =>
@@ -159,11 +161,11 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   const p1 = cache.prefetch('s4', 'chat', loadPromise, () => 50);
   const p2 = cache.prefetch('s4', 'chat', loadPromise, () => 50);
   assert.equal(loads, 1);
-  assert.equal(cache.getInFlight('s4', 'chat'), p1);
+  assert.equal(cache.readTail('s4', 'chat', loadPromise), p1);
   resolveLoad({ id: 's4' });
   assert.deepEqual(await p1, { id: 's4' });
   assert.deepEqual(await p2, { id: 's4' });
-  assert.equal(cache.getInFlight('s4', 'chat'), null);
+  assert.deepEqual(await cache.readTail('s4', 'chat', async () => ({ id: 'new' })), { id: 'new' });
   assert.deepEqual(cache.get('s4', 'chat'), { id: 's4' });
 
   // Invalidating during an in-flight prefetch drops the stale result for both cache and awaiting callers.
@@ -294,4 +296,260 @@ test('heldPreviousSession reports the outgoing session only while it is presente
 
   const handleB = { sessionId: 'B' };
   assert.equal(resolvePresentedHandle(reveal, 'B', 4, new Map([['B', handleB]])), handleB);
+});
+
+test('overlapping tail reads share one request per session and view until invalidated', async () => {
+  const cache = createSessionHistoryCache();
+  const first = Promise.withResolvers();
+  const next = Promise.withResolvers();
+  const a = cache.readTail('a', 'chat', () => first.promise);
+  const b = cache.readTail('b', 'chat', async () => ['b1']);
+  const trajectory = cache.readTail('a', 'conversation', async () => ['step']);
+  const back = cache.readTail('a', 'chat', () => assert.fail('duplicated tail'));
+  assert.deepEqual(await Promise.all([b, trajectory]), [['b1'], ['step']]);
+  cache.invalidate('a');
+  const fresh = cache.readTail('a', 'chat', () => next.promise);
+  first.resolve(['a1', 'a2']);
+  assert.deepEqual(await Promise.all([a, back]), [
+    ['a1', 'a2'],
+    ['a1', 'a2'],
+  ]);
+  const joined = cache.readTail('a', 'chat', () => assert.fail('lost newer request'));
+  next.resolve(['a1', 'a2', 'a3']);
+  assert.deepEqual(await Promise.all([fresh, joined]), [
+    ['a1', 'a2', 'a3'],
+    ['a1', 'a2', 'a3'],
+  ]);
+});
+
+test('a failed prefetch reaches the active reader and leaves the next read free to recover', async () => {
+  const cache = createSessionHistoryCache();
+  const load = Promise.withResolvers();
+  const warm = cache.prefetch(
+    'a',
+    'chat',
+    () => load.promise,
+    () => 1,
+  );
+  const foreground = cache.readTail('a', 'chat', () => assert.fail('duplicate after prefetch'));
+  load.reject(new Error('busy'));
+  await Promise.all([assert.rejects(warm, /busy/), assert.rejects(foreground, /busy/)]);
+  assert.deepEqual(await cache.readTail('a', 'chat', async () => ['a1']), ['a1']);
+});
+
+test('initial queue/interactions/preview watch snapshots do not reset transcript retry budget', async () => {
+  const statuses = [];
+  const recordedBudgets = [];
+  let genericError = '';
+  let attempts = 0;
+  let scheduled = [];
+  let allowSuccessOnAttempt = null;
+  let openDone = Promise.withResolvers();
+
+  const recovery = createTranscriptRecovery({
+    open: async (run) => {
+      attempts += 1;
+      run.noteWatchPage('queue', false, false);
+      run.noteWatchPage('interactions', false, false);
+      run.noteWatchPage('preview', false, false);
+      if (allowSuccessOnAttempt === attempts) {
+        // Record retry budgets outside assertions so recovery catch cannot swallow failures.
+        run.noteWatchPage('events', true, true);
+        const beforeProgress = run.retryBudget();
+        run.noteHistoryFollow({ previousThrough: 20, nextThrough: 21, metadataChanged: false });
+        const afterProgress = run.retryBudget();
+        recordedBudgets.push({ beforeProgress, afterProgress });
+        await openDone.promise;
+        return;
+      }
+      // Events that still await follow() must not reset retry budget before follow succeeds.
+      run.noteWatchPage('events', true, true);
+      throw new Error('history read denied');
+    },
+    onStatus: (state) => statuses.push(state),
+    onDisconnect: () => {},
+    onStart: () => {
+      genericError = '';
+    },
+    onFailure: (message) => {
+      genericError = message;
+    },
+    isCancelled: (reason) =>
+      reason instanceof Error && reason.message === 'client subscription cancelled',
+    formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+    endedMessage: () => 'Live updates ended.',
+    scheduleDelay: (_ms, onDone) => {
+      scheduled.push(onDone);
+      return () => {};
+    },
+  });
+
+  recovery.start();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 1);
+  assert.equal(scheduled.length, 1);
+  assert.equal(transcriptErrorMessage(statuses.at(-1)), 'history read denied');
+
+  // Unrelated clear of the shared banner error must not degrade transcript failure state.
+  genericError = '';
+  assert.equal(genericError, '');
+  assert.equal(transcriptErrorMessage(statuses.at(-1)), 'history read denied');
+
+  // Fire the single delayed automatic retry; it still fails after receiving initial queue snapshot.
+  const fireDelayed = scheduled.shift();
+  fireDelayed();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 2);
+  assert.equal(scheduled.length, 0);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'history read denied' });
+
+  // Manual Retry remains available and starts a fresh bounded cycle.
+  recovery.retry();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 3);
+  assert.equal(scheduled.length, 1);
+  assert.equal(transcriptErrorMessage(statuses.at(-1)), 'history read denied');
+
+  // Confirmed progress restores immediate retry budget for future transient drops.
+  allowSuccessOnAttempt = 4;
+  scheduled.shift()();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 4);
+  assert.deepEqual(recordedBudgets, [{ beforeProgress: 'manual', afterProgress: 'immediate' }]);
+  recovery.dispose();
+  openDone.resolve();
+});
+
+test('repeated EOF after initial queue snapshot stops after bounded retries', async () => {
+  const statuses = [];
+  let attempts = 0;
+  const scheduled = [];
+
+  const recovery = createTranscriptRecovery({
+    open: async (run) => {
+      attempts += 1;
+      run.noteWatchPage('queue', false, false);
+      throw run.retryBudget() === 'immediate'
+        ? new Error('client subscription cancelled')
+        : new Error('Live updates ended.');
+    },
+    onStatus: (state) => statuses.push(state),
+    onDisconnect: () => {},
+    isCancelled: (reason) =>
+      reason instanceof Error && reason.message === 'client subscription cancelled',
+    formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+    endedMessage: () => 'Live updates ended.',
+    scheduleDelay: (_ms, onDone) => {
+      scheduled.push(onDone);
+      return () => {};
+    },
+  });
+
+  recovery.start();
+  await new Promise((r) => setTimeout(r, 0));
+  // Attempt 1 (immediate cancelled) -> Attempt 2 (delayed failure) -> schedules 1 delayed retry.
+  assert.equal(attempts, 2);
+  assert.equal(scheduled.length, 1);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+
+  scheduled.shift()();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 3);
+  assert.equal(scheduled.length, 0);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+  recovery.dispose();
+});
+
+test('history follow restores retry budget only on watermark advance or real metadata change', async () => {
+  // Mid-history no-op follow (no tail read, no metadata change) preserves existing budget.
+  assert.equal(
+    nextTranscriptRetryAfterHistoryFollow('manual', {
+      previousThrough: null,
+      nextThrough: null,
+      metadataChanged: false,
+    }),
+    'manual',
+  );
+  // Active-run reconnect reading identical metadata at the same fence does not reset budget.
+  assert.equal(
+    nextTranscriptRetryAfterHistoryFollow('manual', {
+      previousThrough: 20,
+      nextThrough: 20,
+      metadataChanged: false,
+    }),
+    'manual',
+  );
+  // Real watermark advance or real metadata mutation restores immediate retry budget.
+  assert.equal(
+    nextTranscriptRetryAfterHistoryFollow('manual', {
+      previousThrough: 20,
+      nextThrough: 21,
+      metadataChanged: false,
+    }),
+    'immediate',
+  );
+  assert.equal(
+    nextTranscriptRetryAfterHistoryFollow('manual', {
+      previousThrough: null,
+      nextThrough: null,
+      metadataChanged: true,
+    }),
+    'immediate',
+  );
+
+  // Mid-history no-op follow and same-fence unchanged metadata refresh under repeated EOF
+  // must stay bounded and stop at manual Retry instead of looping forever.
+  for (const followProgress of [
+    { previousThrough: null, nextThrough: null, metadataChanged: false },
+    { previousThrough: 20, nextThrough: 20, metadataChanged: false },
+  ]) {
+    const statuses = [];
+    const budgetsPerAttempt = [];
+    let attempts = 0;
+    const scheduled = [];
+
+    const recovery = createTranscriptRecovery({
+      open: async (run) => {
+        attempts += 1;
+        run.noteHistoryFollow(followProgress);
+        run.noteWatchPage('queue', false, false);
+        budgetsPerAttempt.push(run.retryBudget());
+        throw run.retryBudget() === 'immediate'
+          ? new Error('client subscription cancelled')
+          : new Error('Live updates ended.');
+      },
+      onStatus: (state) => statuses.push(state),
+      onDisconnect: () => {},
+      isCancelled: (reason) =>
+        reason instanceof Error && reason.message === 'client subscription cancelled',
+      formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+      endedMessage: () => 'Live updates ended.',
+      scheduleDelay: (_ms, onDone) => {
+        scheduled.push(onDone);
+        return () => {};
+      },
+    });
+
+    recovery.start();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(attempts, 2);
+    assert.equal(scheduled.length, 1);
+    assert.deepEqual(budgetsPerAttempt, ['immediate', 'delayed']);
+    assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+
+    scheduled.shift()();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(attempts, 3);
+    assert.equal(scheduled.length, 0);
+    assert.deepEqual(budgetsPerAttempt, ['immediate', 'delayed', 'manual']);
+    assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+
+    // Manual retry starts one fresh bounded cycle.
+    recovery.retry();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(attempts, 5);
+    assert.equal(scheduled.length, 1);
+    assert.deepEqual(budgetsPerAttempt, ['immediate', 'delayed', 'manual', 'immediate', 'delayed']);
+    recovery.dispose();
+  }
 });
