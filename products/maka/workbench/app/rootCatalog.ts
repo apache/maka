@@ -1162,7 +1162,12 @@ export function createRootCatalog(
         .catch((reason) => {
           if (!alive) return;
           // Keep the checkout usable if its repository is unavailable on its Host.
-          console.warn('Could not read checkout repository:', reason);
+          const code = reason instanceof Error ? reason.message : String(reason);
+          const expected =
+            code === 'agent_workspace_unavailable' ||
+            code === 'agent_git_unsupported' ||
+            code === 'agent_git_unavailable';
+          if (!expected) console.warn('Could not read checkout repository:', reason);
           identities.set(key, null);
         })
         .finally(() => {
