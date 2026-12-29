@@ -1355,6 +1355,12 @@ impl VoiceAssetManager {
         )
     }
 
+    /// Construct a manager targeting local installed voice assets under `root_dir`
+    /// using the built-in catalog and default network policy (for read/verify/inference paths).
+    pub fn for_local_reads(root_dir: impl Into<PathBuf>) -> Self {
+        Self::with_http(root_dir, maka_network::Policy::default())
+    }
+
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }

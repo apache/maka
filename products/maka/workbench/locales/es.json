@@ -5312,5 +5312,6 @@
   "Hand to {name}": "Delegar en {name}",
   "Managed by {name}": "A cargo de {name}",
   "Tasks {name} is tracking appear here.": "Aquí aparecerán las tareas que delegues en {name}.",
-  "Your call": "Tú decides"
+  "Your call": "Tú decides",
+  "Live transcript": "Transcripción en vivo"
 }

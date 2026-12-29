@@ -5312,5 +5312,6 @@
   "Hand to {name}": "Affida a {name}",
   "Managed by {name}": "In carico a {name}",
   "Tasks {name} is tracking appear here.": "Qui appaiono le attività che affidi a {name}.",
-  "Your call": "Decidi tu"
+  "Your call": "Decidi tu",
+  "Live transcript": "Trascrizione in tempo reale"
 }

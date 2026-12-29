@@ -5312,5 +5312,6 @@
   "Hand to {name}": "交给 {name}",
   "Managed by {name}": "由 {name} 推进",
   "Tasks {name} is tracking appear here.": "交给 {name} 的任务会显示在这里。",
-  "Your call": "等你决定"
+  "Your call": "等你决定",
+  "Live transcript": "实时听写预览"
 }

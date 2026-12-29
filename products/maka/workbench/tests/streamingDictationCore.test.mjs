@@ -1,0 +1,236 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  createStreamingDictationTracker,
+  emptyLiveDictationPreview,
+  joinDictationSegments,
+  parseDictationStreamEvent,
+} from '../app/streamingDictationCore.ts';
+
+test('joinDictationSegments applies CJK and punctuation-aware spacing', () => {
+  assert.equal(joinDictationSegments(['你好', '世界']), '你好世界');
+  assert.equal(joinDictationSegments(['Hello', 'world']), 'Hello world');
+  assert.equal(joinDictationSegments(['Hello', '!', 'Next.']), 'Hello! Next.');
+  assert.equal(
+    joinDictationSegments(['今天天气不错，', '我们出发吧。']),
+    '今天天气不错，我们出发吧。',
+  );
+  assert.equal(joinDictationSegments(['你好', 'Rust', '代码']), '你好 Rust 代码');
+  assert.equal(joinDictationSegments(['  ', '	']), '');
+});
+
+test('partial convergence separates stable prefix and unstable tail, then endpoint stitches multiple sentences', () => {
+  const tracker = createStreamingDictationTracker();
+  assert.deepEqual(tracker.snapshot(), emptyLiveDictationPreview());
+
+  const s0 = tracker.applyRaw({
+    seq: 1,
+    type: 'session_started',
+    engineId: 'whisper-base-int8',
+    tier: 'fast_cpu',
+    vadBackend: 'silero_v5',
+    vadFallbackReason: null,
+  });
+  assert.equal(s0?.streaming, true);
+  assert.equal(s0?.vadBackend, 'silero_v5');
+  assert.equal(s0?.hasText, false);
+
+  // First partial: all unstable
+  const s1 = tracker.applyRaw({
+    seq: 2,
+    type: 'partial',
+    stablePrefix: '',
+    unstableTail: '今天天气',
+    partialSeq: 1,
+  });
+  assert.equal(s1?.stableText, '');
+  assert.equal(s1?.unstableTail, '今天天气');
+  assert.equal(s1?.fullText, '今天天气');
+  assert.equal(s1?.hasText, true);
+
+  // Second partial: prefix stabilizes, tail advances
+  const s2 = tracker.applyRaw({
+    seq: 3,
+    type: 'partial',
+    stablePrefix: '今天天气',
+    unstableTail: '不错',
+    partialSeq: 2,
+  });
+  assert.equal(s2?.stableText, '今天天气');
+  assert.equal(s2?.unstableTail, '不错');
+  assert.equal(s2?.fullText, '今天天气不错');
+
+  // Out-of-order / duplicate seq is ignored
+  const stale = tracker.applyRaw({
+    seq: 3,
+    type: 'partial',
+    stablePrefix: '',
+    unstableTail: 'stale',
+    partialSeq: 1,
+  });
+  assert.equal(stale?.fullText, '今天天气不错');
+
+  // Endpoint 1 commits utterance 1 and resets unstable tail
+  const s3 = tracker.applyRaw({
+    seq: 4,
+    type: 'endpoint',
+    utteranceId: 1,
+    text: '今天天气不错，',
+    refined: false,
+    startMs: 120,
+    endMs: 1850,
+  });
+  assert.equal(s3?.stableText, '今天天气不错，');
+  assert.equal(s3?.unstableTail, '');
+  assert.equal(s3?.utteranceCount, 1);
+
+  // Utterance 2 partial appends smoothly after utterance 1
+  const s4 = tracker.applyRaw({
+    seq: 5,
+    type: 'partial',
+    stablePrefix: '我们',
+    unstableTail: '出发吧',
+    partialSeq: 1,
+  });
+  assert.equal(s4?.stableText, '今天天气不错，我们');
+  assert.equal(s4?.unstableTail, '出发吧');
+  assert.equal(s4?.fullText, '今天天气不错，我们出发吧');
+
+  // Final replaces preview authoritatively and suppresses late events
+  const s5 = tracker.applyRaw({
+    seq: 6,
+    type: 'final',
+    text: '今天天气不错，我们出发吧。',
+    refined: false,
+  });
+  assert.equal(s5?.finalized, true);
+  assert.equal(s5?.stableText, '今天天气不错，我们出发吧。');
+  assert.equal(s5?.unstableTail, '');
+
+  const postFinal = tracker.applyRaw({
+    seq: 7,
+    type: 'partial',
+    stablePrefix: 'late',
+    unstableTail: 'noise',
+    partialSeq: 2,
+  });
+  assert.equal(postFinal?.fullText, '今天天气不错，我们出发吧。');
+});
+
+test('Latin streaming preserves word boundary space between stablePrefix and unstableTail', () => {
+  const tracker = createStreamingDictationTracker();
+  tracker.applyRaw({
+    seq: 1,
+    type: 'partial',
+    stablePrefix: 'Ship the',
+    unstableTail: 'release',
+    partialSeq: 1,
+  });
+  assert.equal(tracker.snapshot().stableText, 'Ship the');
+  assert.equal(tracker.snapshot().unstableTail, ' release');
+  assert.equal(tracker.snapshot().fullText, 'Ship the release');
+});
+
+test('cancel and rollback clear all preview text and block late events', () => {
+  const tracker = createStreamingDictationTracker();
+  tracker.applyRaw({
+    seq: 1,
+    type: 'endpoint',
+    utteranceId: 1,
+    text: 'First sentence.',
+    refined: false,
+    startMs: 0,
+    endMs: 900,
+  });
+  tracker.applyRaw({
+    seq: 2,
+    type: 'partial',
+    stablePrefix: 'Second',
+    unstableTail: 'draft',
+    partialSeq: 1,
+  });
+  assert.equal(tracker.snapshot().hasText, true);
+
+  const rolled = tracker.rollback();
+  assert.equal(rolled.cancelled, true);
+  assert.equal(rolled.hasText, false);
+  assert.equal(rolled.stableText, '');
+  assert.equal(rolled.unstableTail, '');
+  assert.equal(rolled.fullText, '');
+
+  // Late partial after rollback must not resurrect cancelled text
+  const after = tracker.applyRaw({
+    seq: 3,
+    type: 'partial',
+    stablePrefix: 'ghost',
+    unstableTail: 'text',
+    partialSeq: 2,
+  });
+  assert.equal(after?.hasText, false);
+  assert.equal(after?.fullText, '');
+
+  // Reset prepares cleanly for the next recording session
+  const fresh = tracker.reset();
+  assert.deepEqual(fresh, emptyLiveDictationPreview());
+});
+
+test('empty silence partials and malformed payloads do not pollute preview state', () => {
+  assert.equal(parseDictationStreamEvent(null), null);
+  assert.equal(parseDictationStreamEvent({ seq: 0, type: 'partial' }), null);
+  assert.equal(parseDictationStreamEvent({ seq: 1, type: 'unknown_event' }), null);
+
+  const tracker = createStreamingDictationTracker();
+  assert.equal(tracker.applyRaw(null), null);
+  tracker.applyRaw({
+    seq: 1,
+    type: 'partial',
+    stablePrefix: '   ',
+    unstableTail: ' 	 ',
+    partialSeq: 1,
+  });
+  assert.equal(tracker.snapshot().hasText, false);
+  assert.equal(tracker.snapshot().fullText, '');
+});
+
+test('maxChars ceiling clamps long transcripts from the oldest prefix while keeping live tail visible', () => {
+  const tracker = createStreamingDictationTracker({ maxChars: 24 });
+  tracker.applyRaw({
+    seq: 1,
+    type: 'endpoint',
+    utteranceId: 1,
+    text: 'This is a very long opening sentence',
+    refined: false,
+    startMs: 0,
+    endMs: 2000,
+  });
+  const snap = tracker.applyRaw({
+    seq: 2,
+    type: 'partial',
+    stablePrefix: 'still going',
+    unstableTail: 'live tail',
+    partialSeq: 1,
+  });
+  assert.equal(snap?.truncated, true);
+  assert.ok(snap?.stableText.startsWith('…'));
+  assert.equal(snap?.unstableTail, ' live tail');
+  assert.ok((snap?.stableText.length ?? 0) + (snap?.unstableTail.length ?? 0) <= 24);
+});

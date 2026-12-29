@@ -5312,5 +5312,6 @@
   "Hand to {name}": "Передать {name}",
   "Managed by {name}": "Ведёт {name}",
   "Tasks {name} is tracking appear here.": "Здесь появятся задачи, которые вы поручите {name}.",
-  "Your call": "Вам решать"
+  "Your call": "Вам решать",
+  "Live transcript": "Транскрипция в реальном времени"
 }

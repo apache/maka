@@ -18,6 +18,7 @@
  */
 
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -43,6 +44,7 @@ struct HoldDictationHostState {
     cancels: AtomicUsize,
     quick_launcher_calls: Mutex<Vec<Option<bool>>>,
     finish_gate: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    stream_events: Mutex<VecDeque<Value>>,
     defer_finish: bool,
 }
 
@@ -77,6 +79,11 @@ impl FakeMessageDictation {
     pub async fn level(this: Instance<Self>) -> Result<f64, String> {
         let _ = this;
         Ok(0.5)
+    }
+
+    pub async fn next_event(this: Instance<Self>) -> Result<Option<Value>, String> {
+        let next = this.with(|d| d.state.stream_events.lock().unwrap().pop_front());
+        Ok(next)
     }
 
     pub fn cancel(&self) {
@@ -227,6 +234,7 @@ fn test_state(prefix: &str, transcript: &str, defer_finish: bool) -> Arc<HoldDic
         cancels: AtomicUsize::new(0),
         quick_launcher_calls: Mutex::new(Vec::new()),
         finish_gate: Mutex::new(None),
+        stream_events: Mutex::new(VecDeque::new()),
         defer_finish,
     })
 }
@@ -463,4 +471,86 @@ fn rich_input_blur_during_transcription_aborts_and_warns_without_inserting() {
     app.wait_for("text:Draft changed. Dictation: Maka ")
         .unwrap();
     assert!(app.shows("rich-draft:Hello world"));
+}
+
+#[test]
+fn hold_dictation_streams_live_preview_commits_final_and_rolls_back_on_escape() {
+    let state = test_state("rich-stream:", "今天天气不错，我们出发吧。", false);
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "session_started",
+            "engineId": "whisper-base-int8",
+            "tier": "fast_cpu",
+            "vadBackend": "silero_v5",
+            "vadFallbackReason": null
+        }));
+        events.push_back(json!({
+            "seq": 2,
+            "type": "endpoint",
+            "utteranceId": 1,
+            "text": "今天天气不错，",
+            "refined": false,
+            "startMs": 100,
+            "endMs": 1600
+        }));
+        events.push_back(json!({
+            "seq": 3,
+            "type": "partial",
+            "stablePrefix": "我们",
+            "unstableTail": "出发吧",
+            "partialSeq": 1
+        }));
+    }
+
+    let mut app = start_hold_dictation_app(Arc::clone(&state));
+    app.wait_for("text:fixture-ready").unwrap();
+    app.wait_for("text:rich-focused:true").unwrap();
+
+    // 1. Live streaming preview shows stable prefix + unstable tail, then commits final on release.
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("text:hold-preview:今天天气不错，我们|出发吧")
+        .unwrap();
+    app.drop_held().unwrap();
+
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.wait_for("text:hold-preview:|").unwrap();
+    app.wait_for("text:rich-draft:Hello world今天天气不错，我们出发吧。")
+        .unwrap();
+
+    // 2. Escape mid-stream rolls back preview cleanly without polluting the draft.
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "partial",
+            "stablePrefix": "草稿",
+            "unstableTail": "待取消",
+            "partialSeq": 1
+        }));
+    }
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("text:hold-preview:草稿|待取消").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.drop_held().unwrap();
+
+    app.wait_for("text:hold-preview:|").unwrap();
+    assert!(app.shows("rich-draft:Hello world今天天气不错，我们出发吧。"));
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }

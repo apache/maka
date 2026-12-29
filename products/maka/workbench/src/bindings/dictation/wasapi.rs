@@ -224,10 +224,14 @@ impl Stream {
             })
         }
     }
-    fn packet(&mut self) -> Result<Option<f64>, String> {
+    fn packet(
+        &mut self,
+        pcm_tx: Option<&tokio::sync::mpsc::Sender<Vec<i16>>>,
+    ) -> Result<Option<f64>, String> {
         let selected = self.selected;
         let problem = |e| endpoint_problem(e, selected);
-        unsafe {
+        let before = self.pcm.sample_count();
+        let level = unsafe {
             if self.capture.GetNextPacketSize().map_err(problem)? == 0 {
                 return Ok(None);
             }
@@ -237,8 +241,15 @@ impl Stream {
                 .map_err(problem)?;
             consume_packet(&mut self.pcm, data, frames, flags, self.stride, || {
                 self.capture.ReleaseBuffer(frames).map_err(problem)
-            })
+            })?
+        };
+        if let Some(tx) = pcm_tx {
+            let delta = self.pcm.samples_since(before);
+            if !delta.is_empty() {
+                let _ = tx.try_send(delta.to_vec());
+            }
         }
+        Ok(level)
     }
 }
 
@@ -312,6 +323,7 @@ impl Recorder {
     pub(super) fn start(
         &self,
         id: String,
+        pcm_tx: Option<tokio::sync::mpsc::Sender<Vec<i16>>>,
     ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let mut slot = self.worker.lock().unwrap();
         if slot.is_some() || ACTIVE.swap(true, Ordering::AcqRel) {
@@ -344,7 +356,7 @@ impl Recorder {
                         if rx.try_recv().is_ok() || stream.pcm.full() {
                             break;
                         }
-                        if let Some(value) = stream.packet()? {
+                        if let Some(value) = stream.packet(pcm_tx.as_ref())? {
                             level.lock().unwrap().value = value;
                         } else if !matches!(
                             rx.recv_timeout(Duration::from_millis(5)),

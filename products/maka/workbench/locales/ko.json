@@ -5312,5 +5312,6 @@
   "Hand to {name}": "{name}에게 맡기기",
   "Managed by {name}": "{name} 담당",
   "Tasks {name} is tracking appear here.": "{name}에게 맡긴 작업이 여기에 표시됩니다.",
-  "Your call": "결정 대기"
+  "Your call": "결정 대기",
+  "Live transcript": "실시간 받아쓰기"
 }

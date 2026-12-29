@@ -64,7 +64,15 @@ function Fixture() {
   return (
     <View style={{ flex: 1, padding: 16, gap: 12 }}>
       <Text>{ready() ? 'fixture-ready' : 'fixture-loading'}</Text>
-      <Text>{'hold-phase:' + holdDictation.overlayPhase()}</Text>
+      <View style={{ flexDirection: 'row', gap: 12 }}>
+        <Text>{'hold-phase:' + holdDictation.overlayPhase()}</Text>
+        <Text>
+          {'hold-preview:' +
+            holdDictation.livePreview().stableText +
+            '|' +
+            holdDictation.livePreview().unstableTail}
+        </Text>
+      </View>
       <Text>{'rich-draft:' + richDraft()}</Text>
       <Text>{'rich-sel:' + richSel().start + ':' + richSel().end}</Text>
       <Text>{'rich-focused:' + String(richFocused())}</Text>

@@ -5312,5 +5312,6 @@
   "Hand to {name}": "{name} に任せる",
   "Managed by {name}": "{name} が対応中",
   "Tasks {name} is tracking appear here.": "{name} に任せたタスクがここに表示されます。",
-  "Your call": "判断待ち"
+  "Your call": "判断待ち",
+  "Live transcript": "リアルタイム文字起こし"
 }
