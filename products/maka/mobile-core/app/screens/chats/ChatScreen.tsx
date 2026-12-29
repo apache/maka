@@ -644,8 +644,8 @@ function CollapsibleActivity(props: {
     }
     if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
-    if (!counts?.tools) return tr('Thought process');
-    return counts.thoughts
+    if (!counts?.tools) return platform.os === 'ios' ? tr('Activity') : tr('Thought process');
+    return platform.os !== 'ios' && counts.thoughts
       ? tr('Thought process · {count, plural, one {# tool} other {# tools}}', {
           count: counts.tools,
         })
