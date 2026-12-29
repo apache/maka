@@ -8183,23 +8183,10 @@ async fn verify_baka_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, co
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
-    let bin = maka_binary();
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
-    let dirs = EnvDirs::in_base(&base);
-    dirs.prepare();
-
-    let server = start_baka_choices_compat_mock(Arc::new(std::sync::OnceLock::new())).await;
-    let mock_url = server.base_url();
-
-    // 1. Boot Host once to initialize baseline schema + bundled applications, configure a mock
-    //    provider, open Baka, and execute TWO real consecutive turns (Run 1 -> Run 2) so the DB
-    //    contains authentic RunSpecs, RunInputs, consumed queue events, RequestSources, and facts.
-    let mut seed_host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
+async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Client, String) {
+    let mut seed_host = Host::spawn_command(build_command(bin, dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn seed Host {}: {e}", bin.display()));
-    let (baka_session, prefix, connection_id, worker_session) = {
+    let (client, connection_id) = {
         let (client, _) = seed_host.ready().await.expect("seed Host ready");
         let catalog = call(
             &client,
@@ -8263,6 +8250,139 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         .await;
         assert_eq!(saved_cred["kind"], "saved", "{saved_cred}");
 
+        (client, connection_id)
+    };
+    (seed_host, client, connection_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
+    let bin = maka_binary();
+    for projected in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
+        dirs.prepare();
+        let server = start_baka_choices_compat_mock(Arc::default()).await;
+        let (mut host, client, connection) = seed_baka_host(&bin, &dirs, &server.base_url()).await;
+        let opened = call(&client, "agent", "openBaka", json!({}), Attachments::new()).await;
+        let manager = opened["sessionId"].as_str().unwrap();
+        let (prefix, _) = manager.rsplit_once('_').unwrap();
+        let backend = json!({"kind":"model", "connectionId":connection, "modelId":"gpt-4.1"});
+        let mut workers = Vec::new();
+        for title in ["Already reported", "Still pending"] {
+            let created = call(&client, "agent", "create", json!({
+                "workspace":{"kind":"directory","path":dirs.workspace}, "title":title, "labels":[]
+            }), Attachments::new()).await;
+            let id = created["session"]["id"].as_str().unwrap().to_owned();
+            let sent = call(
+                &client,
+                "agent",
+                "send",
+                json!({
+                    "sessionId":id, "message":"finish this task", "backend":backend
+                }),
+                Attachments::new(),
+            )
+            .await;
+            let run = wait_run_completed(&client, &id, sent["messageId"].as_str().unwrap()).await;
+            workers.push((id, run));
+        }
+        drop(client);
+        host.cleanup().await.unwrap();
+        remove_fixture_control(&dirs.root).await;
+
+        let (old, reported) = &workers[0];
+        let (pending, latest) = &workers[1];
+        {
+            let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+            let root = maka_event_log::root::resolve(&dirs.root).unwrap();
+            let put = |key: String, value: Value| {
+                db.execute(
+                    "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json)
+                    VALUES('maka.baka','profile',?1,1,?2)",
+                    params![format!("{prefix}_{key}"), value.to_string()],
+                )
+                .unwrap();
+            };
+            put(format!("watch/{old}"), json!({"notified":reported}));
+            if projected {
+                put(
+                    format!("cursor/maka://root/{}/session/{old}", root.root_id()),
+                    json!({"mode":"delegated","queueRevision":1,"finished":reported,"item":null}),
+                );
+                put(
+                    format!("watch/{pending}"),
+                    json!({"mode":"delegated","adopted":false,"notified":latest}),
+                );
+                put(
+                    format!("cursor/maka://root/{}/session/{pending}", root.root_id()),
+                    json!({"mode":"delegated","queueRevision":0,"finished":null,"item":null}),
+                );
+            } else {
+                db.execute("DELETE FROM _sqlx_migrations WHERE version=116", [])
+                    .unwrap();
+                Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
+                    .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
+            }
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=117", [])
+                .unwrap();
+        }
+
+        let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
+        let (client, _) = host.ready().await.unwrap();
+        let work = call(
+            &client,
+            "agent",
+            "bakaWorkItems",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(work["sessionId"], manager);
+        let items = work["items"].as_array().unwrap();
+        assert_eq!(items.len(), usize::from(projected), "{work}");
+        if projected {
+            assert_eq!(items[0]["bucket"], "to_review");
+            assert_eq!(items[0]["members"][0]["sessionId"], *pending);
+        }
+        let sent = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId":manager, "message":"after upgrade", "backend":backend
+            }),
+            Attachments::new(),
+        )
+        .await;
+        wait_run_completed(&client, manager, sent["messageId"].as_str().unwrap()).await;
+        let requests = server.recorded_requests();
+        let prompt = requests.last().unwrap().raw_body["messages"].to_string();
+        assert!(prompt.contains("after upgrade"), "{prompt}");
+        assert!(!prompt.contains(old), "{prompt}");
+        assert_eq!(prompt.contains("<work_facts_delta>"), projected, "{prompt}");
+        assert_eq!(prompt.contains(pending), projected, "{prompt}");
+        host.cleanup().await.unwrap();
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
+    let bin = maka_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let dirs = EnvDirs::in_base(&base);
+    dirs.prepare();
+
+    let server = start_baka_choices_compat_mock(Arc::new(std::sync::OnceLock::new())).await;
+    let mock_url = server.base_url();
+
+    // 1. Boot Host once to initialize baseline schema + bundled applications, configure a mock
+    //    provider, open Baka, and execute TWO real consecutive turns (Run 1 -> Run 2) so the DB
+    //    contains authentic RunSpecs, RunInputs, consumed queue events, RequestSources, and facts.
+    let (mut seed_host, client, connection_id) = seed_baka_host(&bin, &dirs, &mock_url).await;
+    let (baka_session, prefix, worker_session) = {
         let prefs = call(
             &client,
             "settings",
@@ -8346,8 +8466,9 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
             .as_str()
             .expect("seed worker sessionId")
             .to_owned();
-        (session, prefix, connection_id, worker_session)
+        (session, prefix, worker_session)
     };
+    drop(client);
     seed_host.cleanup().await.expect("seed Host cleanup");
     remove_fixture_control(&dirs.root).await;
 
@@ -8829,7 +8950,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
 
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117)",
             [],
         )
         .unwrap();
