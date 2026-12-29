@@ -130,8 +130,11 @@ function Fixture() {
   const linked = note('linked', '/linked');
   const displayed = () => {
     const tab = resources.activeTab();
-    const state = tab?.kind === 'diff' ? tab.model.state() : null;
-    return state?.kind === 'text' ? `${state.after}, tabs: ${resources.tabs().length}` : '';
+    if (tab?.kind !== 'diff') return '';
+    const state = tab.model.state();
+    if (state.kind !== 'text') return '';
+    const source = resources.diffReview(tab.model.target).openFileAt ? 'yes' : 'no';
+    return `${state.after}, tabs: ${resources.tabs().length}, source: ${source}`;
   };
 
   return (
@@ -146,6 +149,8 @@ function Fixture() {
         />
         <Button onPress={() => resources.jumpToNote(main)}>Review main</Button>
         <Button onPress={() => resources.jumpToNote(linked)}>Review linked</Button>
+        <Button onPress={resources.goBack}>Back</Button>
+        <Button onPress={resources.goForward}>Forward</Button>
         <Text>{displayed()}</Text>
       </If>
       <If when={!review()}>

@@ -95,9 +95,14 @@ fn review_notes_follow_their_worktree_in_changes_and_diff_tabs() {
     app.wait_for("text:linked annotation").unwrap();
     assert!(!app.screen().shows("main annotation"));
     app.press("text:Review main").unwrap();
-    app.wait_for("text:main, tabs: 1").unwrap();
+    app.wait_for("text:main, tabs: 1, source: yes").unwrap();
     app.press("text:Review linked").unwrap();
-    app.wait_for("text:linked, tabs: 2").unwrap();
+    app.wait_for("text:linked, tabs: 2, source: no").unwrap();
+    app.press("text:Review linked").unwrap();
+    app.press("text:Back").unwrap();
+    app.wait_for("text:main, tabs: 2, source: yes").unwrap();
+    app.press("text:Forward").unwrap();
+    app.wait_for("text:linked, tabs: 2, source: no").unwrap();
     app.press("text:Review main").unwrap();
-    app.wait_for("text:main, tabs: 2").unwrap();
+    app.wait_for("text:main, tabs: 2, source: yes").unwrap();
 }
