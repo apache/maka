@@ -5218,5 +5218,9 @@
   "All available items are in the menu.": "Tutti gli elementi disponibili sono già nel menu.",
   "{count} available": "{count} disponibili",
   "{count} commands": "{count} comandi",
-  "{names} share one switch.": "{names} condividono un unico interruttore."
+  "{names} share one switch.": "{names} condividono un unico interruttore.",
+  "Add existing conversation": "Aggiungi conversazione esistente",
+  "Creates a new agent with its own context": "Crea un nuovo agente con il proprio contesto",
+  "Shares context with that conversation": "Condivide il contesto con quella conversazione",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Anche in # stanza} other {Anche in # stanze}}"
 }

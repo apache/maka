@@ -1865,6 +1865,13 @@ export function RoomMembersModal(props: {
                   <>
                     <Button
                       accessibilityLabel={memberLabel(member())}
+                      tooltip={textTooltip(() =>
+                        (member().sharedRooms?.length ?? 0) > 0
+                          ? member()
+                              .sharedRooms!.map((r) => r.title)
+                              .join(', ')
+                          : undefined,
+                      )}
                       onPress={() => {
                         props.onClose();
                         props.onOpenAgent(roomMemberId(member()));
@@ -1874,9 +1881,22 @@ export function RoomMembersModal(props: {
                       <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
                         {memberLabel(member())}
                       </Text>
-                      <If when={Boolean(member().roleName)}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {member().roleName}
+                      <If
+                        when={[member().roleName, member().backendLabel].filter(Boolean).length > 0}
+                      >
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {[member().roleName, member().backendLabel].filter(Boolean).join(' · ')}
+                        </Text>
+                      </If>
+                      <If when={(member().sharedRooms?.length ?? 0) > 0}>
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
+                            count: member().sharedRooms!.length,
+                          })}
                         </Text>
                       </If>
                     </Button>
@@ -2211,8 +2231,106 @@ export function RoomMembersModal(props: {
         </If>
 
         <If when={!props.guest}>
+          <If when={roles().length > 0}>
+            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Text
+                  style={{
+                    ...sectionHeaderTextStyle(),
+                    flex: 1,
+                  }}
+                >
+                  {tr('Add from role')}
+                </Text>
+                <Button
+                  accessibilityLabel={tr('Use isolated worktree')}
+                  onPress={() => useWorktree.set(!useWorktree())}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius(PILL),
+                    backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
+                    borderWidth: lineWidth(),
+                    borderColor: useWorktree() ? C.accent : C.line,
+                  }}
+                >
+                  <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: useWorktree() ? C.accentText : C.muted,
+                    }}
+                  >
+                    {tr('Use isolated worktree')}
+                  </Text>
+                </Button>
+              </View>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {tr('Creates a new agent with its own context')}
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
+                  {(role) => {
+                    const unavailable = () => roleUnavailableReason(role());
+                    const disabled = () => busy() || unavailable() !== null;
+                    const tip = () => {
+                      const reason = unavailable();
+                      if (reason) return `${role().name} · ${reason}`;
+                      const parts = [
+                        role().backendDisplay
+                          ? [role().backendDisplay!.label, role().backendDisplay!.hostName]
+                              .filter(Boolean)
+                              .join(' · ')
+                          : tr('Follow default'),
+                        role().permissions === 'read_only'
+                          ? tr('Read-only')
+                          : role().permissions === 'workspace_write'
+                            ? tr('Workspace write')
+                            : null,
+                        role().workspace === 'worktree' ? tr('Worktree') : null,
+                      ].filter(Boolean);
+                      return parts.join(' · ');
+                    };
+                    return (
+                      <Button
+                        accessibilityLabel={role().name}
+                        tooltip={textTooltip(tip)}
+                        disabled={disabled()}
+                        onPress={() => void spawnRole(role())}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: radius(PILL),
+                          backgroundColor: C.raised,
+                          opacity: unavailable() ? 0.5 : 1,
+                        }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Icon
+                          name="plus"
+                          size={12}
+                          color={unavailable() ? C.muted : C.accentText}
+                        />
+                        <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+          </If>
           <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
-            <Text style={sectionHeaderTextStyle()}>{tr('Add member')}</Text>
+            <Text style={sectionHeaderTextStyle()}>{tr('Add existing conversation')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {tr('Shares context with that conversation')}
+            </Text>
             <If when={remoteRoots().length > 0}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                 <Each
@@ -2310,94 +2428,6 @@ export function RoomMembersModal(props: {
             </Each>
           </View>
         </If>
-        <If when={roles().length > 0}>
-          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text
-                style={{
-                  ...sectionHeaderTextStyle(),
-                  flex: 1,
-                }}
-              >
-                {tr('Add from role')}
-              </Text>
-              <Button
-                accessibilityLabel={tr('Use isolated worktree')}
-                onPress={() => useWorktree.set(!useWorktree())}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius(PILL),
-                  backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: useWorktree() ? C.accent : C.line,
-                }}
-              >
-                <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: useWorktree() ? C.accentText : C.muted,
-                  }}
-                >
-                  {tr('Use isolated worktree')}
-                </Text>
-              </Button>
-            </View>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
-                {(role) => {
-                  const unavailable = () => roleUnavailableReason(role());
-                  const disabled = () => busy() || unavailable() !== null;
-                  const tip = () => {
-                    const reason = unavailable();
-                    if (reason) return `${role().name} · ${reason}`;
-                    const parts = [
-                      role().backendDisplay
-                        ? [role().backendDisplay!.label, role().backendDisplay!.hostName]
-                            .filter(Boolean)
-                            .join(' · ')
-                        : tr('Follow default'),
-                      role().permissions === 'read_only'
-                        ? tr('Read-only')
-                        : role().permissions === 'workspace_write'
-                          ? tr('Workspace write')
-                          : null,
-                      role().workspace === 'worktree' ? tr('Worktree') : null,
-                    ].filter(Boolean);
-                    return parts.join(' · ');
-                  };
-                  return (
-                    <Button
-                      accessibilityLabel={role().name}
-                      tooltip={textTooltip(tip)}
-                      disabled={disabled()}
-                      onPress={() => void spawnRole(role())}
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.raised,
-                        opacity: unavailable() ? 0.5 : 1,
-                      }}
-                      surface="filled"
-                      fill={C.raised}
-                    >
-                      <Icon name="plus" size={12} color={unavailable() ? C.muted : C.accentText} />
-                      <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </View>
-          </View>
-        </If>
       </Scroll>
       <If when={Boolean(error())}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
@@ -2450,6 +2480,13 @@ export function RoomInspectorPane(props: {
   const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
 
+  const sharedRoomsLabel = (member: AgentRoomMember) =>
+    tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
+      count: member.sharedRooms!.length,
+    });
+  const sharedRoomsTip = (member: AgentRoomMember) =>
+    member.sharedRooms!.map((r) => r.title).join(', ');
+
   const memberStatusText = (member: AgentRoomMember) => {
     if (member.activity === 'waiting' || (member.pendingInteractions ?? 0) > 0) {
       return tr('Delivery waiting');
@@ -2457,7 +2494,8 @@ export function RoomInspectorPane(props: {
     if (member.activity === 'working') {
       return tr('Delivery working');
     }
-    if (!isHumanRoomMember(member)) return member.roleName || null;
+    if (!isHumanRoomMember(member))
+      return [member.roleName, member.backendLabel].filter(Boolean).join(' · ') || null;
     return null;
   };
 
@@ -2524,6 +2562,11 @@ export function RoomInspectorPane(props: {
               {status()!}
             </Text>
           </If>
+          <If when={!isHuman() && (member().sharedRooms?.length ?? 0) > 0}>
+            <Text style={[{ fontSize: fontSizes.caption, color: C.muted }, { numberOfLines: 1 }]}>
+              {sharedRoomsLabel(member())}
+            </Text>
+          </If>
         </View>
       </>
     );
@@ -2540,6 +2583,11 @@ export function RoomInspectorPane(props: {
       <If when={!isHuman()} else={<View style={rowStyle}>{content}</View>}>
         <Button
           accessibilityLabel={label()}
+          tooltip={textTooltip(() =>
+            !isHuman() && (member().sharedRooms?.length ?? 0) > 0
+              ? sharedRoomsTip(member())
+              : undefined,
+          )}
           onPress={() => props.onOpenAgent(id())}
           style={rowStyle}
           focusStyle={quietFocusStyle()}

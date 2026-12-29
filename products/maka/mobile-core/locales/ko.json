@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "이 설정이 다른 곳에서 변경되었습니다. 다시 저장하기 전에 새로 불러오세요.",
   "Could not load or save prompt templates.": "프롬프트 템플릿을 불러오거나 저장할 수 없습니다.",
   "Pinned · Send": "고정됨 · 전송",
-  "Pinned · Insert": "고정됨 · 삽입"
+  "Pinned · Insert": "고정됨 · 삽입",
+  "New from role": "역할에서 새로 만들기",
+  "Shared context": "공유 컨텍스트",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {다른 룸 # 곳에서} other {다른 룸 # 곳에서}}"
 }

@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "これらの設定は別の場所で変更されました。再度保存する前に再読み込みしてください。",
   "Could not load or save prompt templates.": "プロンプトテンプレートを読み込みまたは保存できませんでした。",
   "Pinned · Send": "固定 · 送信",
-  "Pinned · Insert": "固定 · 挿入"
+  "Pinned · Insert": "固定 · 挿入",
+  "New from role": "ロールから新規作成",
+  "Shared context": "共有コンテキスト",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {他のルーム # 件でも} other {他のルーム # 件でも}}"
 }
