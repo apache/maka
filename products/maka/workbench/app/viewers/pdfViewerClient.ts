@@ -416,6 +416,11 @@ function applyHighlightsToPage(record: PageRecord): void {
   selection?.redraw(record);
 }
 
+function foldFindText(text: string): string {
+  // Lowercasing Σ depends on whether it ends a word, which can differ in a search prefix.
+  return text.toLowerCase().replace(/ς/g, 'σ');
+}
+
 function applyFindMatches(record: PageRecord): void {
   const allSpans = Array.from(
     record.textLayerDiv.querySelectorAll<HTMLSpanElement>('span:not(.markedContent)'),
@@ -443,7 +448,7 @@ function applyFindMatches(record: PageRecord): void {
   }
 
   if (!searchQuery || !searchMatches.length || !leafSpans.length) return;
-  const needle = searchQuery.toLowerCase();
+  const needle = foldFindText(searchQuery);
   if (!needle) return;
 
   const pageMatches: Array<{ start: number; end: number; active: boolean }> = [];
@@ -458,7 +463,7 @@ function applyFindMatches(record: PageRecord): void {
   // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
   // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
   const domText = leafSpans.map((entry) => entry.raw).join('');
-  const domTextLower = domText.toLowerCase();
+  const domTextLower = foldFindText(domText);
   let effectiveMatches = pageMatches;
   const offsetsAligned = pageMatches.every(
     (m) => m.end <= domTextLower.length && domTextLower.slice(m.start, m.end) === needle,
@@ -850,7 +855,7 @@ async function runSearch(query: string): Promise<void> {
     searching: true,
   });
 
-  const needle = trimmed.toLowerCase();
+  const needle = foldFindText(trimmed);
   const matches: SearchMatch[] = [];
 
   for (let p = 1; p <= pages.length; p += 1) {
@@ -862,7 +867,7 @@ async function runSearch(query: string): Promise<void> {
       continue;
     }
     if (gen !== searchGeneration || docId !== activeDocId) return;
-    const hay = pageText.toLowerCase();
+    const hay = foldFindText(pageText);
     let idx = 0;
     let occurrenceInPage = 0;
     while ((idx = hay.indexOf(needle, idx)) !== -1) {
