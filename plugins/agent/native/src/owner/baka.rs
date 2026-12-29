@@ -6872,11 +6872,14 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn work_items_group_workers_and_archive_only_native_members() {
-        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply, tool_call};
         use serde_json::json;
         use std::collections::BTreeSet;
         let script = Arc::new(Script::default());
-        let mock = mock_ai(script.clone(), |script,_,n| async move {
+        let mock = mock_ai(script.clone(), |script,req,n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                return reply("done");
+            }
             if let Some(input) = script.target.lock().await.take() {
                 return tool_call(format!("group-{n}"),GROUP_WORK,serde_json::from_str(&input).unwrap());
             }
@@ -6969,6 +6972,15 @@ mod prompt_tests {
         );
         fx.mutate(change, json!({"kind":"set_mode","id":id,"mode":"direct"}))
             .await;
+        for member in &members {
+            let session = member.as_str().unwrap();
+            let sent = fx.send(session, json!("finish")).await;
+            fx.wait_done(session, &sent).await;
+            assert_eq!(
+                fx.query("observe", json!({"sessionId":session})).await["session"]["hasUnread"],
+                true
+            );
+        }
         fx.mutate(change, json!({"kind":"accept","id":id})).await;
         let accepted = fx.query(read, json!({})).await;
         let item = &accepted["items"][0];
@@ -6980,14 +6992,17 @@ mod prompt_tests {
                 members.iter().find(|m| m["sessionId"] == *worker).unwrap()["archived"],
                 true
             );
-            assert_eq!(
-                fx.query("observe", json!({"sessionId":worker})).await["session"]["archived"],
-                true
-            );
+            let observed = fx.query("observe", json!({"sessionId":worker})).await;
+            assert_eq!(observed["session"]["archived"], true);
+            assert_eq!(observed["session"]["hasUnread"], false);
         }
         assert_eq!(
             members.iter().find(|m| m["sessionId"] == user).unwrap()["archived"],
             false
+        );
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":user})).await["session"]["hasUnread"],
+            true
         );
         fx.mutate(change, json!({"kind":"detach","sessionId":user}))
             .await;

@@ -400,6 +400,7 @@ impl Owner {
         }
         let writer = guard.data_writer().clone();
         let statement = SessionLifecycle {
+            mark_read: matches!(input.action, SessionAction::Archive) && work.is_some(),
             work,
             owner: self.clone(),
             guard,
@@ -755,6 +756,7 @@ enum LifecycleWork {
 }
 
 struct SessionLifecycle {
+    mark_read: bool,
     work: Option<LifecycleWork>,
     guard: SessionQuiescenceGuard,
     additional_guards: Vec<SessionQuiescenceGuard>,
@@ -881,9 +883,14 @@ impl Statement for SessionLifecycle {
                 guest_bindings,
             )
         } else {
-            self.guard.validate(connection)?;
-            for extra in &self.additional_guards {
-                extra.validate(connection)?;
+            for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
+                guard.validate(connection)?;
+                if self.mark_read {
+                    maka_agent_state::session_catalog::mark_archived_worker_read_in_tx(
+                        connection,
+                        guard.session(),
+                    )?;
+                }
             }
             if let Some((prefix, root)) = &self.cascade_root {
                 if !unarchived_descendants_in_tx(connection, prefix, root)?.is_empty() {
