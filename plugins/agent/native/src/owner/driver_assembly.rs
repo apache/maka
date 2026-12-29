@@ -333,17 +333,12 @@ impl Owner {
             .map(|definition| definition.name.as_str())
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = [
-            baka::SEND_USER,
-            baka::DISMISS_CHOICE,
-            baka::SLEEP,
-            super::image_generation::NAME,
-            super::video_view::NAME,
-        ]
-        .into_iter()
-        .chain(discovery::VISIBLE_TOOLS.iter().copied())
-        .filter(|name| catalog.contains(name))
-        .collect();
+        let always_visible: Vec<_> = baka::TOOLS
+            .into_iter()
+            .chain([super::image_generation::NAME, super::video_view::NAME])
+            .chain(discovery::VISIBLE_TOOLS.iter().copied())
+            .filter(|name| catalog.contains(name))
+            .collect();
         catalog
             .with_always_visible(&always_visible)
             .map_err(|error| RunError::InvalidInput(error.to_string()))

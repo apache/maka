@@ -26,15 +26,13 @@ type Member = WorkItem['members'][number];
 
 export const SIDEBAR_WORK_BUCKETS = [
   'needs_you',
-  'to_review',
   'in_progress',
 ] as const satisfies readonly WorkBucket[];
 
 export const BOARD_WORK_BUCKETS = [
   'needs_you',
-  'to_review',
   'in_progress',
-  'accepted',
+  'done',
 ] as const satisfies readonly WorkBucket[];
 
 export type WorkBucketSlot =
@@ -52,16 +50,14 @@ export function groupWorkItems(
 ): WorkBucketGroups {
   const counts: Record<WorkBucket, number> = {
     needs_you: 0,
-    to_review: 0,
     in_progress: 0,
-    accepted: 0,
+    done: 0,
   };
   if (!held) {
     const slots: Record<WorkBucket, WorkBucketSlot[]> = {
       needs_you: [],
-      to_review: [],
       in_progress: [],
-      accepted: [],
+      done: [],
     };
     for (const item of items) {
       slots[item.bucket].push({ kind: 'item', item });
@@ -76,9 +72,8 @@ export function groupWorkItems(
   }
   const slots: Record<WorkBucket, WorkBucketSlot[]> = {
     needs_you: [],
-    to_review: [],
     in_progress: [],
-    accepted: [],
+    done: [],
   };
   for (const bucket of BOARD_WORK_BUCKETS) {
     slots[bucket] = held.slots[bucket].map((slot) => {
@@ -90,136 +85,6 @@ export function groupWorkItems(
     });
   }
   return { slots, counts };
-}
-
-export function visibleBucketItems(groups: WorkBucketGroups, bucket: WorkBucket): WorkItem[] {
-  const result: WorkItem[] = [];
-  for (const slot of groups.slots[bucket]) {
-    if (slot.kind === 'item') result.push(slot.item);
-  }
-  return result;
-}
-
-export function workItemReviewVersion(item: WorkItem): string {
-  const members = item.members
-    .map((member) =>
-      JSON.stringify([member.rootId ?? '', member.sessionId ?? '', member.updatedAt]),
-    )
-    .sort()
-    .join(',');
-  return `${item.updatedAt}:${item.statusOverride ?? ''}:[${members}]`;
-}
-
-export function selectAcceptTargets(
-  targets: readonly WorkItem[],
-  pendingVersions: ReadonlyMap<string, string>,
-): WorkItem[] {
-  const seen = new Set<string>();
-  const result: WorkItem[] = [];
-  for (const item of targets) {
-    if (item.bucket !== 'to_review') continue;
-    if (seen.has(item.id)) continue;
-    if (pendingVersions.get(item.id) === workItemReviewVersion(item)) continue;
-    seen.add(item.id);
-    result.push(item);
-  }
-  return result;
-}
-
-function liveReviewVersionMap(liveItems: readonly WorkItem[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const item of liveItems) {
-    if (item.bucket === 'to_review') map.set(item.id, workItemReviewVersion(item));
-  }
-  return map;
-}
-
-export function prunePendingAccepted(
-  pendingVersions: ReadonlyMap<string, string>,
-  liveItems: readonly WorkItem[],
-): ReadonlyMap<string, string> {
-  if (pendingVersions.size === 0) return pendingVersions;
-  const live = liveReviewVersionMap(liveItems);
-  let changed = false;
-  const next = new Map<string, string>();
-  for (const [id, version] of pendingVersions) {
-    if (live.get(id) === version) next.set(id, version);
-    else changed = true;
-  }
-  return changed ? next : pendingVersions;
-}
-
-export function mergePendingAccepted(
-  existing: ReadonlyMap<string, string>,
-  acceptedInBatch: ReadonlyMap<string, string>,
-  liveItems: readonly WorkItem[],
-): ReadonlyMap<string, string> {
-  if (existing.size === 0 && acceptedInBatch.size === 0) return existing;
-  const live = liveReviewVersionMap(liveItems);
-  const next = new Map<string, string>();
-  for (const [id, version] of existing) {
-    if (live.get(id) === version) next.set(id, version);
-  }
-  for (const [id, version] of acceptedInBatch) {
-    if (live.get(id) === version) next.set(id, version);
-  }
-  if (next.size === existing.size) {
-    let same = true;
-    for (const [id, version] of next) {
-      if (existing.get(id) !== version) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return existing;
-  }
-  return next;
-}
-
-export type AcceptAllBatchResult = {
-  attempted: number;
-  failedCount: number;
-  firstError: unknown;
-  accepted: Map<string, string>;
-};
-
-export async function executeAcceptAllBatch(options: {
-  queue: readonly WorkItem[];
-  concurrency: number;
-  liveItem(id: string): WorkItem | undefined;
-  accept(item: WorkItem): Promise<void>;
-}): Promise<AcceptAllBatchResult> {
-  const { queue, concurrency, liveItem, accept } = options;
-  const accepted = new Map<string, string>();
-  let cursor = 0;
-  let attempted = 0;
-  let failedCount = 0;
-  let firstError: unknown;
-  const workerCount = Math.min(Math.max(1, concurrency), queue.length);
-  const runWorker = async () => {
-    while (cursor < queue.length) {
-      const item = queue[cursor++]!;
-      const expectedVersion = workItemReviewVersion(item);
-      const current = liveItem(item.id);
-      if (
-        !current ||
-        current.bucket !== 'to_review' ||
-        workItemReviewVersion(current) !== expectedVersion
-      ) {
-        continue;
-      }
-      attempted++;
-      try {
-        await accept(item);
-        accepted.set(item.id, expectedVersion);
-      } catch (error) {
-        failedCount++;
-        if (firstError === undefined) firstError = error;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  return { attempted, failedCount, firstError, accepted };
 }
 
 export type WorkListRow =
@@ -256,7 +121,7 @@ export function buildWorkListModel(
   const stickyHeaderIndices: number[] = [];
   for (const bucket of buckets) {
     const slots = groups.slots[bucket];
-    if (slots.length === 0) continue;
+    if (!slots.some((slot) => slot.kind === 'item')) continue;
     stickyHeaderIndices.push(rows.length);
     rows.push({
       kind: 'header',
@@ -506,11 +371,11 @@ export function workItemTooltip(input: {
   hasComputers: boolean;
   preview?: string;
 }): string | undefined {
-  const titleText = input.clipped || input.hasComputers ? input.rowTitle : undefined;
   const preview = distinctWorkItemPreview(input.title, input.preview);
   if (!preview || preview === input.rowTitle.trim()) {
-    return titleText;
+    return input.clipped ? input.rowTitle : undefined;
   }
+  const titleText = input.clipped || input.hasComputers ? input.rowTitle : undefined;
   return titleText ? `${titleText}\n${preview}` : preview;
 }
 
@@ -572,7 +437,7 @@ export function defaultCollapsedSidebarWorkBuckets(): ReadonlySet<WorkBucket> {
 }
 
 export function defaultCollapsedBoardWorkBuckets(): ReadonlySet<WorkBucket> {
-  return new Set<WorkBucket>(['accepted']);
+  return new Set<WorkBucket>(['done']);
 }
 
 export function toggleWorkBucket(
@@ -591,7 +456,7 @@ export function indexWorkMembers(snapshot: Snapshot) {
   for (const item of snapshot.items)
     for (const member of item.members) {
       managed.set(sessionKey(member), item);
-      if (member.adopted) continue;
+      if (member.adopted || item.mode === 'direct') continue;
       let ids = native.get(member.rootId);
       if (!ids) {
         ids = new Set();

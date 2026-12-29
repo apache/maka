@@ -150,7 +150,6 @@ import {
   canAdoptSession,
   groupBakaWorkItems,
   insertWorkMemberReferenceDraft,
-  isWorkActionDisabled,
   showManualBadge,
   sortWorkMembers,
   workMemberMenuId,
@@ -3401,7 +3400,7 @@ export function ChatScreen(
     if (workMenu().lookup.has(id)) {
       const match = workMatch();
       const action = workMenu().lookup.get(id)!;
-      if (!match || workActionBusy() || isWorkActionDisabled(action)) return;
+      if (!match || workActionBusy()) return;
       workActionBusy.set(true);
       void performBakaWorkAction(
         match.managerRootId,

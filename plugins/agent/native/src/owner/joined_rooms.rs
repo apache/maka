@@ -989,7 +989,6 @@ impl Owner {
                     expected_revision: session.revision,
                     action: SessionAction::Archive,
                 },
-                Vec::new(),
                 Some(lifecycle::LifecycleWork::LeaveRoom(binding.id)),
             )
             .await?;

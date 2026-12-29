@@ -1122,7 +1122,7 @@
   "Connect with custom relay": "カスタムリレーで接続",
   "This device has no camera. Paste a Maka Server invitation link instead.": "このデバイスにはカメラがありません。代わりに Maka Server の招待リンクを貼り付けてください。",
   "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "このデバイスにはカメラがありません。代わりにパソコンの「設定 → リモートアクセス」からコピーしたリンクを貼り付けてください。",
-  "Message {name}\u2026": "{name} に送信…",
+  "Message {name}…": "{name} に送信…",
   "What can I help you with?": "何をお手伝いしましょうか？",
   "Activity": "アクティビティ",
   "Running tool": "ツールを実行中",
@@ -1210,7 +1210,6 @@
   "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {他のルーム # 件でも} other {他のルーム # 件でも}}",
   "Needs you": "対応が必要",
   "In progress": "進行中",
-  "To review": "確認待ち",
   "Work bucket: Done": "完了",
   "Manual": "手動",
   "Take over": "引き継ぐ",
@@ -1222,12 +1221,10 @@
   "Switch conversation": "会話を切り替え",
   "{count} needs you": "{count} 件対応待ち",
   "{count} in progress": "{count} 件進行中",
-  "{count} to review": "{count} 件確認待ち",
   "{count} chats": "{count} 件の会話",
   "{title} · {count} needs you": "{title} · {count} 件対応待ち",
   "Mute reminder": "通知を一時停止",
   "Unmute reminder": "通知を再開",
-  "Mark as done": "完了にする",
   "This agent will run with full access.": "このエージェントはフルアクセス権限で実行されます。",
   "Move to Conversations": "会話に移動",
   "Moved “{title}” to Conversations": "「{title}」を会話に移動しました",
@@ -1239,5 +1236,6 @@
   "Undo": "取り消す",
   "Back to {name}": "{name} に戻る",
   "Archived “{title}”": "「{title}」をアーカイブしました",
-  "Search chats": "会話を検索"
+  "Search chats": "会話を検索",
+  "Group tasks": "タスクをまとめる"
 }

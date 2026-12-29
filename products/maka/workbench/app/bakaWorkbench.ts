@@ -27,12 +27,8 @@ import { tr } from './locale';
 import {
   defaultCollapsedBoardWorkBuckets,
   defaultCollapsedSidebarWorkBuckets,
-  executeAcceptAllBatch,
   indexWorkMembers,
-  mergePendingAccepted,
   observeBakaStream,
-  prunePendingAccepted,
-  selectAcceptTargets,
   toggleWorkBucket,
   workItemsOn,
   workRef,
@@ -128,10 +124,6 @@ export type BakaWorkbench = {
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;
   nativeWorkers(rootId: string): ReadonlySet<string> | undefined;
-  accept(item: WorkItem): void;
-  acceptingReview(): boolean;
-  pendingAcceptedVersions(): ReadonlyMap<string, string>;
-  acceptAllReview(targets: readonly WorkItem[]): Promise<void>;
   sidebarTasksCollapsed(): boolean;
   toggleSidebarTasks(): void;
   sidebarCollapsedBuckets(): ReadonlySet<WorkBucket>;
@@ -149,8 +141,7 @@ type WorkSnapshot = Output<'agent', 'bakaWorkItems'>;
 type Change = Input<'agent', 'changeBakaWorkItem'>;
 
 // SessionSurface builds its keyboard catalog at plugin activation, outside the navigation view.
-type IndexedSnapshot = WorkSnapshot &
-  ReturnType<typeof indexWorkMembers> & { byId: ReadonlyMap<string, WorkItem> };
+type IndexedSnapshot = WorkSnapshot & ReturnType<typeof indexWorkMembers>;
 const key = Symbol.for('maka.workbench.bakaWorkItems');
 const shared = globalThis as { [key]?: Signal<ReadonlyMap<string, IndexedSnapshot>> };
 const snapshots = (shared[key] ??= signal<ReadonlyMap<string, IndexedSnapshot>>(new Map()));
@@ -176,7 +167,9 @@ function boardItem(item: WorkItem): WorkItem | undefined {
   if (!item.members.some((member) => member.archived)) return item;
   const members = item.members.filter((member) => !member.archived);
   if (members.length) return { ...item, members };
-  return item.bucket === 'accepted' ? item : undefined;
+  return item.bucket === 'done' || item.statusOverride || item.openChoices.length
+    ? item
+    : undefined;
 }
 
 function boardItems(snapshot: WorkSnapshot): WorkItem[] {
@@ -202,35 +195,15 @@ export function createBakaWorkCatalog(options: {
   type Appearance = Pick<Output<'settings', 'assistantPreferences'>, 'revision' | 'bakaAppearance'>;
   const appearances = signal(new Map<string, Appearance>());
   const sources = new Map<string, { admission: string; stop(): void }>();
-  const acceptingRoots = signal<ReadonlySet<string>>(new Set());
-  const pendingAcceptedByRoot = signal<ReadonlyMap<string, ReadonlyMap<string, string>>>(new Map());
-  const emptyPendingVersions: ReadonlyMap<string, string> = new Map();
   const publish = (root: string, snapshot: WorkSnapshot | null) => {
     const nextItems = snapshot ? boardItems(snapshot) : null;
     snapshots.update((old) => {
       const next = new Map(old);
       if (snapshot && nextItems) {
-        const byId = new Map<string, WorkItem>();
-        for (const item of nextItems) byId.set(item.id, item);
-        next.set(root, { ...snapshot, items: nextItems, byId, ...indexWorkMembers(snapshot) });
+        next.set(root, { ...snapshot, items: nextItems, ...indexWorkMembers(snapshot) });
       } else {
         next.delete(root);
       }
-      return next;
-    });
-    pendingAcceptedByRoot.update((old) => {
-      const existing = old.get(root);
-      if (!existing || existing.size === 0) return old;
-      if (!nextItems) {
-        const next = new Map(old);
-        next.delete(root);
-        return next;
-      }
-      const pruned = prunePendingAccepted(existing, nextItems);
-      if (pruned === existing) return old;
-      const next = new Map(old);
-      if (pruned.size > 0) next.set(root, pruned);
-      else next.delete(root);
       return next;
     });
   };
@@ -347,61 +320,6 @@ export function createBakaWorkCatalog(options: {
     defaultCollapsedSidebarWorkBuckets(),
   );
   const boardCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(defaultCollapsedBoardWorkBuckets());
-  const ACCEPT_ALL_CONCURRENCY = 4;
-  const acceptAllReview = async (targets: readonly WorkItem[]) => {
-    const root = options.managerRootId();
-    if (acceptingRoots().has(root)) return;
-    const pending = pendingAcceptedByRoot().get(root) ?? emptyPendingVersions;
-    const queue = selectAcceptTargets(targets, pending);
-    if (queue.length === 0) return;
-    acceptingRoots.update((old) => new Set(old).add(root));
-    try {
-      const host = await options.resolveHost(root);
-      const result = await executeAcceptAllBatch({
-        queue,
-        concurrency: ACCEPT_ALL_CONCURRENCY,
-        liveItem: (id) => snapshots().get(root)?.byId.get(id),
-        accept: async (item) => {
-          settingsValue(
-            (await host.mutation('agent', 'changeBakaWorkItem', { kind: 'accept', id: item.id }))
-              .reply,
-          );
-        },
-      });
-      if (result.accepted.size > 0) {
-        const liveItems = snapshots().get(root)?.items ?? [];
-        pendingAcceptedByRoot.update((old) => {
-          const existing = old.get(root) ?? emptyPendingVersions;
-          const merged = mergePendingAccepted(existing, result.accepted, liveItems);
-          if (merged === existing) return old;
-          const next = new Map(old);
-          if (merged.size > 0) next.set(root, merged);
-          else next.delete(root);
-          return next;
-        });
-      }
-      if (result.failedCount > 0 && root === options.managerRootId()) {
-        const reason = renderText(errorText(result.firstError, 'Could not update Baka tasks.'));
-        toast.show({
-          tone: 'danger',
-          message: tr('Could not accept {failed} of {total} tasks: {reason}', {
-            failed: result.failedCount,
-            total: result.attempted,
-            reason,
-          }),
-        });
-      }
-    } catch (error) {
-      if (root === options.managerRootId()) reportChange(error);
-    } finally {
-      acceptingRoots.update((old) => {
-        if (!old.has(root)) return old;
-        const next = new Set(old);
-        next.delete(root);
-        return next;
-      });
-    }
-  };
   type Archived = SessionActionTarget & { rootId: string };
   const archive = async (item: WorkItem) => {
     const archived: Archived[] = [];
@@ -490,15 +408,11 @@ export function createBakaWorkCatalog(options: {
     pendingCount: (root = options.managerRootId()) =>
       snapshots()
         .get(root)
-        ?.items.filter((item) => item.bucket === 'needs_you' || item.bucket === 'to_review')
-        .length ?? 0,
+        ?.items.filter((item) => item.bucket === 'needs_you').length ?? 0,
     items,
     online,
     computerName,
-    attentionCount: computed(
-      () =>
-        items().filter((item) => item.bucket === 'needs_you' || item.bucket === 'to_review').length,
-    ),
+    attentionCount: computed(() => items().filter((item) => item.bucket === 'needs_you').length),
     available: (root = options.managerRootId()) => capabilities().get(root),
     managed: (ref: ScopedSessionRef) =>
       ref.kind === 'agent' && (snapshot()?.managed.has(sessionKey(ref)) ?? false),
@@ -521,11 +435,6 @@ export function createBakaWorkCatalog(options: {
     },
     setMode: (item: WorkItem, mode: WorkItem['mode']) =>
       mutate({ kind: 'set_mode', id: item.id, mode }),
-    accept: (item: WorkItem) => mutate({ kind: 'accept', id: item.id }),
-    acceptingReview: () => acceptingRoots().has(options.managerRootId()),
-    pendingAcceptedVersions: () =>
-      pendingAcceptedByRoot().get(options.managerRootId()) ?? emptyPendingVersions,
-    acceptAllReview,
     sidebarTasksCollapsed: () => sidebarTasksCollapsed(),
     toggleSidebarTasks: () => sidebarTasksCollapsed.set(!sidebarTasksCollapsed()),
     sidebarCollapsedBuckets: () => sidebarCollapsedBuckets(),

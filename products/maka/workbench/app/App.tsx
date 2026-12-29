@@ -2962,7 +2962,7 @@ function App(
         tasks.some(
           (item) =>
             item.members.some((member) => member.failed && !member.archived) &&
-            item.bucket !== 'accepted',
+            item.bucket === 'needs_you',
         )
       )
         return 'error';

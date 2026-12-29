@@ -968,6 +968,28 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
     arguments: scheduleArguments,
     result: scheduledResult,
   },
+  'maka.agent.Builtin@1/GroupWork': {
+    title: () => tr('Group tasks'),
+    icon: 'inspector',
+    arguments: (value, { sessionTitle }) => {
+      const input = record(value);
+      if (!input) return null;
+      const members = Array.isArray(input.memberSessionIds)
+        ? input.memberSessionIds.map((id) => sessionTitle?.(id) ?? id)
+        : [];
+      return [
+        ...section(tr('Title'), input.title),
+        ...section(tr('Conversations'), members.join('\n')),
+        ...section(
+          tr('Linked choices'),
+          Array.isArray(input.choiceIds) ? input.choiceIds.join('\n') : '',
+        ),
+        ...(input.blocked
+          ? [{ label: tr('Status'), text: tr('Waiting on you'), tone: 'warning' as const }]
+          : []),
+      ];
+    },
+  },
   'maka.agent.Builtin@1/SendUser': {
     title: () => tr('Send a message to the user'),
     icon: 'inbox',

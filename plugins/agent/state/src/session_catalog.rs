@@ -564,6 +564,7 @@ pub struct SessionProgress {
     pub output_sequence: u64,
     pub queue_revision: u64,
     pub queued: bool,
+    pub held: bool,
 }
 
 struct ReadProgress {
@@ -600,20 +601,24 @@ impl Query for ReadProgress {
         };
         let owner = self.catalog.owner_key()?;
         let mut stmt = c.prepare_cached(
-            &format!("{PROGRESS_SQL}, EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?2 AND state='pending' AND lane<>'held')"),
+            &format!("{PROGRESS_SQL},
+                EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?2 AND state='pending' AND lane<>'held'),
+                EXISTS(SELECT 1 FROM agent_queue_items WHERE ?3 AND session=?2 AND state='pending' AND lane='held')"),
         )?;
         let mut result = Vec::with_capacity(records.len());
         for record in records {
             let id = &record.metadata.id;
-            let (output_sequence, queue_revision, queued) = stmt
-                .query_row(params![owner, id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            let stopped = record.status.latest.as_ref().is_some_and(|run| run.stopped);
+            let (output_sequence, queue_revision, queued, held) = stmt
+                .query_row(params![owner, id, stopped], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?;
             result.push(SessionProgress {
                 record,
                 output_sequence,
                 queue_revision,
                 queued,
+                held,
             });
         }
         Ok(IndexedRead::Ready(result))
@@ -621,14 +626,12 @@ impl Query for ReadProgress {
 }
 
 pub struct SessionUpdate {
-    pub output_sequence: u64,
     pub queue_revision: u64,
     pub finished: Option<(RunId, Terminal)>,
     pub user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
 }
 
 struct ReadUpdates {
-    owner: String,
     after: std::collections::BTreeMap<String, u64>,
 }
 
@@ -640,12 +643,7 @@ impl SessionCatalog {
         for id in after.keys() {
             self.check_session(id)?;
         }
-        self.data
-            .query(ReadUpdates {
-                owner: self.owner_key()?,
-                after,
-            })
-            .await
+        self.data.query(ReadUpdates { after }).await
     }
 }
 
@@ -654,11 +652,12 @@ impl Query for ReadUpdates {
 
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let mut runs = crate::sql::latest_runs(c, self.after.keys().cloned().collect())?;
-        let mut stmt = c.prepare_cached(PROGRESS_SQL)?;
+        let mut stmt = c.prepare_cached(
+            "SELECT COALESCE((SELECT revision FROM agent_queue_heads WHERE session=?1),0)",
+        )?;
         let mut updates = std::collections::BTreeMap::new();
         for (id, after) in self.after {
-            let (output_sequence, queue_revision) =
-                stmt.query_row(params![self.owner, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let queue_revision = stmt.query_row([&id], |r| r.get(0))?;
             let user_preview = if queue_revision > after {
                 crate::queue::delivered_user_preview(c, &id, after)?
             } else {
@@ -670,7 +669,6 @@ impl Query for ReadUpdates {
             updates.insert(
                 id,
                 SessionUpdate {
-                    output_sequence,
                     queue_revision,
                     finished,
                     user_preview,

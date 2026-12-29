@@ -7826,15 +7826,7 @@ async fn start_baka_choices_compat_mock(
                 .last()
                 .is_some_and(|m| m.role == maka_mock_ai::NormalizedRole::Tool);
             if latest.contains("compat group worker") && !has_tool_result {
-                return TurnPlan::new()
-                    .push_tool_call(
-                        format!("compat-search-{n}"), "tool_search", json!({"query":"GroupWork"}),
-                    )
-                    .with_usage(Usage::new(16, 8))
-                    .finish(FinishReason::ToolCalls);
-            }
-            if request.messages.last().and_then(|m| m.tool_call_id.as_deref())
-                .is_some_and(|id| id.starts_with("compat-search-")) {
+                assert!(request.tools.iter().any(|tool| tool.name == "GroupWork"));
                 return TurnPlan::new()
                     .push_tool_call(
                         format!("compat-group-{n}"), "GroupWork",
@@ -8311,6 +8303,87 @@ fn revert_room_agent_migration(db: &Connection) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
+    let bin = maka_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
+    dirs.prepare();
+    let server = start_baka_choices_compat_mock(Arc::new(std::sync::OnceLock::new())).await;
+    let (mut host, client, connection) = seed_baka_host(&bin, &dirs, &server.base_url()).await;
+    let agent = async |method: &str, input: Value| {
+        call(&client, "agent", method, input, Attachments::new()).await
+    };
+    let opened = agent("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let (prefix, _) = manager.rsplit_once('_').unwrap();
+    let created = agent("create", json!({
+        "workspace":{"kind":"directory","path":dirs.workspace}, "title":"Read by Baka", "labels":[]
+    })).await;
+    let worker = created["session"]["id"].as_str().unwrap();
+    let sent = agent(
+        "send",
+        json!({
+            "sessionId":worker,"message":"finish this task",
+            "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"}
+        }),
+    )
+    .await;
+    let run = wait_run_completed(&client, worker, sent["messageId"].as_str().unwrap()).await;
+    drop(client);
+    host.cleanup().await.unwrap();
+    remove_fixture_control(&dirs.root).await;
+    {
+        let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+        maka_event_log::content::register_sql_functions(&db).unwrap();
+        revert_room_agent_migration(&db);
+        assert_eq!(
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=120", [])
+                .unwrap(),
+            1
+        );
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json)
+             VALUES('maka.baka','profile',?1,1,?2)",
+            params![
+                format!("{prefix}_watch/{worker}"),
+                json!({
+                    "mode":"delegated","adopted":false,"notified":run
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        let request = maka_agent_facts::message::finished_run_identity(
+            worker,
+            serde_json::from_value(run.clone()).unwrap(),
+        );
+        // v118 SessionRead retracted the completion without recording the reader.
+        let inserted = db.execute(
+            "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,accepted_run,entry_json)
+             SELECT ?1,?2,'m_'||?2,owner,1,'followup','cancelled',NULL,'{}' FROM agent_runs WHERE run=?3",
+            params![manager,request,run.as_str().unwrap()],
+        ).unwrap();
+        assert_eq!(inserted, 1);
+    }
+    let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let board = call(
+        &client,
+        "agent",
+        "bakaWorkItems",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    drop(client);
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+    assert_eq!(board["sessionId"], manager);
+    assert_eq!(board["items"][0]["members"][0]["sessionId"], worker);
+    assert_eq!(board["items"][0]["bucket"], "done", "{board}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
     let bin = maka_binary();
     for version in [115, 116, 117] {
@@ -8558,6 +8631,17 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                     json!({"mode":"delegated","adopted":false,"notified":latest}),
                 );
                 put(
+                    format!("watch/{ordinary}"),
+                    json!({"mode":"direct","adopted":true,"workItemId":"work_legacy"}),
+                );
+                put(
+                    "work_item/work_legacy".into(),
+                    json!({"id":"work_legacy","mode":"direct","title":"Previously accepted",
+                        "statusOverride":"accepted","acceptedAtSeq":12,"choiceIds":{},
+                        "mutedNeedsYou":false,"updatedAt":1,
+                        "members":[{"rootId":root.root_id(),"sessionId":ordinary}]}),
+                );
+                put(
                     format!("cursor/maka://root/{}/session/{pending}", root.root_id()),
                     json!({"mode":"delegated","queueRevision":0,"finished":null,"item":null}),
                 );
@@ -8569,7 +8653,7 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
             }
             revert_room_agent_migration(&db);
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118)",
+                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120)",
                 [],
             )
             .unwrap();
@@ -8589,10 +8673,19 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         let work = agent("bakaWorkItems", json!({})).await;
         assert_eq!(work["sessionId"], manager);
         let items = work["items"].as_array().unwrap();
-        assert_eq!(items.len(), usize::from(projected), "{work}");
+        assert_eq!(items.len(), if projected { 2 } else { 0 }, "{work}");
         if projected {
-            assert_eq!(items[0]["bucket"], "to_review");
-            assert_eq!(items[0]["members"][0]["sessionId"], *pending);
+            let item = |id: &str| {
+                items
+                    .iter()
+                    .find(|item| item["members"][0]["sessionId"] == id)
+                    .unwrap()
+            };
+            assert_eq!(item(pending)["bucket"], "done");
+            let legacy = item(ordinary);
+            assert_eq!(legacy["bucket"], "done");
+            assert_eq!(legacy["title"], "Previously accepted");
+            assert_eq!(legacy["statusOverride"], Value::Null);
         }
         let children = agent(
             "list",
@@ -9250,7 +9343,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         revert_room_agent_migration(&conn);
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120)",
             [],
         )
         .unwrap();

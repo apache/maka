@@ -3328,11 +3328,11 @@ export const contracts: {
               },
               AgentWorkBucket: {
                 type: 'string',
-                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+                enum: ['needs_you', 'in_progress', 'done'],
               },
               AgentWorkItemOverride: {
                 type: 'string',
-                enum: ['proposed', 'blocked', 'accepted'],
+                enum: ['proposed', 'blocked'],
               },
               AgentWorkMember: {
                 type: 'object',
@@ -4654,20 +4654,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'id', 'mode'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'accept',
-                  },
-                  id: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id'],
               },
               {
                 type: 'object',
@@ -12671,6 +12657,24 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'check_work_archive',
+                      },
+                      workerSessionId: {
+                        type: 'string',
+                      },
+                      archiveId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'workerSessionId', 'archiveId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -13224,11 +13228,18 @@ export const contracts: {
                         type: 'string',
                         format: 'uuid',
                       },
+                      run: {
+                        $ref: '#/$defs/RunId',
+                      },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'bindingId'],
+                    required: ['kind', 'bindingId', 'run'],
                   },
                 ],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
               },
               WorkUpdate: {
                 type: 'object',
@@ -13351,10 +13362,6 @@ export const contracts: {
                   'failed',
                   'updatedAt',
                 ],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               Terminal: {
                 type: 'string',
@@ -76960,11 +76967,11 @@ export const contracts: {
               },
               AgentWorkBucket: {
                 type: 'string',
-                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+                enum: ['needs_you', 'in_progress', 'done'],
               },
               AgentWorkItemOverride: {
                 type: 'string',
-                enum: ['proposed', 'blocked', 'accepted'],
+                enum: ['proposed', 'blocked'],
               },
               AgentWorkMember: {
                 type: 'object',
