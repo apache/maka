@@ -60,6 +60,10 @@ test('normalizePastedWorkspacePath recognizes pasted folder paths and rejects se
     normalizePastedWorkspacePath('file:///Users/alice/My%20Project'),
     '/Users/alice/My Project',
   );
+  assert.equal(normalizePastedWorkspacePath('file://server/share/repo'), '\\\\server\\share\\repo');
+  assert.equal(normalizePastedWorkspacePath('//server/share/project/'), '//server/share/project');
+  assert.equal(normalizePastedWorkspacePath('/tmp/reports\\'), '/tmp/reports\\');
+  assert.equal(normalizePastedWorkspacePath('/tmp/\\draft'), '/tmp/\\draft');
   assert.equal(normalizePastedWorkspacePath('project'), null);
   assert.equal(normalizePastedWorkspacePath('~/'), '~/');
 });
@@ -80,6 +84,14 @@ test('workspacePathTrail builds navigable breadcrumbs for pasted and recent path
     { name: 'Users', path: 'C:\\Users' },
     { name: 'Alice', path: 'C:\\Users\\Alice' },
   ]);
+  assert.deepEqual(workspacePathTrail('//server/share/repo'), [
+    { name: '//server/share', path: '//server/share' },
+    { name: 'repo', path: '//server/share/repo' },
+  ]);
+  assert.deepEqual(workspacePathTrail('\\\\server\\share\\repo'), [
+    { name: '\\\\server\\share', path: '\\\\server\\share' },
+    { name: 'repo', path: '\\\\server\\share\\repo' },
+  ]);
 });
 
 test('extendWorkspaceTrail appends relative descendants and falls back for unrelated paths', () => {
@@ -97,8 +109,13 @@ test('extendWorkspaceTrail appends relative descendants and falls back for unrel
     workspacePathTrail('/tmp/other'),
   );
   assert.equal(joinWorkspacePath('/Users/alice', 'project'), '/Users/alice/project');
+  assert.equal(joinWorkspacePath('/Users/alice', '\\draft'), '/Users/alice/\\draft');
   assert.equal(
     joinWorkspacePath('C:\\Users\\alice', 'project/sub'),
     'C:\\Users\\alice\\project\\sub',
   );
+  assert.deepEqual(extendWorkspaceTrail([{ name: '/', path: '/' }], '/tmp', '/tmp/a\\b'), [
+    { name: '/', path: '/' },
+    { name: 'a\\b', path: '/tmp/a\\b' },
+  ]);
 });

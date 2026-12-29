@@ -100,6 +100,7 @@ export type WorkspaceCandidateSearch = (input: {
   target: { kind: 'draft'; workspace: { kind: 'directory'; path: string } };
   directory: null;
   query: string;
+  directoriesOnly?: boolean;
 }) => Promise<CandidateSubscription>;
 
 export type WorkspacePickerTarget = {
@@ -171,11 +172,15 @@ export function WorkspacePicker(props: {
     const page = read.page();
     return page?.kind === 'children' ? page.directory : null;
   };
+  const recentsEnabled = () => !props.targets;
   const recent = signal<RecentWorkspace[]>([]);
   const recentRows = computed<PickerRow[]>(() =>
-    recent().map((item) => ({ kind: 'recent', name: item.path, path: item.path })),
+    recentsEnabled()
+      ? recent().map((item) => ({ kind: 'recent', name: item.path, path: item.path }))
+      : [],
   );
   const recursive = signal<RecursiveSearch | null>(null);
+  const searchRetry = signal(0);
   let searchGeneration = 0;
   const asRows = (
     items: readonly AgentDirectory[],
@@ -203,8 +208,7 @@ export function WorkspacePicker(props: {
     if (currentDirectory(read) && typeof targetSubscribe() === 'function') {
       const search = recursive();
       if (search && search.location === read.id && search.query === value) {
-        if (!search.failed) return search.entries;
-        return filterRows(asRows(entries()), needle);
+        return search.failed ? [] : search.entries;
       }
       return [];
     }
@@ -222,6 +226,20 @@ export function WorkspacePicker(props: {
       Boolean(search && search.location === read.id && search.query === value && search.reading)
     );
   });
+  const recursiveFailure = computed(() => {
+    const read = location();
+    const value = query().trim();
+    const search = recursive();
+    return Boolean(
+      value &&
+        !pastedPath() &&
+        currentDirectory(read) &&
+        typeof targetSubscribe() === 'function' &&
+        search?.location === read.id &&
+        search.query === value &&
+        search.failed,
+    );
+  });
   const count = () => Math.max(1, Math.ceil(viewportHeight() / 32));
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
   const isSelected = (directory: PickerRow) => {
@@ -229,7 +247,7 @@ export function WorkspacePicker(props: {
     return !!row && row.path === directory.path;
   };
   void (async () => {
-    if (typeof host.recentWorkspaces !== 'function') return;
+    if (!recentsEnabled() || typeof host.recentWorkspaces !== 'function') return;
     try {
       const list = parseRecentWorkspaces(await host.recentWorkspaces());
       if (alive) recent.set(list);
@@ -300,6 +318,7 @@ export function WorkspacePicker(props: {
     void load(read);
   };
   effect(() => {
+    void searchRetry();
     const read = location();
     const directory = currentDirectory(read);
     const value = query().trim();
@@ -324,6 +343,7 @@ export function WorkspacePicker(props: {
           target: { kind: 'draft', workspace: { kind: 'directory', path: directory.path } },
           directory: null,
           query: value,
+          directoriesOnly: true,
         });
         if (!live || generation !== searchGeneration) {
           await sub.close();
@@ -337,6 +357,7 @@ export function WorkspacePicker(props: {
           for (const entry of page.entries) {
             if (entry.kind !== 'directory') continue;
             const relative = host.pathLabel(entry.path);
+            if (!relative || relative.includes('\uFFFD')) continue;
             const full = joinWorkspacePath(directory.path, relative);
             rows.set(full, { kind: 'result', name: relative, path: full });
           }
@@ -401,7 +422,7 @@ export function WorkspacePicker(props: {
   };
   const open = signal(true);
   const remember = (path: string) => {
-    if (!path || typeof host.setRecentWorkspace !== 'function') return;
+    if (!recentsEnabled() || !path || typeof host.setRecentWorkspace !== 'function') return;
     void host.setRecentWorkspace(path).then(
       (value) => {
         if (alive) recent.set(parseRecentWorkspaces(value));
@@ -525,7 +546,7 @@ export function WorkspacePicker(props: {
           const read = location();
           const status = () => (
             <If
-              when={Boolean(error()) && !matches().length}
+              when={Boolean(error() || recursiveFailure()) && !matches().length}
               else={
                 <View style={{ gap: 8, paddingVertical: 12, paddingHorizontal: 4 }}>
                   <If when={loading() || searching()}>
@@ -533,7 +554,15 @@ export function WorkspacePicker(props: {
                       {searching() ? tr('Searching…') : tr('Loading folders…')}
                     </Text>
                   </If>
-                  <If when={!loading() && !searching() && !error() && !matches().length}>
+                  <If
+                    when={
+                      !loading() &&
+                      !searching() &&
+                      !error() &&
+                      !recursiveFailure() &&
+                      !matches().length
+                    }
+                  >
                     <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {query()
                         ? tr('No matching folders.')
@@ -548,9 +577,13 @@ export function WorkspacePicker(props: {
               <RegionEmptyError
                 tone="danger"
                 icon="folder"
-                title={error()}
-                retry={inputAction(retry, { location: read.id })}
-                retryLabel={tr('Retry folder')}
+                title={error() || tr('File search failed.')}
+                retry={
+                  error()
+                    ? inputAction(retry, { location: read.id })
+                    : () => searchRetry.set(searchRetry() + 1)
+                }
+                retryLabel={error() ? tr('Retry folder') : tr('Retry')}
               />
             </If>
           );

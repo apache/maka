@@ -53,8 +53,15 @@ export function normalizePastedWorkspacePath(input: string): string | null {
     try {
       const url = new URL(text);
       if (url.protocol !== 'file:') return null;
-      text = decodeURIComponent(url.pathname);
-      if (/^\/[A-Za-z]:\//.test(text)) text = text.slice(1);
+      const pathname = decodeURIComponent(url.pathname);
+      const server = url.hostname ? decodeURIComponent(url.hostname) : '';
+      if (server && server.toLowerCase() !== 'localhost') {
+        const share = pathname.replace(/^\/+/, '').replace(/\//g, '\\');
+        text = `\\\\${server}\\${share}`;
+      } else {
+        text = pathname;
+        if (/^\/[A-Za-z]:\//.test(text)) text = text.slice(1);
+      }
     } catch {
       return null;
     }
@@ -68,7 +75,10 @@ export function normalizePastedWorkspacePath(input: string): string | null {
   if (!absolute) return null;
   const root =
     text === '/' || text === '~' || /^~[\\/]$/.test(text) || /^[A-Za-z]:[\\/]$/.test(text);
-  return root ? text : text.replace(/[\\/]+$/, '');
+  if (root) return text;
+  if (text.startsWith('//')) return text.replace(/[\\/]+$/, '');
+  if (text.startsWith('/') || text.startsWith('~/')) return text.replace(/\/+$/, '');
+  return text.replace(/[\\/]+$/, '');
 }
 
 function isWindowsPath(path: string): boolean {
@@ -80,7 +90,7 @@ export function joinWorkspacePath(base: string, relative: string): string {
   const windows = isWindowsPath(base);
   const rest = windows
     ? relative.replace(/^[\\/]+/, '').replace(/\//g, '\\')
-    : relative.replace(/^[\\/]+/, '');
+    : relative.replace(/^\/+/, '');
   if (base.endsWith('/') || base.endsWith('\\')) return base + rest;
   const separator =
     base.startsWith('/') || base === '~' || base.startsWith('~/') ? '/' : windows ? '\\' : '/';
@@ -92,14 +102,27 @@ export function workspacePathTrail(path: string): AgentDirectory[] {
   if (/^~[\\/]/.test(path)) {
     const trail: AgentDirectory[] = [{ name: '~', path: '~' }];
     let current = '~';
-    for (const segment of path
-      .slice(2)
-      .split(/[\\/]+/)
-      .filter(Boolean)) {
+    const rest = path.slice(2);
+    for (const segment of (path.startsWith('~/') ? rest.split('/') : rest.split(/[\\/]+/)).filter(
+      Boolean,
+    )) {
       current = joinWorkspacePath(current, segment);
       trail.push({ name: segment, path: current });
     }
     return trail;
+  }
+  if (path.startsWith('//')) {
+    const parts = path.split(/[\\/]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      const root = `//${parts[0]}/${parts[1]}`;
+      const trail: AgentDirectory[] = [{ name: root, path: root }];
+      let current = root;
+      for (const segment of parts.slice(2)) {
+        current = joinWorkspacePath(current, segment);
+        trail.push({ name: segment, path: current });
+      }
+      return trail;
+    }
   }
   if (path.startsWith('/')) {
     const trail: AgentDirectory[] = [{ name: '/', path: '/' }];
@@ -136,10 +159,19 @@ export function workspacePathTrail(path: string): AgentDirectory[] {
   return [{ name: pathBasename(path), path }];
 }
 
+function isWindowsLikePath(path: string): boolean {
+  return (
+    /^[A-Za-z]:[\\/]/.test(path) ||
+    path.startsWith('\\\\') ||
+    path.startsWith('//') ||
+    path.startsWith('~\\')
+  );
+}
+
 function isDescendantPath(path: string, base: string): boolean {
   if (!path.startsWith(base)) return false;
   const next = path.charAt(base.length);
-  return next === '/' || next === '\\';
+  return next === '/' || (isWindowsLikePath(base) && next === '\\');
 }
 
 export function extendWorkspaceTrail(
@@ -148,11 +180,10 @@ export function extendWorkspaceTrail(
   path: string,
 ): AgentDirectory[] {
   if (!basePath || !isDescendantPath(path, basePath)) return workspacePathTrail(path);
-  const rest = path.slice(basePath.length).replace(/^[\\/]+/, '');
+  const windows = isWindowsLikePath(basePath);
+  const rest = path.slice(basePath.length).replace(windows ? /^[\\/]+/ : /^\/+/, '');
   if (!rest) return [...trail];
-  const segments = (
-    basePath.startsWith('/') || basePath.startsWith('~') ? rest.split('/') : rest.split(/[\\/]+/)
-  ).filter(Boolean);
+  const segments = (windows ? rest.split(/[\\/]+/) : rest.split('/')).filter(Boolean);
   const next = [...trail];
   let current = basePath;
   for (const segment of segments) {

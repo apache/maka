@@ -16213,6 +16213,10 @@ export const contracts: {
                   "Empty or whitespace browses the selected directory's direct files and directories.\nOtherwise, matches direct entries when `directory` is set, or fuzzy-searches descendants of the workspace root.",
                 type: 'string',
               },
+              directoriesOnly: {
+                description: 'When true, omit non-directory entries from the result.',
+                type: ['boolean', 'null'],
+              },
             },
             additionalProperties: false,
             required: ['target', 'query'],

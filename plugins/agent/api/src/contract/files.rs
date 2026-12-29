@@ -55,6 +55,9 @@ pub struct FileCandidatesRead {
     /// Empty or whitespace browses the selected directory's direct files and directories.
     /// Otherwise, matches direct entries when `directory` is set, or fuzzy-searches descendants of the workspace root.
     pub query: String,
+    /// When true, omit non-directory entries from the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directories_only: Option<bool>,
 }
 
 /// An emitted batch of path observations; null final completion ends the subscription.
