@@ -255,6 +255,15 @@ impl NativeCallAccess for TestAgentAccess {
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
         Box::pin(async { Ok((String::new(), None)) })
     }
+    fn read_external_history<'a>(
+        &'a self,
+        _task_id: &'a str,
+        _request: &'a maka_agent_facts::read::ReadRequest,
+        _budget: usize,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>> {
+        Box::pin(async { Err(ToolError::Failed("External history unavailable".into())) })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

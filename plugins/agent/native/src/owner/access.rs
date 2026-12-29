@@ -72,6 +72,109 @@ pub(crate) struct RunAccess {
         Arc<crate::mcp::Catalog>,
         maka_agent_facts::execution::ToolMode,
     )>,
+    external_history: std::sync::Mutex<Option<ExternalHistorySnapshot>>,
+}
+
+const MAX_EXTERNAL_HISTORY_CHECKPOINTS: usize = 32;
+
+#[derive(Clone)]
+pub(crate) struct ExternalHistorySnapshot {
+    pub(crate) task: ExternalTaskId,
+    pub(crate) cut: maka_agent_state::session_history::HistoryCut,
+    pub(crate) after_run: Option<RunId>,
+    pub(crate) digest: String,
+    pub(crate) fully_read: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<std::sync::Mutex<ExternalHistoryReadState>>,
+    active_stream:
+        Arc<tokio::sync::Mutex<Option<crate::service::history::ActiveExternalHistoryStream>>>,
+}
+
+#[derive(Default)]
+struct ExternalHistoryReadState {
+    checkpoints: std::collections::VecDeque<crate::service::history::ExternalHistoryResume>,
+    contiguous_read_through_utf16: usize,
+}
+
+impl ExternalHistorySnapshot {
+    pub(crate) fn active_stream(
+        &self,
+    ) -> &Arc<tokio::sync::Mutex<Option<crate::service::history::ActiveExternalHistoryStream>>>
+    {
+        &self.active_stream
+    }
+
+    pub(crate) fn select_resume(
+        &self,
+        request: &maka_agent_facts::read::ReadRequest,
+    ) -> crate::service::history::ExternalHistoryResume {
+        let state = self
+            .state
+            .lock()
+            .expect("external history state lock poisoned");
+        if let Some((target_utf16, _)) = request.continuation() {
+            if let Some(exact) = state
+                .checkpoints
+                .iter()
+                .find(|cp| cp.position.utf16 == target_utf16)
+            {
+                return exact.clone();
+            }
+            if let Some(best) = state
+                .checkpoints
+                .iter()
+                .filter(|cp| cp.position.utf16 <= target_utf16)
+                .max_by_key(|cp| cp.position.utf16)
+            {
+                return best.clone();
+            }
+        } else if let Some(target_line) = request.start_line()
+            && target_line > 0
+            && let Some(best) = state
+                .checkpoints
+                .iter()
+                .filter(|cp| {
+                    cp.position.line <= target_line && cp.position.byte == cp.position.line_start
+                })
+                .max_by_key(|cp| cp.position.line)
+        {
+            return best.clone();
+        }
+        crate::service::history::ExternalHistoryResume::default()
+    }
+
+    pub(crate) fn record_progress(
+        &self,
+        next_resume: Option<crate::service::history::ExternalHistoryResume>,
+        start_utf16: usize,
+        end_utf16: usize,
+        reached_eof: bool,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("external history state lock poisoned");
+        if let Some(resume) = next_resume {
+            if let Some(pos) = state
+                .checkpoints
+                .iter()
+                .position(|existing| existing.position.utf16 == resume.position.utf16)
+            {
+                state.checkpoints.remove(pos);
+            }
+            state.checkpoints.push_back(resume);
+            while state.checkpoints.len() > MAX_EXTERNAL_HISTORY_CHECKPOINTS {
+                state.checkpoints.pop_front();
+            }
+        }
+        if start_utf16 <= state.contiguous_read_through_utf16 {
+            state.contiguous_read_through_utf16 =
+                state.contiguous_read_through_utf16.max(end_utf16);
+            if reached_eof {
+                self.fully_read
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
 }
 
 struct BindingRequest {
@@ -110,6 +213,7 @@ impl Owner {
             binding_requests: tokio::sync::Mutex::new(Vec::new()),
             model_tools: Default::default(),
             missing_returns: Default::default(),
+            external_history: std::sync::Mutex::new(None),
         }))
     }
 
@@ -418,6 +522,61 @@ impl RunAccess {
         }
         if owner.stop.is_cancelled() {
             return Err("agent_run_owner_closed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_external_history(
+        &self,
+        task: ExternalTaskId,
+        cut: maka_agent_state::session_history::HistoryCut,
+        after_run: Option<RunId>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let fully_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let digest = hex::encode(uuid::Uuid::new_v4().as_bytes());
+        *self
+            .external_history
+            .lock()
+            .expect("external history lock poisoned") = Some(ExternalHistorySnapshot {
+            task,
+            cut,
+            after_run,
+            digest,
+            fully_read: Arc::clone(&fully_read),
+            state: Arc::new(std::sync::Mutex::new(ExternalHistoryReadState::default())),
+            active_stream: Arc::new(tokio::sync::Mutex::new(None)),
+        });
+        fully_read
+    }
+
+    pub(crate) fn external_history_snapshot(
+        &self,
+        task: ExternalTaskId,
+    ) -> Option<ExternalHistorySnapshot> {
+        self.external_history
+            .lock()
+            .expect("external history lock poisoned")
+            .clone()
+            .filter(|snapshot| snapshot.task == task)
+    }
+
+    pub(super) async fn check_live_external_task(
+        &self,
+        task: ExternalTaskId,
+    ) -> Result<(), ToolError> {
+        let view = self.driver_view(false).await.map_err(ToolError::Failed)?;
+        if view.run != self.execution.run_id || view.terminal.is_some() || view.stopped {
+            return Err(ToolError::Failed(
+                "External canonical history is only readable while its task is running".into(),
+            ));
+        }
+        let original = view.external.as_ref().ok_or_else(|| {
+            ToolError::Failed("External canonical history has no active external task".into())
+        })?;
+        if original.task != task || !original.admitted || original.closed.is_some() {
+            return Err(ToolError::Failed(
+                "External canonical history is not bound to an active external task".into(),
+            ));
         }
         Ok(())
     }
