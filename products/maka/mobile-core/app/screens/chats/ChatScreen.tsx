@@ -4843,24 +4843,26 @@ export function ChatScreen(
                     )}
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <ReplyMarkdown
-                      body={ctrl.livePreview().body}
-                      options={{
-                        streaming: isRunning(),
-                        preserveLineBreaks: true,
-                      }}
-                      streamReveal={{
-                        ...CHAT_STREAM_PRESET,
-                        active: isRunning(),
-                      }}
-                      selectable
-                      styles={{
-                        paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-                      }}
-                      onShareFile={shareWorkspaceFile}
-                      media={imagesFor(liveTurnId)}
-                      onLink={onLink}
-                    />
+                    <View selectable ios={{ detectSelectionData: true }}>
+                      <ReplyMarkdown
+                        body={ctrl.livePreview().body}
+                        options={{
+                          streaming: isRunning(),
+                          preserveLineBreaks: true,
+                        }}
+                        streamReveal={{
+                          ...CHAT_STREAM_PRESET,
+                          active: isRunning(),
+                        }}
+                        selectable
+                        styles={{
+                          paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                        }}
+                        onShareFile={shareWorkspaceFile}
+                        media={imagesFor(liveTurnId)}
+                        onLink={onLink}
+                      />
+                    </View>
                   </If>
                 </View>
               </If>

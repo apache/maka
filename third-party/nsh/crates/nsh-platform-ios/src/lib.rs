@@ -65,6 +65,7 @@ mod blur;
 mod bottom_bar;
 mod canvas;
 mod component;
+mod data_detector;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
