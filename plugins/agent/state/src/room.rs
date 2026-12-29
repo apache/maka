@@ -2461,15 +2461,14 @@ fn resolve_member_backend_label(
         .as_ref()
         .and_then(|v| v.get("backend"))
         .filter(|v| !v.is_null())
+        && let Ok(pref) = serde_json::from_value::<BackendPreference>(backend_val.clone())
     {
-        if let Ok(pref) = serde_json::from_value::<BackendPreference>(backend_val.clone()) {
-            return Ok(format_backend_preference(&pref));
-        }
+        return Ok(format_backend_preference(&pref));
     }
-    if let Some((_, spec)) = crate::store::latest_message_backend(c, owner, session_id)? {
-        if let Some(label) = format_backend_spec(&spec) {
-            return Ok(Some(label));
-        }
+    if let Some((_, spec)) = crate::store::latest_message_backend(c, owner, session_id)?
+        && let Some(label) = format_backend_spec(&spec)
+    {
+        return Ok(Some(label));
     }
     Ok(value.and_then(|v| non_empty(v["appliedRole"]["backendLabel"].as_str())))
 }

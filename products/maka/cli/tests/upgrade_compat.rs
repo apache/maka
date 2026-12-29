@@ -1226,6 +1226,8 @@ struct CapsuleManifest {
     /// Capsules sealed before side questions existed have none.
     #[serde(default)]
     side_session_id: Option<String>,
+    #[serde(default)]
+    forwarded_imported_image: Option<String>,
     /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
     #[serde(default)]
     annotated_quote_note: Option<String>,
@@ -3813,6 +3815,46 @@ async fn verify_reply_auto_mention_older_writer(
     assert_eq!(reloaded_b.reply_auto_mention.as_deref(), Some("agent-b"));
 }
 
+const IMPORTED_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+async fn import_image_for_forwarding(
+    client: &Client,
+    dirs: &EnvDirs,
+    sources: &Value,
+) -> (String, String) {
+    let sessions = dirs.home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"forward","cwd":dirs.workspace}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Forward this image"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{IMPORTED_PNG}")}
+        ]}}),
+    ];
+    fs::write(
+        sessions.join("rollout-forward.jsonl"),
+        format!("{}\n{}\n", rows[0], rows[1]),
+    )
+    .unwrap();
+    let preview = call(client, "agent", "imports", json!({
+        "kind":"preview","source":{"id":sources["sources"][0]["id"],"revision":sources["revision"]},
+        "entry":{"sessionId":"forward","path":"sessions/rollout-forward.jsonl"},"digest":null,"after":0
+    }),Attachments::new()).await;
+    assert_eq!(preview["kind"], "preview", "{preview}");
+    let copied = call(client, "agent", "import", json!({
+        "kind":"copy","selection":preview["preview"]["selection"],"path":dirs.workspace,"title":"Forward imported media"
+    }),Attachments::new()).await;
+    assert_eq!(copied["kind"], "imported", "{copied}");
+    let session = copied["session"]["id"].as_str().unwrap();
+    // The UI history page intentionally omits storage locators.
+    let id: String = Connection::open_with_flags(dirs.root.join("runtime-rust.sqlite"),OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+        .query_row("SELECT json_extract(entry_json,'$.record.artifact.id')
+            FROM agent_history_snapshot_entries WHERE kind='artifact' AND json_extract(entry_json,'$.session')=?",
+            [session],|row|row.get(0)).unwrap();
+    (session.to_owned(), id)
+}
+
 async fn seed_import_sources(client: &Client, home: &Path) -> Value {
     let mut page = call(
         client,
@@ -4145,12 +4187,15 @@ async fn produce_capsule(
             }]
         });
         let forwarded_draft = seed_forwarded_draft(&client, &address, capsule_dir, &side_session_id, &forwarded_transcript).await;
+        let sources = seed_import_sources(&client, &dirs.home).await;
+        let (image_session, imported_image_id) = import_image_for_forwarding(&client, &dirs, &sources).await;
         let annotated_send = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": side_session_id,
+                "attachments": [format!("maka://session/{image_session}/attachments/{imported_image_id}")],
                 "message": "",
                 "quotes": [{
                     "text": format!("compat quoted excerpt {nonce}"),
@@ -4277,7 +4322,6 @@ async fn produce_capsule(
         let _ = recall_search(&client, &nonce).await;
 
         let automatic_memory = None;
-        let import_sources = Some(seed_import_sources(&client, &dirs.home).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
         let preview = call(
@@ -4420,6 +4464,13 @@ async fn produce_capsule(
         assert_eq!(group_assigned["kind"], "session_updated", "{group_assigned}");
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
+        let forwarded_image: String = Connection::open_with_flags(
+            dirs.root.join("runtime-rust.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap().query_row(
+            "SELECT artifact FROM agent_session_artifact_registrations WHERE session=?",
+            [&side_session_id], |row| row.get(0),
+        ).unwrap();
+        assert_ne!(forwarded_image, imported_image_id);
         let legacy_pairing_revision = if force_bundle_update {
             publication.source = install_outdated_baseline(&dirs.root, &publication.source).await;
             Some(publication.source.revision)
@@ -4506,6 +4557,7 @@ async fn produce_capsule(
             keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
+            forwarded_imported_image: Some(forwarded_image),
             annotated_quote_note: Some(annotated_quote_note),
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
@@ -4518,7 +4570,7 @@ async fn produce_capsule(
             memory_id,
             memory_body,
             automatic_memory,
-            import_sources,
+            import_sources: Some(sources),
             checkpoint_revision,
             portable_archive: portable_archive_name,
             session_data_key: "compat_capsule_state".into(),
@@ -6062,6 +6114,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 found_pre_note,
                 "pre-upgrade annotated quote note missing after upgrade: {side_history}"
             );
+            if let Some(id) = &manifest.forwarded_imported_image {
+                let image = call(&client,"agent","readFileRange",json!({
+                    "sessionId":side_id,"path":{"attachment":{"kind":"uploaded","id":id}},
+                    "offset":0,"limit":1024
+                }),Attachments::new()).await;
+                assert_eq!(image["kind"],"ready","{image}");
+                assert_eq!(image["eof"],true);
+                assert_eq!(image["dataBase64"],IMPORTED_PNG);
+            }
         }
 
         // Verify post-upgrade annotated quote send & history projection on forked_session_id.

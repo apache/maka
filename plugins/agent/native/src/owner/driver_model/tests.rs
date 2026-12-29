@@ -342,7 +342,11 @@ async fn mutate(services: &NativeServices, method: &str, payload: Value) -> Valu
     returned_result(&reply).expect("ok result")
 }
 
-async fn query(services: &NativeServices, method: &str, payload: Value) -> Value {
+pub(in crate::owner) async fn query(
+    services: &NativeServices,
+    method: &str,
+    payload: Value,
+) -> Value {
     let req = services
         .request(
             Identity::Remote {
@@ -357,7 +361,11 @@ async fn query(services: &NativeServices, method: &str, payload: Value) -> Value
         .expect("reply")
 }
 
-async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str) {
+pub(in crate::owner) async fn wait_run(
+    services: &NativeServices,
+    session_id: &str,
+    message_id: &str,
+) {
     let target = json!({"kind": "message", "messageId": message_id});
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let run_id = loop {
@@ -402,7 +410,7 @@ async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str)
     }
 }
 
-async fn setup_connection(
+pub(in crate::owner) async fn setup_connection(
     dir: &std::path::Path,
     base_url: &str,
     context_window: u64,

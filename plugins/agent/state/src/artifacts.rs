@@ -114,6 +114,12 @@ impl CopySource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SourceProof {
+    Snapshot {
+        scope: SessionScope,
+        adoption: RunId,
+        snapshot: maka_agent_facts::history_snapshot::SnapshotId,
+        id: String,
+    },
     Session {
         scope: SessionScope,
         id: String,
@@ -419,7 +425,10 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::Get { scope, id },
+            read::Get {
+                scope: read::Scope::Bound(scope),
+                id,
+            },
         )
         .await
     }
@@ -455,7 +464,10 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::ReferenceDescriptor { scope, id },
+            read::Get {
+                scope: read::Scope::Reference(scope),
+                id,
+            },
         )
         .await
     }
@@ -473,8 +485,8 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::ReferenceChunk {
-                scope,
+            read::Chunk {
+                scope: read::Scope::Reference(scope),
                 id,
                 offset,
                 limit,
@@ -498,7 +510,7 @@ impl ArtifactStore {
             &session,
             false,
             read::Chunk {
-                scope,
+                scope: read::Scope::Bound(scope),
                 id,
                 offset,
                 limit,
@@ -519,7 +531,11 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::ReferenceWithContent { scope, id, read },
+            read::WithContent {
+                scope: read::Scope::Reference(scope),
+                id,
+                read,
+            },
         )
         .await
     }
@@ -539,7 +555,11 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::WithContent { scope, id, read },
+            read::WithContent {
+                scope: read::Scope::Bound(scope),
+                id,
+                read,
+            },
         )
         .await
     }
@@ -556,7 +576,11 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::ReferenceWithPublishedContent { scope, id, read },
+            read::WithPublishedContent {
+                scope: read::Scope::Reference(scope),
+                id,
+                read,
+            },
         )
         .await
     }
@@ -574,7 +598,11 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::WithPublishedContent { scope, id, read },
+            read::WithPublishedContent {
+                scope: read::Scope::Bound(scope),
+                id,
+                read,
+            },
         )
         .await
     }
@@ -613,15 +641,13 @@ impl ArtifactStore {
             &session,
             false,
             read::Source {
-                scope,
+                scope: read::Scope::Bound(scope),
                 id,
                 root: self.data.clone(),
             },
         )
         .await
     }
-    /// Resolves either a session-registered artifact (upload/copy) or a Run-produced
-    /// tool/cell artifact in `scope`.
     pub async fn reference_copy_source(
         &self,
         scope: SessionScope,
@@ -634,8 +660,8 @@ impl ArtifactStore {
             &owner,
             &session,
             false,
-            read::ReferenceSource {
-                scope,
+            read::Source {
+                scope: read::Scope::Reference(scope),
                 id,
                 root: self.data.clone(),
             },

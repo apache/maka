@@ -307,9 +307,17 @@ impl Statement for Write {
                 provenance.clone(),
             ),
             Self::Copy(copy) => {
-                if let SourceProof::Run { scope, .. } = &copy.source.proof {
-                    let owner = serde_json::to_string(&scope.owner)?;
-                    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &scope.session)?;
+                if let SourceProof::Run {
+                    scope: ArtifactScope { owner, session, .. },
+                    ..
+                }
+                | SourceProof::Snapshot {
+                    scope: SessionScope { owner, session },
+                    ..
+                } = &copy.source.proof
+                {
+                    let owner = serde_json::to_string(owner)?;
+                    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, session)?;
                 }
                 let source = read::original(c, &copy.source)?;
                 let record = PublishedArtifact {

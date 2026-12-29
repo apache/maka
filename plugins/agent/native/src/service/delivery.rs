@@ -562,8 +562,7 @@ async fn watch_room(
 ) -> Result<serde_json::Value, String> {
     let session_id = input.session_id.clone();
     watch_room_loop(
-        &owner.store,
-        rooms,
+        (&owner.store, rooms),
         changes,
         input,
         &context.scope().cancellation,
@@ -585,8 +584,10 @@ async fn watch_room(
 /// subscription maps so a member committing while the roster is installed can never be missed:
 /// direct receivers are acknowledged BEFORE `watch_shared_rooms`, peer receivers only after.
 async fn watch_room_loop<FA, FAF, FE, FEF, FR, FRF>(
-    store: &maka_event_log::RootStore,
-    rooms: &maka_agent_state::room::RoomStore,
+    (store, rooms): (
+        &maka_event_log::RootStore,
+        &maka_agent_state::room::RoomStore,
+    ),
     mut changes: maka_event_log::SessionSubscription,
     input: Watch,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -960,8 +961,7 @@ mod tests {
         let cancel_for_task = cancellation.clone();
         let task = tokio::spawn(async move {
             watch_room_loop(
-                &root_for_task,
-                &rooms_for_task,
+                (&root_for_task, &rooms_for_task),
                 changes,
                 Watch {
                     session_id: "room_a".into(),
