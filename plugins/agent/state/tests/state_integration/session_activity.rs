@@ -1013,3 +1013,79 @@ async fn latest_runs_and_pending_all_return_exact_batch_results_and_respect_owne
 
     root.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_followup_admission_allows_rebound_tool_selection_but_rejects_authority_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(&temp.path().join("state")).await;
+    root.create_session("s_rebind", "s_rebind", &json!({"title": "s_rebind"}), 100)
+        .await
+        .unwrap();
+    let owner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    let (mut spec, input) = material(
+        &owner,
+        "s_rebind",
+        Trigger::Message {
+            message_id: "m_rebind".into(),
+        },
+    );
+    spec.allowed_tools = Some(vec!["UpgradeTool".into()]);
+    enqueue(
+        &store,
+        spec.clone(),
+        input,
+        "m_rebind",
+        (None, Placement::Followup),
+    )
+    .await;
+    let queued = store.queue().read("s_rebind".into()).await.unwrap();
+    let rebound_tools = ContentBlob::json(&json!({"version": 2})).unwrap();
+
+    let mut escalated = spec.clone();
+    escalated.allowed_tools = Some(vec!["UpgradeTool".into(), "BrandNewTool".into()]);
+    escalated.tool_selection = rebound_tools.reference().clone();
+    let error = store
+        .admit(
+            Admission::new(escalated, UnixMillis(101), vec![rebound_tools.clone()]).with_queue(
+                Consume {
+                    session: "s_rebind".into(),
+                    requests: vec![RequestId("m_rebind".into())],
+                    expected_revision: queued.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.underlying(), maka_event_log::StoreError::InvalidTransition(reason)
+        if reason == "Run admission does not match frozen followup request"),
+        "{error}"
+    );
+
+    let mut rebound = spec;
+    rebound.tool_selection = rebound_tools.reference().clone();
+    let commit = store
+        .admit(
+            Admission::new(rebound, UnixMillis(102), vec![rebound_tools.clone()]).with_queue(
+                Consume {
+                    session: "s_rebind".into(),
+                    requests: vec![RequestId("m_rebind".into())],
+                    expected_revision: queued.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let bytes = store
+        .content(commit.facts[0].run, rebound_tools.reference().clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"version": 2})
+    );
+    root.close().await.unwrap();
+}
