@@ -6675,6 +6675,17 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentPendingInteractions;
     };
+    polishDictation: {
+      mode: 'mutation';
+      input: {
+        rawText: string;
+      };
+      output: {
+        text: string;
+        rawText: string;
+        polished: boolean;
+      };
+    };
     predictNextMessage: {
       mode: 'mutation';
       input: {
@@ -8730,6 +8741,7 @@ export interface ServiceMethods {
         choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
         localNative?: SettingsDictationStatusOutput_SettingsDictationLocalNativeStatus | null;
+        polishTarget?: SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary | null;
       };
     };
     listModelShares: {
@@ -8749,17 +8761,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: Runtime.SettingsNetworkSnapshot;
-    };
-    polishDictation: {
-      mode: 'query';
-      input: {
-        rawText: string;
-      };
-      output: {
-        text: string;
-        rawText: string;
-        polished: boolean;
-      };
     };
     previewModelShare: {
       mode: 'query';
@@ -13586,6 +13587,14 @@ export interface SettingsDictationStatusOutput_SettingsDictationLocalNativeStatu
   ortReady: boolean;
   blockedReason: string | null;
   detail: string | null;
+}
+export interface SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary {
+  connectionId: string;
+  connectionName: string;
+  providerName: string;
+  modelId: string;
+  isLoopback: boolean;
+  endpointHost?: string | null;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
   shareId: string;

@@ -396,19 +396,6 @@ impl Handler for Settings {
                         _ = cancel.cancelled() => Err("Dictation cancelled".into()),
                     }
                 }
-                "polishDictation" => {
-                    let request =
-                        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-                    let snapshot = public_catalog
-                        .snapshot
-                        .read()
-                        .await
-                        .as_ref()
-                        .map_err(|_| "settings_store_unavailable")?
-                        .clone();
-                    let cancel = context.scope().cancellation.clone();
-                    super::connections::polish_dictation(&store, snapshot, request, cancel).await
-                }
                 "voiceAssetsStatus" | "voiceAssetInstall" | "voiceAssetRemove" => {
                     dispatch_voice_asset_rpc(
                         method.as_str(),

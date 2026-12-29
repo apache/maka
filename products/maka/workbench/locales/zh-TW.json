@@ -5316,15 +5316,18 @@
   "Group tasks": "合併任務",
   "Linked choices": "關聯選擇卡",
   "Post-processing": "轉寫後潤飾",
-  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "轉寫後自動去除語助詞、合併自我更正、修正專有名詞拼寫並補全自然標點。",
   "Polish transcripts": "潤飾轉寫文字",
-  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "重複使用現有 Maka 模型潤飾聽寫文字。模型無法使用或逾時時靜默保留原始轉寫，絕不漏字。",
   "Polish model": "潤飾模型",
-  "Choose a fast model from your existing Maka connections, or use the default model.": "從現有 Maka 模型連線中選擇快速模型，或沿用預設模型。",
   "Default model ({model})": "預設模型（{model}）",
   "Custom dictionary": "自訂詞典",
-  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "輸入常用技術專有名詞、專案名稱或縮寫（每行一個或以逗號分隔，最多 {max} 條，單條不超過 {maxChars} 字元）。",
   "Each dictionary term can be at most 64 characters.": "每條詞典術語最多 64 個字元。",
   "You can add up to 200 dictionary terms.": "最多可新增 200 條詞典術語。",
-  "Dictionary terms cannot contain control characters.": "詞典術語不能包含控制字元。"
+  "Dictionary terms cannot contain control characters.": "詞典術語不能包含控制字元。",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "重用現有 Maka 模型去除語助詞、整理自我改口、修正專有名詞並補全標點；不可用時會保留原始轉寫。",
+  "Uses an existing Maka model connection or your default model.": "使用現有 Maka 模型連線或預設模型。",
+  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "轉寫後套用的首選拼寫（每行一個或以逗號分隔，最多 {max} 條，每條最多 {maxChars} 個字元）。",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "選填名稱或術語，會在轉寫前傳送給語音辨識引擎作為提示。",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "目前尚無可用的潤色模型，將直接保留原始轉寫文字。",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "本機音訊留在裝置上；轉寫文字與自訂詞典會傳送至本機連線 {connection} 進行潤色。",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音訊會留在此裝置上，但轉寫文字與完整自訂詞典會傳送至 {connection} 進行潤色。"
 }

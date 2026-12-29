@@ -5316,15 +5316,18 @@
   "Group tasks": "Group tasks",
   "Linked choices": "Linked choices",
   "Post-processing": "Post-processing",
-  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.",
   "Polish transcripts": "Polish transcripts",
-  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.",
   "Polish model": "Polish model",
-  "Choose a fast model from your existing Maka connections, or use the default model.": "Choose a fast model from your existing Maka connections, or use the default model.",
   "Default model ({model})": "Default model ({model})",
   "Custom dictionary": "Custom dictionary",
-  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).",
   "Each dictionary term can be at most 64 characters.": "Each dictionary term can be at most 64 characters.",
   "You can add up to 200 dictionary terms.": "You can add up to 200 dictionary terms.",
-  "Dictionary terms cannot contain control characters.": "Dictionary terms cannot contain control characters."
+  "Dictionary terms cannot contain control characters.": "Dictionary terms cannot contain control characters.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.",
+  "Uses an existing Maka model connection or your default model.": "Uses an existing Maka model connection or your default model.",
+  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "Optional names or terms sent to the speech-to-text engine before transcription.",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "No polish model is available yet. Raw transcripts will be kept as-is.",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing."
 }

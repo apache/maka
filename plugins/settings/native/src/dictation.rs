@@ -21,7 +21,6 @@ pub mod assets;
 pub mod batch_adapter;
 pub mod local_asr;
 pub mod pipeline;
-pub mod polisher;
 pub mod silero_vad;
 pub mod streaming;
 mod transcribers;
@@ -34,7 +33,8 @@ pub use transcribers::{
 };
 
 use crate::contract::{
-    DictationChoice, DictationConnection, DictationInput, DictationResolved, DictationStatus,
+    DictationChoice, DictationConnection, DictationInput, DictationPolishTargetSummary,
+    DictationResolved, DictationStatus,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_facts::configuration::policy::{
@@ -772,12 +772,45 @@ pub async fn dictation_status_with_assets(
         };
 
     let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
+    let polish_target = if snapshot.policy.polish.enabled {
+        resolve_polish_target_summary(store, &snapshot.policy.polish, &snapshot.connections).await
+    } else {
+        None
+    };
     Ok(DictationStatus {
         revision: snapshot.policy_revision,
         policy: snapshot.policy,
         choices,
         resolved,
         local_native,
+        polish_target,
+    })
+}
+
+async fn resolve_polish_target_summary(
+    store: &ConfigurationStore,
+    polish: &maka_agent_facts::configuration::policy::DictationPolishPolicy,
+    connections: &[ConnectionCatalogEntry],
+) -> Option<DictationPolishTargetSummary> {
+    let (connection_id, model_id) = match (&polish.connection_id, &polish.model_id) {
+        (Some(conn_id), Some(model_id)) => (conn_id.clone(), model_id.clone()),
+        _ => {
+            let summaries = store.connection_summaries().await.ok()?;
+            let default_target = summaries.default_target?;
+            (default_target.connection_id, default_target.model_id)
+        }
+    };
+    let row = connections
+        .iter()
+        .find(|item| item.connection_id == connection_id && item.enabled)?;
+    let (audio_destination, endpoint_host) = connection_endpoint_metadata(row);
+    Some(DictationPolishTargetSummary {
+        connection_id: row.connection_id.clone(),
+        connection_name: row.name.clone(),
+        provider_name: row.provider.name.clone(),
+        model_id,
+        is_loopback: audio_destination == Some(DictationAudioDestination::HostLoopback),
+        endpoint_host,
     })
 }
 

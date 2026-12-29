@@ -45,16 +45,40 @@ export async function dictateIntoDraft(
  * async post-processing responses cannot write back after a newer recording
  * starts, cancels, or detaches (even if the session controller is recreated).
  */
-export function createPolishEpochTracker() {
+export const MAX_TRACKED_POLISH_EPOCHS = 256;
+
+/**
+ * Direct-send ("Transcribe & Send") keeps the raw transcript verbatim so the
+ * user never sends uninspected LLM rewrites. Polish is reserved for editable
+ * draft paths where the user can inspect and Cmd+Z revert.
+ */
+export function shouldPolishDictationOnFinish(sendOnFinish: boolean): boolean {
+  return !sendOnFinish;
+}
+
+export function createPolishEpochTracker(maxEntries = MAX_TRACKED_POLISH_EPOCHS) {
   const epochs = new Map<string, number>();
+  let sequence = 0;
   return {
     bump(id: string): number {
-      const next = (epochs.get(id) ?? 0) + 1;
+      const next = ++sequence;
+      if (epochs.has(id)) epochs.delete(id);
       epochs.set(id, next);
+      while (epochs.size > maxEntries) {
+        const oldest = epochs.keys().next().value;
+        if (oldest === undefined) break;
+        epochs.delete(oldest);
+      }
       return next;
     },
     isCurrent(id: string, epoch: number): boolean {
       return epochs.get(id) === epoch;
+    },
+    clear(id: string): void {
+      epochs.delete(id);
+    },
+    size(): number {
+      return epochs.size;
     },
   };
 }

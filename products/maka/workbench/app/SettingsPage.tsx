@@ -1667,6 +1667,7 @@ export function SettingsTextArea(props: {
   disabled?: boolean;
   autoFocus?: boolean;
   monospace?: boolean;
+  flush?: boolean;
   error?: string;
 }) {
   const lineHeight = terminal ? 16 : touch ? 22 : 19;
@@ -1687,8 +1688,10 @@ export function SettingsTextArea(props: {
       : {}),
   });
   return (
-    <View style={{ gap: 4, padding: inset }}>
-      <RowLine />
+    <View style={props.flush ? { gap: 4 } : { gap: 4, padding: inset }}>
+      <If when={!props.flush}>
+        <RowLine />
+      </If>
       <View style={{ height: visible() + 2 * padding + 2, minHeight: 0 }}>
         <Input
           {...focus}

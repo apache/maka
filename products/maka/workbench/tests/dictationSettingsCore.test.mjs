@@ -49,7 +49,11 @@ import {
   savedPolishDictionaryDraft,
   savedTextDraft,
 } from '../app/dictationSettingsCore.ts';
-import { applyPolishedSpan, createPolishEpochTracker } from '../app/composerDictation.ts';
+import {
+  applyPolishedSpan,
+  createPolishEpochTracker,
+  shouldPolishDictationOnFinish,
+} from '../app/composerDictation.ts';
 
 function cloudChoice(overrides = {}) {
   return {
@@ -1973,19 +1977,20 @@ test('createDictationPreferences persists polish settings and fails open on poli
     polished: true,
   };
   let failPolish = false;
-  let polishQueryCalls = 0;
+  let polishMutationCalls = 0;
 
   const prefs = createDictationPreferences({
     host: {
       dictationStoragePrefix: () => 'dictation:',
       legacyDictationKey: () => false,
-      query: async (_ep, method) => {
-        if (method === 'polishDictation') {
-          polishQueryCalls += 1;
-          if (failPolish) throw new Error('network down');
-          return polishReply;
-        }
-        return serverStatus;
+      query: async () => serverStatus,
+      mutation: async (endpoint, method, input) => {
+        assert.equal(endpoint, 'agent');
+        assert.equal(method, 'polishDictation');
+        assert.equal(typeof input?.rawText, 'string');
+        polishMutationCalls += 1;
+        if (failPolish) throw new Error('network down');
+        return { operationId: 'op-polish', reply: polishReply };
       },
       settingsMutation: async (_ep, _m, input) => {
         serverStatus = {
@@ -2008,7 +2013,7 @@ test('createDictationPreferences persists polish settings and fails open on poli
   // Disabled by default: bypasses RPC completely and returns raw text.
   const bypassed = await prefs.polishTranscript('呃 保持原样');
   assert.deepEqual(bypassed, { text: '呃 保持原样', rawText: '呃 保持原样', polished: false });
-  assert.equal(polishQueryCalls, 0);
+  assert.equal(polishMutationCalls, 0);
 
   // Enable polish, choose model, and save dictionary terms.
   await prefs.setPolishEnabled(true);
@@ -2028,7 +2033,7 @@ test('createDictationPreferences persists polish settings and fails open on poli
   // Enabled polish succeeds and returns { text, rawText, polished: true }.
   const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
   assert.deepEqual(okRes, polishReply);
-  assert.equal(polishQueryCalls, 1);
+  assert.equal(polishMutationCalls, 1);
 
   // IPC error fails open with rawText and polished: false.
   failPolish = true;
@@ -2103,4 +2108,30 @@ test('applyPolishedSpan replaces only untouched raw span so Cmd+Z reverts to raw
   );
   assert.equal(staleApplied, false);
   assert.equal(calls.length, callsBefore);
+});
+
+test('shouldPolishDictationOnFinish keeps direct send on raw text and reserves polish for editable drafts', () => {
+  assert.equal(shouldPolishDictationOnFinish(true), false);
+  assert.equal(shouldPolishDictationOnFinish(false), true);
+});
+
+test('createPolishEpochTracker bounds tracked composers and clears idle entries', () => {
+  const tracker = createPolishEpochTracker(2);
+  const a1 = tracker.bump('a');
+  const b1 = tracker.bump('b');
+  assert.equal(tracker.size(), 2);
+  assert.equal(tracker.isCurrent('a', a1), true);
+  assert.equal(tracker.isCurrent('b', b1), true);
+
+  // Inserting a third key evicts the oldest entry ('a') while keeping size bounded at 2.
+  const c1 = tracker.bump('c');
+  assert.equal(tracker.size(), 2);
+  assert.equal(tracker.isCurrent('a', a1), false);
+  assert.equal(tracker.isCurrent('b', b1), true);
+  assert.equal(tracker.isCurrent('c', c1), true);
+
+  tracker.clear('b');
+  assert.equal(tracker.size(), 1);
+  assert.equal(tracker.isCurrent('b', b1), false);
+  assert.equal(tracker.isCurrent('c', c1), true);
 });

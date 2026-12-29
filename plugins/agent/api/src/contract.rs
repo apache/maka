@@ -2757,6 +2757,10 @@ pub fn contract() -> Contract {
                     },
                 ),
                 (
+                    "polishDictation".into(),
+                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Mutation),
+                ),
+                (
                     "watchWorkerProgress".into(),
                     method::<WorkerProgressRead, WorkerProgressFrame>(MethodMode::Subscription),
                 ),

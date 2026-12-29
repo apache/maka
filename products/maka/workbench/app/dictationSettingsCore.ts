@@ -28,7 +28,8 @@ import type {
 import type { Output } from './host';
 
 export type DictationStatus = Output<'settings', 'dictationStatus'>;
-export type DictationPolishResult = Output<'settings', 'polishDictation'>;
+export type DictationPolishTargetSummary = NonNullable<DictationStatus['polishTarget']>;
+export type DictationPolishResult = Output<'agent', 'polishDictation'>;
 export type { DictationPolishPolicy };
 export type DictationChoice = DictationStatus['choices'][number];
 export type DictationResolved = NonNullable<DictationStatus['resolved']>;
@@ -91,8 +92,13 @@ export type DictationPreferencesHost = {
   legacyDictationKey(): boolean;
   query(
     endpoint: 'settings',
-    method: 'dictationStatus' | 'polishDictation',
-    input: Record<string, unknown>,
+    method: 'dictationStatus',
+    input: Record<string, never>,
+  ): Promise<unknown>;
+  mutation?(
+    endpoint: 'agent',
+    method: 'polishDictation',
+    input: { rawText: string },
   ): Promise<unknown>;
   settingsMutation(
     endpoint: 'settings',
@@ -1054,21 +1060,27 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       if (!rawText.trim()) return fallback;
       const currentStatus = status();
       if (!currentStatus?.policy.polish?.enabled) return fallback;
+      if (typeof host.mutation !== 'function') return fallback;
       try {
-        const reply = (await host.query('settings', 'polishDictation', {
+        const attempt = (await host.mutation('agent', 'polishDictation', {
           rawText,
-        })) as Partial<DictationPolishResult> | null;
+        })) as { reply?: unknown } | null;
+        const value = (
+          attempt && typeof attempt === 'object' && 'reply' in attempt
+            ? extractMutationValue(attempt.reply)
+            : attempt
+        ) as Partial<DictationPolishResult> | null;
         if (
-          reply &&
-          typeof reply.text === 'string' &&
-          typeof reply.rawText === 'string' &&
-          typeof reply.polished === 'boolean' &&
-          reply.text.trim().length > 0
+          value &&
+          typeof value.text === 'string' &&
+          typeof value.rawText === 'string' &&
+          typeof value.polished === 'boolean' &&
+          value.text.trim().length > 0
         ) {
           return {
-            text: reply.text,
-            rawText: reply.rawText,
-            polished: reply.polished,
+            text: value.text,
+            rawText: value.rawText,
+            polished: value.polished,
           };
         }
         return fallback;

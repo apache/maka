@@ -121,15 +121,6 @@ pub(crate) async fn transcribe(
     crate::dictation::transcribe_with_assets(store, Some(voice_assets), input, cancellation).await
 }
 
-pub(crate) async fn polish_dictation(
-    store: &Arc<ConfigurationStore>,
-    snapshot: Arc<Snapshot>,
-    input: DictationPolishInput,
-    cancellation: CancellationToken,
-) -> Result<Value, String> {
-    crate::dictation::polisher::polish_dictation(store, snapshot, input, cancellation).await
-}
-
 pub(crate) async fn voice_assets_status(
     voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
     input: Value,

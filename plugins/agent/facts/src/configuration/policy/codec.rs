@@ -781,6 +781,52 @@ mod tests {
             "expected raw cap 1000 in error, got: {flood_err}"
         );
 
+        // Backward-compatibility: legacy snapshots without polish or with partial polish decode canonically.
+        let mut legacy_json = serde_json::to_value(&RuntimePolicySnapshot {
+            revision: 7,
+            policy: RuntimePolicy::default(),
+        })
+        .unwrap();
+        legacy_json["policy"]["dictation"] = json!({
+            "target": {
+                "kind": "local_native",
+                "modelId": "whisper-base-int8"
+            },
+            "language": "zh"
+        });
+        let legacy_no_polish = decode_canonical_snapshot(legacy_json).unwrap();
+        assert_eq!(
+            legacy_no_polish.policy.dictation.polish,
+            DictationPolishPolicy::default()
+        );
+        assert!(!legacy_no_polish.policy.dictation.polish.enabled);
+
+        let partial_polish = normalize_mutation(json!({
+            "expectedRevision": 7,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "enabled": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value: partial_val } = partial_polish.operation
+        else {
+            panic!("expected set_dictation");
+        };
+        assert_eq!(
+            partial_val.polish,
+            DictationPolishPolicy {
+                enabled: true,
+                connection_id: None,
+                model_id: None,
+                dictionary_terms: vec![],
+            }
+        );
+
         // Reject control characters in dictionary terms.
         assert!(
             normalize_mutation(json!({

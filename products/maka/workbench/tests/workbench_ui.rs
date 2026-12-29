@@ -40,6 +40,8 @@ mod composer_todo_bar;
 mod csv_table_viewer;
 #[path = "workbench_ui/desktop_restart_menus.rs"]
 mod desktop_restart_menus;
+#[path = "workbench_ui/dictation_polish_undo.rs"]
+mod dictation_polish_undo;
 #[path = "workbench_ui/dictation_settings_page.rs"]
 mod dictation_settings_page;
 #[path = "workbench_ui/docx_document_viewer.rs"]

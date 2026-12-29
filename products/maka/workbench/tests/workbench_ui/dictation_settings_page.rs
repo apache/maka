@@ -43,10 +43,13 @@ struct DictationHostState {
     target_model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
+    target_is_local: bool,
     polish_enabled: bool,
     polish_connection_id: Option<String>,
     polish_model_id: Option<String>,
     polish_dictionary_terms: Vec<String>,
+    polish_target_connection_name: Option<String>,
+    polish_target_is_loopback: bool,
     query_log: Vec<String>,
     seen_expected_revisions: Vec<Option<u64>>,
 }
@@ -304,6 +307,17 @@ impl DictationTestHost {
                 }
             }));
         }
+        if endpoint == "settings" && method == "voiceAssets" {
+            return Ok(json!({
+                "localAsr": {
+                    "ready": true,
+                    "blockedReason": null,
+                    "engine": "whisper",
+                    "modelId": "whisper-base-int8"
+                },
+                "assets": []
+            }));
+        }
         if endpoint == "settings" && method == "dictationStatus" {
             let state = self.state.lock().unwrap();
             let loopback_ready = state.allow_loopback;
@@ -487,15 +501,41 @@ impl DictationTestHost {
                 })
             };
 
+            let target_json = if state.target_is_local {
+                json!({
+                    "kind": "local_native",
+                    "engine": "whisper",
+                    "model": "whisper-base-int8"
+                })
+            } else {
+                json!({
+                    "kind": "connection",
+                    "connectionId": state.target_connection_id,
+                    "protocol": state.target_protocol,
+                    "model": state.target_model
+                })
+            };
+            let polish_target_json = if state.polish_enabled {
+                let conn_name = state
+                    .polish_target_connection_name
+                    .as_deref()
+                    .unwrap_or("OpenAI");
+                json!({
+                    "connectionId": state.polish_connection_id.as_deref().unwrap_or("conn-openai"),
+                    "connectionName": conn_name,
+                    "providerName": if state.polish_target_is_loopback { "openai-compatible" } else { "openai" },
+                    "modelId": state.polish_model_id.as_deref().unwrap_or("gpt-4o-mini"),
+                    "isLoopback": state.polish_target_is_loopback,
+                    "endpointHost": if state.polish_target_is_loopback { "127.0.0.1:11434" } else { "api.openai.com" }
+                })
+            } else {
+                Value::Null
+            };
+
             return Ok(json!({
                 "revision": state.revision,
                 "policy": {
-                    "target": {
-                        "kind": "connection",
-                        "connectionId": state.target_connection_id,
-                        "protocol": state.target_protocol,
-                        "model": state.target_model
-                    },
+                    "target": target_json,
                     "allowLoopback": state.allow_loopback,
                     "language": state.language,
                     "prompt": state.prompt,
@@ -507,7 +547,18 @@ impl DictationTestHost {
                     }
                 },
                 "choices": choices,
-                "resolved": resolved
+                "resolved": if state.target_is_local { Value::Null } else { resolved },
+                "localNative": if state.target_is_local {
+                    json!({
+                        "ready": true,
+                        "blockedReason": null,
+                        "engine": "whisper",
+                        "modelId": "whisper-base-int8"
+                    })
+                } else {
+                    Value::Null
+                },
+                "polishTarget": polish_target_json
             }));
         }
         Ok(Value::Null)
@@ -1252,15 +1303,35 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
     app.wait_for("text:Post-processing").unwrap();
     app.wait_for("role:switch[Polish transcripts]").unwrap();
 
-    // Progressive disclosure: model picker & custom dictionary stay hidden while polish is off.
+    // Progressive disclosure: model picker & custom dictionary stay hidden while polish is off,
+    // and the paginated settings.models catalog is NOT eagerly fetched until polish is enabled.
     assert!(!app.shows("Polish model"));
     assert!(!app.shows("Custom dictionary"));
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .query_log
+            .iter()
+            .any(|entry| entry == "settings.models"),
+        "settings.models must stay lazy while polish is disabled"
+    );
 
-    // Turning Polish transcripts on commits enabled=true and reveals model picker & custom dictionary.
+    // Turning Polish transcripts on commits enabled=true, lazily loads settings.models,
+    // and reveals model picker & folded custom dictionary.
     app.press("role:switch[Polish transcripts]").unwrap();
     app.wait_for("text:Polish model").unwrap();
     app.wait_for("text:Custom dictionary").unwrap();
     assert!(state.lock().unwrap().polish_enabled);
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .query_log
+            .iter()
+            .any(|entry| entry == "settings.models"),
+        "enabling polish should lazily fetch settings.models"
+    );
 
     // Editing custom dictionary shows sticky Save footer and persists normalized terms.
     app.type_text("label:Custom dictionary", "Maka, Qwen3-ASR")
@@ -1301,4 +1372,34 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
         state.lock().unwrap().polish_dictionary_terms,
         vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
     );
+}
+
+#[test]
+fn dictation_on_device_asr_with_cloud_polish_shows_explicit_data_routing_notice() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("polish-on-device-cloud-test:".into()),
+        revision: 2,
+        include_openai_choice: true,
+        target_is_local: true,
+        target_connection_id: "conn-openai".into(),
+        target_protocol: "openai_audio_transcriptions".into(),
+        target_model: None,
+        polish_enabled: true,
+        polish_connection_id: Some("conn-openai".into()),
+        polish_model_id: Some("gpt-4o-mini".into()),
+        polish_dictionary_terms: vec!["Maka".into(), "AppKit".into()],
+        polish_target_connection_name: Some("OpenAI".into()),
+        polish_target_is_loopback: false,
+        ..Default::default()
+    }));
+
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Post-processing").unwrap();
+    app.wait_for(
+        "text:Audio stays on this device, but transcripts and your custom dictionary are sent to OpenAI for polishing.",
+    )
+    .unwrap();
+    app.wait_for("text:Custom dictionary").unwrap();
 }

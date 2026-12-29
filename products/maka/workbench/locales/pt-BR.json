@@ -5316,15 +5316,18 @@
   "Group tasks": "Agrupar tarefas",
   "Linked choices": "Cartões de escolha vinculados",
   "Post-processing": "Pós-processamento",
-  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Remove vícios de linguagem, ajusta autocorreções, corrige termos técnicos e adiciona pontuação natural.",
   "Polish transcripts": "Refinar transcrições",
-  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Reutiliza um modelo existente do Maka para refinar o texto ditado. Mantém a transcrição original se indisponível.",
   "Polish model": "Modelo de refinamento",
-  "Choose a fast model from your existing Maka connections, or use the default model.": "Escolha um modelo rápido nas suas conexões do Maka ou use o modelo padrão.",
   "Default model ({model})": "Modelo padrão ({model})",
   "Custom dictionary": "Dicionário personalizado",
-  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Termos técnicos, nomes de projetos ou siglas preferidos (um por linha ou separados por vírgula, até {max} termos, {maxChars} caracteres cada).",
   "Each dictionary term can be at most 64 characters.": "Cada termo do dicionário pode ter no máximo 64 caracteres.",
   "You can add up to 200 dictionary terms.": "Você pode adicionar até 200 termos ao dicionário.",
-  "Dictionary terms cannot contain control characters.": "Os termos do dicionário não podem conter caracteres de controle."
+  "Dictionary terms cannot contain control characters.": "Os termos do dicionário não podem conter caracteres de controle.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "Remove vícios de linguagem, resolve autocorreções, ajusta termos e adiciona pontuação usando um modelo Maka existente. Mantém o texto bruto se indisponível.",
+  "Uses an existing Maka model connection or your default model.": "Usa uma conexão de modelo Maka existente ou seu modelo padrão.",
+  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Grafias preferidas aplicadas após a transcrição (uma por linha ou separadas por vírgula, até {max} termos, {maxChars} caracteres cada).",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "Nomes ou termos opcionais enviados ao mecanismo de fala para texto antes da transcrição.",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "Nenhum modelo de polimento está disponível ainda. As transcrições brutas serão mantidas como estão.",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "O áudio no dispositivo permanece local. As transcrições e seu dicionário personalizado são enviados à conexão local {connection}.",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "O áudio permanece neste dispositivo, mas as transcrições e seu dicionário personalizado são enviados a {connection} para polimento."
 }

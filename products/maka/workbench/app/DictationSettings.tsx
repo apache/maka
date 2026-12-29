@@ -309,6 +309,7 @@ export function DictationSettings(props: {
   const availableModels = signal<SettingsModelChoice[]>([]);
   const defaultChatModel = signal<SettingsDefaultModel | null>(null);
   let mounted = true;
+  let modelsRequested = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const stopPolling = () => {
@@ -360,7 +361,6 @@ export function DictationSettings(props: {
   if (!props.managedLifecycle) {
     void dictation.refresh().catch(() => {});
   }
-  loadAvailableModels();
 
   effect(() => {
     draft.syncFromServer();
@@ -558,16 +558,40 @@ export function DictationSettings(props: {
     activeChoice()?.providerName ?? resolved()?.providerName ?? null;
 
   const polishPolicy = () => normalizeDictationPolishPolicy(policy().polish);
+  const polishTarget = () => status()?.polishTarget ?? null;
+
+  // Lazily load the full model catalog only after dictation & polish are enabled.
+  effect(() => {
+    if (dictation.enabled() && Boolean(polishPolicy().enabled) && !modelsRequested) {
+      modelsRequested = true;
+      loadAvailableModels();
+    }
+  });
+
   const selectedPolishModelValue = () =>
     encodePolishModelChoice(polishPolicy().connectionId, polishPolicy().modelId);
   const polishModelChoices = () => {
     const def = defaultChatModel();
-    const defaultTitle =
+    const target = polishTarget();
+    const defaultLabel =
       def?.kind === 'ready'
-        ? tr('Default model ({model})', { model: def.choice.label })
-        : tr('Default model');
+        ? def.choice.label
+        : polishPolicy().connectionId === null && target
+          ? target.modelId
+          : null;
+    const defaultTitle = defaultLabel
+      ? tr('Default model ({model})', { model: defaultLabel })
+      : tr('Default model');
     const items: { value: string; title: string; detail?: string }[] = [
-      { value: POLISH_DEFAULT_MODEL_VALUE, title: defaultTitle },
+      {
+        value: POLISH_DEFAULT_MODEL_VALUE,
+        title: defaultTitle,
+        ...(def?.kind === 'ready'
+          ? { detail: def.choice.connectionName }
+          : polishPolicy().connectionId === null && target
+            ? { detail: target.connectionName }
+            : {}),
+      },
     ];
     const seen = new Set<string>([POLISH_DEFAULT_MODEL_VALUE]);
     for (const choice of availableModels()) {
@@ -585,18 +609,26 @@ export function DictationSettings(props: {
     }
     const currentValue = selectedPolishModelValue();
     if (currentValue !== POLISH_DEFAULT_MODEL_VALUE && !seen.has(currentValue)) {
+      const matchingTarget =
+        target &&
+        target.connectionId === polishPolicy().connectionId &&
+        target.modelId === polishPolicy().modelId
+          ? target
+          : null;
       items.push({
         value: currentValue,
         title: polishPolicy().modelId ?? tr('Unavailable'),
-        detail: tr('Unavailable'),
+        detail: matchingTarget?.connectionName ?? tr('Unavailable'),
       });
     }
     return items;
   };
   const polishModelProviderForValue = (value: string): string | null => {
+    const target = polishTarget();
     if (value === POLISH_DEFAULT_MODEL_VALUE) {
       const def = defaultChatModel();
-      return def?.kind === 'ready' ? (def.choice.providerId ?? null) : null;
+      if (def?.kind === 'ready') return def.choice.providerId ?? null;
+      return polishPolicy().connectionId === null ? (target?.providerName ?? null) : null;
     }
     const decoded = decodePolishModelChoice(value);
     if (!decoded.connectionId || !decoded.modelId) return null;
@@ -605,9 +637,43 @@ export function DictationSettings(props: {
         choice.selection.connectionId === decoded.connectionId &&
         choice.selection.modelId === decoded.modelId,
     );
-    return match?.providerId ?? null;
+    if (match?.providerId) return match.providerId;
+    if (
+      target &&
+      target.connectionId === decoded.connectionId &&
+      target.modelId === decoded.modelId
+    ) {
+      return target.providerName;
+    }
+    return null;
   };
   const selectedPolishProvider = () => polishModelProviderForValue(selectedPolishModelValue());
+  const polishRoutingNotice = (): { tone: 'warning' | 'info'; message: string } | null => {
+    if (!isLocalMode() || !polishPolicy().enabled) return null;
+    const target = polishTarget();
+    if (!target) {
+      return {
+        tone: 'info',
+        message: tr('No polish model is available yet. Raw transcripts will be kept as-is.'),
+      };
+    }
+    if (target.isLoopback) {
+      return {
+        tone: 'info',
+        message: tr(
+          'On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.',
+          { connection: target.connectionName },
+        ),
+      };
+    }
+    return {
+      tone: 'warning',
+      message: tr(
+        'Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.',
+        { connection: target.connectionName },
+      ),
+    };
+  };
 
   return (
     <>
@@ -823,7 +889,9 @@ export function DictationSettings(props: {
                   />
                   <SettingsInput
                     label={tr('Prompt')}
-                    description={tr('Optional names or terms to guide recognition.')}
+                    description={tr(
+                      'Optional names or terms sent to the speech-to-text engine before transcription.',
+                    )}
                     placeholder={tr('Names, acronyms, or domain terms')}
                     value={draft.prompt()}
                     change={(value) => draft.prompt.set(value)}
@@ -838,16 +906,11 @@ export function DictationSettings(props: {
           </SettingsSection>
 
           <SettingsAnchor id="dictation-polish">
-            <SettingsSection
-              title={tr('Post-processing')}
-              subtitle={tr(
-                'Clean up filler words, self-corrections, technical terms, and punctuation after transcription.',
-              )}
-            >
+            <SettingsSection title={tr('Post-processing')}>
               <SettingsSwitch
                 label={tr('Polish transcripts')}
                 description={tr(
-                  'Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.',
+                  'Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.',
                 )}
                 checked={Boolean(polishPolicy().enabled)}
                 disabled={busy()}
@@ -859,11 +922,19 @@ export function DictationSettings(props: {
                 }
               />
               <If when={Boolean(polishPolicy().enabled)}>
+                <If when={polishRoutingNotice() !== null}>
+                  <View style={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: 4 }}>
+                    <InlineCallout
+                      tone={polishRoutingNotice()?.tone ?? 'info'}
+                      message={polishRoutingNotice()?.message ?? ''}
+                    />
+                  </View>
+                </If>
                 <SettingsAnchor id="dictation-polish-model">
                   <SettingsSelect
                     label={tr('Polish model')}
                     description={tr(
-                      'Choose a fast model from your existing Maka connections, or use the default model.',
+                      'Uses an existing Maka model connection or your default model.',
                     )}
                     preview={
                       <If when={selectedPolishProvider() !== null}>
@@ -892,44 +963,45 @@ export function DictationSettings(props: {
                     }}
                   />
                 </SettingsAnchor>
+                <SettingsAnchor id="dictation-polish-dictionary">
+                  <SettingsRow
+                    label={tr('Custom dictionary')}
+                    description={tr(
+                      'Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).',
+                      {
+                        max: MAX_DICTATION_POLISH_DICTIONARY_TERMS,
+                        maxChars: MAX_DICTATION_POLISH_TERM_CHARS,
+                      },
+                    )}
+                    trailing={
+                      <Text
+                        style={{
+                          fontSize: fontSizes.caption,
+                          color: draft.dictionaryError() ? C.danger : C.muted,
+                        }}
+                      >
+                        {draft.dictionaryTerms().length +
+                          ' / ' +
+                          MAX_DICTATION_POLISH_DICTIONARY_TERMS}
+                      </Text>
+                    }
+                    below={
+                      <SettingsTextArea
+                        flush
+                        label={tr('Custom dictionary')}
+                        placeholder={'Maka\nQwen3-ASR\nAppKit\nTypeScript'}
+                        value={draft.dictionaryText()}
+                        change={(value) => draft.dictionaryText.set(value)}
+                        lines={4}
+                        disabled={busy()}
+                        error={draft.dictionaryError() ?? undefined}
+                      />
+                    }
+                  />
+                </SettingsAnchor>
               </If>
             </SettingsSection>
           </SettingsAnchor>
-
-          <If when={Boolean(polishPolicy().enabled)}>
-            <SettingsAnchor id="dictation-polish-dictionary">
-              <SettingsSection
-                title={tr('Custom dictionary')}
-                note={tr(
-                  'Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).',
-                  {
-                    max: MAX_DICTATION_POLISH_DICTIONARY_TERMS,
-                    maxChars: MAX_DICTATION_POLISH_TERM_CHARS,
-                  },
-                )}
-                trailing={
-                  <Text
-                    style={{
-                      fontSize: fontSizes.caption,
-                      color: draft.dictionaryError() ? C.danger : C.muted,
-                    }}
-                  >
-                    {draft.dictionaryTerms().length + ' / ' + MAX_DICTATION_POLISH_DICTIONARY_TERMS}
-                  </Text>
-                }
-              >
-                <SettingsTextArea
-                  label={tr('Custom dictionary')}
-                  placeholder={'Maka\nQwen3-ASR\nAppKit\nTypeScript'}
-                  value={draft.dictionaryText()}
-                  change={(value) => draft.dictionaryText.set(value)}
-                  lines={4}
-                  disabled={busy()}
-                  error={draft.dictionaryError() ?? undefined}
-                />
-              </SettingsSection>
-            </SettingsAnchor>
-          </If>
 
           <If when={isLocalMode()}>
             <SettingsAnchor id="dictation-local-assets">

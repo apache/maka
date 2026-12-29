@@ -1011,6 +1011,23 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
             },
         }
     );
+    reopened.close().await.unwrap();
+
+    // Legacy dictation row that predates the polish field must decode cleanly with polish disabled.
+    {
+        let db = database(&owner);
+        db.execute(
+            "UPDATE runtime_policy SET document = json_remove(document, '$.policy.dictation.polish') WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let legacy_dictation = reopened.runtime_policy().await.unwrap().policy.dictation;
+    assert_eq!(legacy_dictation.polish, DictationPolishPolicy::default());
+    assert!(!legacy_dictation.polish.enabled);
+    assert_eq!(legacy_dictation.language.as_deref(), Some("zh"));
+
     assert_eq!(
         reopened
             .set_dictation(2, DictationPolicy::default())

@@ -5316,15 +5316,18 @@
   "Group tasks": "タスクをまとめる",
   "Linked choices": "関連する選択カード",
   "Post-processing": "文字起こし後処理",
-  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "文字起こし後にフィラー語や言い直しを整理し、専門用語の表記と句読点を整えます。",
   "Polish transcripts": "文字起こしを整形",
-  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "既存の Maka モデルを使って音声入力テキストを整形します。利用できない場合は元の文字起こしをそのまま保持します。",
   "Polish model": "整形モデル",
-  "Choose a fast model from your existing Maka connections, or use the default model.": "既存の Maka 接続から高速なモデルを選ぶか、デフォルトモデルを使用します。",
   "Default model ({model})": "デフォルトモデル（{model}）",
   "Custom dictionary": "カスタム辞書",
-  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "よく使う技術用語・プロジェクト名・略語を入力します（1行に1件またはカンマ区切り、最大 {max} 件、各 {maxChars} 文字まで）。",
   "Each dictionary term can be at most 64 characters.": "各辞書用語は最大 64 文字までです。",
   "You can add up to 200 dictionary terms.": "辞書用語は最大 200 件まで追加できます。",
-  "Dictionary terms cannot contain control characters.": "辞書用語に制御文字は含められません。"
+  "Dictionary terms cannot contain control characters.": "辞書用語に制御文字は含められません。",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "既存の Maka モデルを使って言い淀みを除去し、言い直しを整理し、専門用語や句読点を整えます。利用できない場合は元の文字起こしをそのまま保持します。",
+  "Uses an existing Maka model connection or your default model.": "既存の Maka モデル接続またはデフォルトモデルを使用します。",
+  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "文字起こし後に適用する優先表記（1 行に 1 つまたはカンマ区切り、最大 {max} 件、各 {maxChars} 文字まで）。",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "文字起こし前に音声認識エンジンへ送信する任意の名前や用語。",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "利用可能な整形モデルがまだありません。元の文字起こしがそのまま保持されます。",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "オンデバイス音声はローカルに留まります。文字起こしとカスタム辞書はローカル接続 {connection} に送信されます。",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音声はこのデバイスに留まりますが、文字起こしとカスタム辞書は整形のため {connection} に送信されます。"
 }

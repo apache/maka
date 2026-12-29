@@ -5316,15 +5316,18 @@
   "Group tasks": "Raggruppa attività",
   "Linked choices": "Schede di scelta collegate",
   "Post-processing": "Post-elaborazione",
-  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Rimuove intercalari, risolve le autocorrezioni, corregge i termini tecnici e aggiunge la punteggiatura naturale.",
   "Polish transcripts": "Rifinisci trascrizioni",
-  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Riutilizza un modello Maka esistente per rifinire il testo dettato. Mantiene la trascrizione grezza se non disponibile.",
   "Polish model": "Modello di rifinitura",
-  "Choose a fast model from your existing Maka connections, or use the default model.": "Scegli un modello veloce dalle tue connessioni Maka esistenti oppure usa il modello predefinito.",
   "Default model ({model})": "Modello predefinito ({model})",
   "Custom dictionary": "Dizionario personalizzato",
-  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Termini tecnici, nomi di progetti o acronimi preferiti (uno per riga o separati da virgola, fino a {max} termini, massimo {maxChars} caratteri ciascuno).",
   "Each dictionary term can be at most 64 characters.": "Ogni termine del dizionario può contenere al massimo 64 caratteri.",
   "You can add up to 200 dictionary terms.": "Puoi aggiungere fino a 200 termini al dizionario.",
-  "Dictionary terms cannot contain control characters.": "I termini del dizionario non possono contenere caratteri di controllo."
+  "Dictionary terms cannot contain control characters.": "I termini del dizionario non possono contenere caratteri di controllo.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "Rimuove intercalari, risolve autocorrezioni, rifinisce i termini e aggiunge la punteggiatura usando un modello Maka esistente. Mantiene il testo grezzo se non disponibile.",
+  "Uses an existing Maka model connection or your default model.": "Usa una connessione modello Maka esistente o il modello predefinito.",
+  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Grafie preferite applicate dopo la trascrizione (una per riga o separate da virgola, fino a {max} termini, {maxChars} caratteri ciascuno).",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "Nomi o termini facoltativi inviati al motore di riconoscimento vocale prima della trascrizione.",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "Nessun modello di rifinitura è ancora disponibile. Le trascrizioni grezze verranno mantenute così come sono.",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "L'audio sul dispositivo resta locale. Le trascrizioni e il dizionario personalizzato vengono inviati alla connessione locale {connection}.",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "L'audio resta su questo dispositivo, ma le trascrizioni e il dizionario personalizzato vengono inviati a {connection} per la rifinitura."
 }

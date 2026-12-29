@@ -42903,6 +42903,40 @@ export const contracts: {
           },
           resources: {},
         },
+        polishDictation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishInput',
+            type: 'object',
+            properties: {
+              rawText: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['rawText'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishResult',
+            type: 'object',
+            properties: {
+              text: {
+                type: 'string',
+              },
+              rawText: {
+                type: 'string',
+              },
+              polished: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['text', 'rawText', 'polished'],
+          },
+          resources: {},
+        },
         predictNextMessage: {
           mode: 'mutation',
           input: {
@@ -95147,6 +95181,16 @@ export const contracts: {
                   },
                 ],
               },
+              polishTarget: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationPolishTargetSummary',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['revision', 'policy', 'choices', 'resolved'],
@@ -95418,6 +95462,37 @@ export const contracts: {
                   'ortReady',
                   'blockedReason',
                   'detail',
+                ],
+              },
+              SettingsDictationPolishTargetSummary: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  connectionName: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'connectionId',
+                  'connectionName',
+                  'providerName',
+                  'modelId',
+                  'isLoopback',
                 ],
               },
             },
@@ -96440,40 +96515,6 @@ export const contracts: {
                 enum: ['password'],
               },
             },
-          },
-          resources: {},
-        },
-        polishDictation: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsDictationPolishInput',
-            type: 'object',
-            properties: {
-              rawText: {
-                type: 'string',
-              },
-            },
-            additionalProperties: false,
-            required: ['rawText'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsDictationPolishResult',
-            type: 'object',
-            properties: {
-              text: {
-                type: 'string',
-              },
-              rawText: {
-                type: 'string',
-              },
-              polished: {
-                type: 'boolean',
-              },
-            },
-            additionalProperties: false,
-            required: ['text', 'rawText', 'polished'],
           },
           resources: {},
         },

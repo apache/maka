@@ -80,6 +80,19 @@ pub struct DictationLocalNativeStatus {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationPolishTargetSummary")]
+pub struct DictationPolishTargetSummary {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub provider_name: String,
+    pub model_id: String,
+    pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsDictationStatus")]
@@ -90,6 +103,8 @@ pub struct DictationStatus {
     pub resolved: Option<DictationResolved>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_native: Option<DictationLocalNativeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish_target: Option<DictationPolishTargetSummary>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -109,22 +124,6 @@ pub struct DictationInput {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "SettingsDictationPolishInput")]
-pub struct DictationPolishInput {
-    pub raw_text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "SettingsDictationPolishResult")]
-pub struct DictationPolishResult {
-    pub text: String,
-    pub raw_text: String,
-    pub polished: bool,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -799,10 +798,6 @@ pub fn contract() -> Contract {
                 (
                     "transcribeDictation".into(),
                     method::<DictationInput, String>(MethodMode::Query),
-                ),
-                (
-                    "polishDictation".into(),
-                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Query),
                 ),
                 (
                     "voiceAssetsStatus".into(),

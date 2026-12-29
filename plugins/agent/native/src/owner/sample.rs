@@ -188,6 +188,26 @@ impl Owner {
         dispatch: OperationDispatchScope,
         deltas: Arc<DeltaBuffer>,
     ) -> Result<SampleOutput, String> {
+        self.sample_with_cancellation(
+            input,
+            scope,
+            scope.cancellation.clone(),
+            operation,
+            dispatch,
+            deltas,
+        )
+        .await
+    }
+
+    pub(crate) async fn sample_with_cancellation(
+        self: &Arc<Self>,
+        input: SampleInput,
+        scope: &Scope,
+        call_cancellation: CancellationToken,
+        operation: &RecoveryRef,
+        dispatch: OperationDispatchScope,
+        deltas: Arc<DeltaBuffer>,
+    ) -> Result<SampleOutput, String> {
         if input.messages.is_empty() {
             return Err("agent_sample_input_invalid".into());
         }
@@ -206,7 +226,7 @@ impl Owner {
         self.workers
             .spawn(async move {
                 ticket.start();
-                if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
+                if call_cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
                 }
@@ -250,7 +270,7 @@ impl Owner {
                 };
                 let prepared_result = tokio::select! {
                     biased;
-                    _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                    _ = call_cancellation.cancelled() => Err("agent_sample_cancelled".into()),
                     _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
                     result = prepare => result,
                 };
@@ -261,7 +281,7 @@ impl Owner {
                         return Err(error);
                     }
                 };
-                if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
+                if call_cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
                 }
@@ -269,7 +289,7 @@ impl Owner {
                     Some(session_id) => {
                         let lease_result = tokio::select! {
                             biased;
-                            _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                            _ = call_cancellation.cancelled() => Err("agent_sample_cancelled".into()),
                             _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
                             lease = owner.auxiliary_lease(&scope, session_id) => lease
                                 .map(|lease| auxiliary::IdleLease(Some(lease)))
@@ -321,7 +341,7 @@ impl Owner {
                     (None, limit) => limit,
                 };
 
-                let cancellation = scope.cancellation.child_token();
+                let cancellation = call_cancellation.child_token();
                 let _cancel_guard = cancellation.clone().drop_guard();
                 let started = std::time::Instant::now();
                 let generation = owner.auxiliary.generate_streamed(
