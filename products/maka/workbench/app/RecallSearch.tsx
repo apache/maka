@@ -675,6 +675,7 @@ export function RecallSearch(props: {
       open={open()}
       size="form"
       launcher
+      accessibilityLabel={tr('Search conversations')}
       onCancel={close}
       onClose={() => {
         if (alive) props.close();
@@ -736,6 +737,7 @@ export function RecallSearch(props: {
         </If>
         <SearchClearButton
           compact
+          label={tr('Clear search')}
           visible={query().length > 0 && !opening()}
           onPress={() => {
             search('');
