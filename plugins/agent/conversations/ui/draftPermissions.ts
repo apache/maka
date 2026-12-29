@@ -23,6 +23,8 @@ import type { OriginalMutation } from '../../../../products/maka/workbench/app/h
 import type {
   AgentCreate,
   AgentCreated,
+  AgentDirectory,
+  AgentDirectoryPage,
   OperationReply,
   AgentSession,
   AgentWorkspaceAccess,
@@ -276,34 +278,98 @@ export async function changePendingWorkspace<
   return { kind: transition.kind, slot };
 }
 
+export function pickHomeDirectoryPath(roots: readonly AgentDirectory[]): string | null {
+  const home = roots.find((entry) => entry.name === '~' && entry.path.length > 0);
+  return home?.path ?? null;
+}
+
+export async function resolveHostHomeDirectory(
+  query: (
+    endpoint: 'agent',
+    method: 'directories',
+    input: { kind: 'roots' },
+  ) => Promise<AgentDirectoryPage>,
+): Promise<string | null> {
+  const page = await query('agent', 'directories', { kind: 'roots' });
+  if (page.kind !== 'roots') return null;
+  return pickHomeDirectoryPath(page.roots);
+}
+
 export type NewConversationStart =
-  | { readonly kind: 'inherit-session'; readonly sessionId: string }
   | { readonly kind: 'resume-pending' }
   | { readonly kind: 'focus-pending' }
   | { readonly kind: 'directory'; readonly path: string }
   | { readonly kind: 'pick-workspace' };
 
-/**
- * Resolves the workspace action for an in-surface "New conversation" trigger.
- * Never inherits Baka's $HOME workspace when starting a regular conversation.
- */
 export function resolveNewConversationStart(input: {
   sessionId: string | null;
-  bakaSessionId: string | null;
+  fromDraft?: boolean;
   hasPendingWorkspace: boolean;
-  recentWorkspacePath: string | null;
+  hasPendingEdits?: boolean;
+  homeWorkspacePath: string | null;
 }): NewConversationStart {
-  const { sessionId, bakaSessionId, hasPendingWorkspace, recentWorkspacePath } = input;
-  if (sessionId && sessionId !== bakaSessionId) {
-    return { kind: 'inherit-session', sessionId };
+  const {
+    sessionId,
+    fromDraft = sessionId === null,
+    hasPendingWorkspace,
+    hasPendingEdits = false,
+    homeWorkspacePath,
+  } = input;
+  if (hasPendingWorkspace && fromDraft) {
+    return { kind: 'focus-pending' };
   }
-  if (hasPendingWorkspace) {
-    return sessionId !== null ? { kind: 'resume-pending' } : { kind: 'focus-pending' };
+  if (hasPendingWorkspace && hasPendingEdits) {
+    return { kind: 'resume-pending' };
   }
-  if (recentWorkspacePath) {
-    return { kind: 'directory', path: recentWorkspacePath };
+  if (homeWorkspacePath) {
+    return { kind: 'directory', path: homeWorkspacePath };
   }
   return { kind: 'pick-workspace' };
+}
+
+export function createNewConversationGate(deps: {
+  isActive(): boolean;
+  selected(): string | null;
+  currentDraft(): StashablePendingDraft | null;
+  resolvedHome(): { resolved: boolean; path: string | null };
+  ensureHome(): Promise<string | null>;
+  apply(action: NewConversationStart, sessionId: string | null): Promise<void> | void;
+}) {
+  let serial = 0;
+  const cancel = () => {
+    serial += 1;
+  };
+  const start = async (
+    sessionId: string | null,
+    options?: { fromDraft?: boolean },
+  ): Promise<void> => {
+    const token = ++serial;
+    const fromDraft = options?.fromDraft ?? sessionId === null;
+    const finish = async (homeWorkspacePath: string | null): Promise<void> => {
+      if (!deps.isActive() || deps.selected() !== sessionId || token !== serial) return;
+      const latestDraft = deps.currentDraft();
+      const action = resolveNewConversationStart({
+        sessionId,
+        fromDraft,
+        hasPendingWorkspace: latestDraft !== null,
+        hasPendingEdits: hasPendingDraftEdits(latestDraft),
+        homeWorkspacePath,
+      });
+      await deps.apply(action, sessionId);
+    };
+    const latestDraft = deps.currentDraft();
+    const home = deps.resolvedHome();
+    if (
+      home.resolved ||
+      (latestDraft !== null && (fromDraft || hasPendingDraftEdits(latestDraft)))
+    ) {
+      await finish(home.path);
+      return;
+    }
+    const homePath = await deps.ensureHome();
+    await finish(homePath);
+  };
+  return { start, cancel };
 }
 
 export type DisposablePendingFile = { readonly file: { dispose(): void } };

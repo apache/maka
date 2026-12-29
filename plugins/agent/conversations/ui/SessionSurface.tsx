@@ -210,8 +210,9 @@ import {
   trackDraftCreation,
   draftHostPermissions,
   draftPermissionChange,
+  createNewConversationGate,
   hasPendingDraftEdits,
-  resolveNewConversationStart,
+  resolveHostHomeDirectory,
   stashPendingDraft,
   takePendingDraft,
 } from './draftPermissions';
@@ -797,6 +798,35 @@ export function createConversationUi(
   };
   const recentWorkspaces = signal<RecentWorkspace[]>([]);
   const recentKnown = signal(platform.idiom === 'terminal' || !!side);
+  type HomeDirectoryState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'resolved'; readonly path: string | null }
+    | { readonly kind: 'failed' };
+  const homeDirectory = signal<HomeDirectoryState>(
+    side ? { kind: 'resolved', path: null } : { kind: 'idle' },
+  );
+  let homeLoad: Promise<string | null> | null = null;
+  const ensureHomeWorkspacePath = async (): Promise<string | null> => {
+    const current = homeDirectory();
+    if (current.kind === 'resolved') return current.path;
+    if (!homeLoad) {
+      homeLoad = resolveHostHomeDirectory((endpoint, method, input) =>
+        host.query(endpoint, method, input),
+      )
+        .then((path) => {
+          if (alive) homeDirectory.set({ kind: 'resolved', path });
+          return path;
+        })
+        .catch(() => {
+          if (alive) homeDirectory.set({ kind: 'failed' });
+          return null;
+        })
+        .finally(() => {
+          homeLoad = null;
+        });
+    }
+    return homeLoad;
+  };
   const workspaceReady = signal(false);
   const workspaceError = createText();
   const recentOpen = signal(false);
@@ -1699,90 +1729,96 @@ export function createConversationUi(
       intent = 'current',
     }: { remember?: boolean; intent?: 'new-chat' | 'current' } = {},
   ) => {
+    newConversationGate.cancel();
     if (!alive || selected() !== expectedSessionId) return;
     if (platform.idiom !== 'terminal') {
       if (pendingSending() || pendingFileBusy() || pendingCreateUncertain()) return;
-      let recentWorkspace = workspace;
-      let label =
-        workspaceLabel ??
-        (workspace.kind === 'session'
-          ? (handle()?.workspace() ?? '')
-          : (workspace.path.split(/[\\/]/).filter(Boolean).at(-1) ?? ''));
-      if (workspace.kind === 'session') {
-        const observed = await host.query('agent', 'observe', { sessionId: workspace.sessionId });
-        if (!alive || selected() !== expectedSessionId) return;
-        label = observed.session.workspace.path;
-        if (!observed.session.workspace.worktree)
-          recentWorkspace = { kind: 'directory', path: label };
-      }
-      const currentSlot = () => (alive && selected() === null ? pendingSlot() : null);
-      let change;
+      openingDraft.update((count) => count + 1);
       try {
-        change = await changePendingWorkspace({
-          intent,
-          sessionId: expectedSessionId,
+        let recentWorkspace = workspace;
+        let label =
+          workspaceLabel ??
+          (workspace.kind === 'session'
+            ? (handle()?.workspace() ?? '')
+            : (workspace.path.split(/[\\/]/).filter(Boolean).at(-1) ?? ''));
+        if (workspace.kind === 'session') {
+          const observed = await host.query('agent', 'observe', { sessionId: workspace.sessionId });
+          if (!alive || selected() !== expectedSessionId) return;
+          label = observed.session.workspace.path;
+          if (!observed.session.workspace.worktree)
+            recentWorkspace = { kind: 'directory', path: label };
+        }
+        const currentSlot = () => (alive && selected() === null ? pendingSlot() : null);
+        let change;
+        try {
+          change = await changePendingWorkspace({
+            intent,
+            sessionId: expectedSessionId,
+            workspace,
+            workspaceLabel: label,
+            openSession: (id) => shell()!.openSession(id),
+            currentSlot,
+            readPendingSession,
+          });
+        } catch (reason) {
+          report(reason);
+          return;
+        }
+        if (!change || change.slot !== currentSlot()) return;
+        if (change.kind === 'created') {
+          report(
+            new UiError(
+              'This conversation was already created. Finish sending it before changing workspaces.',
+            ),
+          );
+          return;
+        }
+        if (change.kind === 'keep') {
+          overlay.set(null);
+          focusComposer();
+          return;
+        }
+        if (change.kind === 'update-workspace') {
+          if (remember) rememberWorkspace(recentWorkspace, label);
+          pendingDraftGeneration.set(pendingDraftGeneration() + 1);
+          pendingModelInstance.set(null);
+          overlay.set(null);
+          focusComposer();
+          return;
+        }
+        replacePending({
           workspace,
           workspaceLabel: label,
-          openSession: (id) => shell()!.openSession(id),
-          currentSlot,
-          readPendingSession,
+          text: '',
+          role: null,
+          backend: null,
+          backendLabel: null,
+          rememberedModel: false,
+          access: null,
+          requests: null,
+          hostCapabilities: {},
+          modelChosen: false,
+          files: [],
+          target: null,
+          revision: 0,
         });
-      } catch (reason) {
-        report(reason);
-        return;
-      }
-      if (!change || change.slot !== currentSlot()) return;
-      if (change.kind === 'created') {
-        report(
-          new UiError(
-            'This conversation was already created. Finish sending it before changing workspaces.',
-          ),
-        );
-        return;
-      }
-      if (change.kind === 'keep') {
-        overlay.set(null);
-        focusComposer();
-        return;
-      }
-      if (change.kind === 'update-workspace') {
         if (remember) rememberWorkspace(recentWorkspace, label);
         pendingDraftGeneration.set(pendingDraftGeneration() + 1);
+        pendingPicker.set(false);
+        pendingModelGeneration += 1;
+        pendingModelDetails.set({
+          kind: 'unavailable',
+          message: uiMessage('Choose a model.'),
+        });
         pendingModelInstance.set(null);
+        refreshDefaultAccess();
+        loadPendingDefaultModel();
         overlay.set(null);
         focusComposer();
         return;
+      } finally {
+        openingDraft.update((count) => Math.max(0, count - 1));
       }
-      replacePending({
-        workspace,
-        workspaceLabel: label,
-        text: '',
-        role: null,
-        backend: null,
-        backendLabel: null,
-        rememberedModel: false,
-        access: null,
-        requests: null,
-        hostCapabilities: {},
-        modelChosen: false,
-        files: [],
-        target: null,
-        revision: 0,
-      });
-      if (remember) rememberWorkspace(recentWorkspace, label);
-      pendingDraftGeneration.set(pendingDraftGeneration() + 1);
-      pendingPicker.set(false);
-      pendingModelGeneration += 1;
-      pendingModelDetails.set({
-        kind: 'unavailable',
-        message: uiMessage('Choose a model.'),
-      });
-      pendingModelInstance.set(null);
-      refreshDefaultAccess();
-      loadPendingDefaultModel();
-      overlay.set(null);
-      focusComposer();
-      return;
     }
     const source = {
       sessionId: expectedSessionId,
@@ -1873,8 +1909,10 @@ export function createConversationUi(
     }
   };
   const pickingWorkspaceFolder = signal(false);
+  const openingDraft = signal(0);
   let projectActionBusy = () => false;
   const openWorkspacePicker = async (sessionId: string | null, change?: WorkspaceChange) => {
+    newConversationGate.cancel();
     if (!alive || selected() !== sessionId || pickingWorkspaceFolder() || projectActionBusy())
       return;
     if (!ownTitleBar || host.localFolderPicker === false) {
@@ -1911,42 +1949,69 @@ export function createConversationUi(
       if (alive) pickingWorkspaceFolder.set(false);
     }
   };
-  const newConversation = (sessionId: string | null) => {
-    if (!alive || selected() !== sessionId) return;
-    withAutomationsLeave(() => {
-      if (!alive || selected() !== sessionId) return;
-      closeAutomations();
-      const action = resolveNewConversationStart({
-        sessionId,
-        bakaSessionId: bakaSession() ?? null,
-        hasPendingWorkspace: chat() !== null,
-        recentWorkspacePath: recentWorkspaces()[0]?.path ?? null,
-      });
+  const newConversationGate = createNewConversationGate({
+    isActive: () => alive && (shell()?.visible() ?? false),
+    selected,
+    currentDraft: () => chat(),
+    resolvedHome: () => {
+      const state = homeDirectory();
+      return state.kind === 'resolved'
+        ? { resolved: true, path: state.path }
+        : { resolved: false, path: null };
+    },
+    ensureHome: ensureHomeWorkspacePath,
+    async apply(action, sessionId) {
       switch (action.kind) {
-        case 'inherit-session':
-          void create({ kind: 'session', sessionId: action.sessionId }, sessionId);
-          return;
         case 'resume-pending':
-          void shell()!
-            .openSession(null)
-            .then((opened) => {
-              if (opened && alive && selected() === null) focusComposer();
-            })
-            .catch(report);
+          if (selected() === null) {
+            focusComposer();
+            return;
+          }
+          try {
+            const opened = await shell()!.openSession(null);
+            if (opened && alive && selected() === null) focusComposer();
+          } catch (reason) {
+            report(reason);
+          }
           return;
         case 'focus-pending':
           focusComposer();
           return;
         case 'directory':
-          void create({ kind: 'directory', path: action.path }, sessionId, action.path, {
+          await create({ kind: 'directory', path: action.path }, sessionId, action.path, {
             remember: false,
+            intent: 'current',
           });
           return;
         case 'pick-workspace':
-          void openWorkspacePicker(sessionId);
+          await openWorkspacePicker(sessionId);
           return;
       }
-    });
+    },
+  });
+  effect(() => {
+    if (!(shell()?.visible() ?? false)) newConversationGate.cancel();
+  });
+  const newConversation = async (
+    sessionId: string | null,
+    options?: { fromDraft?: boolean },
+  ): Promise<void> => {
+    if (!alive || selected() !== sessionId || !(shell()?.visible() ?? false)) return;
+    openingDraft.update((count) => count + 1);
+    try {
+      if (!(await confirmAutomationsLeave())) return;
+      if (!alive || selected() !== sessionId || !(shell()?.visible() ?? false)) return;
+      closeAutomations();
+      if (sessionId === null && taskDraft()) {
+        if (!(await shell()!.openSession(null))) return;
+        if (!alive || selected() !== null || taskDraft() || !(shell()?.visible() ?? false)) return;
+        await newConversationGate.start(null, { fromDraft: false });
+        return;
+      }
+      await newConversationGate.start(sessionId, options);
+    } finally {
+      openingDraft.update((count) => Math.max(0, count - 1));
+    }
   };
   const removeSelected = async (sessionId: string) => {
     if (alive) {
@@ -2460,10 +2525,9 @@ export function createConversationUi(
         within: handle() !== null,
       });
   };
-  const commandNew = async (context: ActionContext) => {
+  const commandNew = (context: ActionContext) => {
     if (!closeCommand(context) || tryRouteRootCreation()) return;
-    if (context.sessionId === null && taskDraft() && !(await shell()!.openSession(null))) return;
-    newConversation(context.sessionId);
+    void newConversation(context.sessionId);
   };
   // The Baka is one persistent Session per installation; the first open creates it
   // in the current conversation's workspace, later opens return the same Session.
@@ -4085,16 +4149,32 @@ export function createConversationUi(
       if (!alive || recentKnown() || shell() !== owner || !owner.visible()) return;
       recentWorkspaces.set(recent);
       recentKnown.set(true);
+    },
+  });
+  createPendingRecovery({
+    pending: () =>
+      platform.idiom !== 'terminal' &&
+      !side &&
+      homeDirectory().kind === 'idle' &&
+      (shell()?.visible() ?? false),
+    recover: async () => {
+      const owner = shell();
+      if (!owner?.visible()) return;
+      const homePath = await ensureHomeWorkspacePath();
+      if (!alive || shell() !== owner || !owner.visible()) return;
       if (
         !taskDraft() &&
         selected() === null &&
         !pendingWorkspace() &&
+        !pendingSending() &&
+        !pickingWorkspaceFolder() &&
         overlay() === null &&
-        recent[0]
-      )
-        await create({ kind: 'directory', path: recent[0].path }, null, recent[0].path, {
+        homePath
+      ) {
+        await create({ kind: 'directory', path: homePath }, null, homePath, {
           remember: false,
         });
+      }
     },
   });
   createPendingRecovery({
@@ -4103,15 +4183,16 @@ export function createConversationUi(
     recover: recoverControls,
   });
   effect(() => {
+    const home = homeDirectory();
     if (
       !taskDraft() ||
       selected() !== null ||
-      !recentKnown() ||
+      home.kind === 'idle' ||
       pendingWorkspace() ||
       pendingSending()
     )
       return;
-    const path = recentWorkspaces()[0]?.path ?? '~';
+    const path = (home.kind === 'resolved' ? home.path : null) ?? '~';
     untracked(() => void create({ kind: 'directory', path }, null, path, { remember: false }));
   });
   const connectionStatus = signal<'unknown' | 'connected' | 'missing'>('unknown');
@@ -4449,10 +4530,18 @@ export function createConversationUi(
       if (automationsView() !== null) automationsView.set(null);
     },
     automationsOpen,
-    draftOpen: () => pendingWorkspace() !== null,
+    draftOpen: () =>
+      pendingWorkspace() !== null ||
+      openingDraft() > 0 ||
+      pickingWorkspaceFolder() ||
+      overlay()?.kind === 'workspaces',
     openDraft(workspace, label) {
+      newConversationGate.cancel();
       closeAutomations();
       return create(workspace, null, label);
+    },
+    newConversation(options) {
+      return newConversation(selected(), options);
     },
     async leave(current = () => true) {
       if (!current()) return false;

@@ -1626,12 +1626,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         roots: fleet.roots(),
         isWeb: platform.os === 'web',
       });
+      if (!route) return;
       if (route.kind === 'on-root') {
         fleet.newConversationOn(route.rootId);
-        return;
-      }
-      if (route.kind === 'multi') {
-        fleet.newConversationMulti();
         return;
       }
     }
