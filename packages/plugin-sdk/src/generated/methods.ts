@@ -11412,6 +11412,7 @@ export interface AgentPublishCheckpointOutput_AgentCheckpointWorkspaceNotice {
 export interface AgentQuickToolsApplyResultInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsApplyResultInput_QuickCommandChoice | undefined;
   };
@@ -11442,6 +11443,7 @@ export interface AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure {
 export interface AgentQuickToolsConnectInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsConnectInput_QuickCommandChoice | undefined;
   };
@@ -11466,6 +11468,7 @@ export interface AgentQuickToolsConnectInput_QuickToolCommandInfo {
 export interface AgentQuickToolsConnectOutput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoice | undefined;
   };
@@ -11490,6 +11493,7 @@ export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
 export interface AgentQuickToolsSyncInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsSyncInput_QuickCommandChoice | undefined;
   };

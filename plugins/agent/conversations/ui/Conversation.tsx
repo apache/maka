@@ -346,7 +346,15 @@ import {
   BakaNote,
   BakaReply,
   BakaWorking,
+  createMergedBakaHeaderProps,
+  isBakaReplyMessageVisible,
 } from '../../../../products/maka/workbench/app/BakaReply';
+import {
+  firstVisibleBakaGroupHeader,
+  isTurnSummaryMergeable,
+  resolveMergedScrollTargetKey,
+  resolveMergedSummaryHeaders,
+} from '../../../../products/maka/workbench/app/compactTurnHeaderCore';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart';
 import { sameValue } from '../../../shared/value';
@@ -2122,6 +2130,8 @@ export function Conversation(props: ConversationProps) {
         key: string;
         rowId: string;
         turnKey?: string;
+        work?: boolean;
+        nested?: boolean;
         repeats?: number;
         citations?: InlineCitation[];
         sources?: AnswerSource[];
@@ -2452,8 +2462,14 @@ export function Conversation(props: ConversationProps) {
             result.push(item.item);
             break;
           case 'work':
-            if (item.nested && item.item.kind === 'process') {
-              result.push({ ...item.item, nested: true });
+            if (item.item.kind === 'process') {
+              result.push(item.nested ? { ...item.item, nested: true } : item.item);
+            } else if (item.item.kind === 'row') {
+              result.push({
+                ...item.item,
+                work: true,
+                ...(item.nested ? { nested: true } : {}),
+              });
             } else {
               result.push(item.item);
             }
@@ -2898,6 +2914,43 @@ export function Conversation(props: ConversationProps) {
       );
     return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
   });
+  const isBakaMessageVisibleInChat = (message: BakaTranscriptMessage) =>
+    isBakaReplyMessageVisible(message, Boolean(sessionId));
+  const mergedSummaryHeaders = computed(() =>
+    resolveMergedSummaryHeaders(display(), {
+      enabled: bakaMainChat(),
+      hasVisibleBakaReply: (turnId) =>
+        firstVisibleBakaGroupHeader(baka.forTurn(turnId), isBakaMessageVisibleInChat) !== null,
+      isSummaryMergeable: (turnKey) => {
+        const turn = projectedTurn(turnKey);
+        if (!turn) return false;
+        return isTurnSummaryMergeable({
+          foldable: workFold(turn) !== 'unavailable',
+          outcome: turnOutcome(turn),
+        });
+      },
+      hasBoundaryBeforeEntry: (entryKey) => dayDividers().has(entryKey) || unreadKey() === entryKey,
+    }),
+  );
+  const mergedBakaHeaderFor = (summaryKey: string) => {
+    const turnId = mergedSummaryHeaders().summaryToBakaTurnId.get(summaryKey);
+    if (!turnId) return undefined;
+    return createMergedBakaHeaderProps({
+      messages: () => baka.forTurn(turnId),
+      hasSessionId: Boolean(sessionId),
+      resolveWorker: canOpenWorker()
+        ? (workerId: string) => ({
+            title: () => senders.session(workerId)?.title ?? '',
+            exists: () => senders.session(workerId) !== null,
+            open: () => openWorker(workerId),
+          })
+        : undefined,
+      paneWidth: () => readingSize().width,
+      highlighted: (firstSeq) =>
+        highlightedAnchor() === `baka/${turnId}` ||
+        (firstSeq !== null && highlightedBakaSequence() === firstSeq),
+    });
+  };
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
     if (!timelineMarks) {
@@ -2969,7 +3022,11 @@ export function Conversation(props: ConversationProps) {
     if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
   };
   const showAnchor = (key: string, highlight: boolean) => {
-    const index = displayKeys().indexOf(key);
+    const scrollKey = resolveMergedScrollTargetKey(key, mergedSummaryHeaders(), (turnId) => {
+      const turn = projectedTurn(turnId);
+      return turn !== undefined && turnExpanded(turn);
+    });
+    const index = displayKeys().indexOf(scrollKey);
     if (index < 0 || !list) return false;
     historyScrollInput = 'idle';
     batch(() => {
@@ -10315,11 +10372,13 @@ export function Conversation(props: ConversationProps) {
                   );
             });
             const isBakaChat = () => reading() === 'chat' && bakaView() !== 'ordinary';
+            const mergedHeader = computed(() => mergedBakaHeaderFor(initial.key));
             return (
               <TurnSummary
                 turn={turn}
                 state={turnState(initial.turnKey)}
                 joinsNext={joinsNext()}
+                mergedHeader={mergedHeader}
                 groups={groups}
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
@@ -10357,6 +10416,7 @@ export function Conversation(props: ConversationProps) {
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
                 }}
+                hasToc={() => turnHasInlineSections(initial.turnKey)}
                 toc={({ iconOnly }) => (
                   <If when={turnHasInlineSections(initial.turnKey)}>
                     <InlineSections
@@ -10479,6 +10539,13 @@ export function Conversation(props: ConversationProps) {
             return (
               <BakaReply
                 bakaChat={bakaMainChat}
+                hideFirstGroupHeader={() =>
+                  mergedSummaryHeaders().bakaTurnIdToSummaryKey.has(initial.turnId)
+                }
+                mergedHeaderCollapsed={() => {
+                  const turn = projectedTurn(initial.turnId);
+                  return turn !== undefined && !turnExpanded(turn);
+                }}
                 paneWidth={() => readingSize().width}
                 retrySpec={bakaRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}

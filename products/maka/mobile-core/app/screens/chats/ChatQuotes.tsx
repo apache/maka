@@ -406,6 +406,7 @@ export function MessageBody(props: {
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
+  onComment?: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
@@ -431,6 +432,7 @@ export function MessageBody(props: {
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
   const showMenu = computed(() => !props.selecting && isQuotable(props.row));
   const quoteEnabled = computed(() => props.canQuote);
+  const canComment = computed(() => !!props.onComment);
   const detailsLabel = computed(() => props.details?.label);
   const canSelectMessages = computed(() => !!props.onSelectMessages);
   const canShare = computed(() => !!props.share && isFinalBody(props.row));
@@ -470,6 +472,21 @@ export function MessageBody(props: {
                   disabled: !quoteEnabled(),
                   onSelect: quoteSelection,
                 },
+                ...(canComment()
+                  ? [
+                      {
+                        label: tr('Comment on selection…'),
+                        symbol: 'text.bubble',
+                        onSelect: () => {
+                          const text = selectedExcerpt();
+                          if (!text) return;
+                          selection.set(null);
+                          area?.clearSelection();
+                          props.onComment?.(props.row, text);
+                        },
+                      },
+                    ]
+                  : []),
                 ...(detailsLabel()
                   ? [
                       {
@@ -900,6 +917,7 @@ export function DraftQuoteStrip(props: {
   requireQuote?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
+  onEditQuote?: (quote: DraftQuote) => void;
   onRemoveLink: (id: string) => void;
   onAskSide?: () => void;
 }) {
@@ -912,7 +930,12 @@ export function DraftQuoteStrip(props: {
   );
   const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
   const count = () => props.items.filter((item) => 'reference' in item).length;
-  const row = (item: DraftItem) => {
+  const row = (read: () => DraftItem) => {
+    const item = read();
+    const note = () => {
+      const current = read();
+      return 'reference' in current ? current.reference.note : undefined;
+    };
     const quote = 'reference' in item ? item : undefined;
     const title = 'reference' in item ? item.reference.label || tr('Quote') : tr('Side Question');
     const text = 'reference' in item ? item.reference.text : item.title;
@@ -933,16 +956,25 @@ export function DraftQuoteStrip(props: {
         <Text
           style={{
             ...type.footnote,
-            color: token('glass-foreground'),
-            numberOfLines: props.sheet ? 3 : 1,
+            color: token(props.sheet && note() ? 'muted-foreground' : 'glass-foreground'),
+            numberOfLines: props.sheet ? 2 : 1,
             textOverflow: 'ellipsis',
           }}
         >
-          {text}
+          {props.sheet ? text : note() || text}
         </Text>
-        <If when={props.sheet && quote?.reference.note}>
+        <If when={props.sheet && note()}>
           {(note) => (
-            <Text style={{ ...type.footnote, color: token('glass-muted') }}>{note()}</Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {note()}
+            </Text>
           )}
         </If>
       </View>
@@ -973,6 +1005,7 @@ export function DraftQuoteStrip(props: {
                 ? tr('Show original: {text}', { text: text.slice(0, 80) })
                 : title + ' · ' + text.slice(0, 80)
             }
+            accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
             onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
             activeStyle={glassContentPressStyle()}
@@ -986,6 +1019,27 @@ export function DraftQuoteStrip(props: {
             }}
           >
             {preview()}
+          </Button>
+        </If>
+        <If when={quote && props.onEditQuote}>
+          <Button
+            testID="chat-edit-quote-comment"
+            accessibilityLabel={note() ? tr('Edit comment') : tr('Add comment')}
+            disabled={props.disabled}
+            onPress={() => {
+              const current = read();
+              if ('reference' in current) props.onEditQuote?.(current);
+            }}
+            activeStyle={glassContentPressStyle()}
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="chat" size={18} color={token(note() ? 'glass-accent' : 'glass-muted')} />
           </Button>
         </If>
         <Button
@@ -1015,40 +1069,45 @@ export function DraftQuoteStrip(props: {
   if (props.sheet)
     return (
       <View style={{ gap: 8 }}>
-        <If when={count()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-              {tr('{count, plural, one {# quote} other {# quotes}}', { count: count() })}
-            </Text>
+        <Each of={props.items} key={(item) => item.id}>
+          {(item) => row(item)}
+        </Each>
+        <View
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <If when={props.onAskSide}>
             <ActionButton
-              title={tr('Clear all quotes')}
-              variant="glassQuiet"
+              title={tr('Ask Side Question')}
+              variant="quiet"
               compact
               minHeight={44}
-              disabled={props.disabled || props.requireQuote}
-              onPress={props.onClearQuotes}
+              onPress={() => props.onAskSide?.()}
             />
-          </View>
-        </If>
-        <If when={props.onAskSide}>
-          <ActionButton
-            title={tr('Ask Side Question')}
-            variant="glassQuiet"
-            compact
-            minHeight={44}
-            onPress={() => props.onAskSide?.()}
-          />
-        </If>
-        <Each of={props.items} key={(item) => item.id}>
-          {(item) => row(item())}
-        </Each>
+          </If>
+          <If when={count() > 1 && !props.requireQuote}>
+            <MenuButton
+              accessibilityLabel={tr('More')}
+              items={[
+                {
+                  id: 'clear',
+                  label: tr('Clear all quotes'),
+                  icon: 'trash',
+                  destructive: true,
+                  disabled: props.disabled,
+                },
+              ]}
+              onSelect={props.onClearQuotes}
+              style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <Icon name="more" size={20} color={token('primary')} />
+            </MenuButton>
+          </If>
+        </View>
       </View>
     );
   const layout = () => JSON.stringify([width(), ...props.items.map((item) => item.id)]);
@@ -1081,7 +1140,7 @@ export function DraftQuoteStrip(props: {
                 }}
               >
                 <Each of={props.items} key={(item) => item.id}>
-                  {(item) => row(item())}
+                  {(item) => row(item)}
                 </Each>
               </Scroll>
             )}

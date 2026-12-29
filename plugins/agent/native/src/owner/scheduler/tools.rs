@@ -1220,7 +1220,8 @@ mod tests {
             const plugin=await tools.ArtifactCreate({mark:42});
             const goal=await tools.GetGoal({});
             const settings=await tools.SettingsGet({});
-            text([leaked,child.kind,children.sessions.some(c=>c.id===sessionId && c.title==="Renamed"),read.items,plugin,changed.kind,stopped.requested,goal.enabled,typeof settings.revision]);
+            const forbiddenSummaryKeys=["quickTools","mcp","plugins","networkProxy","remoteAccess","builtinServer","shell"].filter(k=>Object.prototype.hasOwnProperty.call(settings.readOnlySettings??{},k));
+            text([leaked,child.kind,children.sessions.some(c=>c.id===sessionId && c.title==="Renamed"),read.items,plugin,changed.kind,stopped.requested,goal.enabled,typeof settings.revision,forbiddenSummaryKeys]);
             return true;
         "#
             ),
@@ -1254,6 +1255,7 @@ mod tests {
         assert_eq!(out[6], false);
         assert_eq!(out[7], true);
         assert_eq!(out[8], "number");
+        assert_eq!(out[9], json!([]));
         assert_eq!(out[4]["content"]["session"], id, "{out}");
         assert_eq!(out[4]["content"]["args"]["mark"], 42);
         assert_eq!(

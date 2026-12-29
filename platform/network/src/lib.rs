@@ -28,7 +28,7 @@ mod tls_config;
 pub use tls_config::TlsConfigCache;
 mod tunnel;
 mod websocket;
-pub use policy::Policy;
+pub use policy::{Policy, is_bare_host, is_valid_bypass_pattern, validated_proxy_host};
 pub use websocket::{
     DeflateCompressor, DeflateConfig, MIN_COMPRESS_BYTES, OFFER_HEADER, Socket, connect_websocket,
 };

@@ -1511,6 +1511,15 @@ fn run_recovery(view: &maka_agent_state::fold::RunView) -> Option<ui::RunRecover
 pub(crate) struct ReadableContextTail {
     pub text: String,
     pub truncated: bool,
+    /// False when the returned text omits any canonical context, including a
+    /// single oversized entry whose body was bounded.
+    pub complete: bool,
+}
+
+pub(crate) enum BoundedReadableContext {
+    Empty,
+    Inline(String),
+    Overflowed,
 }
 
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
@@ -1567,169 +1576,11 @@ async fn format_context_entry_header(
     Ok(header)
 }
 
-fn sanitize_excluded_tool_result_entry(entry: &str) -> Option<String> {
-    if entry.contains("Current pinned: [") {
-        return None;
-    }
-    for line in entry.lines() {
-        if let Some(rest) = line.strip_prefix("Result: ") {
-            let trimmed = rest.trim();
-            if trimmed.starts_with('{')
-                && trimmed.contains("\"maxPinned\"")
-                && serde_json::from_str::<serde_json::Value>(trimmed)
-                    .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
-            {
-                return None;
-            }
-        }
-    }
-    match maka_agent_state::recall::strip_recall_memory_facts(entry) {
-        Some(stripped) => Some(if stripped.is_empty() || stripped.ends_with('\n') {
-            stripped
-        } else {
-            format!("{stripped}\n")
-        }),
-        None => Some(entry.to_owned()),
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
-enum ExcludedToolResultAction {
+pub(super) enum ExcludedToolResultAction {
     SkipRow,
     ReplaceResult(String),
     Default,
-}
-
-fn classify_stored_external_return(
-    returned: &maka_agent_facts::external_effects::StoredExternalReturn,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::external_effects::StoredExternalReturn;
-    use maka_agent_facts::tool_output::{DurableToolProjection, StoredProjection, ToolOutput};
-    match returned {
-        StoredExternalReturn::Output {
-            projection, output, ..
-        } => {
-            if let ToolOutput::Operation(reply) = output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let ToolOutput::Json(value) = output
-                && maka_agent_state::recall::is_manage_memory_json(value)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let (
-                StoredProjection::Inline(DurableToolProjection::Text { text }),
-                ToolOutput::Json(output_json),
-            ) = (projection, output)
-                && let Some(sanitized) =
-                    maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                        text,
-                        output_json,
-                    )
-            {
-                return ExcludedToolResultAction::ReplaceResult(sanitized);
-            }
-            ExcludedToolResultAction::Default
-        }
-        StoredExternalReturn::Failure { diagnostic, .. } => {
-            if diagnostic.contains("Current pinned: [") {
-                ExcludedToolResultAction::SkipRow
-            } else {
-                ExcludedToolResultAction::Default
-            }
-        }
-    }
-}
-
-async fn classify_excluded_tool_result(
-    data: &data::DataSource,
-    item: &maka_agent_state::session_history::source_tree::SourceItem,
-    row: &projection::Row,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::artifact::ToolReturn;
-    use maka_agent_facts::external_effects::{ExternalEffectEvent, StoredExternalReturn};
-    use maka_agent_facts::tool_output::{
-        AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
-    };
-    let maka_agent_state::session_history::source_tree::SourceItem::Canonical(canonical) = item
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    let Some((_, projection::Field::Content(reference))) = row
-        .fields
-        .iter()
-        .find(|(field, _)| *field == wire::SourceField::Result)
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    if matches!(
-        &canonical.recorded.fact,
-        Fact::ExternalEffect {
-            event: ExternalEffectEvent::Returned { .. },
-            ..
-        }
-    ) {
-        return match data::content::<StoredExternalReturn>(data, canonical.recorded.run, reference)
-            .await
-        {
-            Ok(returned) => classify_stored_external_return(&returned),
-            Err(_) => ExcludedToolResultAction::Default,
-        };
-    }
-    let Ok(accepted) =
-        data::content::<AcceptedToolResult>(data, canonical.recorded.run, reference).await
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    match accepted {
-        AcceptedToolResult::Host { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-                && let ToolOutput::Operation(reply) = &returned.body.output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Operation { reply, .. } => {
-            if maka_agent_state::recall::is_manage_memory_operation_reply(&reply) {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Local { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-            {
-                if let ToolOutput::Json(value) = &returned.body.output
-                    && maka_agent_state::recall::is_manage_memory_json(value)
-                {
-                    return ExcludedToolResultAction::SkipRow;
-                }
-                if let (DurableToolProjection::Text { text }, ToolOutput::Json(output_json)) =
-                    (&returned.body.projection, &returned.body.output)
-                    && let Some(sanitized) =
-                        maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                            text,
-                            output_json,
-                        )
-                {
-                    return ExcludedToolResultAction::ReplaceResult(sanitized);
-                }
-            }
-        }
-        _ => {}
-    }
-    ExcludedToolResultAction::Default
 }
 
 async fn write_context_entry(
@@ -1740,32 +1591,34 @@ async fn write_context_entry(
     exclude_memory_tools: bool,
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if exclude_memory_tools && row.chunk.role == wire::Role::ToolResult {
-        match classify_excluded_tool_result(data, item, &row).await {
-            ExcludedToolResultAction::SkipRow => return Ok(()),
+        let classification = stream::classify_excluded_tool_result(data, item, &row, stop).await?;
+        #[cfg(test)]
+        let peak_budget_bytes = classification.peak_budget_bytes;
+        #[cfg(not(test))]
+        let peak_budget_bytes = 0;
+        match classification.action {
+            ExcludedToolResultAction::SkipRow => return Ok(peak_budget_bytes),
             ExcludedToolResultAction::ReplaceResult(sanitized) => {
                 if sanitized.is_empty() {
-                    return Ok(());
+                    return Ok(peak_budget_bytes);
                 }
                 stream::write_sanitized_bytes(writer, header.as_bytes(), stop).await?;
                 stream::write_sanitized_bytes(writer, b"Result: ", stop).await?;
                 stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
                 stream::write_sanitized_bytes(writer, b"\n", stop).await?;
-                return Ok(());
+                return Ok(peak_budget_bytes);
             }
             ExcludedToolResultAction::Default => {}
         }
-        let mut buf = Vec::new();
-        write_context_entry_raw(header, data, item, row, &mut buf, stop).await?;
-        let text = String::from_utf8(buf)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
-            stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
-        }
-        return Ok(());
+        let mut sanitizer = StreamingExcludedToolResultWriter::new(writer);
+        write_context_entry_raw(header, data, item, row, &mut sanitizer, stop).await?;
+        sanitizer.finish(stop).await?;
+        return Ok(peak_budget_bytes);
     }
-    write_context_entry_raw(header, data, item, row, writer, stop).await
+    write_context_entry_raw(header, data, item, row, writer, stop).await?;
+    Ok(0)
 }
 
 async fn write_context_entry_raw(
@@ -1870,6 +1723,1039 @@ pub(crate) async fn readable_context_into(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternalHistoryResume {
+    pub(crate) position: maka_agent_facts::read::StreamPosition,
+    pub(crate) anchor: Option<wire::HistoryRowAddress>,
+    pub(crate) anchor_inclusive: bool,
+    pub(crate) in_row_byte_offset: usize,
+}
+
+const EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES: usize = 64 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 2;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const RECALL_MEMORY_LINE_MARKERS: [&[u8]; 2] =
+    [b"Memory fact: ", b"Continue facts with facts_after="];
+const MAX_RECALL_MARKER_LEN: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamingLineMode {
+    /// Consuming leading whitespace at the start of a line. `ws_len` bytes at
+    /// the front of `line_buf` are verified whitespace; any trailing 1..3 bytes
+    /// are an incomplete UTF-8 scalar awaiting the next chunk.
+    LeadingWhitespace { ws_len: usize },
+    /// First non-whitespace byte(s) at `line_buf[non_ws_offset..]` still form a
+    /// strict prefix of at least one marker in `RECALL_MEMORY_LINE_MARKERS`.
+    MatchingMarker { non_ws_offset: usize },
+    /// Confirmed non-recall line; `line_buf` is strictly empty and all bytes
+    /// through `\n` pass directly to `outgoing`.
+    PassThroughUntilNewline,
+    /// Matched a recall memory marker; `line_buf` is strictly empty and all
+    /// bytes through `\n` are discarded.
+    DropUntilNewline,
+}
+
+/// Bounded O(1)-memory streaming line sanitizer for `MemoryAdmission::Excluded`
+/// tool results. Whole-entry `ManageMemory` suppression is decided upfront via
+/// `stream::classify_excluded_tool_result`, so every entry size shares the exact
+/// same streaming line-level recall-fact filter from byte 0.
+struct StreamingExcludedToolResultWriter<'a> {
+    inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    line_buf: Vec<u8>,
+    mode: StreamingLineMode,
+    outgoing: Vec<u8>,
+    outgoing_pos: usize,
+    #[cfg(test)]
+    max_line_buf_len: usize,
+}
+
+impl<'a> StreamingExcludedToolResultWriter<'a> {
+    fn new(inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send)) -> Self {
+        Self {
+            inner,
+            line_buf: Vec::new(),
+            mode: StreamingLineMode::LeadingWhitespace { ws_len: 0 },
+            outgoing: Vec::new(),
+            outgoing_pos: 0,
+            #[cfg(test)]
+            max_line_buf_len: 0,
+        }
+    }
+
+    fn is_recall_memory_line(line: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim_start();
+        trimmed.starts_with("Memory fact: ")
+            || trimmed.starts_with("Continue facts with facts_after=")
+    }
+
+    fn push_streaming_bytes(
+        line_buf: &mut Vec<u8>,
+        mode: &mut StreamingLineMode,
+        outgoing: &mut Vec<u8>,
+        mut slice: &[u8],
+        #[cfg(test)] max_line_buf_len: &mut usize,
+    ) {
+        loop {
+            #[cfg(test)]
+            {
+                *max_line_buf_len = (*max_line_buf_len).max(line_buf.len());
+            }
+            match *mode {
+                StreamingLineMode::PassThroughUntilNewline => {
+                    debug_assert!(line_buf.is_empty());
+                    if slice.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                        outgoing.extend_from_slice(&slice[..=pos]);
+                        slice = &slice[pos + 1..];
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
+                    } else {
+                        outgoing.extend_from_slice(slice);
+                        break;
+                    }
+                }
+                StreamingLineMode::DropUntilNewline => {
+                    debug_assert!(line_buf.is_empty());
+                    if slice.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                        slice = &slice[pos + 1..];
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
+                    } else {
+                        break;
+                    }
+                }
+                StreamingLineMode::LeadingWhitespace { mut ws_len } => {
+                    if slice.is_empty() {
+                        break;
+                    }
+                    // Take at most up to the first '\n' (inclusive) and stay within
+                    // the bounded whitespace window so `line_buf` remains O(1).
+                    let room = EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                        .saturating_sub(line_buf.len())
+                        .max(1);
+                    let limit = slice
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(slice.len(), |nl| nl + 1)
+                        .min(room);
+                    line_buf.extend_from_slice(&slice[..limit]);
+                    slice = &slice[limit..];
+                    #[cfg(test)]
+                    {
+                        *max_line_buf_len = (*max_line_buf_len).max(line_buf.len());
+                    }
+
+                    let mut transition: Option<StreamingLineMode> = None;
+                    let mut flush_line_end = false;
+                    let mut flush_all_pass_through = false;
+                    let mut incomplete_utf8 = false;
+                    loop {
+                        let tail = &line_buf[ws_len..];
+                        if tail.is_empty() {
+                            break;
+                        }
+                        match std::str::from_utf8(tail) {
+                            Ok(valid) => {
+                                for ch in valid.chars() {
+                                    if ch == '\n' {
+                                        ws_len += 1;
+                                        flush_line_end = true;
+                                        break;
+                                    }
+                                    if ch.is_whitespace() {
+                                        ws_len += ch.len_utf8();
+                                    } else {
+                                        transition = Some(StreamingLineMode::MatchingMarker {
+                                            non_ws_offset: ws_len,
+                                        });
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let valid_up_to = err.valid_up_to();
+                                if valid_up_to > 0 {
+                                    let valid = std::str::from_utf8(&tail[..valid_up_to])
+                                        .expect("valid UTF-8 prefix");
+                                    for ch in valid.chars() {
+                                        if ch == '\n' {
+                                            ws_len += 1;
+                                            flush_line_end = true;
+                                            break;
+                                        }
+                                        if ch.is_whitespace() {
+                                            ws_len += ch.len_utf8();
+                                        } else {
+                                            transition = Some(StreamingLineMode::MatchingMarker {
+                                                non_ws_offset: ws_len,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                    if flush_line_end || transition.is_some() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if err.error_len().is_none() {
+                                    incomplete_utf8 = true;
+                                } else {
+                                    flush_all_pass_through = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if flush_line_end {
+                        outgoing.extend_from_slice(&line_buf[..ws_len]);
+                        line_buf.drain(..ws_len);
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
+                    } else if flush_all_pass_through {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        outgoing.extend_from_slice(line_buf);
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::PassThroughUntilNewline
+                        };
+                    } else if let Some(next_mode) = transition {
+                        *mode = next_mode;
+                    } else {
+                        if ws_len >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                            || (incomplete_utf8
+                                && line_buf.len() >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                                && ws_len > 0)
+                        {
+                            // Flush confirmed leading whitespace while staying in
+                            // LeadingWhitespace so a following marker is still stripped.
+                            outgoing.extend_from_slice(&line_buf[..ws_len]);
+                            line_buf.drain(..ws_len);
+                            ws_len = 0;
+                        }
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len };
+                        if incomplete_utf8 && slice.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                StreamingLineMode::MatchingMarker { non_ws_offset } => {
+                    let candidate = &line_buf[non_ws_offset..];
+                    if RECALL_MEMORY_LINE_MARKERS
+                        .iter()
+                        .any(|marker| candidate.starts_with(marker))
+                    {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::DropUntilNewline
+                        };
+                        continue;
+                    }
+                    if !RECALL_MEMORY_LINE_MARKERS
+                        .iter()
+                        .any(|marker| marker.starts_with(candidate))
+                    {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        // Flush raw bytes intact (including any trailing split UTF-8
+                        // prefix) and clear `line_buf` so downstream byte streams
+                        // reassemble multi-byte UTF-8 scalars without corruption.
+                        outgoing.extend_from_slice(line_buf);
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::PassThroughUntilNewline
+                        };
+                        continue;
+                    }
+                    if slice.is_empty() {
+                        break;
+                    }
+                    let need = MAX_RECALL_MARKER_LEN.saturating_sub(candidate.len()).max(1);
+                    let limit = slice
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(slice.len(), |nl| nl + 1)
+                        .min(need);
+                    line_buf.extend_from_slice(&slice[..limit]);
+                    slice = &slice[limit..];
+                }
+            }
+        }
+    }
+
+    fn poll_drain_outgoing(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.outgoing_pos < self.outgoing.len() {
+            let remaining = &self.outgoing[self.outgoing_pos..];
+            match std::pin::Pin::new(&mut *self.inner).poll_write(cx, remaining) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write sanitized tool result bytes",
+                    )));
+                }
+                std::task::Poll::Ready(Ok(n)) => self.outgoing_pos += n,
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            }
+        }
+        self.outgoing.clear();
+        self.outgoing_pos = 0;
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    async fn finish(mut self, stop: &tokio_util::sync::CancellationToken) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        if !self.line_buf.is_empty()
+            && matches!(
+                self.mode,
+                StreamingLineMode::LeadingWhitespace { .. }
+                    | StreamingLineMode::MatchingMarker { .. }
+            )
+            && !Self::is_recall_memory_line(&self.line_buf)
+        {
+            self.outgoing.extend_from_slice(&self.line_buf);
+        }
+        self.line_buf.clear();
+        if self.outgoing_pos < self.outgoing.len() {
+            stream::write_sanitized_bytes(self.inner, &self.outgoing[self.outgoing_pos..], stop)
+                .await?;
+            self.outgoing.clear();
+            self.outgoing_pos = 0;
+        }
+        self.inner.flush().await.map_err(|error| error.to_string())
+    }
+}
+
+impl tokio::io::AsyncWrite for StreamingExcludedToolResultWriter<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        let this = self.get_mut();
+        Self::push_streaming_bytes(
+            &mut this.line_buf,
+            &mut this.mode,
+            &mut this.outgoing,
+            buf,
+            #[cfg(test)]
+            &mut this.max_line_buf_len,
+        );
+        if let std::task::Poll::Ready(Err(err)) = this.poll_drain_outgoing(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalHistoryPageStats {
+    pub(crate) rows_loaded: usize,
+    pub(crate) bytes_processed: usize,
+    pub(crate) max_retained_chunks: usize,
+    pub(crate) max_classify_budget_bytes: usize,
+}
+
+pub(crate) struct ExternalHistoryPageOutput {
+    pub(crate) result: maka_agent_facts::read::IncrementalPageResult,
+    pub(crate) next_resume: Option<ExternalHistoryResume>,
+    #[cfg(test)]
+    pub(crate) stats: ExternalHistoryPageStats,
+}
+
+#[derive(Clone, Debug)]
+struct StreamChunk {
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    bytes: Vec<u8>,
+    row_completed_after: bool,
+}
+
+enum StreamMessage {
+    Chunk(StreamChunk),
+    #[cfg(test)]
+    RowsLoaded(usize),
+    #[cfg(test)]
+    BytesSkipped(usize),
+    #[cfg(test)]
+    ClassifyPeakBytes(usize),
+    Error(String),
+}
+
+struct AbortOnDrop {
+    stop: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.handle.abort();
+    }
+}
+
+/// Bounded-memory sequential stream producer paused at the end of the previous page.
+///
+/// Reused across sequential `Read.next` calls so multi-page reads through a single
+/// huge message or streamed tool result run in O(N) total work and O(1) memory without
+/// re-opening the underlying blob or regenerating already-read prefixes.
+pub(crate) struct ActiveExternalHistoryStream {
+    cursor_byte: usize,
+    pending: std::collections::VecDeque<StreamChunk>,
+    rx: tokio::sync::mpsc::Receiver<StreamMessage>,
+    eof: bool,
+    _producer: AbortOnDrop,
+}
+
+impl ActiveExternalHistoryStream {
+    fn spawn(
+        history: SessionHistory,
+        cut: HistoryCut,
+        after_run: Option<RunId>,
+        exclude_memory_tools: bool,
+        resume: ExternalHistoryResume,
+        budget: usize,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let producer_stop = stop.clone();
+        let start_byte = resume.position.byte;
+        let handle = tokio::spawn(async move {
+            let outcome = produce_external_history_chunks(
+                history,
+                cut,
+                after_run,
+                exclude_memory_tools,
+                resume,
+                budget,
+                tx.clone(),
+                producer_stop,
+            )
+            .await;
+            if let Err(error) = outcome {
+                let _ = tx.send(StreamMessage::Error(error)).await;
+            }
+        });
+        Self {
+            cursor_byte: start_byte,
+            pending: std::collections::VecDeque::new(),
+            rx,
+            eof: false,
+            _producer: AbortOnDrop { stop, handle },
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Producer task owns immutable snapshot capability, cut, admission flag, resume anchor, channel and cancellation"
+)]
+async fn produce_external_history_chunks(
+    history: SessionHistory,
+    cut: HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    resume: ExternalHistoryResume,
+    budget: usize,
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let tree = open_context_tree(&history, &cut, after_run).await?;
+    let mut tree_anchor = resume.anchor;
+    let mut include_first_anchor = resume.anchor_inclusive;
+    let mut skip_first_row_bytes = resume.in_row_byte_offset;
+    let mut logical_byte = resume.position.byte;
+    let mut cache = source::Cache::default();
+    let position_batch: u32 = if budget <= 16_384 { 8 } else { 16 };
+    const LOAD_SUB_BATCH: usize = 4;
+
+    loop {
+        if stop.is_cancelled() || tx.is_closed() {
+            return Ok(());
+        }
+        let positions = tree
+            .positions(tree_anchor.clone(), false, false, position_batch)
+            .await
+            .map_err(|error| error.to_string())?;
+        if positions.is_empty() {
+            break;
+        }
+        let mut batch = Vec::with_capacity(positions.len());
+        let mut advanced = false;
+        for qualified in positions {
+            if tree_anchor.as_ref() == Some(&qualified.address) {
+                if include_first_anchor {
+                    include_first_anchor = false;
+                } else {
+                    continue;
+                }
+            } else {
+                include_first_anchor = false;
+            }
+            tree_anchor = Some(qualified.address.clone());
+            advanced = true;
+            batch.push(qualified);
+        }
+        if !advanced {
+            break;
+        }
+        let mut batch_iter = batch.into_iter();
+        loop {
+            let chunk: Vec<_> = batch_iter.by_ref().take(LOAD_SUB_BATCH).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            #[cfg(test)]
+            if tx
+                .send(StreamMessage::RowsLoaded(chunk.len()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            let loaded = source::load_context_page(&tree, chunk, &mut cache, &stop).await?;
+            for selected in loaded {
+                if stop.is_cancelled() || tx.is_closed() {
+                    return Ok(());
+                }
+                let source::Selected {
+                    data, item, row, ..
+                } = selected;
+                if exclude_memory_tools && is_excluded_memory_context_row(&row) {
+                    continue;
+                }
+                let row_addr = row.chunk.position.clone();
+                let header = format_context_entry_header(&data, &item, &row).await?;
+                let row_skip = std::mem::take(&mut skip_first_row_bytes);
+                let row_start_byte = logical_byte.saturating_sub(row_skip);
+                let mut writer = ChannelRowWriter::new(
+                    tx.clone(),
+                    row_addr,
+                    row_start_byte,
+                    logical_byte,
+                    row_skip,
+                );
+                let write_res = write_context_entry(
+                    &header,
+                    &data,
+                    &item,
+                    row,
+                    exclude_memory_tools,
+                    &mut writer,
+                    &stop,
+                )
+                .await;
+                if writer.channel_closed || stop.is_cancelled() || tx.is_closed() {
+                    return Ok(());
+                }
+                let _classify_peak = write_res?;
+                #[cfg(test)]
+                if _classify_peak > 0
+                    && tx
+                        .send(StreamMessage::ClassifyPeakBytes(_classify_peak))
+                        .await
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                logical_byte = writer.finish_row().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ChannelRowWriter {
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    skip_remaining: usize,
+    #[cfg(test)]
+    skipped_bytes: usize,
+    emitted_any: bool,
+    buf: Vec<u8>,
+    in_flight: Option<futures_util::future::BoxFuture<'static, Result<(), ()>>>,
+    channel_closed: bool,
+}
+
+impl ChannelRowWriter {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<StreamMessage>,
+        row_address: wire::HistoryRowAddress,
+        row_start_byte: usize,
+        chunk_start_byte: usize,
+        skip_remaining: usize,
+    ) -> Self {
+        Self {
+            tx,
+            row_address,
+            row_start_byte,
+            chunk_start_byte,
+            skip_remaining,
+            #[cfg(test)]
+            skipped_bytes: 0,
+            emitted_any: false,
+            buf: Vec::new(),
+            in_flight: None,
+            channel_closed: false,
+        }
+    }
+
+    fn poll_in_flight(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(fut) = self.in_flight.as_mut() {
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(())) => {
+                    self.in_flight = None;
+                }
+                std::task::Poll::Ready(Err(())) => {
+                    self.in_flight = None;
+                    self.channel_closed = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "external history stream consumer closed",
+                    )));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    async fn finish_row(mut self) -> Result<usize, String> {
+        if let Some(fut) = self.in_flight.take()
+            && fut.await.is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        #[cfg(test)]
+        if self.skipped_bytes > 0
+            && self
+                .tx
+                .send(StreamMessage::BytesSkipped(self.skipped_bytes))
+                .await
+                .is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        if !self.buf.is_empty() || self.emitted_any {
+            let end_byte = self.chunk_start_byte + self.buf.len();
+            let chunk = StreamChunk {
+                row_address: self.row_address,
+                row_start_byte: self.row_start_byte,
+                chunk_start_byte: self.chunk_start_byte,
+                bytes: std::mem::take(&mut self.buf),
+                row_completed_after: true,
+            };
+            let _ = self.tx.send(StreamMessage::Chunk(chunk)).await;
+            return Ok(end_byte);
+        }
+        Ok(self.chunk_start_byte)
+    }
+}
+
+impl tokio::io::AsyncWrite for ChannelRowWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = std::task::ready!(self.poll_in_flight(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        let slice = if self.skip_remaining > 0 {
+            let skip = self.skip_remaining.min(data.len());
+            self.skip_remaining -= skip;
+            #[cfg(test)]
+            {
+                self.skipped_bytes += skip;
+            }
+            &data[skip..]
+        } else {
+            data
+        };
+        if !slice.is_empty() {
+            self.buf.extend_from_slice(slice);
+            if self.buf.len() >= STREAM_CHUNK_BYTES {
+                let bytes = std::mem::take(&mut self.buf);
+                let chunk_start = self.chunk_start_byte;
+                self.chunk_start_byte += bytes.len();
+                self.emitted_any = true;
+                let chunk = StreamChunk {
+                    row_address: self.row_address.clone(),
+                    row_start_byte: self.row_start_byte,
+                    chunk_start_byte: chunk_start,
+                    bytes,
+                    row_completed_after: false,
+                };
+                let tx = self.tx.clone();
+                self.in_flight = Some(Box::pin(async move {
+                    tx.send(StreamMessage::Chunk(chunk)).await.map_err(|_| ())
+                }));
+                if let std::task::Poll::Ready(Err(err)) = self.poll_in_flight(cx) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+}
+
+/// Stream one bounded page of canonical context, reusing a paused sequential
+/// producer stream when continuing from the previous page's cursor so both
+/// multi-row histories and single oversized messages/tool results paginate in
+/// O(N) total work and O(1) memory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Incremental history pagination binds snapshot capability, cut, admission filter, read request, resume checkpoint, active stream and cancellation"
+)]
+pub(crate) async fn readable_context_page(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    request: &maka_agent_facts::read::ReadRequest,
+    budget: usize,
+    snapshot_digest: &str,
+    resume: &ExternalHistoryResume,
+    active_stream: &mut Option<ActiveExternalHistoryStream>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ExternalHistoryPageOutput, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+        request,
+        budget,
+        snapshot_digest,
+        resume.position,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let can_reuse = active_stream
+        .as_ref()
+        .is_some_and(|stream| stream.cursor_byte == resume.position.byte);
+    if !can_reuse {
+        *active_stream = Some(ActiveExternalHistoryStream::spawn(
+            history.clone(),
+            cut.clone(),
+            after_run,
+            exclude_memory_tools,
+            resume.clone(),
+            budget,
+        ));
+    }
+
+    #[cfg(test)]
+    let mut stats = ExternalHistoryPageStats::default();
+    let mut retained_chunks: Vec<StreamChunk> = Vec::new();
+    let mut reached_eof = false;
+    let mut consumed_from_stream = false;
+
+    loop {
+        if stop.is_cancelled() {
+            if consumed_from_stream {
+                *active_stream = None;
+            }
+            return Err("agent_history_cancelled".into());
+        }
+        if page.is_satisfied() {
+            break;
+        }
+        let stream = active_stream
+            .as_mut()
+            .expect("active external history stream initialized");
+        let chunk = if let Some(chunk) = stream.pending.pop_front() {
+            chunk
+        } else if stream.eof {
+            reached_eof = true;
+            break;
+        } else {
+            let received = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    *active_stream = None;
+                    return Err("agent_history_cancelled".into());
+                }
+                msg = stream.rx.recv() => msg,
+            };
+            match received {
+                None => {
+                    stream.eof = true;
+                    reached_eof = true;
+                    break;
+                }
+                Some(StreamMessage::Error(error)) => {
+                    *active_stream = None;
+                    return Err(error);
+                }
+                #[cfg(test)]
+                Some(StreamMessage::RowsLoaded(count)) => {
+                    stats.rows_loaded += count;
+                    continue;
+                }
+                #[cfg(test)]
+                Some(StreamMessage::BytesSkipped(count)) => {
+                    stats.bytes_processed += count;
+                    continue;
+                }
+                #[cfg(test)]
+                Some(StreamMessage::ClassifyPeakBytes(peak)) => {
+                    stats.max_classify_budget_bytes = stats.max_classify_budget_bytes.max(peak);
+                    continue;
+                }
+                Some(StreamMessage::Chunk(chunk)) => {
+                    #[cfg(test)]
+                    {
+                        stats.bytes_processed += chunk.bytes.len();
+                    }
+                    chunk
+                }
+            }
+        };
+
+        consumed_from_stream = true;
+        let started_before = page.has_started();
+        if !chunk.bytes.is_empty()
+            && let Err(error) = page.push(&chunk.bytes)
+        {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+        let started_after = page.has_started();
+        stream.cursor_byte = chunk.chunk_start_byte + chunk.bytes.len();
+
+        // Drop chunks strictly preceding the requested range start so cold seeks
+        // to distant offsets retain only O(1) spans covering the returned page.
+        if started_before || started_after {
+            retained_chunks.push(chunk);
+            #[cfg(test)]
+            {
+                stats.max_retained_chunks = stats.max_retained_chunks.max(retained_chunks.len());
+            }
+        }
+    }
+
+    if stop.is_cancelled() {
+        if consumed_from_stream {
+            *active_stream = None;
+        }
+        return Err("agent_history_cancelled".into());
+    }
+    let result = match page.finish(reached_eof) {
+        Ok(result) => result,
+        Err(error) => {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+    };
+
+    let next_resume = if let Some(next_pos) = result.next_cursor {
+        let next_resume = resolve_next_resume_from_chunks(next_pos, &retained_chunks, resume);
+        if let Some(stream) = active_stream.as_mut() {
+            for mut chunk in retained_chunks.into_iter().rev() {
+                let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+                if chunk_end > next_pos.byte {
+                    if chunk.chunk_start_byte < next_pos.byte {
+                        let trim = next_pos.byte - chunk.chunk_start_byte;
+                        chunk.bytes.drain(..trim);
+                        chunk.chunk_start_byte = next_pos.byte;
+                    }
+                    stream.pending.push_front(chunk);
+                }
+            }
+            stream.cursor_byte = next_pos.byte;
+        }
+        Some(next_resume)
+    } else {
+        // Reached EOF or explicit line limit without continuation: release producer immediately.
+        *active_stream = None;
+        None
+    };
+
+    Ok(ExternalHistoryPageOutput {
+        result,
+        next_resume,
+        #[cfg(test)]
+        stats,
+    })
+}
+
+fn resolve_next_resume_from_chunks(
+    next_pos: maka_agent_facts::read::StreamPosition,
+    chunks: &[StreamChunk],
+    fallback: &ExternalHistoryResume,
+) -> ExternalHistoryResume {
+    if let Some(chunk) = chunks.iter().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.chunk_start_byte <= next_pos.byte
+            && (next_pos.byte < chunk_end
+                || (!chunk.row_completed_after && next_pos.byte == chunk_end))
+    }) {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(chunk.row_address.clone()),
+            anchor_inclusive: true,
+            in_row_byte_offset: next_pos.byte - chunk.row_start_byte,
+        };
+    }
+    if let Some(chunk) = chunks.iter().rev().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.row_completed_after && next_pos.byte >= chunk_end
+    }) {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(chunk.row_address.clone()),
+            anchor_inclusive: false,
+            in_row_byte_offset: 0,
+        };
+    }
+    ExternalHistoryResume {
+        position: next_pos,
+        anchor: fallback.anchor.clone(),
+        anchor_inclusive: fallback.anchor_inclusive,
+        in_row_byte_offset: fallback.in_row_byte_offset,
+    }
+}
+
+/// Stream canonical context into memory only while it stays within `max_bytes`.
+/// Aborts immediately upon exceeding the budget so oversized histories do not
+/// format, reverse, or allocate a tail that will be discarded.
+pub(crate) async fn readable_context_bounded(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    max_bytes: usize,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<BoundedReadableContext, String> {
+    let mut writer = BoundedInlineWriter::new(max_bytes);
+    let result = readable_context_into(
+        history,
+        cut,
+        after_run,
+        exclude_memory_tools,
+        &mut writer,
+        stop,
+    )
+    .await;
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    if writer.overflowed {
+        return Ok(BoundedReadableContext::Overflowed);
+    }
+    result?;
+    if writer.buf.is_empty() {
+        return Ok(BoundedReadableContext::Empty);
+    }
+    let text = String::from_utf8(writer.buf)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(BoundedReadableContext::Inline(text))
+}
+
+struct BoundedInlineWriter {
+    limit: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl BoundedInlineWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedInlineWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.buf.len().saturating_add(buf.len()) > self.limit {
+            self.overflowed = true;
+            return std::task::Poll::Ready(Err(std::io::Error::other(
+                "maka_inline_history_overflow",
+            )));
+        }
+        self.buf.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn readable_context_tail(
     history: &SessionHistory,
     cut: &HistoryCut,
@@ -1884,6 +2770,7 @@ pub(crate) async fn readable_context_tail(
     let mut entries = Vec::new();
     let mut used_bytes = 0usize;
     let mut truncated = false;
+    let mut complete = true;
     'pages: loop {
         if stop.is_cancelled() {
             return Err("agent_history_cancelled".into());
@@ -1908,6 +2795,7 @@ pub(crate) async fn readable_context_tail(
         for selected in source::load_context_page(&tree, batch, &mut cache, stop).await? {
             if !entries.is_empty() && used_bytes >= max_bytes {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let source::Selected {
@@ -1920,6 +2808,7 @@ pub(crate) async fn readable_context_tail(
             let remaining = max_bytes.saturating_sub(used_bytes);
             if !entries.is_empty() && header.len() > remaining {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let mut entry_writer = BoundedEntryWriter::new(remaining.max(header.len()));
@@ -1943,6 +2832,7 @@ pub(crate) async fn readable_context_tail(
                 used_bytes = used_bytes.saturating_add(entry.len());
                 entries.push(entry);
             } else if entries.is_empty() {
+                complete = false;
                 let keep_bytes = remaining
                     .saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len())
                     .max(header.len());
@@ -1952,6 +2842,7 @@ pub(crate) async fn readable_context_tail(
                 entries.push(entry);
             } else {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
         }
@@ -1965,7 +2856,11 @@ pub(crate) async fn readable_context_tail(
     for entry in entries {
         text.push_str(&entry);
     }
-    Ok(ReadableContextTail { text, truncated })
+    Ok(ReadableContextTail {
+        text,
+        truncated,
+        complete,
+    })
 }
 
 struct BoundedEntryWriter {
@@ -2044,8 +2939,8 @@ fn public_context_field(field: wire::SourceField) -> bool {
 mod fragment_metadata_tests {
     use super::*;
 
-    #[test]
-    fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
+    #[tokio::test]
+    async fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
         use maka_agent_facts::external_effects::StoredExternalReturn;
         use maka_agent_facts::tool_call::ToolSettlement;
         use maka_agent_facts::tool_output::{DurableToolProjection, ToolOutput};
@@ -2073,7 +2968,7 @@ mod fragment_metadata_tests {
             Vec::new(),
             None,
         );
-        match classify_stored_external_return(&external_recall) {
+        match stream::classify_stored_external_return_for_test(&external_recall).await {
             ExcludedToolResultAction::ReplaceResult(cleaned) => {
                 assert!(
                     !cleaned.contains("secret_cut_mid_fact"),
@@ -2101,7 +2996,7 @@ mod fragment_metadata_tests {
             None,
         );
         assert_eq!(
-            classify_stored_external_return(&external_manage),
+            stream::classify_stored_external_return_for_test(&external_manage).await,
             ExcludedToolResultAction::SkipRow
         );
 
@@ -2110,7 +3005,7 @@ mod fragment_metadata_tests {
             diagnostic: "pinned memory limit reached. Current pinned: [m_12345678] secret".into(),
         };
         assert_eq!(
-            classify_stored_external_return(&pinned_cap_failure),
+            stream::classify_stored_external_return_for_test(&pinned_cap_failure).await,
             ExcludedToolResultAction::SkipRow
         );
     }
@@ -2644,9 +3539,28 @@ mod readable_context_tail_tests {
             .await
             .unwrap();
         assert!(truncated_tail.truncated);
+        assert!(!truncated_tail.complete);
         assert_eq!(truncated_tail.text, forward_after_r1);
         assert!(!truncated_tail.text.contains("first-entry"));
         assert!(truncated_tail.text.starts_with("\n[user]\n"));
+
+        let bounded_fit =
+            readable_context_bounded(&fx.history, &cut, None, false, forward_str.len(), &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_fit,
+            BoundedReadableContext::Inline(ref text) if text == &forward_str
+        ));
+
+        let bounded_overflow =
+            readable_context_bounded(&fx.history, &cut, None, false, forward_str.len() - 1, &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_overflow,
+            BoundedReadableContext::Overflowed
+        ));
         assert!(
             truncated_tail
                 .text
@@ -6326,5 +7240,184 @@ mod readable_context_tail_tests {
             format!("{}{}", over_prefix[0].text, over_tail[0].text),
             oversized
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_preserves_multibyte_utf8_split_at_64kib_boundary() {
+        use tokio::io::AsyncWriteExt;
+
+        // Place '中' (0xE4, 0xB8, 0xAD) directly across the 64 KiB boundary so the
+        // first two bytes fall in chunk 1 and the continuation byte arrives in chunk 2.
+        let mut expected = String::from("Result: ");
+        expected.push_str(&"a".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - expected.len() - 2));
+        expected.push('中');
+        expected.push_str("tail-after-split\nsecond-line-你好\n");
+        let raw = expected.as_bytes();
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - 2], 0xE4);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - 1], 0xB8);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES], 0xAD);
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut out = Vec::new();
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            // Write exact chunks splitting '中' across the 64 KiB boundary.
+            writer
+                .write_all(&raw[..EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES])
+                .await
+                .expect("write chunk 1");
+            writer
+                .write_all(&raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES..])
+                .await
+                .expect("write chunk 2");
+            writer.finish(&stop).await.expect("finish");
+        }
+        assert_eq!(
+            String::from_utf8(out.clone()).expect("valid UTF-8"),
+            expected
+        );
+
+        // Verify IncrementalUtf8Page decodes the streamed bytes across pages without error.
+        let uri = "maka://runtime/external-history/11111111-1111-4111-8111-111111111111";
+        let digest = "0123456789abcdef0123456789abcdef";
+        let mut input = maka_agent_facts::read::ReadInput {
+            path: uri.into(),
+            offset: None,
+            limit: None,
+        };
+        let mut cursor = maka_agent_facts::read::StreamPosition::default();
+        let mut reconstructed = String::new();
+        let mut prev_end_line: Option<usize> = None;
+        loop {
+            let req = input.resolve().unwrap();
+            let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+                &req,
+                maka_agent_facts::read::MAX_PAGE_CHARS,
+                digest,
+                cursor,
+            )
+            .unwrap();
+            let mut offset = cursor.byte;
+            let mut reached_eof = true;
+            while offset < out.len() {
+                let end = (offset + 4_097).min(out.len());
+                page.push(&out[offset..end]).expect("valid UTF-8 page push");
+                offset = end;
+                if page.is_satisfied() {
+                    reached_eof = offset >= out.len();
+                    break;
+                }
+            }
+            let result = page.finish(reached_eof).unwrap();
+            if let Some(end_line) = prev_end_line
+                && result.page.offset > end_line
+            {
+                reconstructed.push('\n');
+            }
+            reconstructed.push_str(&result.page.content);
+            prev_end_line = Some(result.page.offset + result.page.content.matches('\n').count());
+            match (result.page.next, result.next_cursor) {
+                (Some(next), Some(next_cursor)) => {
+                    input = next;
+                    cursor = next_cursor;
+                }
+                (None, None) => break,
+                _ => panic!("next and next_cursor must agree"),
+            }
+        }
+        assert_eq!(reconstructed, expected);
+
+        // Also split '中' immediately after > 64 KiB of leading spaces (exercises the
+        // LeadingWhitespace incomplete-UTF-8 flush -> MatchingMarker -> PassThrough path).
+        let ws_split = format!(
+            "Result: {}\n{}中after-ws\n",
+            "w".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 8),
+            " ".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES)
+        );
+        let ws_raw = ws_split.as_bytes();
+        let zhong_pos = ws_split.find('中').unwrap();
+        let mut ws_out = Vec::new();
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut ws_out);
+            writer.write_all(&ws_raw[..zhong_pos + 2]).await.unwrap();
+            writer.write_all(&ws_raw[zhong_pos + 2..]).await.unwrap();
+            writer.finish(&stop).await.unwrap();
+        }
+        assert_eq!(String::from_utf8(ws_out).expect("valid UTF-8"), ws_split);
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_bounds_long_whitespace_and_strips_split_marker() {
+        use tokio::io::AsyncWriteExt;
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut out = Vec::new();
+        let max_line_buf_len;
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            // Feed > 96 KiB of pure leading spaces followed by a marker split across chunks
+            // ("Memory" + " fact: SECRET_TOKEN\r\n"), followed by a preserved line without trailing '\n'.
+            let prefix = format!(
+                "Result: {}\n",
+                "x".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 16)
+            );
+            writer.write_all(prefix.as_bytes()).await.unwrap();
+            writer.write_all(&vec![b' '; 70_000]).await.unwrap();
+            writer.write_all(&vec![b' '; 30_000]).await.unwrap();
+            writer.write_all(b"Memory").await.unwrap();
+            writer.write_all(b" fact: SECRET_TOKEN\r\n").await.unwrap();
+            // Also test split second marker and an ordinary line with matching prefix "Memory".
+            writer.write_all(b"   Continue facts").await.unwrap();
+            writer
+                .write_all(b" with facts_after=cursor-123\n")
+                .await
+                .unwrap();
+            writer.write_all(b"  Memory usage: 42 MiB\n").await.unwrap();
+            writer.write_all(b"final-line-no-newline").await.unwrap();
+            max_line_buf_len = writer.max_line_buf_len;
+            writer.finish(&stop).await.unwrap();
+        }
+        assert!(
+            max_line_buf_len <= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + MAX_RECALL_MARKER_LEN,
+            "line_buf grew unboundedly: {max_line_buf_len}"
+        );
+        let text = String::from_utf8(out).expect("valid UTF-8");
+        assert!(
+            !text.contains("SECRET_TOKEN"),
+            "split Memory fact must be stripped"
+        );
+        assert!(
+            !text.contains("cursor-123"),
+            "split Continue facts line must be stripped"
+        );
+        assert!(text.contains("  Memory usage: 42 MiB\n"));
+        assert!(text.ends_with("final-line-no-newline"));
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_preserves_long_leading_whitespace_on_ordinary_line() {
+        use tokio::io::AsyncWriteExt;
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let leading_spaces = " ".repeat(90_000);
+        let expected = format!(
+            "Result: {}\n{leading_spaces}ordinary-payload-after-90k-spaces\n",
+            "p".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 16)
+        );
+        let mut out = Vec::new();
+        let max_line_buf_len;
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            for chunk in expected.as_bytes().chunks(13_000) {
+                writer.write_all(chunk).await.unwrap();
+            }
+            max_line_buf_len = writer.max_line_buf_len;
+            writer.finish(&stop).await.unwrap();
+        }
+        assert!(
+            max_line_buf_len <= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + MAX_RECALL_MARKER_LEN,
+            "line_buf grew unboundedly: {max_line_buf_len}"
+        );
+        assert_eq!(String::from_utf8(out).expect("valid UTF-8"), expected);
     }
 }

@@ -17,34 +17,59 @@
  * under the License.
  */
 
-import { computed, keymap, platform, View } from 'nsh';
+import { computed, keymap, platform, signal, Text, View, type JSX } from 'nsh';
 import { quickToolsSettings } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
 import { canRestartDesktop } from './chrome';
+import { Icon } from './Icon';
 import { tr } from './locale';
+import { QuickKeycap } from './QuickBar';
 import {
+  RowLine,
   SettingsBody,
   SettingsButton,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  settingsInset,
 } from './SettingsPage';
 import {
   ALL_TRAY_SYSTEM_ACTIONS,
   canMoveTrayMenuItem,
+  countVisibleTrayTools,
+  describeTraySystemRow,
+  describeTrayToolRow,
   hasTraySystemAction,
   hasTrayToolAction,
   isProtectedTrayMenuEntry,
+  MAX_INLINE_TRAY_TOOLS,
   sanitizeTrayMenuShortcut,
   trayMenuEntryKey,
   type TrayClickMode,
   type TrayMenuEntry,
+  type TrayMenuRowMeta,
   type TrayQuickToolDescriptor,
   type TraySystemActionId,
 } from './trayMenuCore';
 import { trayActions, trayMenuPreferences } from './trayMenuPreferences';
-import { C, IconButton, lineWidth } from './ui';
+import {
+  C,
+  captionTextStyle,
+  fontSizes,
+  IconButton,
+  isTouchIdiom,
+  lineWidth,
+  menuDetailTextStyle,
+  PILL,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  sectionHeaderTextStyle,
+} from './ui';
+
+const terminal = platform.idiom === 'terminal';
+const alwaysShowControls = () => terminal || isTouchIdiom();
 
 function systemActionLabel(id: TraySystemActionId): string {
   switch (id) {
@@ -104,8 +129,240 @@ function knownQuickToolLabel(key: string): string {
   }
 }
 
+function TrayStatusPill(props: { label: string }) {
+  return (
+    <View
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: radius(PILL),
+        backgroundColor: C.raised,
+        flexShrink: 0,
+      }}
+    >
+      <Text style={{ ...captionTextStyle, color: C.muted }}>{props.label}</Text>
+    </View>
+  );
+}
+
+function TrayReorderControls(props: {
+  items: () => readonly TrayMenuEntry[];
+  index: () => number;
+  entry: () => TrayMenuEntry;
+  label: () => string;
+}) {
+  const protectedEntry = () => isProtectedTrayMenuEntry(props.entry());
+  const isSeparator = () => props.entry().kind === 'separator';
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+      <IconButton
+        compact
+        icon="up"
+        label={tr('Move {name} up', { name: props.label() })}
+        tooltip={tr('Move up')}
+        disabled={!canMoveTrayMenuItem(props.items(), props.index(), -1)}
+        onPress={() => trayMenuPreferences.moveItem(props.index(), -1)}
+      />
+      <IconButton
+        compact
+        icon="down"
+        label={tr('Move {name} down', { name: props.label() })}
+        tooltip={tr('Move down')}
+        disabled={!canMoveTrayMenuItem(props.items(), props.index(), 1)}
+        onPress={() => trayMenuPreferences.moveItem(props.index(), 1)}
+      />
+      <IconButton
+        compact
+        icon="trash"
+        label={
+          protectedEntry()
+            ? tr('Quit cannot be removed')
+            : isSeparator()
+              ? tr('Remove separator')
+              : tr('Remove {name}', { name: props.label() })
+        }
+        tooltip={protectedEntry() ? tr('Always kept in the menu') : tr('Remove')}
+        disabled={protectedEntry()}
+        onPress={() => trayMenuPreferences.removeItem(props.index())}
+      />
+    </View>
+  );
+}
+
+function TrayMenuSeparatorRow(props: {
+  items: () => readonly TrayMenuEntry[];
+  index: () => number;
+  entry: () => TrayMenuEntry;
+}) {
+  const hovered = signal(false);
+  const focused = signal(false);
+  const controlsVisible = () => alwaysShowControls() || hovered() || focused();
+  const highlighted = () => !alwaysShowControls() && (hovered() || focused());
+  return (
+    <View
+      focusable={!alwaysShowControls()}
+      accessibilityLabel={tr('Separator')}
+      focusVisibleStyle={quietFocusStyle()}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{
+        height: terminal ? 16 : isTouchIdiom() ? 36 : 26,
+        paddingHorizontal: settingsInset,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 10,
+        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
+      }}
+    >
+      <View
+        accessibilityElementsHidden
+        style={{
+          flex: 1,
+          minWidth: 16,
+          height: lineWidth(),
+          backgroundColor: C.line,
+          pointerEvents: 'none',
+        }}
+      />
+      <If when={controlsVisible()}>
+        <TrayReorderControls
+          items={props.items}
+          index={props.index}
+          entry={props.entry}
+          label={() => tr('Separator')}
+        />
+      </If>
+    </View>
+  );
+}
+
+function TrayMenuEntryRow(props: {
+  items: () => readonly TrayMenuEntry[];
+  index: () => number;
+  entry: () => TrayMenuEntry;
+  label: () => string;
+  meta: () => TrayMenuRowMeta;
+  showLine: () => boolean;
+}) {
+  const hovered = signal(false);
+  const focused = signal(false);
+  const controlsVisible = () => alwaysShowControls() || hovered() || focused();
+  const highlighted = () => !alwaysShowControls() && (hovered() || focused());
+  const hasTrailingMeta = () => Boolean(props.meta().statusBadge || props.meta().shortcut);
+  const showTrailingMeta = () => hasTrailingMeta() && (alwaysShowControls() || !controlsVisible());
+  return (
+    <View
+      focusable={!alwaysShowControls()}
+      accessibilityLabel={props.label()}
+      focusVisibleStyle={quietFocusStyle()}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{
+        minHeight: terminal ? 16 : 44,
+        paddingHorizontal: settingsInset,
+        paddingVertical: terminal ? 0 : 9,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 12,
+        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
+      }}
+    >
+      <If when={props.showLine()}>
+        <RowLine />
+      </If>
+      <View style={{ flex: 1, minWidth: 0, gap: terminal ? 0 : 2 }}>
+        <Text
+          style={{
+            fontSize: fontSizes.secondary,
+            lineHeight: terminal ? 16 : 19,
+            color: props.meta().hidden ? C.muted : C.text,
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {props.label()}
+        </Text>
+        <If when={Boolean(props.meta().subtitle)}>
+          <Text
+            style={{
+              ...(terminal
+                ? { fontSize: fontSizes.secondary, lineHeight: 16 }
+                : menuDetailTextStyle),
+              color: C.muted,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.meta().subtitle}
+          </Text>
+        </If>
+      </View>
+      <If when={showTrailingMeta() || controlsVisible()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <If when={showTrailingMeta()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                flexShrink: 0,
+              }}
+            >
+              <If when={Boolean(props.meta().statusBadge)}>
+                <TrayStatusPill label={props.meta().statusBadge!} />
+              </If>
+              <If when={Boolean(props.meta().shortcut)}>
+                <QuickKeycap label={props.meta().shortcut!} />
+              </If>
+            </View>
+          </If>
+          <If when={controlsVisible()}>
+            <TrayReorderControls
+              items={props.items}
+              index={props.index}
+              entry={props.entry}
+              label={props.label}
+            />
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function TrayAddSubheader(props: { title: string; line?: boolean }): JSX.Element {
+  return (
+    <View
+      style={{
+        paddingHorizontal: settingsInset,
+        paddingTop: terminal ? 0 : 10,
+        paddingBottom: terminal ? 0 : 4,
+      }}
+    >
+      <If when={props.line !== false}>
+        <RowLine />
+      </If>
+      <Text style={{ ...sectionHeaderTextStyle(), lineHeight: terminal ? 16 : 18 }}>
+        {props.title}
+      </Text>
+    </View>
+  );
+}
+
 export function TrayMenuSettings() {
   const mac = platform.os === 'macos';
+  const addItemsOpen = signal(false);
   const items = () => trayMenuPreferences.items();
   const quickToolsEnabled = () => trayActions()?.quickToolsEnabled() ?? false;
   const liveTools = computed(() => trayActions()?.quickToolEntries() ?? []);
@@ -114,6 +371,10 @@ export function TrayMenuSettings() {
     for (const tool of liveTools()) map.set(tool.key, tool);
     return map;
   });
+  const liveToolKeys = computed(() => new Set(liveToolsByKey().keys()));
+  const visibleToolCount = computed(() =>
+    countVisibleTrayTools(items(), quickToolsEnabled(), liveToolKeys()),
+  );
   const updatesAvailable = computed(() => {
     if (!appUpdater.supported) return false;
     const state = appUpdater.snapshot();
@@ -130,6 +391,11 @@ export function TrayMenuSettings() {
   const unaddedTools = computed(() =>
     liveTools().filter((tool) => !hasTrayToolAction(items(), tool.key)),
   );
+  const availableAddCount = computed(
+    () => unaddedSystem().length + (quickToolsEnabled() ? unaddedTools().length : 0),
+  );
+  const canExpandAddItems = computed(() => availableAddCount() > 0 || !quickToolsEnabled());
+  const addItemsExpanded = () => canExpandAddItems() && addItemsOpen();
 
   const clickDescription = () => {
     const mode = trayMenuPreferences.clickMode();
@@ -168,49 +434,6 @@ export function TrayMenuSettings() {
     return undefined;
   };
 
-  const renderReorderControls = (
-    index: () => number,
-    entry: () => TrayMenuEntry,
-    label: () => string,
-  ) => {
-    const protectedEntry = () => isProtectedTrayMenuEntry(entry());
-    const isSeparator = () => entry().kind === 'separator';
-    return (
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-        <IconButton
-          compact
-          icon="up"
-          label={tr('Move {name} up', { name: label() })}
-          tooltip={tr('Move up')}
-          disabled={!canMoveTrayMenuItem(items(), index(), -1)}
-          onPress={() => trayMenuPreferences.moveItem(index(), -1)}
-        />
-        <IconButton
-          compact
-          icon="down"
-          label={tr('Move {name} down', { name: label() })}
-          tooltip={tr('Move down')}
-          disabled={!canMoveTrayMenuItem(items(), index(), 1)}
-          onPress={() => trayMenuPreferences.moveItem(index(), 1)}
-        />
-        <IconButton
-          compact
-          icon="trash"
-          label={
-            protectedEntry()
-              ? tr('Quit cannot be removed')
-              : isSeparator()
-                ? tr('Remove separator')
-                : tr('Remove {name}', { name: label() })
-          }
-          tooltip={protectedEntry() ? tr('Always kept in the menu') : tr('Remove')}
-          disabled={protectedEntry()}
-          onPress={() => trayMenuPreferences.removeItem(index())}
-        />
-      </View>
-    );
-  };
-
   return (
     <SettingsBody>
       <If when={appearance.trayIcon() === 'none'}>
@@ -244,6 +467,14 @@ export function TrayMenuSettings() {
 
       <SettingsSection
         title={tr('Menu items')}
+        note={
+          visibleToolCount() > MAX_INLINE_TRAY_TOOLS
+            ? tr(
+                'Showing the first {count} quick tools directly; the rest appear in “More quick tools”.',
+                { count: MAX_INLINE_TRAY_TOOLS },
+              )
+            : undefined
+        }
         trailing={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <SettingsButton
@@ -265,150 +496,184 @@ export function TrayMenuSettings() {
         <Each of={items()} key={trayMenuEntryKey}>
           {(entry, index) => {
             const current = () => entry();
+            const showLine = () => {
+              const i = index();
+              return i > 0 && items()[i - 1]?.kind !== 'separator';
+            };
             if (current().kind === 'separator') {
-              return (
-                <SettingsRow
-                  label={tr('Separator')}
-                  leading={
-                    <View
-                      style={{
-                        width: 18,
-                        height: lineWidth(),
-                        backgroundColor: C.line,
-                      }}
-                    />
-                  }
-                  tone="muted"
-                  trailing={renderReorderControls(index, current, () => tr('Separator'))}
-                />
-              );
+              return <TrayMenuSeparatorRow items={items} index={index} entry={current} />;
             }
             if (current().kind === 'system') {
               const id = () => (current() as Extract<TrayMenuEntry, { kind: 'system' }>).id;
-              const hiddenByQuickTools = () => id() === 'quick-launcher' && !quickToolsEnabled();
-              const hiddenByUpdates = () => id() === 'check-updates' && !updatesAvailable();
-              const hiddenByRestart = () => id() === 'restart' && !canRestartDesktop();
-              const hidden = () => hiddenByQuickTools() || hiddenByUpdates() || hiddenByRestart();
-              const description = () => {
-                if (id() === 'quit') return tr('Always kept in the menu');
-                if (hiddenByQuickTools()) return tr('Hidden while quick tools are off');
-                if (hiddenByUpdates()) return tr('Hidden while updates are unavailable');
-                if (hiddenByRestart()) return tr('Hidden while restart is unavailable');
-                const shortcut = systemShortcut(id());
-                return shortcut ? `${tr('System')} · ${shortcut}` : tr('System');
-              };
               const label = () => systemActionLabel(id());
+              const meta = () =>
+                describeTraySystemRow({
+                  id: id(),
+                  quickToolsEnabled: quickToolsEnabled(),
+                  updatesAvailable: updatesAvailable(),
+                  canRestart: canRestartDesktop(),
+                  shortcut: systemShortcut(id()),
+                  labels: {
+                    hidden: tr('Hidden'),
+                    alwaysKept: tr('Always kept in the menu'),
+                    quickToolsOff: tr('Quick tools are turned off'),
+                    updatesUnavailable: tr('Updates are unavailable'),
+                    restartUnavailable: tr('Restart is unavailable'),
+                  },
+                });
               return (
-                <SettingsRow
-                  label={label()}
-                  description={description()}
-                  tone={hidden() ? 'muted' : undefined}
-                  trailing={renderReorderControls(index, current, label)}
+                <TrayMenuEntryRow
+                  items={items}
+                  index={index}
+                  entry={current}
+                  label={label}
+                  meta={meta}
+                  showLine={showLine}
                 />
               );
             }
             const key = () => (current() as Extract<TrayMenuEntry, { kind: 'tool' }>).key;
             const live = () => liveToolsByKey().get(key());
             const label = () => live()?.title ?? knownQuickToolLabel(key());
-            const hidden = () => !quickToolsEnabled() || live() === undefined;
-            const description = () => {
-              if (!quickToolsEnabled()) return tr('Hidden while quick tools are off');
-              const tool = live();
-              if (!tool) return tr('Hidden while tool is unavailable');
-              const parts = [
-                tool.pluginTitle && tool.pluginTitle !== tool.title ? tool.pluginTitle : '',
-                formatShortcut(tool.shortcut) ?? '',
-              ].filter(Boolean);
-              return parts.length > 0 ? parts.join(' · ') : tr('Quick tools');
-            };
+            const meta = () =>
+              describeTrayToolRow({
+                quickToolsEnabled: quickToolsEnabled(),
+                tool: live(),
+                shortcut: formatShortcut(live()?.shortcut),
+                labels: {
+                  hidden: tr('Hidden'),
+                  quickToolsOff: tr('Quick tools are turned off'),
+                  toolUnavailable: tr('Tool is unavailable'),
+                },
+              });
             return (
-              <SettingsRow
-                label={label()}
-                description={description()}
-                tone={hidden() ? 'muted' : undefined}
-                trailing={renderReorderControls(index, current, label)}
+              <TrayMenuEntryRow
+                items={items}
+                index={index}
+                entry={current}
+                label={label}
+                meta={meta}
+                showLine={showLine}
               />
             );
           }}
         </Each>
       </SettingsSection>
 
-      <If when={unaddedSystem().length > 0}>
-        <SettingsSection title={tr('System items')}>
-          <Each of={unaddedSystem()} key={(id) => id}>
-            {(id) => {
-              const shortcut = () => systemShortcut(id());
-              return (
-                <SettingsRow
-                  label={systemActionLabel(id())}
-                  description={shortcut()}
-                  trailing={
-                    <SettingsButton
-                      label={tr('Add')}
-                      tone="quiet"
-                      onPress={() => trayMenuPreferences.addItem({ kind: 'system', id: id() })}
-                    />
-                  }
-                />
-              );
-            }}
-          </Each>
-        </SettingsSection>
-      </If>
-
-      <SettingsSection title={tr('Quick tools')}>
-        <If
-          when={quickToolsEnabled()}
-          else={
-            <SettingsRow
-              label={tr('Quick tools are turned off')}
-              description={tr(
-                'Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.',
-              )}
-              trailing={
-                <SettingsButton
-                  label={tr('Open quick tools')}
-                  tone="quiet"
-                  onPress={() => trayActions()?.openSettings(quickToolsSettings)}
-                />
-              }
-            />
+      <SettingsSection>
+        <SettingsRow
+          label={tr('Add items to menu')}
+          description={
+            availableAddCount() === 0
+              ? quickToolsEnabled()
+                ? tr('All available items are in the menu.')
+                : !addItemsExpanded()
+                  ? tr('Quick tools are turned off')
+                  : undefined
+              : undefined
           }
-        >
-          <If
-            when={unaddedTools().length > 0}
-            else={
-              <SettingsRow label={tr('All available quick tools are in the menu.')} tone="muted" />
-            }
-          >
-            <Each of={unaddedTools()} key={(tool) => tool.key}>
-              {(tool) => {
-                const description = () => {
-                  const parts = [
-                    tool().pluginTitle && tool().pluginTitle !== tool().title
-                      ? tool().pluginTitle
-                      : '',
-                    formatShortcut(tool().shortcut) ?? '',
-                  ].filter(Boolean);
-                  return parts.length > 0 ? parts.join(' · ') : undefined;
-                };
+          tone={availableAddCount() === 0 && quickToolsEnabled() ? 'muted' : undefined}
+          leading={
+            canExpandAddItems() ? (
+              <Icon name={addItemsExpanded() ? 'down' : 'right'} size={14} color={C.muted} />
+            ) : undefined
+          }
+          trailing={
+            availableAddCount() > 0 ? (
+              <TrayStatusPill label={tr('{count} available', { count: availableAddCount() })} />
+            ) : undefined
+          }
+          onPress={canExpandAddItems() ? () => addItemsOpen.set(!addItemsOpen()) : undefined}
+        />
+        <If when={addItemsExpanded()}>
+          <If when={unaddedSystem().length > 0}>
+            <TrayAddSubheader title={tr('System items')} />
+            <Each of={unaddedSystem()} key={(id) => id}>
+              {(id, index) => {
+                const shortcut = () => systemShortcut(id());
                 return (
                   <SettingsRow
-                    label={tool().title}
-                    description={description()}
+                    label={systemActionLabel(id())}
+                    line={index() > 0}
                     trailing={
-                      <SettingsButton
-                        label={tr('Add')}
-                        tone="quiet"
-                        onPress={() =>
-                          trayMenuPreferences.addItem({ kind: 'tool', key: tool().key })
-                        }
-                      />
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <If when={Boolean(shortcut())}>
+                          <QuickKeycap label={shortcut()!} />
+                        </If>
+                        <SettingsButton
+                          label={tr('Add')}
+                          tone="quiet"
+                          onPress={() => trayMenuPreferences.addItem({ kind: 'system', id: id() })}
+                        />
+                      </View>
                     }
                   />
                 );
               }}
             </Each>
+          </If>
+
+          <TrayAddSubheader title={tr('Quick tools')} />
+          <If
+            when={quickToolsEnabled()}
+            else={
+              <SettingsRow
+                label={tr('Quick tools are turned off')}
+                description={tr(
+                  'Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.',
+                )}
+                line={false}
+                trailing={
+                  <SettingsButton
+                    label={tr('Open quick tools')}
+                    tone="quiet"
+                    onPress={() => trayActions()?.openSettings(quickToolsSettings)}
+                  />
+                }
+              />
+            }
+          >
+            <If
+              when={unaddedTools().length > 0}
+              else={
+                <SettingsRow
+                  label={tr('All available quick tools are in the menu.')}
+                  tone="muted"
+                  line={false}
+                />
+              }
+            >
+              <Each of={unaddedTools()} key={(tool) => tool.key}>
+                {(tool, index) => {
+                  const source = () =>
+                    tool().pluginTitle && tool().pluginTitle !== tool().title
+                      ? tool().pluginTitle
+                      : undefined;
+                  const shortcut = () => formatShortcut(tool().shortcut);
+                  return (
+                    <SettingsRow
+                      label={tool().title}
+                      description={source()}
+                      line={index() > 0}
+                      trailing={
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <If when={Boolean(shortcut())}>
+                            <QuickKeycap label={shortcut()!} />
+                          </If>
+                          <SettingsButton
+                            label={tr('Add')}
+                            tone="quiet"
+                            onPress={() =>
+                              trayMenuPreferences.addItem({ kind: 'tool', key: tool().key })
+                            }
+                          />
+                        </View>
+                      }
+                    />
+                  );
+                }}
+              </Each>
+            </If>
           </If>
         </If>
       </SettingsSection>

@@ -17,7 +17,13 @@
  * under the License.
  */
 
+pub mod assets;
+pub mod batch_adapter;
+pub mod pipeline;
+pub mod silero_vad;
+pub mod streaming;
 mod transcribers;
+pub mod vad;
 
 pub use transcribers::{
     DASHSCOPE_MAX_WAV_BYTES, DEEPGRAM_MAX_WAV_BYTES, PreparedBody, PreparedHttpRequest,

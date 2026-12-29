@@ -50,6 +50,7 @@ maka-sandbox.workspace = true
 maka-providers.workspace = true
 maka-model.workspace = true
 maka-network.workspace = true
+ort.workspace = true
 futures-util.workspace = true
 schemars.workspace = true
 sha2.workspace = true
@@ -58,6 +59,9 @@ serde_json.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

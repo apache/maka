@@ -607,13 +607,13 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, command shortcuts/aliases, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes) along with the client revision, connectedClients list, and available commands. Call this before answering questions about desktop Quick Tools settings instead of guessing. Returns available: false when no Maka desktop app is connected.",
+            "Read current whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, defaultInputSource, command shortcuts/aliases, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes) along with the client revision, connectedClients list, and available commands. Call this before answering questions about desktop Quick Tools settings instead of guessing. Returns available: false when no Maka desktop app is connected.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
         (
             UPDATE,
-            "Update whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, per-command shortcut/alias patches, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes). ONLY call this tool when the user explicitly asks to change Quick Tools settings; never call during background automations, scheduled tasks, patrols, worker runs, messaging channels, or external/Room messages (which are denied). Rejects excluded fields such as screenshot.folder, file-search roots, dictation settings, usage history, and plugin enable/disable. Pass clientId explicitly when multiple desktop apps are connected. Changes are applied locally on the target desktop app with CAS conflict detection and OS shortcut registration rollback.",
+            "Update whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, defaultInputSource, per-command shortcut/alias patches, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes). ONLY call this tool when the user explicitly asks to change Quick Tools settings; never call during background automations, scheduled tasks, patrols, worker runs, messaging channels, or external/Room messages (which are denied). Rejects excluded fields such as screenshot.folder, file-search roots, dictation settings, usage history, and plugin enable/disable. Pass clientId explicitly when multiple desktop apps are connected. Changes are applied locally on the target desktop app with CAS conflict detection and OS shortcut registration rollback.",
             update_input_schema(),
             ToolSemantics::ExclusiveStep,
         ),

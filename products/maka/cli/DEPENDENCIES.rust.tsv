@@ -556,6 +556,7 @@ lexical-parse-integer@1.0.6		X										X
 lexical-util@1.0.7		X										X							
 libc@0.2.192		X										X							
 libloading@0.8.9											X								
+libloading@0.9.1											X								
 libm@0.2.16												X							
 libsqlite3-sys@0.40.0												X							
 line-clipping@0.3.8		X										X							
@@ -791,6 +792,8 @@ option-ext@0.2.0														X
 ordered-float@5.5.0												X							
 ordered-stream@0.2.0		X										X							
 ordermap@1.2.2		X										X							
+ort-sys@2.0.0-rc.15		X										X							
+ort@2.0.0-rc.15		X										X							
 os_pipe@1.2.1												X							
 outref@0.5.2												X							
 oxc_allocator@0.153.0												X							

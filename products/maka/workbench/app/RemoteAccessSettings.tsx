@@ -1079,13 +1079,40 @@ function ConnectComputerSubpage({ owner }: Props) {
   const showCli = signal(false);
 
   const canJoinSubmit = () =>
+    owner.joinRole().submission !== null &&
     !owner.joinBusy() &&
     !owner.builtinBusy() &&
     !owner.loadError() &&
     Boolean(owner.joinInviteLink().trim()) &&
     (!owner.usingCode() || Boolean(owner.joinUrl().trim()));
 
-  const hostOnly = () => owner.status()?.directoryRole === 'joined';
+  const shareBlocker = () => {
+    const role = owner.status()?.directoryRole;
+    if (role === 'builtin') {
+      return {
+        reason: tr('Built-in Maka Server is on. Turn it off under {advanced} → {server}.', {
+          advanced: tr('Advanced network & server settings'),
+          server: tr('This computer server settings'),
+        }),
+        label: tr('Open advanced settings'),
+        onPress: () => owner.openSubpage('advanced'),
+      };
+    }
+    if (role === 'invalidMembership' || role === 'joined') {
+      const steps = { disconnect: tr('Disconnect'), computer: tr('This computer') };
+      return {
+        reason:
+          role === 'invalidMembership'
+            ? tr('Server membership is invalid. Select {disconnect} under {computer}.', steps)
+            : tr(
+                'This computer already belongs to a server. Select {disconnect} under {computer}.',
+                steps,
+              ),
+        label: tr('Back to Remote Access'),
+        onPress: owner.returnToRoot,
+      };
+    }
+  };
   const hasFleet = () => !!owner.fleetServer()?.serverUrl;
   const externalUrl = () =>
     owner.fleetServer()?.serverUrl ?? owner.status()?.externalServer?.serverUrl;
@@ -1157,13 +1184,49 @@ function ConnectComputerSubpage({ owner }: Props) {
                   change={owner.joinPin.set}
                 />
               </If>
-              <If when={owner.fleetServer() && !hostOnly() && !hasFleet()}>
+              <If when={owner.joinRole().showSwitch}>
                 <SettingsSwitch
                   label={tr('Also share this computer')}
-                  checked={owner.joinExposeAsHost()}
-                  disabled={owner.joinBusy()}
-                  onPress={() => owner.setJoinExposeAsHost(!owner.joinExposeAsHost())}
+                  description={shareBlocker()?.reason}
+                  checked={owner.joinRole().submission === 'host'}
+                  disabled={owner.joinRole().switchDisabled}
+                  onPress={() => owner.setJoinExposeAsHost(owner.joinRole().submission !== 'host')}
                 />
+              </If>
+              <If when={owner.joinRole().submission === null && owner.status()}>
+                <View
+                  style={{
+                    flexDirection: 'column',
+                    paddingHorizontal: settingsInset,
+                    paddingVertical: 10,
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ ...bodyTextStyle, color: C.warning }}>
+                    {owner.joinRole().showSwitch
+                      ? tr(
+                          'This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.',
+                        )
+                      : tr('This link requires sharing this computer as a host.')}
+                  </Text>
+                  <If when={shareBlocker()}>
+                    {(blocker) => (
+                      <>
+                        <If when={!owner.joinRole().showSwitch}>
+                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            {blocker().reason}
+                          </Text>
+                        </If>
+                        <SettingsButton
+                          label={blocker().label}
+                          tone="quiet"
+                          style={{ alignSelf: 'flex-start' }}
+                          onPress={blocker().onPress}
+                        />
+                      </>
+                    )}
+                  </If>
+                </View>
               </If>
               <SectionDivider />
               <SettingsRow
@@ -1187,7 +1250,7 @@ function ConnectComputerSubpage({ owner }: Props) {
                   disabled={owner.joinBusy()}
                   change={owner.setJoinDisplayName}
                 />
-                <If when={owner.joinExposeAsHost()}>
+                <If when={owner.joinRole().submission === 'host'}>
                   <SettingsSwitch
                     label={tr('Mirror local conversations')}
                     checked={!owner.joinNoMirror()}

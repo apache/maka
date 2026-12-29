@@ -640,5 +640,11 @@
   "Custom token limit": "自訂 Token 限額",
   "Enter a positive token count, e.g. 50M.": "請輸入大過零嘅數值，例如 50M。",
   "Press and hold in any text field to record, then release to insert.": "喺任何輸入框按住開始錄音，放手後自動轉寫並插入游標位置。",
-  "Release to insert · Esc to cancel": "放手插入 · Esc 取消"
+  "Release to insert · Esc to cancel": "放手插入 · Esc 取消",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "內置 Maka Server 已開啟。請先到「{advanced} → {server}」將佢關閉。",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "伺服器成員資格有問題。請先喺「{computer}」揀「{disconnect}」。",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "呢部電腦已加入其他伺服器。請先喺「{computer}」揀「{disconnect}」。",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "呢條連結要求你將呢部電腦共享為主機。如果只想連線而唔共享，請對方改發裝置邀請連結。",
+  "Back to Remote Access": "返回遙距連線",
+  "This link requires sharing this computer as a host.": "呢條連結要求你將呢部電腦共享為主機。"
 }

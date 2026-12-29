@@ -29,6 +29,7 @@ import {
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
+import { consumeSentQuotes, mergePendingQuotes, saveQuoteComment } from './draftQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -466,6 +467,28 @@ export function appendDraftQuotes(
   return true;
 }
 
+export function appendCommentedQuote(
+  rootId: string,
+  sessionId: string,
+  quote: Omit<DraftQuote, 'id'>,
+  note: string,
+): boolean {
+  const prepared = prepareQuote(quote.reference);
+  if (!prepared) return false;
+  const next = saveQuoteComment(
+    getDraft(rootId, sessionId).quotes,
+    draftQuote(quote.sourceKey, prepared, quote.anchor),
+    note,
+    quoteLimit,
+  );
+  if (!next) {
+    showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+    return false;
+  }
+  updateDraft(rootId, sessionId, (draft) => ({ ...draft, quotes: next }));
+  return true;
+}
+
 export function removeDraftQuote(rootId: string, sessionId: string, id: number) {
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
@@ -642,13 +665,12 @@ function hasContent(draft: DraftContent) {
 }
 
 function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent) {
-  const sentQuoteIds = new Set(snapshot.quotes.map((quote) => quote.id));
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
     reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
-    quotes: draft.quotes.filter((quote) => !sentQuoteIds.has(quote.id)),
+    quotes: consumeSentQuotes(draft.quotes, snapshot.quotes),
     links: draft.links.filter((link) => !snapshot.links.includes(link)),
   }));
 }
@@ -2260,19 +2282,13 @@ export function createConversationController(
     const send = failedSend(id);
     if (!send || sending()) return false;
     const current = draft();
-    if (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id) {
+    const quotes = mergePendingQuotes(current.quotes, send.draft.quotes);
+    if (
+      !quotes ||
+      (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id)
+    ) {
       showToast(tr('Could not copy the edit.'));
       return false;
-    }
-    const quotes = [...current.quotes];
-    for (const quote of send.draft.quotes) {
-      if (
-        !quotes.some(
-          (item) =>
-            item.sourceKey === quote.sourceKey && item.reference.text === quote.reference.text,
-        )
-      )
-        quotes.push(quote);
     }
     if (quotes.length > quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));

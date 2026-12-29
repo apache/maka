@@ -374,6 +374,8 @@ async function terminal(status) {
   await record('terminal', { thread, turn, status });
   socket.end(() => process.exit(0));
 }
+const sleepUsage = { inputTokens: 1200, outputTokens: 120, thoughtTokens: 70, totalTokens: 1320 };
+
 async function acp(id, method, params) {
   if (method === 'initialize') {
     const systemPromptAppend = !existsSync(
@@ -436,7 +438,7 @@ async function acp(id, method, params) {
         await event('session/update', { sessionId: thread, update });
       }
     }
-    if (job.label !== 'ACP-followup') {
+    if (job.label !== 'ACP-followup' && job.label !== 'ACP-baka-cancel') {
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -458,11 +460,30 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
-    if (job.label === 'ACP-baka-sleep' || job.label === 'ACP-baka-overrun') {
+    if (['ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(job.label)) {
       const result = await callTool('sleep', {
         reply: { messageId: job.label, messages: [{ text: 'All done.' }] },
       });
       await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-cancel') {
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'After sleep' },
+          },
+        });
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 1320,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: sleepUsage } },
+          },
+        });
+        return record('thinking');
+      }
       if (job.label === 'ACP-baka-overrun') {
         const late = await rpc(
           'tools/call',
@@ -527,8 +548,70 @@ async function acp(id, method, params) {
       if (job.label === 'ACP-stop-parent') return record('registered', { thread });
       return reply(id, { stopReason: 'end_turn' });
     }
-    if (job.label.startsWith('ACP-steer-') || job.label === 'ACP-receipt')
+    if (
+      job.label.startsWith('ACP-steer-') ||
+      job.label === 'ACP-receipt' ||
+      job.label.startsWith('ACP-history-seed')
+    )
       return reply(id, { stopReason: 'end_turn' });
+    if (job.label === 'ACP-history-partial-stop') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      const historyUri = match[0];
+      const firstPage = await codeResult(`
+        const page = await tools.Read(${JSON.stringify({ path: historyUri })});
+        if (page.kind !== 'completed') throw Error('history Read page 1 failed: ' + page.message);
+        text({
+          hasStart: page.value.content.includes('HISTORY_START_MARKER'),
+          hasEnd: page.value.content.includes('HISTORY_END_MARKER'),
+          hasNext: page.value.next !== null,
+        });
+      `);
+      await record('history_partial', { thread, historyUri, ...firstPage });
+      // Leave prompt in flight so the test interrupts before page 2 is read.
+      return;
+    }
+    if (job.label === 'ACP-history-read') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      const historyUri = match[0];
+      const forgedUri = 'maka://runtime/external-history/00000000-0000-4000-8000-000000000001';
+      const staleUri = job.staleUri ?? null;
+      const readReport = await codeResult(`
+        let request = ${JSON.stringify({ path: historyUri })};
+        let pages = 0, content = '';
+        do {
+          const page = await tools.Read(request);
+          if (page.kind !== 'completed') throw Error('history Read failed: ' + page.message);
+          pages++;
+          content += page.value.content;
+          request = page.value.next;
+        } while (request);
+        const forged = await tools.Read(${JSON.stringify({ path: forgedUri })});
+        const stale = ${JSON.stringify(staleUri)}
+          ? await tools.Read({ path: ${JSON.stringify(staleUri)} })
+          : null;
+        text({
+          pages,
+          hasStart: content.includes('HISTORY_START_MARKER'),
+          hasEnd: content.includes('HISTORY_END_MARKER'),
+          forgedKind: forged.kind,
+          forgedMessage: forged.message ?? null,
+          staleKind: stale?.kind ?? null,
+        });
+      `);
+      await record('history_read', { thread, historyUri, ...readReport });
+      return reply(id, { stopReason: 'end_turn' });
+    }
+    if (job.label === 'ACP-history-after-confirmed') {
+      await record('history_after_confirmed', {
+        thread,
+        hasHistoryUri: text.includes('maka://runtime/external-history/'),
+      });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (job.label === 'ACP-room') {
       const [header] = text.split('\n');
       if (header === text || !header.endsWith(']'))
@@ -642,6 +725,10 @@ async function acp(id, method, params) {
   if (method === 'session/cancel' && params.sessionId === thread) {
     if (['ACP-handoff', 'ACP-manual'].includes(job.label))
       return record('cancel_pending', { thread });
+    if (job.label === 'ACP-baka-cancel') {
+      await record('cancel');
+      return reply(turn, { stopReason: 'cancelled', usage: sleepUsage });
+    }
     return reply(turn, { stopReason: 'cancelled' });
   }
   if (method === 'session/close' && params.sessionId === thread) {

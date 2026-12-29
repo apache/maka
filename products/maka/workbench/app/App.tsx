@@ -26,6 +26,7 @@ import {
   effect,
   host as nativeShell,
   keymap,
+  lifecycle,
   platform,
   reduceMotion,
   signal,
@@ -86,6 +87,7 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
+import { initializeInputSourcePreferences, inputSourcePreferences } from './inputSourcePreferences';
 import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   controlsLeft,
@@ -1187,10 +1189,24 @@ function App(
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
   if (mainWindow) {
+    void initializeInputSourcePreferences().then(() => {
+      if (alive && Boolean(mainWindow.state()?.focused)) {
+        inputSourcePreferences.onMainWindowFocus();
+      }
+    });
+    let wasActive = lifecycle() === 'active';
+    effect(() => {
+      const active = lifecycle() === 'active';
+      if (!active && wasActive) {
+        inputSourcePreferences.onApplicationDeactivate();
+      }
+      wasActive = active;
+    });
     let wasFocused = Boolean(mainWindow.state()?.focused);
     effect(() => {
       const focused = Boolean(mainWindow.state()?.focused);
       if (focused && !wasFocused) {
+        inputSourcePreferences.onMainWindowFocus();
         if (hasRemote()) {
           void Promise.resolve()
             .then(notifyNetworkChange)
@@ -1200,6 +1216,8 @@ function App(
         } else if (hasMultiComputer()) {
           checkConnections();
         }
+      } else if (!focused && wasFocused) {
+        inputSourcePreferences.onMainWindowBlur();
       }
       wasFocused = focused;
     });

@@ -141,7 +141,9 @@ impl Kind {
 
     pub(crate) fn render_target(self, target: &str, continuation: bool) -> Option<Text> {
         let is_session_uri = matches!(self, Self::Read)
-            && (target.starts_with("maka://session/") || target.starts_with("session:"));
+            && (target.starts_with("maka://session/")
+                || target.starts_with("session:")
+                || target.starts_with(maka_agent_facts::read::EXTERNAL_HISTORY_RESOURCE_PREFIX));
         let target = Text::single_line(target)?.fallback;
         Some(Text::for_locales(|locale| {
             let action = match self {

@@ -19,7 +19,7 @@
 
 use std::ops::Range;
 
-use nsh_core::AttributedText;
+use nsh_core::{AttributedText, FamilyName, font_families};
 use objc2::rc::Retained;
 use objc2_foundation::{
     NSDataDetector, NSMatchingOptions, NSRange, NSString, NSTextCheckingType as Kind,
@@ -34,7 +34,7 @@ thread_local! {
 pub(crate) fn detect(text: &AttributedText, offset: u32) -> Option<Range<u32>> {
     let string = NSString::from_str(&text.text);
     // Bound the system scan on the gesture thread, even for very long messages.
-    let at = offset as usize;
+    let at = (offset as usize).min(string.length());
     let start = at.saturating_sub(512);
     let end = (at + 512).min(string.length());
     let window = string.rangeOfComposedCharacterSequencesForRange(NSRange::new(start, end - start));
@@ -59,10 +59,10 @@ pub(crate) fn detect(text: &AttributedText, offset: u32) -> Option<Range<u32>> {
         if text.links.iter().any(|link| overlaps(link.start, link.end))
             || text.spans.iter().any(|span| {
                 overlaps(span.start, span.end)
-                    && span
-                        .style
-                        .font_family
-                        .is_some_and(|f| f.name().as_ref() == "monospace")
+                    && span.style.font_family.is_some_and(|f| {
+                        font_families(f.name().as_ref())
+                            .any(|family| family == FamilyName::Monospace)
+                    })
             })
         {
             return None;
@@ -123,6 +123,7 @@ mod tests {
             text: "January 15, 2030".into(),
             ..Default::default()
         });
+        assert_eq!(detect(&message.0, u32::MAX), None);
         message.0.links.push(TextLink {
             start: 0,
             end: 7,
@@ -132,15 +133,18 @@ mod tests {
         });
         assert_eq!(detect(&message.0, 9), None);
         message.0.links.clear();
-        message.0.spans.push(TextSpan {
-            start: 0,
-            end: 16,
-            style: ResolvedTextStyle {
-                font_family: Some(FontFamily::new("monospace")),
-                ..Default::default()
-            },
-        });
-        assert_eq!(detect(&message.0, 9), None);
+        for family in ["monospace", "Brand Mono, ui-monospace"] {
+            message.0.spans.push(TextSpan {
+                start: 0,
+                end: 16,
+                style: ResolvedTextStyle {
+                    font_family: Some(FontFamily::new(family)),
+                    ..Default::default()
+                },
+            });
+            assert_eq!(detect(&message.0, 9), None);
+            message.0.spans.clear();
+        }
         let path = Message(AttributedText {
             text: "/tmp/2028-05-15/log".into(),
             ..Default::default()

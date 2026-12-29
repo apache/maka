@@ -19,7 +19,7 @@
 
 //! Actual current-Run capabilities for native history and ordered steering.
 use super::{Owner, access::RunAccess, now};
-use crate::executor::external::Inputs;
+use crate::executor::external::{Inputs, PreparedHistory};
 use futures_util::future::BoxFuture;
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
@@ -335,6 +335,48 @@ impl Inputs for NativeInputs {
             )
             .await
             .map_err(Error::Provider)
+        })
+    }
+    fn prepare_inline_or_resource<'a>(
+        &'a self,
+        task: ExternalTaskId,
+        last_delivered: Option<RunId>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<PreparedHistory, Error>> {
+        Box::pin(async move {
+            if self.current(task).await?.is_none() {
+                return Err(Error::Cancelled);
+            }
+            let cut = self
+                .cut
+                .get_or_try_init(|| self.history.capture_before(self.claim.run()))
+                .await
+                .map_err(persistence)?;
+            match crate::service::history::readable_context_bounded(
+                &self.history,
+                cut,
+                last_delivered,
+                self.access.spec().memory_admission
+                    == maka_agent_facts::memory::MemoryAdmission::Excluded,
+                max_bytes,
+                &self.owner.stop,
+            )
+            .await
+            .map_err(Error::Provider)?
+            {
+                crate::service::history::BoundedReadableContext::Empty => {
+                    Ok(PreparedHistory::Empty)
+                }
+                crate::service::history::BoundedReadableContext::Inline(text) => {
+                    Ok(PreparedHistory::Inline(text))
+                }
+                crate::service::history::BoundedReadableContext::Overflowed => {
+                    let fully_read =
+                        self.access
+                            .bind_external_history(task, cut.clone(), last_delivered);
+                    Ok(PreparedHistory::Resource(fully_read))
+                }
+            }
         })
     }
     fn steering_ready(&self, task: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>> {

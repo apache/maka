@@ -33,7 +33,9 @@ pub(crate) enum SourceRow {
 impl ListSourceRows {
     pub(crate) fn row(&self, byte: u64) -> SourceRow {
         let byte = byte.min(self.source_len);
-        if self.projection_len < self.source_len && byte >= self.projection_len {
+        if (self.provisional && self.rows.is_empty())
+            || (self.projection_len < self.source_len && byte >= self.projection_len)
+        {
             return SourceRow::Pending;
         }
         let mut forward = None::<(u64, u32)>;
@@ -504,6 +506,23 @@ mod tests {
             height: px(16.0),
             ..TextLine::default()
         }
+    }
+
+    #[test]
+    fn an_empty_provisional_excerpt_keeps_anchors_before_its_offset_pending() {
+        let source_offset = 4096;
+        let mut excerpt = ListSourceRows {
+            source_len: source_offset + 20,
+            projection_len: source_offset,
+            provisional: true,
+            ..Default::default()
+        };
+        assert_eq!(excerpt.row(120), SourceRow::Pending);
+        excerpt.projection_len = excerpt.source_len;
+        excerpt.provisional = false;
+        assert_eq!(excerpt.row(120), SourceRow::Closed);
+        excerpt.rows = vec![std::iter::once(source_offset..excerpt.source_len).collect()].into();
+        assert_eq!(excerpt.row(120), SourceRow::Row(0));
     }
 
     #[test]

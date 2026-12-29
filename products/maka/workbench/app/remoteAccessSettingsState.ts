@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, openUrl, platform, signal } from 'nsh';
+import { Clipboard, computed, openUrl, platform, signal } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
 import type { ServerUpdateRequest, ServerUpdateStatus } from './ServerUpdates';
 import type { HostUpdateRequest, HostUpdateStatus } from './HostUpdates';
@@ -27,6 +27,8 @@ import {
   buildUnifiedDevices,
   computeAccessSummary,
   isRemoteTurnOffUncertain,
+  parseJoinInviteRole,
+  resolveJoinRole,
   resolveQrChannels,
   resolveRemoteAccessAnchorSubpage,
   type ConnectComputerTab,
@@ -258,14 +260,21 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
 
   const joinInviteLink = signal('');
   const shareComputer = signal(true);
-  const joinExposeAsHost = () =>
-    status()?.directoryRole === 'none' &&
-    (!fleetServer() || !!fleetServer()?.serverUrl || shareComputer());
+  const inviteRole = computed(() => parseJoinInviteRole(joinInviteLink()));
   const joinDisplayName = signal<string | null>(null);
   const joinNoMirror = signal(false);
   const joinNoConfigSync = signal(false);
   const joinAllowInsecureHttp = signal(false);
   const joinBusy = signal(false);
+  const joinRole = computed(() =>
+    resolveJoinRole({
+      directoryRole: status()?.directoryRole,
+      fleet: fleetServer(),
+      inviteRole: inviteRole(),
+      shareComputer: shareComputer(),
+      busy: joinBusy(),
+    }),
+  );
   const joinError = signal('');
   const joinUrl = signal('');
   const joinPin = signal('');
@@ -1028,10 +1037,10 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
     setJoinInviteLink(raw: string) {
       joinInviteLink.set(raw);
       joinError.set('');
-      const role = new URLSearchParams(raw.trim().split('?')[1] ?? '').get('role');
+      const role = inviteRole();
       if (role === 'device' || role === 'host') shareComputer.set(role === 'host');
     },
-    joinExposeAsHost,
+    joinRole,
     setJoinExposeAsHost: shareComputer.set,
     joinDisplayName: () => joinDisplayName() ?? status()?.localComputerName ?? '',
     setJoinDisplayName: (value: string) => joinDisplayName.set(value),
@@ -1050,7 +1059,8 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
     },
     cancelLeaveServer: () => confirmingLeave.set(null),
     async joinServer() {
-      if (joinBusy()) return;
+      const { submission } = joinRole();
+      if (joinBusy() || submission === null) return;
       const run = generation;
       joinBusy.set(true);
       joinError.set('');
@@ -1059,7 +1069,7 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
           invitation: joinInviteLink().trim(),
           serverUrl: usingCode() ? joinUrl().trim() : null,
           certSha256: usingCode() ? joinPin().trim() || null : null,
-          exposeAsHost: joinExposeAsHost(),
+          exposeAsHost: submission === 'host',
           displayName: joinDisplayName()?.trim() || status()?.localComputerName,
           noMirror: joinNoMirror(),
           noConfigSync: joinNoConfigSync(),

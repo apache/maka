@@ -177,6 +177,7 @@ export function nativeDesktop() {
       tools,
       systemLabel: traySystemLabel,
       updateLabel: trayUpdateLabel,
+      moreToolsLabel: tr('More quick tools'),
       runSystem,
       runTool: (key) => {
         const current = untracked(trayActions);

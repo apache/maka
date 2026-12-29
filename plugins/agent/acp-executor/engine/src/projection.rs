@@ -313,12 +313,9 @@ impl Projection {
         Ok(())
     }
 
-    /// Only a confirmed normal finish completes the open text span.
-    pub async fn finish(&mut self, sink: &dyn OutputSink, completed: bool) -> Result<(), Error> {
+    pub async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
         self.finished = true;
-        if completed {
-            self.close_message(sink).await?;
-        }
+        self.close_message(sink).await?;
         let invocation_id = &self.invocation_id;
         for (id, tool) in &mut self.tools {
             if !tool.done {

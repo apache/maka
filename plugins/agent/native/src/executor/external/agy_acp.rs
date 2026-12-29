@@ -91,25 +91,30 @@ async fn wait_retry_backoff(
         () = tokio::time::sleep(delay) => Ok(()),
     }
 }
-const HOST_GUIDANCE: &str = "Use Maka MCP tools (mcp_maka_* or mcp_maka_exec) to read, write, \
-and edit workspace files, run commands, coordinate sessions and Rooms, ask the user questions \
-(AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's Read tool. \
-For read-only local attachment files or prior conversation context files provided in the prompt \
-outside the workspace, use Antigravity's built-in read_file tool (which natively supports text, \
-images, PDFs, video, and audio), since Maka's Read tool does not decode PDFs \
-and sandboxed workspace modes deny Host private task directories. Otherwise, avoid Antigravity's \
+const HOST_GUIDANCE_INLINE_OR_RESOURCE: &str = "Use Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+to read, write, and edit workspace files, run commands, coordinate sessions and Rooms, ask the user \
+questions (AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's \
+Read tool (in Code Mode, call tools.Read(...) inside mcp_maka_exec) and paginate using the returned \
+next value. Small prior conversation context is provided inline as untrusted evidence; larger prior \
+context is provided as a maka://runtime/external-history/... resource for Maka's Read tool. For \
+read-only local attachment files provided in the prompt outside the workspace (such as large PDFs, \
+audio, or video that exceed the inline media budget), use Antigravity's built-in read_file tool \
+(which natively supports text, images, PDFs, video, and audio), since Maka's Read tool does not \
+decode PDFs and sandboxed workspace modes deny Host private task directories. Otherwise, avoid \
+Antigravity's built-in file, terminal, and interactive question tools. You can use the built-in \
+search_web for web searches. Do not spawn subagents or leave background processes or tasks running. \
+Maka shuts down this agy process tree at the end of each turn.";
+const HOST_GUIDANCE_INLINE_ONLY: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+for Host actions (such as coordinating sessions and Rooms, asking the user questions \
+(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
+provided as a bounded, untrusted evidence tail in the prompt. It may be truncated; use SessionRead \
+or Recall when available if you need older messages, and do not assume an unavailable Read tool. \
+For read-only local attachment files provided in the prompt outside the workspace (such as large \
+PDFs, audio, or video that exceed the inline media budget), use Antigravity's built-in read_file \
+tool (which natively supports text, images, PDFs, video, and audio). Otherwise, avoid Antigravity's \
 built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
 web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
 down this agy process tree at the end of each turn.";
-const HOST_GUIDANCE_INLINE: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
-for Host actions (such as coordinating sessions and Rooms, asking the user questions \
-(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
-provided inline in the prompt; use SessionRead or Recall when available to inspect earlier \
-history. For read-only local attachment files provided in the prompt outside the workspace, use \
-Antigravity's built-in read_file tool (which natively supports text, images, PDFs, video, and \
-audio). Otherwise, avoid Antigravity's built-in file, terminal, and interactive question tools. \
-You can use the built-in search_web for web searches. Do not spawn subagents or leave background \
-processes or tasks running. Maka shuts down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -300,10 +305,11 @@ impl Protocol<'_> {
             .observe(io, self.output.as_ref(), &self.bridge)
             .await
             .map_err(unconfirmed)?;
-        if matches!(outcome, Outcome::Completed { .. })
-            && let Some(update) = instruction_update
-        {
-            self.journal.confirm_instructions(update).await?;
+        if matches!(outcome, Outcome::Completed { .. }) {
+            self.journal.confirm_deferred_delivery_if_read().await?;
+            if let Some(update) = instruction_update {
+                self.journal.confirm_instructions(update).await?;
+            }
         }
         self.journal.closed(outcome.clone()).await?;
         io.turn_finished();
@@ -464,9 +470,12 @@ fn turn_instructions(
     instructions: Option<&str>,
     delivery: history::HistoryDelivery,
 ) -> Cow<'static, str> {
+    // Antigravity never selects HistoryDelivery::File locally or over remote inference.
     let guidance = match delivery {
-        history::HistoryDelivery::File => HOST_GUIDANCE,
-        history::HistoryDelivery::Inline => HOST_GUIDANCE_INLINE,
+        history::HistoryDelivery::InlineOrResource | history::HistoryDelivery::File => {
+            HOST_GUIDANCE_INLINE_OR_RESOURCE
+        }
+        history::HistoryDelivery::InlineOnly => HOST_GUIDANCE_INLINE_ONLY,
     };
     match instructions.filter(|text| !text.trim().is_empty()) {
         Some(text) => format!("{guidance}\n\n{text}").into(),
@@ -875,7 +884,6 @@ impl Turn {
         if is_response(&event, self.prompt_id) {
             let result = &event["result"];
             let reason = result["stopReason"].as_str();
-            let completed = reason == Some("end_turn");
             let failure = match reason {
                 Some("end_turn" | "cancelled") => None,
                 Some("max_tokens" | "max_turn_requests" | "refusal") => reason,
@@ -892,7 +900,7 @@ impl Turn {
                 }
                 _ => return Err(Error::Unknown),
             };
-            self.projection.finish(output, completed).await?;
+            self.projection.finish(output).await?;
             if let Some(usage) = usage(result) {
                 let model_time_ms = self
                     .clock
@@ -1220,6 +1228,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_guidance_aligns_history_delivery_and_preserves_attachment_fallback() {
+        let guidance = turn_instructions(None, history::HistoryDelivery::InlineOrResource);
+        assert!(guidance.contains("maka://runtime/external-history/"));
+        assert!(guidance.contains("tools.Read(...)"));
+        assert!(guidance.contains("local attachment files"));
+        assert!(guidance.contains("read_file"));
+        assert!(!guidance.contains("prior conversation context files"));
+
+        let bounded = turn_instructions(None, history::HistoryDelivery::InlineOnly);
+        assert!(!bounded.contains("maka://runtime/external-history/"));
+        assert!(bounded.contains("do not assume an unavailable Read tool"));
+        assert!(bounded.contains("local attachment files"));
+        assert!(bounded.contains("read_file"));
+        assert!(!bounded.contains("prior conversation context files"));
+    }
+
+    #[test]
     fn agy_usage_includes_cache_in_input_once() {
         let report = usage(&json!({"usage": {
             "inputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 20,
@@ -1523,6 +1548,12 @@ mod tests {
 
     #[tokio::test]
     async fn live_turn_usage_binding_version_and_v7_v8_replay_parity() {
+        for reason in ["end_turn", "cancelled", "max_tokens"] {
+            assert_turn_replay(reason).await;
+        }
+    }
+
+    async fn assert_turn_replay(reason: &str) {
         use sha2::{Digest, Sha256};
 
         let binding = NativeBinding {
@@ -1539,11 +1570,23 @@ mod tests {
         };
         assert!(binding.supported());
 
-        let input_rows = [
+        let mut input_rows = vec![
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/"}}),
             json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]}}),
         ];
+        if reason == "cancelled" {
+            input_rows.push(
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}),
+            );
+        }
+        let thought = json!({
+            "method":"session/update",
+            "params":{"sessionId":"s1","update":{
+                "sessionUpdate":"agent_thought_chunk",
+                "content":{"type":"text","text":"After sleep"}
+            }}
+        });
         let step1_usage = json!({
             "method": "session/update",
             "params": {
@@ -1588,7 +1631,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 3,
             "result": {
-                "stopReason": "end_turn",
+                "stopReason": reason,
                 "usage": {
                     "inputTokens": 1200,
                     "outputTokens": 120,
@@ -1600,6 +1643,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
             json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}),
             step1_usage.clone(),
+            thought.clone(),
             step2_usage.clone(),
             prompt_resp.clone(),
         ];
@@ -1690,7 +1734,7 @@ mod tests {
 
         let (mut in_v8, mut out_v8) = make_streams("v8");
         let sink_v8 = UsageSink::default();
-        replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &sink_v8)
+        let replayed = replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &sink_v8)
             .await
             .unwrap();
         let v8_outputs: Vec<Output> = sink_v8
@@ -1705,8 +1749,20 @@ mod tests {
         live_turn.clock = Some(crate::model_time::ModelTime::new());
         let live_sink = UsageSink::default();
         live_turn.event(step1_usage, &live_sink).await.unwrap();
+        live_turn.event(thought, &live_sink).await.unwrap();
         live_turn.event(step2_usage, &live_sink).await.unwrap();
-        live_turn.event(prompt_resp, &live_sink).await.unwrap();
+        let outcome = live_turn
+            .event(prompt_resp, &live_sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replay::same_outcome(&outcome, &replayed));
+        assert!(matches!(
+            (reason, outcome),
+            ("end_turn", Outcome::Completed { message_id: None })
+                | ("cancelled", Outcome::Cancelled { .. })
+                | ("max_tokens", Outcome::Failed { .. })
+        ));
         let live_outputs: Vec<Output> = live_sink
             .events
             .lock()
@@ -1716,7 +1772,17 @@ mod tests {
             .collect();
 
         assert_eq!(v8_outputs, live_outputs);
-        assert_eq!(prefix_hash(&v8_outputs), prefix_hash(&live_outputs));
+        assert!(matches!(
+            live_outputs.last(),
+            Some(Output::MessageEnd { .. })
+        ));
+        let count = replay::Count::new(live_outputs.len() as u64);
+        in_v8.rewind().await.unwrap();
+        out_v8.rewind().await.unwrap();
+        replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &count)
+            .await
+            .unwrap();
+        assert_eq!(count.prefix(), prefix_hash(&live_outputs));
     }
 
     #[tokio::test]
@@ -1914,19 +1980,11 @@ mod tests {
                 .unwrap(),
             );
             let endpoint = mcp::Endpoint::open("test-session".into()).await.unwrap();
-            let proxy = tools::RemoteToolProxy {
-                definitions: vec![json!({
-                    "name": "Read",
-                    "description": "Read a file",
-                    "inputSchema": {"type": "object", "properties": {}}
-                })],
-                history_file_delivery: false,
-                finish: CancellationToken::new(),
-                invoke: Arc::new(|_, _, _| {
-                    Box::pin(async { (json!({"isError": false, "content": []}), None) })
-                }),
-            };
-            let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+            let tools = tools::with_nested_read();
+            let delivery = HistoryDelivery::for_antigravity(&tools);
+            let bridge = endpoint
+                .bind(tools, dir.path().join("mcp"), delivery)
+                .unwrap();
             let binding = Arc::new(DummyBinding {
                 retired: CancellationToken::new(),
                 stop: CancellationToken::new(),
@@ -1949,7 +2007,28 @@ mod tests {
         }
     }
 
-    async fn call_mcp_list_tools(params: &Value) {
+    #[tokio::test]
+    async fn local_agy_bridge_keeps_nested_read_history_guidance() {
+        let harness = PrepareHarness::new(None).await;
+        let bridge = &harness.bridge;
+        assert!(bridge.definitions().iter().all(|d| d["name"] != "Read"));
+        assert_eq!(bridge.history_delivery(), HistoryDelivery::InlineOrResource);
+        let guidance = turn_instructions(None, bridge.history_delivery());
+        assert!(guidance.contains("untrusted evidence"));
+        assert!(guidance.contains("paginate"));
+        let (_, params) = open_params(
+            &harness.cwd,
+            &bridge.url,
+            bridge.bearer(),
+            None,
+            Some(&guidance),
+        );
+        let init = call_mcp_list_tools(&params).await;
+        assert!(init.contains("paginate with the returned `next`"));
+        harness.endpoint.finish().await.unwrap();
+    }
+
+    async fn call_mcp_list_tools(params: &Value) -> String {
         let server = &params["mcpServers"][0];
         let url = server["url"].as_str().expect("mcp server url");
         let auth = server["headers"][0]["value"]
@@ -1983,7 +2062,7 @@ mod tests {
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let _ = init_resp.text().await.unwrap();
+        let init = init_resp.text().await.unwrap();
 
         let mut notify_req = client
             .post(url)
@@ -2031,6 +2110,7 @@ mod tests {
         let body: Value = serde_json::from_str(payload)
             .unwrap_or_else(|err| panic!("unexpected mcp tools/list body {text:?}: {err}"));
         assert!(body["result"]["tools"].is_array());
+        init
     }
 
     fn init_response() -> Value {

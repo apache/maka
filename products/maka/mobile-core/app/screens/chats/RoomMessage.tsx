@@ -577,32 +577,30 @@ export function RoomTranscriptItem(
                   }
                 >
                   <If when={props.message.content.text}>
-                    <View selectable ios={{ detectSelectionData: true }}>
-                      <If
-                        when={!sender()}
-                        else={
-                          <ChatMarkdown
-                            selectable
-                            markdown={props.message.content.text}
-                            styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                            onShareFile={props.onShareFile}
-                            onLinkPress={({ url }) => props.onLink(url)}
-                          />
-                        }
+                    <If
+                      when={!sender()}
+                      else={
+                        <ChatMarkdown
+                          selectable
+                          markdown={props.message.content.text}
+                          styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                          onShareFile={props.onShareFile}
+                          onLinkPress={({ url }) => props.onLink(url)}
+                        />
+                      }
+                    >
+                      <UserMessageBody
+                        text={humanText}
+                        expanded={props.expanded}
+                        onToggle={props.onToggle}
                       >
-                        <UserMessageBody
-                          text={humanText}
-                          expanded={props.expanded}
-                          onToggle={props.onToggle}
-                        >
-                          <UserText
-                            text={props.message.content.text}
-                            plain={humanText()}
-                            onLink={props.onLink}
-                          />
-                        </UserMessageBody>
-                      </If>
-                    </View>
+                        <UserText
+                          text={props.message.content.text}
+                          plain={humanText()}
+                          onLink={props.onLink}
+                        />
+                      </UserMessageBody>
+                    </If>
                   </If>
                   <HistoryAttachments
                     items={props.message.content.attachments}

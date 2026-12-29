@@ -752,7 +752,8 @@ impl DeferredHistory {
         last_delivered: Option<maka_agent_facts::durable::RunId>,
         message: &mut String,
     ) -> Result<(), Error> {
-        self.delivery
+        let _ = self
+            .delivery
             .apply(
                 self.inputs.as_ref(),
                 self.task_id,
@@ -760,7 +761,8 @@ impl DeferredHistory {
                 &self.material_root,
                 message,
             )
-            .await
+            .await?;
+        Ok(())
     }
 }
 
