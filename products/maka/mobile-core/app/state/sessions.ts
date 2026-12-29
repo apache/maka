@@ -79,6 +79,8 @@ import {
   agentLookupInput,
   catalogWatchGate,
   mergeUnreadRows,
+  unreadCatalogReady,
+  readConfirmation,
   type RemovalChoice,
 } from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
@@ -649,9 +651,22 @@ export function watchUnreadChats(enabled: () => boolean, active: () => boolean) 
   effect(() => {
     const targets = roots();
     const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
-    const watching = enabled() && active();
+    const inUnread = enabled();
+    const watching = inUnread && active();
+    const agentless = new Set(
+      scopedHosts()
+        .filter(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host && !hasAgentEndpoint(host);
+        })
+        .map(({ rootId }) => rootId),
+    );
     untracked(() => {
-      pages.update((prev) => new Map([...prev].filter(([rootId]) => scoped.has(rootId))));
+      pages.update((prev) =>
+        inUnread
+          ? new Map([...prev].filter(([rootId]) => scoped.has(rootId) && !agentless.has(rootId)))
+          : new Map(),
+      );
       for (const [rootId, watch] of watches) {
         const target = targets.find((item) => item.rootId === rootId);
         if (
@@ -675,16 +690,23 @@ export function watchUnreadChats(enabled: () => boolean, active: () => boolean) 
     if (!enabled()) return base;
     const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
     const loaded = new Map<string, ScopedSession[]>();
+    for (const { rootId } of scopedHosts()) {
+      if (activeHostInfo(rootId)) loaded.set(rootId, []);
+    }
     for (const [rootId, page] of pages()) {
-      if (scoped.has(rootId) && page.items)
+      const host = activeHostInfo(rootId);
+      if (scoped.has(rootId) && page.items && (!host || hasAgentEndpoint(host)))
         loaded.set(
           rootId,
           page.items.filter(
-            (item) => item.session.hasUnread && !isKnownHostBakaSession(rootId, item.session.id),
+            ({ rootId, session }) =>
+              session.hasUnread && !isKnownHostBakaSession(rootId, session.id),
           ),
         );
     }
-    return mergeUnreadRows(base, loaded).sort(compareSessionHeads);
+    return mergeUnreadRows(base, loaded)
+      .filter(({ rootId, session }) => !isKnownHostBakaSession(rootId, session.id))
+      .sort(compareSessionHeads);
   });
   return {
     rows,
@@ -696,17 +718,18 @@ export function watchUnreadChats(enabled: () => boolean, active: () => boolean) 
         : { kind: 'idle' as const };
     },
     ready: () =>
-      scopedHosts().every(({ rootId }) => {
-        const host = activeHostInfo(rootId);
-        if (host && !hasAgentEndpoint(host) && !sessionsByHost()[rootId]?.snapshot) return true;
-        const page = pages().get(rootId);
-        return (
-          !!host &&
-          hasAgentEndpoint(host) &&
-          page?.kind === 'idle' &&
-          page.generation === host.generation
-        );
-      }),
+      unreadCatalogReady(
+        scopedHosts().map(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host
+            ? {
+                generation: host.generation,
+                hasAgent: hasAgentEndpoint(host),
+                page: pages().get(rootId),
+              }
+            : null;
+        }),
+      ),
     retry: (rootId?: string) => {
       for (const target of roots()) {
         if (rootId && target.rootId !== rootId) continue;
@@ -856,10 +879,7 @@ async function submitRead(
     { sessionId, messageId },
     { rootId, generation },
   );
-  if (result.kind === 'rejected')
-    throw new Error('Host rejected markRead', { cause: result.reason });
-  const { session } = result;
-  return session.id === sessionId && !session.hasUnread && session.lastReadMessageId === messageId;
+  return readConfirmation(result, sessionId, messageId);
 }
 
 function applyReadConfirmations(
@@ -918,7 +938,6 @@ export async function markSessionsRead(
         try {
           if (await submitRead(rootId, generation, sessionId, messageId))
             confirmed.set(sessionId, messageId);
-          else failed = true;
         } catch (cause) {
           failed = true;
           console.warn('Could not mark chat as read', cause);

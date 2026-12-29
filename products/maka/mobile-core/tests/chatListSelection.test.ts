@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { groupLogicalProjects } from '../../workbench/app/scopedRoots.ts';
 import {
   adjacentChat,
   adjacentChatKey,
@@ -42,6 +43,9 @@ import {
   catalogWatchGate,
   includeRoomAgents,
   mergeUnreadRows,
+  readConfirmation,
+  unreadCatalogReady,
+  isUnreadProjectSession,
   roomRemovalPlan,
 } from '../app/state/sessionCatalogCore.ts';
 
@@ -462,6 +466,121 @@ test('unread windows replace stale tails and include off-page chats without losi
         },
       ],
     ],
+  );
+});
+
+test('unread project groups exclude read sessions without losing the Pending count', () => {
+  const item = (id: string, path: string, hasUnread: boolean, activity: 'waiting' | 'idle') => ({
+    rootId: 'a',
+    key: 'a::' + id,
+    session: {
+      id,
+      title: id,
+      kind: 'agent' as const,
+      workspace: { path },
+      hasUnread,
+      activity,
+      archived: false,
+      pinned: false,
+      updatedAt: 1,
+    },
+  });
+  const pending = item('pending', '/pending', false, 'waiting');
+  const readInProject = item('read', '/unread', false, 'idle');
+  const unread = item('unread', '/unread', true, 'idle');
+  const rows = mergeUnreadRows([pending, readInProject], new Map([['a', [unread]]]));
+  const projectRows = rows
+    .filter(({ session }) => isUnreadProjectSession(session))
+    .map(({ rootId, session }) => ({
+      ref: { rootId, sessionId: session.id, kind: session.kind },
+      session,
+    }));
+  const projects = groupLogicalProjects(projectRows, new Map(), new Map()).filter(
+    (group) => group.sessions.length,
+  );
+  assert.deepEqual(
+    projects.map((group) => [group.name, group.sessions.map(({ session }) => session.id)]),
+    [['/unread', ['unread']]],
+  );
+  assert.equal(rows.filter(({ session }) => chatTabMembership(session, false).attention).length, 1);
+  assert.equal(isUnreadProjectSession({ hasUnread: true, archived: true }), false);
+  assert.equal(isUnreadProjectSession({ hasUnread: true, homeRoom: {} }), false);
+});
+
+test('agentless cached unread rows are not submitted while online agents remain writable', () => {
+  const item = (rootId: string, id: string, hasUnread: boolean) => ({
+    rootId,
+    key: rootId + '::' + id,
+    session: { id, hasUnread, archived: false, tailMessageId: 'tail' },
+  });
+  const old = item('disabled', 'old', true);
+  const pending = item('disabled', 'pending', false);
+  const current = item('a', 'current', true);
+  const rows = mergeUnreadRows(
+    [old, pending],
+    new Map([
+      ['disabled', []],
+      ['a', [current]],
+    ]),
+  );
+  assert.deepEqual(rows, [pending, current]);
+  assert.equal(canMarkUnreadRows(rows, hosts), true);
+  assert.deepEqual(
+    [...unreadTargets(rows, hosts)],
+    [['a', { generation: 1, messages: [{ sessionId: 'current', messageId: 'tail' }] }]],
+  );
+});
+
+test('unread readiness skips agentless hosts but never offline or stale agent pages', () => {
+  const agentless = {
+    generation: 4,
+    hasAgent: false,
+    page: { generation: 3, kind: 'failed' as const },
+  };
+  const ready = { generation: 8, hasAgent: true, page: { generation: 8, kind: 'idle' as const } };
+  assert.equal(unreadCatalogReady([]), false);
+  assert.equal(unreadCatalogReady([agentless, ready]), true);
+  assert.equal(unreadCatalogReady([agentless, null]), false);
+  assert.equal(
+    unreadCatalogReady([agentless, { ...ready, page: { generation: 7, kind: 'idle' } }]),
+    false,
+  );
+  assert.equal(
+    unreadCatalogReady([agentless, { ...ready, page: { generation: 8, kind: 'syncing' } }]),
+    false,
+  );
+});
+
+test('observed advanced tails remain unread without turning successful RPCs into rejections', () => {
+  const observed = {
+    kind: 'observed' as const,
+    session: {
+      id: 'chat',
+      hasUnread: false,
+      lastReadMessageId: 'old',
+    } as import('../app/bridge.ts').AgentSession,
+  };
+  assert.equal(readConfirmation(observed, 'chat', 'old'), true);
+  assert.equal(
+    readConfirmation(
+      { ...observed, session: { ...observed.session, hasUnread: true } },
+      'chat',
+      'old',
+    ),
+    false,
+  );
+  assert.equal(
+    readConfirmation(
+      { ...observed, session: { ...observed.session, lastReadMessageId: 'new' } },
+      'chat',
+      'old',
+    ),
+    false,
+  );
+  const reason = 'session_unavailable' as const;
+  assert.throws(
+    () => readConfirmation({ kind: 'rejected', reason }, 'chat', 'old'),
+    (error) => error instanceof Error && error.cause === reason,
   );
 });
 

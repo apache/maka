@@ -32,6 +32,7 @@ import {
 import { hasAgentEndpoint, hostQuery, type ServiceMethods } from '../bridge';
 import { activeHostInfo, hostById, savedHosts, scopedHosts, selectedScopeRootId } from './hostPool';
 import { hapticSelection } from './preferences';
+import { isUnreadProjectSession } from './sessionCatalogCore';
 import { type ScopedSession, listHostProjects, showingArchivedSessions } from './sessions';
 
 type Revisions = ServiceMethods['agent']['gitRevisions']['output'];
@@ -170,7 +171,7 @@ export type ProjectDisclosure = {
   limited: boolean;
 };
 
-export function createChatProjects(catalogSessions: () => ScopedSession[]) {
+export function createChatProjects(catalogSessions: () => ScopedSession[], unread: () => boolean) {
   const open = signal(false);
   const selection = signal<'grouped' | ProjectChoice | null>(null);
   const collapsed = signal(new Map<string, ScopedCatalogRow | null>());
@@ -182,10 +183,10 @@ export function createChatProjects(catalogSessions: () => ScopedSession[]) {
     return choice === 'grouped' ? choice : choice?.key;
   };
   const enabled = computed(() => open() || selection() !== null);
-  const catalogRows = (limit = Infinity) => {
+  const catalogRows = (limit = Infinity, unreadOnly = false) => {
     const result: ScopedCatalogRow[] = [];
     for (const { rootId, session } of catalogSessions()) {
-      if (session.kind !== 'agent') continue;
+      if (session.kind !== 'agent' || (unreadOnly && !isUnreadProjectSession(session))) continue;
       result.push({
         ref: { rootId, sessionId: session.id, kind: session.kind },
         session,
@@ -215,7 +216,9 @@ export function createChatProjects(catalogSessions: () => ScopedSession[]) {
       (group) => group.sessions.length,
     );
   };
-  const groups = computed(() => groupRows(rows()));
+  const groups = computed(() =>
+    groupRows(unread() ? rows().filter(({ session }) => isUnreadProjectSession(session)) : rows()),
+  );
   const publish = () =>
     batch(() => {
       version.update((n) => n + 1);
@@ -304,7 +307,7 @@ export function createChatProjects(catalogSessions: () => ScopedSession[]) {
     };
   });
 
-  const preview = computed(() => catalogRows(24), {
+  const preview = computed(() => catalogRows(24, unread()), {
     equals: (a, b) =>
       a?.length === b.length &&
       a.every(({ ref, session }, i) => {
@@ -329,9 +332,10 @@ export function createChatProjects(catalogSessions: () => ScopedSession[]) {
       const name = projectName(group);
       if (names.has(name)) duplicates.add(name);
       names.add(name);
-      if (filtering) {
+    }
+    if (filtering) {
+      for (const group of unread() ? groupRows(rows()) : candidates)
         for (const row of group.sessions) bySession.set(row.session, group);
-      }
     }
     return { bySession, duplicates, candidates };
   });
@@ -378,7 +382,7 @@ export function createChatProjects(catalogSessions: () => ScopedSession[]) {
 
   const chooseShortcut = (key: string, checkout: ProjectCheckout) => {
     // A displayed shortcut can have moved out of the preview or resolved to a repo.
-    const current = enabled() ? groups() : groupRows(catalogRows());
+    const current = enabled() ? groups() : groupRows(catalogRows(Infinity, unread()));
     const group =
       current.find((item) => item.key === key) ??
       (!key.startsWith('repo:') &&

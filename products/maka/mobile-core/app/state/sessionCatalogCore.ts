@@ -69,6 +69,43 @@ export function mergeUnreadRows<
   return [...rows.values()];
 }
 
+export function isUnreadProjectSession(session: {
+  hasUnread?: boolean;
+  archived?: boolean;
+  homeRoom?: unknown;
+}) {
+  return Boolean(session.hasUnread && !session.archived && !session.homeRoom);
+}
+
+export function unreadCatalogReady(
+  hosts: readonly ({
+    generation: number;
+    hasAgent: boolean;
+    page?: { generation: number; kind: 'idle' | 'syncing' | 'failed' };
+  } | null)[],
+) {
+  return (
+    hosts.length > 0 &&
+    hosts.every(
+      (host) =>
+        host !== null &&
+        (!host.hasAgent ||
+          (host.page?.kind === 'idle' && host.page.generation === host.generation)),
+    )
+  );
+}
+
+export function readConfirmation(
+  result: ServiceMethods['agent']['markRead']['output'],
+  sessionId: string,
+  messageId: string,
+) {
+  if (result.kind === 'rejected')
+    throw new Error('Host rejected markRead', { cause: result.reason });
+  const { session } = result;
+  return session.id === sessionId && !session.hasUnread && session.lastReadMessageId === messageId;
+}
+
 export function catalogWatchGate<T extends { revision: string }>(deliver: (page: T) => void) {
   let revision: string | undefined;
   let pending: T | undefined;

@@ -23,7 +23,13 @@ import { Sheet } from 'nsh/base';
 import { catalogPager } from './catalogPager';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
-import { hostListStatus, scopedHosts, selectedScopeRootId } from '../../state/hostPool';
+import {
+  hostConnectionProgress,
+  hostStatusText,
+  hostListStatus,
+  scopedHosts,
+  selectedScopeRootId,
+} from '../../state/hostPool';
 import {
   canLoadMoreSessions,
   hostSessionSync,
@@ -126,6 +132,9 @@ export function ProjectFilter(props: {
     scopedHosts().some(({ rootId }) => props.unreadSync(rootId).kind === 'failed');
   const statusText = () => {
     if (unreadFailed()) return;
+    const reconnecting =
+      props.unread() && scopedHosts().find(({ rootId }) => hostConnectionProgress(rootId));
+    if (reconnecting) return hostStatusText(reconnecting.rootId);
     if (listStatus() === 'connecting') return tr('Connecting…');
     if (listStatus() === 'offline') return tr('Computer is offline');
     if (

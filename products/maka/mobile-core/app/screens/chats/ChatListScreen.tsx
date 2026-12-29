@@ -1395,7 +1395,7 @@ export function ChatListScreen(props: {
   const unreadView = () =>
     platform.os === 'ios' && category() === 'unread' && !showingArchivedSessions();
   const inbox = watchUnreadChats(unreadView, props.active);
-  const projects = createChatProjects(inbox.rows);
+  const projects = createChatProjects(inbox.rows, unreadView);
   const canPage = () => !unreadView() && canLoadMoreSessions();
   const listScope = computed(() =>
     JSON.stringify([
@@ -1490,7 +1490,13 @@ export function ChatListScreen(props: {
         );
     const combined = includeRoomAgents(rows, agents);
     return unreadView()
-      ? combined.filter(({ rootId, session }) => !isKnownHostBakaSession(rootId, session.id))
+      ? combined.filter(({ rootId, session }) => {
+          const host = activeHostInfo(rootId);
+          return (
+            !isKnownHostBakaSession(rootId, session.id) &&
+            !(session.hasUnread && host && !hasAgentEndpoint(host))
+          );
+        })
       : combined;
   });
   const sections = computed(() => {
@@ -1524,6 +1530,13 @@ export function ChatListScreen(props: {
     }
     return { ...result, counts, projects: [...byProject.values()] };
   });
+  const firstSection = () => {
+    const { attention, working, pinned, projects: groups } = sections();
+    if (attention.length) return 'attention';
+    if (working.length) return 'working';
+    if (pinned.length) return 'pinned';
+    return groups.length ? 'project:' + groups[0].group.key : 'recent';
+  };
   const disclosure = (group: LogicalProjectGroup) =>
     category() === 'unread' || sessionSearchQuery().trim() ? undefined : projects.disclosure(group);
   function* visibleRows() {
@@ -1652,13 +1665,16 @@ export function ChatListScreen(props: {
         .filter(({ connection }) => hasAgentEndpoint(connection))
         .map(({ host, connection }) => [host.rootId, connection.generation]),
     );
-  const canMarkAllRead = () =>
-    inbox.ready() &&
-    scopedHosts().every(
-      ({ rootId }) =>
-        !unreadGenerations().has(rootId) || activeHostBakaSessionId(rootId) !== undefined,
-    ) &&
-    canMarkUnreadRows(visibleRows(), unreadGenerations());
+  const canMarkAllRead = () => {
+    const generations = unreadGenerations();
+    return (
+      inbox.ready() &&
+      scopedHosts().every(
+        ({ rootId }) => !generations.has(rootId) || activeHostBakaSessionId(rootId) !== undefined,
+      ) &&
+      canMarkUnreadRows(visibleRows(), generations)
+    );
+  };
   const markAllRead = async () => {
     if (marking() || !unreadView() || !canMarkAllRead()) return;
     const targets = unreadTargets(visibleRows(), unreadGenerations());
@@ -1681,18 +1697,22 @@ export function ChatListScreen(props: {
   const MarkAllReadButton = () => (
     <If when={unreadView() && !selection.editingLayout() && sections().counts.unread > 0}>
       <Button
-        accessibilityLabel={marking() ? tr('Loading…') : tr('Mark all as read')}
+        accessibilityLabel={tr('Mark all as read')}
+        accessibilityState={{ busy: marking() }}
         disabled={marking() || !canMarkAllRead()}
+        disabledStyle={{ opacity: marking() ? 1 : 0.45 }}
+        hitSlop={{ top: 13, bottom: 13, left: 4, right: 4 }}
         onPress={() => void markAllRead()}
-        style={{
-          minHeight: 44,
-          justifyContent: 'center',
-          opacity: marking() || !canMarkAllRead() ? 0.45 : 1,
-        }}
+        style={{ justifyContent: 'center' }}
       >
-        <Text style={{ ...type.footnote, color: token('primary') }}>
-          {marking() ? tr('Loading…') : tr('Mark all as read')}
+        <Text style={{ ...type.footnote, color: token('primary'), opacity: marking() ? 0 : 1 }}>
+          {tr('Mark all as read')}
         </Text>
+        <If when={marking()}>
+          <View style={{ position: 'absolute', right: 0, left: 0, alignItems: 'flex-end' }}>
+            <ShimmerText text={tr('Loading…')} style={type.footnote} />
+          </View>
+        </If>
       </Button>
     </If>
   );
@@ -2545,15 +2565,16 @@ export function ChatListScreen(props: {
 
           <If
             when={
-              unreadView() && (hasAnySessions() || canCompose() || listStatus() === 'connecting')
+              unreadView() &&
+              (hasAnySessions() ||
+                canCompose() ||
+                listStatus() === 'connecting' ||
+                scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId)))
             }
           >
             <Each
               of={scopedHosts().filter(
-                ({ rootId }) =>
-                  !activeHostInfo(rootId) &&
-                  !manualHostConnection(rootId) &&
-                  !hostConnectionProgress(rootId),
+                ({ rootId }) => !activeHostInfo(rootId) && !manualHostConnection(rootId),
               )}
               key={(host) => host.rootId}
             >
@@ -2561,7 +2582,7 @@ export function ChatListScreen(props: {
                 <BannerNotice
                   title={host().hostName}
                   detail={hostStatusText(host().rootId)}
-                  actionLabel={tr('Connect')}
+                  actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
                   onAction={() => void connectSavedHost(host().rootId)}
                 />
               )}
@@ -2572,7 +2593,7 @@ export function ChatListScreen(props: {
             selection={selection}
             pointerRow={pointerRow}
             title={tr('Needs Attention')}
-            headerTrailing={<MarkAllReadButton />}
+            headerTrailing={firstSection() === 'attention' ? <MarkAllReadButton /> : undefined}
             items={sections().attention}
             onOpen={openRow}
             onDelete={onDelete}
@@ -2583,7 +2604,7 @@ export function ChatListScreen(props: {
             selection={selection}
             pointerRow={pointerRow}
             title={tr('Running')}
-            headerTrailing={!sections().attention.length ? <MarkAllReadButton /> : undefined}
+            headerTrailing={firstSection() === 'working' ? <MarkAllReadButton /> : undefined}
             items={sections().working}
             onOpen={openRow}
             onDelete={onDelete}
@@ -2594,11 +2615,7 @@ export function ChatListScreen(props: {
             selection={selection}
             pointerRow={pointerRow}
             title={tr('Pinned')}
-            headerTrailing={
-              !sections().attention.length && !sections().working.length ? (
-                <MarkAllReadButton />
-              ) : undefined
-            }
+            headerTrailing={firstSection() === 'pinned' ? <MarkAllReadButton /> : undefined}
             items={sections().pinned}
             onOpen={openRow}
             onDelete={onDelete}
@@ -2664,10 +2681,7 @@ export function ChatListScreen(props: {
                 pointerRow={pointerRow}
                 title={projects.title(section().group)}
                 headerTrailing={
-                  !sections().attention.length &&
-                  !sections().working.length &&
-                  !sections().pinned.length &&
-                  sections().projects[0]?.group.key === section().group.key ? (
+                  firstSection() === 'project:' + section().group.key ? (
                     <MarkAllReadButton />
                   ) : undefined
                 }
@@ -2690,14 +2704,7 @@ export function ChatListScreen(props: {
                   ? tr('Archived')
                   : tr('Recent')
             }
-            headerTrailing={
-              !sections().attention.length &&
-              !sections().working.length &&
-              !sections().pinned.length &&
-              !sections().projects.length ? (
-                <MarkAllReadButton />
-              ) : undefined
-            }
+            headerTrailing={firstSection() === 'recent' ? <MarkAllReadButton /> : undefined}
             items={sections().recent}
             onOpen={openRow}
             onDelete={onDelete}
@@ -2768,6 +2775,8 @@ export function ChatListScreen(props: {
               !refreshingEmptyList() &&
               !scopedSessionLoad().failed &&
               listStatus() === 'offline' &&
+              (!unreadView() ||
+                !scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId))) &&
               (platform.os === 'ios' || offlineMirroredHosts().length === 0)
             }
           >
