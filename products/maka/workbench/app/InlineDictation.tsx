@@ -431,8 +431,8 @@ export function DictationLivePreview(props: {
   const finalizing = () => props.state.phase() === 'upload';
   const fontSize = props.compact ? fontSizes.small : fontSizes.secondary;
   const maxLines = props.compact ? 2 : 3;
-  const horizontalPadding = props.compact ? 10 : 10;
-  const textWidth = signal(props.compact ? 420 : 540);
+  const horizontalPadding = 2;
+  const textWidth = signal(props.compact ? 440 : 540);
   const visible = () =>
     slicePreviewTailForViewport(preview().stableText, preview().unstableTail, {
       widthPx: textWidth(),
@@ -452,9 +452,7 @@ export function DictationLivePreview(props: {
         alignItems: 'flex-start',
         gap: 8,
         paddingHorizontal: horizontalPadding,
-        paddingVertical: props.compact ? 5 : 6,
-        borderRadius: radius(8),
-        backgroundColor: C.chrome,
+        paddingVertical: props.compact ? 2 : 4,
       }}
     >
       <If when={finalizing()}>

@@ -617,7 +617,10 @@ impl StreamingVoiceCoordinator {
         let effective_max_bytes = config.session.max_audio_bytes.min(caps.max_audio_bytes);
         let effective_max_duration_ms = config.session.max_duration_ms.min(caps.max_duration_ms);
         let effective_max_samples = format.samples_for_duration_ms(effective_max_duration_ms);
-        let session = engine.start_session(config.session).await?;
+        let mut session = engine.start_session(config.session).await?;
+        if tracker.is_some() {
+            session.set_external_vad_attached();
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(config.command_channel_capacity);
         let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);

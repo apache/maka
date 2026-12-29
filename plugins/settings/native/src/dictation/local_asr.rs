@@ -2072,7 +2072,10 @@ impl VoiceEngine for LocalWhisperEngine {
             config.validate()?;
             let max_bytes = config.max_audio_bytes.min(caps.max_audio_bytes);
             let max_duration_ms = config.max_duration_ms.min(caps.max_duration_ms);
-            let external_vad = config.vad.is_some();
+            // Only defer speech activation to `on_speech_started()` once an external VAD
+            // driver explicitly binds via `set_external_vad_attached()`. Direct callers of
+            // `start_session()` with default `vad: Some(..)` remain self-activating.
+            let external_vad = false;
             let pre_roll_samples = config
                 .vad
                 .as_ref()
@@ -2308,6 +2311,10 @@ impl Drop for LocalWhisperSession {
 impl VoiceSession for LocalWhisperSession {
     fn state(&self) -> VoiceSessionState {
         self.lifecycle.state()
+    }
+
+    fn set_external_vad_attached(&mut self) {
+        self.external_vad = true;
     }
 
     fn on_speech_started(&mut self) {
@@ -3921,6 +3928,43 @@ mod tests {
             .await
             .unwrap();
         let fin = coordinator.finish().await.unwrap();
+        assert_eq!(
+            fin,
+            TranscriptEvent::Final {
+                text: "你好".into(),
+                refined: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn local_whisper_direct_start_session_with_default_vad_config_does_not_drop_audio() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = MockWhisperBackend::new(vec![10, 11, WHISPER_DEFAULT_EOT]);
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                make_test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker);
+
+        // Caller uses default VoiceSessionConfig (vad: Some(..)) directly without attaching
+        // an external VAD driver via set_external_vad_attached(): audio beyond pre_roll_samples
+        // must still be transcribed rather than silently dropped.
+        let mut session = engine
+            .start_session(VoiceSessionConfig {
+                language_hint: Some("zh".into()),
+                ..VoiceSessionConfig::default()
+            })
+            .await
+            .unwrap();
+
+        let speech = vec![1200i16; WHISPER_SAMPLE_RATE];
+        session
+            .push_audio(AudioChunk::pcm_16khz_mono(speech, Some(0)).unwrap())
+            .await
+            .unwrap();
+        let fin = session.finish().await.unwrap();
         assert_eq!(
             fin,
             TranscriptEvent::Final {

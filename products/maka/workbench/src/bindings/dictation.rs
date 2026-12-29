@@ -314,11 +314,17 @@ async fn run_pcm_pump(
     mut pcm_rx: mpsc::Receiver<Vec<i16>>,
     mut coordinator: StreamingVoiceCoordinator,
     cancelled: CancellationToken,
+    dropped_pcm: Arc<AtomicBool>,
 ) -> PcmPumpOutcome {
     let mut pushed_samples = 0usize;
     let mut fatal_error: Option<String> = None;
 
     loop {
+        if dropped_pcm.load(Ordering::Acquire) {
+            let _ = coordinator.cancel().await;
+            break;
+        }
+
         let first = tokio::select! {
             biased;
             _ = cancelled.cancelled() => {
@@ -330,6 +336,11 @@ async fn run_pcm_pump(
                 None => break,
             },
         };
+
+        if dropped_pcm.load(Ordering::Acquire) {
+            let _ = coordinator.cancel().await;
+            break;
+        }
 
         let mut batch = first;
         while batch.len() < MAX_COALESCED_SAMPLES {
@@ -347,6 +358,11 @@ async fn run_pcm_pump(
         let mut stop_loop = false;
         let mut offset = 0usize;
         while offset < batch.len() {
+            if dropped_pcm.load(Ordering::Acquire) {
+                let _ = coordinator.cancel().await;
+                stop_loop = true;
+                break;
+            }
             let end = (offset + MAX_COALESCED_SAMPLES).min(batch.len());
             let slice = batch[offset..end].to_vec();
             offset = end;
@@ -506,6 +522,7 @@ fn serialize_stream_event(envelope: SequencedVoiceEvent) -> serde_json::Value {
 struct StreamingSessionBridge {
     pump_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<PcmPumpOutcome>>>,
     events_rx: tokio::sync::Mutex<Option<StreamingEventReceiver>>,
+    cancel_handle: VoiceCancellationHandle,
     finishing: Arc<AtomicBool>,
     dropped_pcm: Arc<AtomicBool>,
 }
@@ -748,13 +765,19 @@ impl MessageDictation {
                     let finishing = coordinator.finishing_handle();
                     let dropped_pcm = Arc::new(AtomicBool::new(false));
                     let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(PCM_CHANNEL_CAPACITY);
-                    let pump_task = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled));
+                    let pump_task = tokio::spawn(run_pcm_pump(
+                        pcm_rx,
+                        coordinator,
+                        cancelled,
+                        dropped_pcm.clone(),
+                    ));
                     Ok::<_, String>((
                         (pcm_tx, dropped_pcm.clone()),
-                        cancel_handle,
+                        cancel_handle.clone(),
                         Arc::new(StreamingSessionBridge {
                             pump_task: tokio::sync::Mutex::new(Some(pump_task)),
                             events_rx: tokio::sync::Mutex::new(Some(events_rx)),
+                            cancel_handle,
                             finishing,
                             dropped_pcm,
                         }),
@@ -1102,8 +1125,12 @@ impl MessageDictation {
                         return Err("Dictation cancelled".into());
                     }
                     // Skip any remaining intermediate partials immediately while capture stops
-                    // and queued PCM packets finish draining.
+                    // and queued PCM packets finish draining. If live frames already overflowed,
+                    // cancel the streaming coordinator right away so no in-flight decode stalls.
                     bridge.finishing.store(true, Ordering::Release);
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        bridge.cancel_handle.cancel();
+                    }
 
                     let stopped = tokio::select! {
                         biased;
@@ -1120,6 +1147,28 @@ impl MessageDictation {
                         recorded.store(true, Ordering::Release);
                     }
 
+                    // If the bounded live PCM queue overflowed during capture, cancel the
+                    // streaming session immediately without waiting for backlogged PCM to drain,
+                    // and fall back to transcribing the complete saved WAV file from disk.
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        bridge.cancel_handle.cancel();
+                        drop(pump_handle);
+                        if !recorded.load(Ordering::Acquire) {
+                            return Err(
+                                "Streaming audio buffer overflowed and no fallback recording was saved"
+                                    .into(),
+                            );
+                        }
+                        return finish_audio(
+                            &wav_path,
+                            &recorded,
+                            &cancelled,
+                            || async { Ok(true) },
+                            transcribe_wav,
+                        )
+                        .await;
+                    }
+
                     let mut outcome = tokio::select! {
                         biased;
                         _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
@@ -1131,9 +1180,6 @@ impl MessageDictation {
                         return Err("Dictation cancelled".into());
                     }
 
-                    // If the bounded live PCM queue overflowed during capture, never return a
-                    // silently truncated streaming transcript: fall back to transcribing the
-                    // complete saved WAV file from disk.
                     if bridge.dropped_pcm.load(Ordering::Acquire) {
                         let _ = outcome.coordinator.cancel().await;
                         if !recorded.load(Ordering::Acquire) {
@@ -1153,6 +1199,7 @@ impl MessageDictation {
                     }
 
                     if let Some(err) = outcome.fatal_error {
+                        let _ = outcome.coordinator.cancel().await;
                         return Err(err);
                     }
                     if outcome.pushed_samples == 0 {
@@ -1384,7 +1431,12 @@ mod tests {
 
         let cancelled = CancellationToken::new();
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
-        let pump = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled));
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // Chunk 1 covers VAD speech onset (1536 samples) + 2560 active samples so partial #1 runs;
         // chunk 2 adds another 2048 active samples so partial #2 runs and finish() reuses its exact decode.
@@ -1459,7 +1511,12 @@ mod tests {
         std::fs::write(&wav, b"stub").unwrap();
 
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
-        let pump = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled.clone()));
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled.clone(),
+            Arc::new(AtomicBool::new(false)),
+        ));
         pcm_tx.send(vec![2000i16; 1024]).await.unwrap();
 
         let stopped = AtomicBool::new(false);
@@ -1511,7 +1568,12 @@ mod tests {
 
         let cancelled = CancellationToken::new();
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
-        let pump = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled));
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            cancelled,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // 200 ms accepted, next 200 ms exceeds 250 ms ceiling and gracefully stops pump
         pcm_tx.send(vec![2000i16; 3200]).await.unwrap();
@@ -1636,7 +1698,13 @@ mod tests {
         }
         drop(pcm_tx);
 
-        let mut outcome = run_pcm_pump(pcm_rx, coordinator, CancellationToken::new()).await;
+        let mut outcome = run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
         assert!(outcome.fatal_error.is_none());
         assert_eq!(outcome.pushed_samples, 48_000);
 
@@ -1663,5 +1731,56 @@ mod tests {
             !collected.iter().any(|ev| ev["type"] == "partial"),
             "no intermediate partial should be emitted once finishing is signaled"
         );
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_short_circuits_immediately_when_dropped_pcm_is_set() {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+        for _ in 0..8 {
+            pcm_tx.try_send(vec![3000i16; 1600]).unwrap();
+        }
+        drop(pcm_tx);
+
+        // Overflow flag already set: pump must cancel coordinator and skip draining backlog.
+        let dropped = Arc::new(AtomicBool::new(true));
+        let outcome = run_pcm_pump(pcm_rx, coordinator, CancellationToken::new(), dropped).await;
+        assert_eq!(outcome.pushed_samples, 0);
+        assert!(outcome.fatal_error.is_none());
+
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(collected.iter().any(|ev| ev["type"] == "cancelled"));
+        assert!(!collected.iter().any(|ev| ev["type"] == "partial"));
     }
 }

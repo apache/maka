@@ -458,10 +458,13 @@ export function HoldDictationCapsule(props: {
   const currentPreview = () => props.preview?.() ?? emptyLiveDictationPreview();
   const hasLivePreview = () =>
     (props.phase() === 'recording' || props.phase() === 'transcribing') && currentPreview().hasText;
-  const previewWidth = signal(396);
+  // Use a fixed capsule width while previewing so short initial phrases or switching to
+  // transcribing never self-lock the text budget narrow or cause horizontal width jitter.
+  const capsulePreviewWidth = 420;
+  const previewTextBudgetPx = capsulePreviewWidth - 24;
   const visiblePreview = () =>
     slicePreviewTailForViewport(currentPreview().stableText, currentPreview().unstableTail, {
-      widthPx: previewWidth(),
+      widthPx: previewTextBudgetPx,
       fontSizePx: fontSizes.secondary,
       maxLines: 2,
     });
@@ -474,7 +477,7 @@ export function HoldDictationCapsule(props: {
         ...floatingStyle(),
         flexDirection: 'column',
         alignItems: hasLivePreview() ? 'stretch' : 'center',
-        maxWidth: hasLivePreview() ? 420 : undefined,
+        width: hasLivePreview() ? capsulePreviewWidth : undefined,
         minHeight: CAPSULE_HEIGHT,
         borderRadius: hasLivePreview() ? radius(14) : radius(PILL),
         padding: 0,
@@ -484,12 +487,7 @@ export function HoldDictationCapsule(props: {
       }}
     >
       <If when={hasLivePreview()}>
-        <View
-          testID="hold-dictation-live-preview"
-          onLayout={({ bounds }) => {
-            if (bounds.size.width > 120) previewWidth.set(bounds.size.width);
-          }}
-        >
+        <View testID="hold-dictation-live-preview">
           <Text
             testID="hold-dictation-live-text"
             style={{
