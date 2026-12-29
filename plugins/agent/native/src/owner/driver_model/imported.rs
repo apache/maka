@@ -20,12 +20,22 @@
 //! Imported historical observations read only through their bound copied snapshot.
 use super::*;
 use maka_agent_facts::{
-    history_snapshot::{HistoricalRole, ImportedPart, ImportedProviderMetadata},
+    history_snapshot::{HistoricalRole, ImportedPart},
     language::Language,
 };
 use maka_agent_state::{artifacts::SessionScope, session_history::snapshot::Snapshot};
 use maka_model::prompt::{AssistantPart, ToolOutput};
 use std::{collections::BTreeSet, io::BufReader};
+
+// Old OpenCode captures can have the entire tool output in this opaque field.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderHeader {
+    version: u32,
+    source: maka_agent_facts::import::Source,
+    #[serde(rename = "metadata")]
+    _metadata: serde::de::IgnoredAny,
+}
 
 /// The calls of a custom tool in an imported chat.
 ///
@@ -89,7 +99,7 @@ impl DriverModel {
                     return Err(RunError::Cancelled);
                 }
                 if let Some(reference) = &message.provider_metadata {
-                    let metadata: ImportedProviderMetadata = snapshot
+                    let metadata: ProviderHeader = snapshot
                         .with_imported_content(ordinal, reference, |reader| {
                             Ok(serde_json::from_reader(BufReader::new(reader)))
                         })
@@ -114,20 +124,30 @@ impl DriverModel {
                     if self.cancellation.is_cancelled() {
                         return Err(RunError::Cancelled);
                     }
-                    if message.role == HistoricalRole::Tool
-                        && let Some((call_id, name, output)) = self
-                            .archived_imported_tool_result(
+                    if message.role == HistoricalRole::Tool {
+                        let (call_id, name, projection, is_error) = imported_tool(
+                            snapshot,
+                            path,
+                            ordinal,
+                            part_ordinal as u64,
+                            reference,
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?;
+                        let output = preparation::project_durable_projection(
+                            preparation::MediaSource::Snapshot {
                                 snapshot,
-                                &scope,
-                                path,
-                                ordinal,
-                                part_ordinal as u64,
-                                reference,
-                                language,
-                                modalities,
-                            )
-                            .await?
-                    {
+                                scope: scope.clone().into(),
+                            },
+                            &projection,
+                            is_error,
+                            language,
+                            self.media_projection(modalities),
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?;
                         flush_assistant(messages, &mut assistant).await?;
                         messages
                             .append(custom.result(call_id, name, output))
@@ -199,37 +219,10 @@ impl DriverModel {
                                 assistant.push(part);
                             }
                         }
-                        ImportedPart::ToolReturn {
-                            call_id,
-                            name,
-                            result,
-                        } => {
-                            if message.role != HistoricalRole::Tool {
-                                return Err(RunError::InvalidInput(
-                                    "imported tool return requires tool historical role".into(),
-                                ));
-                            }
-                            result.validate().map_err(|reason| {
-                                RunError::InvalidInput(format!(
-                                    "invalid imported tool return: {reason}"
-                                ))
-                            })?;
-                            flush_assistant(messages, &mut assistant).await?;
-                            let output = preparation::project_returned_tool_from(
-                                preparation::MediaSource::Snapshot {
-                                    snapshot,
-                                    scope: scope.clone().into(),
-                                },
-                                &result.body,
-                                language,
-                                self.media_projection(modalities),
-                                &self.resources,
-                                &self.cancellation,
-                            )
-                            .await?;
-                            messages
-                                .append(custom.result(call_id, name, output))
-                                .await?;
+                        ImportedPart::ToolReturn { .. } => {
+                            return Err(RunError::InvalidInput(
+                                "imported tool return requires tool historical role".into(),
+                            ));
                         }
                     }
                 }

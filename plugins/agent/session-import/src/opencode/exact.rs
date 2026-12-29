@@ -171,7 +171,7 @@ pub async fn read(
                 keep_parts = false;
                 saw_part = true;
             }
-            let part = decode_json(text(field(&parts.columns, &row, "data")?)?).await?;
+            let mut part = decode_json(text(field(&parts.columns, &row, "data")?)?).await?;
             let mut projected = Vec::new();
             if keep_parts {
                 let kind = content::string(&part, "type")?;
@@ -250,12 +250,10 @@ pub async fn read(
                         ));
                         match status {
                             "completed" | "error" => {
-                                let output = if status == "error" {
-                                    state.get("error")
-                                } else {
-                                    state.get("output")
-                                }
-                                .ok_or(Error::Invalid("OpenCode tool result body is absent"))?;
+                                let body_key = if status == "error" { "error" } else { "output" };
+                                let output = state
+                                    .get(body_key)
+                                    .ok_or(Error::Invalid("OpenCode tool result body is absent"))?;
                                 let mut result = content::tool_result(
                                     views,
                                     call_id,
@@ -265,6 +263,9 @@ pub async fn read(
                                     cwd.as_deref(),
                                 )
                                 .await?;
+                                let ExactPart::ToolReturn { projection, .. } = &mut result else {
+                                    unreachable!()
+                                };
                                 if let Some(attachments) =
                                     state.get("attachments").filter(|value| !value.is_null())
                                 {
@@ -272,10 +273,6 @@ pub async fn read(
                                         attachments.as_array().ok_or(Error::Invalid(
                                             "OpenCode tool attachments are not an array",
                                         ))?;
-                                    let ExactPart::ToolReturn { projection, .. } = &mut result
-                                    else {
-                                        unreachable!()
-                                    };
                                     for attachment in attachments {
                                         projection.push(ExactContent::Media(
                                             content::media(views, attachment, cwd.as_deref())
@@ -283,6 +280,10 @@ pub async fn read(
                                         ));
                                     }
                                 }
+                                let metadata =
+                                    part["state"].as_object_mut().expect("validated tool state");
+                                metadata.remove(body_key);
+                                metadata.remove("attachments");
                                 projected.push((HistoricalRole::Tool, result));
                             }
                             "running" => {}

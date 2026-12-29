@@ -66,6 +66,7 @@ mod summary_repair;
 #[cfg(test)]
 pub(in crate::owner) mod tests;
 mod tool_projection;
+pub(crate) use tool_projection::imported_tool;
 mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;
 use history_source::HistorySource;
