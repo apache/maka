@@ -46,7 +46,7 @@ import {
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
 import { SettingSwitchControl } from './SettingsForm';
-import { hostSourceLabel, duplicateHostNames } from './hostDisplay';
+import { hostSourceLabels, duplicateHostIds } from './hostDisplay';
 import {
   BannerNotice,
   GroupRow,
@@ -132,7 +132,7 @@ export function SettingsRootScreen(props: {
         });
     }
   });
-  const duplicateNames = computed(() => duplicateHostNames(savedHosts()));
+  const duplicateIds = computed(() => duplicateHostIds(savedHosts()));
   const hostSubtitle = (rootId: string): string => {
     const info = activeHostInfo(rootId);
     const model = defaultModels()[rootId];
@@ -144,10 +144,8 @@ export function SettingsRootScreen(props: {
 
   const hostDescription = (host: SavedHostItem) =>
     [
-      tr(hostSourceLabel(host)),
-      duplicateNames().has(host.hostName.trim().toLowerCase())
-        ? `${tr('Root ID')}: ${host.rootId}`
-        : undefined,
+      ...hostSourceLabels(host).map((label) => tr(label)),
+      duplicateIds().get(host.rootId),
       host.platform,
       hostSubtitle(host.rootId),
     ]
@@ -199,7 +197,7 @@ export function SettingsRootScreen(props: {
                   }
                   title={host().hostName}
                   subtitle={hostDescription(host())}
-                  multiline={duplicateNames().has(host().hostName.trim().toLowerCase())}
+                  multiline={duplicateIds().has(host().rootId)}
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider

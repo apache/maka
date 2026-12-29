@@ -19,17 +19,36 @@
 
 import type { SavedHostItem } from '../../bridge';
 
-export function hostSourceLabel(host: SavedHostItem): 'Maka Server' | 'WebSocket' | 'Paired' {
-  return host.mirrored ? 'Maka Server' : host.ephemeral ? 'WebSocket' : 'Paired';
+export function hostSourceLabels(host: SavedHostItem): ('Maka Server' | 'Paired')[] {
+  return [
+    ...(host.mirrored ? (['Maka Server'] as const) : []),
+    ...(host.paired ? (['Paired'] as const) : []),
+  ];
 }
 
-export function duplicateHostNames(hosts: readonly SavedHostItem[]): Set<string> {
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
+export function duplicateHostIds(hosts: readonly SavedHostItem[]): Map<string, string> {
+  const groups = new Map<string, string[]>();
   for (const host of hosts) {
     const name = host.hostName.trim().toLowerCase();
-    if (seen.has(name)) duplicates.add(name);
-    seen.add(name);
+    const roots = groups.get(name) ?? [];
+    roots.push(host.rootId);
+    groups.set(name, roots);
   }
-  return duplicates;
+  const ids = new Map<string, string>();
+  for (const roots of groups.values()) {
+    if (roots.length < 2) continue;
+    const short = new Map<string, string[]>();
+    for (const root of roots) {
+      const label = root.length > 10 ? `${root.slice(0, 4)}…${root.slice(-4)}` : root;
+      const matches = short.get(label) ?? [];
+      matches.push(root);
+      short.set(label, matches);
+    }
+    for (const [label, matches] of short) {
+      matches.sort().forEach((root, index) => {
+        ids.set(root, matches.length > 1 ? `${label} (${index + 1})` : label);
+      });
+    }
+  }
+  return ids;
 }

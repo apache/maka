@@ -19,20 +19,25 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { duplicateHostNames, hostSourceLabel } from '../app/screens/settings/hostDisplay.ts';
+import { duplicateHostIds, hostSourceLabels } from '../app/screens/settings/hostDisplay.ts';
 
-const paired = { rootId: 'one', hostName: 'Studio', peerId: 'peer', endpoints: [] };
+const paired = { rootId: 'one', hostName: 'Studio', peerId: 'peer', endpoints: [], paired: true };
 
-test('computer source describes the directory entry, not the connection transport', () => {
-  assert.equal(hostSourceLabel(paired), 'Paired');
-  assert.equal(hostSourceLabel({ ...paired, mirrored: true, serverBinding: null }), 'Maka Server');
-  assert.equal(hostSourceLabel({ ...paired, ephemeral: true }), 'WebSocket');
+test('sources describe saved pairings and directory membership, not the current route', () => {
+  assert.deepEqual(hostSourceLabels(paired), ['Paired']);
+  assert.deepEqual(hostSourceLabels({ ...paired, mirrored: true }), ['Maka Server', 'Paired']);
+  assert.deepEqual(hostSourceLabels({ ...paired, mirrored: true, paired: false }), ['Maka Server']);
+  assert.deepEqual(hostSourceLabels({ ...paired, ephemeral: true, paired: false }), []);
 });
 
-test('different computers with the same name are marked for root ID disambiguation', () => {
-  assert.deepEqual([...duplicateHostNames([paired])], []);
-  assert.deepEqual(
-    [...duplicateHostNames([paired, { ...paired, rootId: 'two', hostName: ' studio ' }])],
-    ['studio'],
-  );
+test('same-name computers get short, distinct root IDs including truncated collisions', () => {
+  const one = { ...paired, rootId: 'abcd0000000000001111' };
+  const two = { ...paired, rootId: 'abcd9999999999991111', hostName: ' studio ' };
+  const three = { ...paired, rootId: '12340000000000005678' };
+  assert.equal(duplicateHostIds([one]).size, 0);
+  const ids = duplicateHostIds([two, three, one]);
+  assert.equal(ids.get(one.rootId), 'abcd…1111 (1)');
+  assert.equal(ids.get(two.rootId), 'abcd…1111 (2)');
+  assert.equal(ids.get(three.rootId), '1234…5678');
+  assert.deepEqual(duplicateHostIds([one, two, three]), ids);
 });

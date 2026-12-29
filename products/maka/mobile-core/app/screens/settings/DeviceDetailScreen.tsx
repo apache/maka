@@ -54,7 +54,7 @@ import {
   StatusDot,
 } from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
-import { hostSourceLabel } from './hostDisplay';
+import { hostSourceLabels } from './hostDisplay';
 
 export function DeviceDetailScreen(props: {
   rootId: string;
@@ -225,13 +225,18 @@ export function DeviceDetailScreen(props: {
                   connectionError() ?? reconnecting()?.error ?? host()?.platform ?? undefined
                 }
                 leading={<StatusDot kind={hostStatusKind(props.rootId)} />}
-                divider
+                divider={!host()?.ephemeral}
               />
-              <GroupRow
-                title={tr('Source')}
-                value={tr(hostSourceLabel(host()!))}
-                divider={!conn()}
-              />
+              <If when={!host()?.ephemeral}>
+                <GroupRow
+                  title={tr('Source')}
+                  subtitle={hostSourceLabels(host()!)
+                    .map((label) => tr(label))
+                    .join(' · ')}
+                  multiline
+                  divider={!conn()}
+                />
+              </If>
               <If when={!conn() && !host()?.ephemeral}>
                 <GroupRow
                   title={tr('Reconnect')}
@@ -396,6 +401,7 @@ export function DeviceDetailScreen(props: {
                 <GroupRow
                   title={tr('Root ID')}
                   subtitle={host()!.rootId}
+                  multiline
                   divider
                   onPress={() => copyText(host()!.rootId, tr('Root ID'))}
                 />
