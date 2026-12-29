@@ -7130,6 +7130,42 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn chat_paging_keeps_every_message_at_the_opening_cut() {
+        let mut fx = Fixture::open().await;
+        let expected: Vec<_> = (0..41).map(|i| format!("message {i}")).collect();
+        for text in &expected {
+            fx.admit_message(text, None).await;
+        }
+        let cut = fx.history.capture().await.unwrap();
+        fx.admit_message("after cut", None).await;
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let stop = CancellationToken::new();
+        let mut position = P::Tail;
+        let mut messages = Vec::new();
+        loop {
+            let wire::Page::Ready { chunks, before, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                None,
+                true,
+                V::Chat,
+                &stop,
+            ))
+            .await
+            .unwrap();
+            assert!(!chunks.is_empty());
+            messages.extend(chunks.into_iter().rev().map(|chunk| chunk.text));
+            assert!(messages.len() <= expected.len());
+            let Some(cursor) = before else { break };
+            position = P::Before { cursor };
+        }
+        messages.reverse();
+        assert_eq!(messages, expected);
+    }
+
+    #[tokio::test]
     async fn reverse_pagination_avoids_splitting_older_row_and_still_splits_single_oversized_row() {
         let mut fx = Fixture::open().await;
         let stop = CancellationToken::new();

@@ -898,7 +898,7 @@ async fn scan_window(
             }),
         };
         let page_size = match shape {
-            Shape::Groups { .. } => 32,
+            Shape::Groups { .. } if !first => 32,
             _ => limit.saturating_add(1).min(32) as u32,
         };
         let mut positions = tree
