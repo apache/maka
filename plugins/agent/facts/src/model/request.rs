@@ -28,7 +28,7 @@ use std::sync::Arc;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     OpenaiChatCompletions,
-    OpenaiResponses,
+    OpenaiResponses { freeform_tools: bool },
     OpenResponses(PlaintextResponses),
     OpenaiCompatible { name: String },
     Anthropic,

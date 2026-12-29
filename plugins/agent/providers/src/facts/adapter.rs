@@ -103,11 +103,17 @@ pub enum ReasoningField {
 pub enum ResponsesContract {
     Openai {
         reasoning_replay: OpenaiReasoningReplay,
+        #[serde(default = "default_freeform_tools")]
+        freeform_tools: bool,
     },
     OpenResponses {
         #[serde(flatten)]
         contract: PlaintextResponses,
     },
+}
+
+fn default_freeform_tools() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]

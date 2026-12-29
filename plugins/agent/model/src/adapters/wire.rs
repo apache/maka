@@ -101,6 +101,7 @@ enum WireOptions {
     Chat(chat::PromptOptions),
     Responses {
         plaintext: Option<PlaintextResponses>,
+        freeform_tools: bool,
         options: Value,
         media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     },
@@ -119,15 +120,17 @@ impl WireEncoding {
                 let options = chat_options(&provider.kind, &options)?;
                 (chat_codec(language, &options), WireOptions::Chat(options))
             }
-            ProviderKind::OpenaiResponses => (
+            ProviderKind::OpenaiResponses { freeform_tools } => (
                 crate::adapters::responses::request::wire_codec(
                     language,
                     None,
+                    *freeform_tools,
                     &options,
                     provider.media_transport,
                 ),
                 WireOptions::Responses {
                     plaintext: None,
+                    freeform_tools: *freeform_tools,
                     options,
                     media_transport: provider.media_transport,
                 },
@@ -136,11 +139,13 @@ impl WireEncoding {
                 crate::adapters::responses::request::wire_codec(
                     language,
                     Some(*contract),
+                    true,
                     &options,
                     provider.media_transport,
                 ),
                 WireOptions::Responses {
                     plaintext: Some(*contract),
+                    freeform_tools: true,
                     options,
                     media_transport: provider.media_transport,
                 },

@@ -693,7 +693,10 @@ async fn account_metadata_and_reply_capacity_survive_plugin_policy_resolution() 
         let mut input = request(&openai, id, ModelOverride::default());
         input.thinking_level = Some(Max);
         let model = openai.prepare(input).await.unwrap();
-        assert!(matches!(model.protocol, ProviderKind::OpenaiResponses));
+        assert!(matches!(
+            model.protocol,
+            ProviderKind::OpenaiResponses { .. }
+        ));
         assert_eq!(model.info.id, id);
         assert_eq!(model.info.display_name.as_deref(), Some(label));
         assert_eq!(model.thinking_levels, [Low, Medium, High, Xhigh, Max]);
@@ -702,7 +705,10 @@ async fn account_metadata_and_reply_capacity_survive_plugin_policy_resolution() 
     let mut terra = request(&openai, "gpt-6.1-terra", ModelOverride::default());
     terra.thinking_level = Some(Off);
     let terra = openai.prepare(terra).await.unwrap();
-    assert!(matches!(terra.protocol, ProviderKind::OpenaiResponses));
+    assert!(matches!(
+        terra.protocol,
+        ProviderKind::OpenaiResponses { .. }
+    ));
     assert_eq!(terra.info.display_name.as_deref(), Some("GPT-6.1 Terra"));
     assert_eq!(terra.thinking_levels, [Off, Low, Medium, High, Xhigh, Max]);
     assert_eq!(terra.provider_options["openai"]["reasoningEffort"], "none");
@@ -1252,7 +1258,12 @@ async fn ephemeral_effort_requires_canonical_official_endpoints() {
         .prepare(canonical_request(&openai, "gpt-5.4", None))
         .await
         .unwrap();
-    assert_eq!(openai_canonical.protocol, ProviderKind::OpenaiResponses);
+    assert_eq!(
+        openai_canonical.protocol,
+        ProviderKind::OpenaiResponses {
+            freeform_tools: true
+        }
+    );
     assert!(openai_canonical.ephemeral_effort);
 
     // Explicitly disabling reasoning via model override clears thinking_levels and ephemeral_effort.
@@ -1329,7 +1340,12 @@ async fn ephemeral_effort_requires_canonical_official_endpoints() {
         .prepare(request(&openai, "gpt-5.4", ModelOverride::default()))
         .await
         .unwrap();
-    assert_eq!(openai_relay.protocol, ProviderKind::OpenaiResponses);
+    assert_eq!(
+        openai_relay.protocol,
+        ProviderKind::OpenaiResponses {
+            freeform_tools: true
+        }
+    );
     assert!(!openai_relay.ephemeral_effort);
 
     // Official Anthropic canonical endpoint enables ephemeral_effort.
@@ -1361,7 +1377,12 @@ async fn ephemeral_effort_requires_canonical_official_endpoints() {
         .prepare(canonical_request(&codex, "gpt-5.4", None))
         .await
         .unwrap();
-    assert_eq!(codex_model.protocol, ProviderKind::OpenaiResponses);
+    assert_eq!(
+        codex_model.protocol,
+        ProviderKind::OpenaiResponses {
+            freeform_tools: true
+        }
+    );
     assert!(codex_model.ephemeral_effort);
 
     // Third-party Anthropic-compatible and OpenResponses providers never enable ephemeral_effort,

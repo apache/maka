@@ -110,7 +110,10 @@ impl Session for Subscription {
 }
 
 pub(super) async fn prepare(request: &mut Request) -> Result<(), Error> {
-    if !matches!(request.provider.kind, model::ProviderKind::OpenaiResponses) {
+    if !matches!(
+        request.provider.kind,
+        model::ProviderKind::OpenaiResponses { .. }
+    ) {
         return Err(Error::Adapter(
             "subscription requires the Responses protocol".into(),
         ));

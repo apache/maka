@@ -334,7 +334,7 @@ impl DriverModel {
                     model.provider.kind,
                     maka_model::ProviderKind::OpenaiChatCompletions
                         | maka_model::ProviderKind::OpenaiCompatible { .. }
-                        | maka_model::ProviderKind::OpenaiResponses
+                        | maka_model::ProviderKind::OpenaiResponses { .. }
                         | maka_model::ProviderKind::OpenResponses(_)
                         | maka_model::ProviderKind::Anthropic
                 );

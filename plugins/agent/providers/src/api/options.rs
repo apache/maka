@@ -48,10 +48,10 @@ pub(super) fn resolve(
         ProviderKind::Anthropic => {
             anthropic(facts, row.model, thinking_levels, thinking_level, parallel)
         }
-        ProviderKind::OpenaiResponses if row.provider == "openai-responses-compatible" => {
+        ProviderKind::OpenaiResponses { .. } if row.provider == "openai-responses-compatible" => {
             relay::responses(row, thinking_level, parallel.unwrap_or(true))
         }
-        ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiResponses => {
+        ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiResponses { .. } => {
             // An explicit account capability can opt out; it never gates rendering.
             let summary = row.model.supports_reasoning_summary.unwrap_or(false);
             openai(wire, thinking_level, summary, parallel.unwrap_or(true))
@@ -103,7 +103,7 @@ pub(super) fn resolve(
             )));
         }
         let namespace = match route.kind {
-            ProviderKind::OpenaiResponses | ProviderKind::OpenaiChatCompletions => "openai",
+            ProviderKind::OpenaiResponses { .. } | ProviderKind::OpenaiChatCompletions => "openai",
             ProviderKind::OpenaiCompatible { .. } => "openaiCompatible",
             ProviderKind::OpenResponses(_) => "openResponses",
             ProviderKind::Anthropic => return Err(Error::UnsupportedProtocol),

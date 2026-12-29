@@ -184,7 +184,7 @@ fn parse_effort_str(effort: &str) -> Option<maka_agent_facts::execution::Thinkin
 pub fn supports_ephemeral_effort(kind: &ProviderKind) -> bool {
     matches!(
         kind,
-        ProviderKind::OpenaiResponses | ProviderKind::Anthropic
+        ProviderKind::OpenaiResponses { .. } | ProviderKind::Anthropic
     )
 }
 
@@ -194,7 +194,7 @@ pub fn anchor_thinking_level(
     options: &Value,
 ) -> Option<maka_agent_facts::execution::ThinkingLevel> {
     let effort = match kind {
-        ProviderKind::OpenaiResponses => configured_responses_effort(options, "openai"),
+        ProviderKind::OpenaiResponses { .. } => configured_responses_effort(options, "openai"),
         ProviderKind::OpenResponses(_) => configured_responses_effort(options, "openResponses"),
         ProviderKind::Anthropic => options["anthropic"]["effort"].as_str(),
         ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => None,
@@ -225,7 +225,7 @@ pub fn ephemeral_effort_directive(
     level: maka_agent_facts::execution::ThinkingLevel,
 ) -> Option<Message> {
     match kind {
-        ProviderKind::OpenaiResponses => {
+        ProviderKind::OpenaiResponses { .. } => {
             let effort = responses_effort_str(level);
             if configured_responses_effort(options, "openai") == Some(effort) {
                 return None;
@@ -261,14 +261,18 @@ mod tests {
         let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
         assert!(
             ephemeral_effort_directive(
-                &ProviderKind::OpenaiResponses,
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 &openai_high,
                 ThinkingLevel::High
             )
             .is_none()
         );
         let low = ephemeral_effort_directive(
-            &ProviderKind::OpenaiResponses,
+            &ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             &openai_high,
             ThinkingLevel::Low,
         )
@@ -308,13 +312,20 @@ mod tests {
                 if content.is_empty() && opts == json!({ "anthropic": { "effort": "low" } })
         ));
 
-        assert!(supports_ephemeral_effort(&ProviderKind::OpenaiResponses));
+        assert!(supports_ephemeral_effort(&ProviderKind::OpenaiResponses {
+            freeform_tools: true
+        }));
         assert!(supports_ephemeral_effort(&ProviderKind::Anthropic));
         assert!(!supports_ephemeral_effort(
             &ProviderKind::OpenaiChatCompletions
         ));
         assert_eq!(
-            anchor_thinking_level(&ProviderKind::OpenaiResponses, &openai_high),
+            anchor_thinking_level(
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
+                &openai_high
+            ),
             Some(ThinkingLevel::High)
         );
         assert_eq!(
@@ -323,7 +334,9 @@ mod tests {
         );
         assert_eq!(
             anchor_thinking_level(
-                &ProviderKind::OpenaiResponses,
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 &json!({ "openai": { "reasoningEffort": "none" } })
             ),
             Some(ThinkingLevel::Off)
@@ -345,7 +358,9 @@ mod tests {
         let openai_snake = json!({ "openai": { "reasoning_effort": "high" } });
         assert!(
             ephemeral_effort_directive(
-                &ProviderKind::OpenaiResponses,
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 &openai_snake,
                 ThinkingLevel::High
             )
@@ -355,7 +370,9 @@ mod tests {
             json!({ "openai": { "reasoningEffort": null, "reasoning_effort": "high" } });
         assert!(
             ephemeral_effort_directive(
-                &ProviderKind::OpenaiResponses,
+                &ProviderKind::OpenaiResponses {
+                    freeform_tools: true
+                },
                 &openai_null_camel,
                 ThinkingLevel::High
             )

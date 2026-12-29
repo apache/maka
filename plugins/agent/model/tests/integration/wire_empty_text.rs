@@ -318,7 +318,9 @@ async fn responses_wire_empty_text_checks_preserve_plaintext_reasoning_and_repla
         .err(vec![rsn(j(b"ab"), None)], "lacks opening quote")
         .await;
 
-    let replay = Wire::new(ProviderKind::OpenaiResponses);
+    let replay = Wire::new(ProviderKind::OpenaiResponses {
+        freeform_tools: true,
+    });
     let opts = Some(JsonSource::new(SourceBytes::Inline(Bytes::from_static(
         br#"{"openai":{"responsesReplay":{"version":1,"fields":{"type":"reasoning","summary":[]}}}}"#,
     ))));
@@ -343,7 +345,9 @@ async fn responses_wire_empty_text_checks_preserve_plaintext_reasoning_and_repla
 #[tokio::test]
 async fn responses_wire_replay_preserves_encrypted_content_in_standard_and_raw_text_messages() {
     let j = |raw| text_src(raw, Src::Json(true)).0;
-    let wire = Wire::new(ProviderKind::OpenaiResponses);
+    let wire = Wire::new(ProviderKind::OpenaiResponses {
+        freeform_tools: true,
+    });
 
     let text_part = |raw: &'static [u8], opts: serde_json::Value| Part::Text {
         text: j(raw),

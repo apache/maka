@@ -141,7 +141,9 @@ impl ProviderConfig {
                 remote.provider_tools
             } else {
                 match self.kind {
-                    ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
+                    ProviderKind::OpenaiResponses { .. } => {
+                        Some(ProviderToolProtocol::OpenaiResponses)
+                    }
                     ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
                         Some(ProviderToolProtocol::DeepseekResponses)
                     }

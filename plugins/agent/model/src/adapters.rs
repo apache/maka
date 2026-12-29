@@ -67,7 +67,7 @@ pub(crate) fn builtin(owner: SourceRevision) -> BTreeMap<String, Binding> {
 
 pub fn name(kind: &ProviderKind) -> &str {
     match kind {
-        ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_) => "responses",
+        ProviderKind::OpenaiResponses { .. } | ProviderKind::OpenResponses(_) => "responses",
         ProviderKind::Anthropic => "anthropic-messages",
         ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => {
             "chat-completions"

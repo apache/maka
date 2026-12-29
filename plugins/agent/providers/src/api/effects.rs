@@ -90,7 +90,7 @@ pub(super) async fn verify(
     }
     let base = route.base_url.trim_end_matches('/');
     let (path, mut body) = match route.kind {
-        ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_) => (
+        ProviderKind::OpenaiResponses { .. } | ProviderKind::OpenResponses(_) => (
             "responses",
             json!({"model":request.model.id, "store":false, "max_output_tokens":16,
                 "input":[{"role":"user","content":"Hi"}]}),

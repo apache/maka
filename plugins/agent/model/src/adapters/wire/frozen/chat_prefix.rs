@@ -335,6 +335,7 @@ impl ChatWirePrefix {
                 }
                 WireOptions::Responses {
                     plaintext,
+                    freeform_tools,
                     options,
                     media_transport,
                 } => {
@@ -342,6 +343,7 @@ impl ChatWirePrefix {
                         recipe,
                         encoding.language,
                         *plaintext,
+                        *freeform_tools,
                         options,
                         *media_transport,
                         budget.clone(),

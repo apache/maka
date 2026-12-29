@@ -1307,7 +1307,7 @@ impl DriverModel {
                 model.provider.kind,
                 maka_model::ProviderKind::OpenaiChatCompletions
                     | maka_model::ProviderKind::OpenaiCompatible { .. }
-                    | maka_model::ProviderKind::OpenaiResponses
+                    | maka_model::ProviderKind::OpenaiResponses { .. }
                     | maka_model::ProviderKind::OpenResponses(_)
                     | maka_model::ProviderKind::Anthropic
             );
@@ -1533,7 +1533,7 @@ impl DriverModel {
                 && view.replans.is_empty()
                 && matches!(
                     model.provider.kind,
-                    maka_model::ProviderKind::OpenaiResponses
+                    maka_model::ProviderKind::OpenaiResponses { .. }
                         | maka_model::ProviderKind::OpenResponses(_)
                 )
                 && let Preparation::ToolContinuation { attempt: prev_id } = mode
@@ -6959,7 +6959,9 @@ mod policy_tests {
             remote: None,
             adapter: None,
             connection_id: Some("conn-1".into()),
-            kind: ProviderKind::OpenaiResponses,
+            kind: ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-6.3-astra".into(),
             auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),

@@ -471,6 +471,7 @@ fn emit<'a>(
                 }
                 WireOptions::Responses {
                     plaintext,
+                    freeform_tools,
                     options,
                     media_transport,
                 } => {
@@ -478,6 +479,7 @@ fn emit<'a>(
                         recipe,
                         encoding.language,
                         *plaintext,
+                        *freeform_tools,
                         options,
                         *media_transport,
                         budget.clone(),

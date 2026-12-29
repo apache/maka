@@ -45,7 +45,9 @@ fn ws_request(base_url: &str, text: &str) -> ModelRequest {
             adapter: None,
             connection_id: Some("conn-ws".into()),
             capabilities: Default::default(),
-            kind: ProviderKind::OpenaiResponses,
+            kind: ProviderKind::OpenaiResponses {
+                freeform_tools: true,
+            },
             model: "gpt-5.4".into(),
             base_url: base_url.into(),
             auth: ProviderAuth::ApiKey("sk-test".into()),

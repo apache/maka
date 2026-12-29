@@ -44,6 +44,7 @@ struct Config {
     language: maka_agent_facts::language::Language,
     options: Value,
     plaintext: Option<PlaintextResponses>,
+    freeform_tools: bool,
     media_transport: MediaTransportCapabilities,
     staged: StagedFiles,
 }
@@ -68,9 +69,17 @@ impl RequestBody {
                 "native compaction requires ChatGPT Responses".into(),
             ));
         }
+        let freeform_tools = match &request.provider.kind {
+            maka_agent_facts::model::request::ProviderKind::OpenaiResponses { freeform_tools } => {
+                *freeform_tools
+            }
+            maka_agent_facts::model::request::ProviderKind::OpenResponses(_) => true,
+            _ => false,
+        };
         let codec = super::request::wire_codec(
             request.language,
             plaintext,
+            freeform_tools,
             &request.provider_options,
             request.provider.media_transport,
         );
@@ -96,6 +105,7 @@ impl RequestBody {
             options: &request.provider_options,
             max_output_tokens: request.max_output_tokens,
             plaintext,
+            freeform_tools,
         }
         .encode()?;
         if let Some(overlay) = &request.provider.body_overlay {
@@ -134,6 +144,7 @@ impl RequestBody {
                 language: request.language,
                 options: request.provider_options.clone(),
                 plaintext,
+                freeform_tools,
                 media_transport: request.provider.media_transport,
                 staged,
             }),
@@ -173,6 +184,7 @@ impl RequestBody {
                 self.skip,
                 self.config.language,
                 self.config.plaintext,
+                self.config.freeform_tools,
                 self.config.options.clone(),
                 self.config.media_transport,
                 Arc::new(self.config.staged.clone()),
@@ -318,6 +330,7 @@ impl RequestBody {
                     message_index,
                     state.config.language,
                     state.config.plaintext,
+                    state.config.freeform_tools,
                     &state.config.options,
                     state.config.media_transport,
                     (!state.config.staged.is_empty()).then_some(&state.config.staged),
