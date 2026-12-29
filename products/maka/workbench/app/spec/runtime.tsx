@@ -56,6 +56,7 @@ import { errorMessage } from '../text-value';
 import type { SpecSession } from './session.ts';
 
 export type SpecElementRenderContext = {
+  elementKey: string;
   element: () => UIElement;
   props: () => Record<string, unknown>;
   bindings: () => Record<string, string> | undefined;
@@ -73,6 +74,7 @@ export type RepeatScopeValue = {
   item: unknown;
   index: number;
   basePath: string;
+  identity: readonly string[];
 };
 
 const MAX_WATCH_CASCADE = 16;
@@ -693,7 +695,7 @@ function ElementInstance(props: {
       if (!Array.isArray(rawItems)) return [];
       const { itemFilter } = splitRepeatVisibility(props.element()?.visible);
       const seenKeys = new Map<string, number>();
-      const out: Array<{ key: string; item: unknown; index: number; basePath: string }> = [];
+      const out: Array<RepeatScopeValue & { key: string }> = [];
       for (let idx = 0; idx < rawItems.length; idx++) {
         const item = rawItems[idx];
         const basePath = resolveRepeatItemStatePath(arrayPath, idx);
@@ -717,7 +719,13 @@ function ElementInstance(props: {
         const dupCount = seenKeys.get(itemKey) ?? 0;
         seenKeys.set(itemKey, dupCount + 1);
         const uniqueKey = dupCount === 0 ? itemKey : `${itemKey}#${dupCount}`;
-        out.push({ key: uniqueKey, item, index: idx, basePath });
+        out.push({
+          key: uniqueKey,
+          item,
+          index: idx,
+          basePath,
+          identity: [...(scope?.().identity ?? []), props.elementKey, uniqueKey],
+        });
       }
       return out;
     };
@@ -755,6 +763,7 @@ function ElementInstance(props: {
   return (
     <If when={isVisible()}>
       {Component({
+        elementKey: props.elementKey,
         element: props.element,
         props: resolvedProps,
         bindings,

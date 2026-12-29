@@ -17,30 +17,63 @@
  * under the License.
  */
 
-import { computed, type JSX, signal, Text, token, View } from 'nsh';
+import { computed, type JSX, signal, type Signal, Text, token, View } from 'nsh';
 import { Checkbox, Input, Radio, RadioGroup, Select, Slider, Toggle } from 'nsh/base';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import {
   type SpecComponentRegistry,
   type SpecElementRenderContext as Context,
   useBoundField,
+  useRepeatScope,
+  useSpecRuntime,
 } from '../../../workbench/app/spec/runtime';
+import type { SpecSession } from '../../../workbench/app/spec/session';
 import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from '../ui/ActionButton';
 import { Icon } from '../ui/Icon';
 import { num, str } from './values';
 
+const localEdits = new WeakMap<
+  SpecSession,
+  { revision: Signal<number>; values?: Map<string, Signal<unknown>> }
+>();
+
+export function hasLocalEdits(session: SpecSession) {
+  return Boolean(localEdits.get(session)?.values?.size);
+}
+
 function field(ctx: Context, key = 'value') {
   const p = ctx.props;
   const checks = () => p().checks;
   const bound = useBoundField(ctx.bindings, key, checks, () => p().validateOn);
-  const own = signal<unknown>(undefined);
+  const session = useSpecRuntime().session;
+  const scope = useRepeatScope();
+  const identity = JSON.stringify([
+    scope?.().identity ?? [],
+    ctx.elementKey,
+    ctx.element().type,
+    key,
+  ]);
+  const edits = localEdits.get(session) ?? { revision: signal(0) };
+  localEdits.set(session, edits);
+  const own = () => {
+    edits.revision();
+    return edits.values?.get(identity)?.();
+  };
   function change(value: string | number | boolean | string[]) {
     if (bound.path()) {
       bound.write(value);
       if (bound.errors().length) bound.blur();
-    } else own.set(value);
+    } else {
+      const values = (edits.values ??= new Map());
+      const existing = values.get(identity);
+      if (existing) existing.set(value);
+      else {
+        values.set(identity, signal<unknown>(value));
+        edits.revision.update((n) => n + 1);
+      }
+    }
     ctx.emit('change');
   }
   return {

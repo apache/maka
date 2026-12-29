@@ -33,7 +33,7 @@ import { ActionButton } from '../ui/ActionButton';
 import { Button } from '../ui/Button';
 import { sheetInsets, SheetHeader } from '../ui/SheetHeader';
 import { charts } from './charts';
-import { forms } from './forms';
+import { forms, hasLocalEdits } from './forms';
 import { data } from './data';
 import { overlays } from './overlays';
 import { layout } from './layout';
@@ -105,7 +105,7 @@ export function createSpecSessions() {
     cleanup(() => {
       if (--entry.users) return;
       mounted.delete(id);
-      if (!entry.session.hasEdits) return;
+      if (!entry.session.hasEdits && !hasLocalEdits(entry.session)) return;
       edits.set(id, entry.session);
       if (edits.size > 32) edits.delete(edits.keys().next().value!);
     });
