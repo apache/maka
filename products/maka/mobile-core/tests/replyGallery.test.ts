@@ -165,6 +165,55 @@ test('block photos fit a narrow cell and tall captures shrink without cropping o
     height: 360,
   });
   assert.deepEqual(fitReplyImage({ width: 80, height: 50 }, 160, 360), { width: 80, height: 50 });
+  assert.equal(fitReplyImage({ width: 0, height: 50 }, 160, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: -1 }, 160, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: 50 }, 0, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: 50 }, 160, -1), undefined);
+});
+
+test('photo groups deduplicate aliases and preserve nested formatted linked images', () => {
+  const image = (src: string) => ({ type: 'image' as const, src, alt: src });
+  const linked = {
+    type: 'paragraph' as const,
+    content: [
+      {
+        type: 'link' as const,
+        url: 'full.png',
+        content: [{ type: 'strong' as const, content: [image('thumb.png')] }],
+      },
+    ],
+  };
+  const { document, groups, sources } = collectReplyImages(
+    {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            image('a.png'),
+            image('./a.png'),
+            image('b.png'),
+            image('c.png'),
+            image('d.png'),
+            image('e.png'),
+          ],
+        },
+        linked,
+        { type: 'paragraph', content: [image('f.png'), image('./f.png')] },
+      ],
+    },
+    (path) => ({ kind: 'workspace', path: path.replace(/^\.\//, '') }),
+    true,
+  );
+  assert.deepEqual(
+    groups.map((group) => group.map((tile) => tile.label)),
+    [['a.png', 'b.png', 'c.png', 'd.png', 'e.png'], ['f.png']],
+  );
+  assert.deepEqual(document.blocks[1], linked);
+  assert.deepEqual(
+    document.blocks.map((block) => block.type),
+    ['custom', 'paragraph', 'custom'],
+  );
+  assert.equal(replyGallery(sources, groups[0][4].source).gallery?.index, 4);
 });
 
 test('iOS groups only adjacent standalone photos, preserving cells, captions and linked images', () => {

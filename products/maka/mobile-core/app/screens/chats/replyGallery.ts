@@ -44,6 +44,7 @@ export function fitReplyImage(
   width: number,
   height: number,
 ) {
+  if (!(image.width > 0 && image.height > 0 && width > 0 && height > 0)) return undefined;
   const scale = Math.min(1, width / image.width, height / image.height);
   return { width: image.width * scale, height: image.height * scale };
 }
@@ -56,6 +57,13 @@ export function collectReplyImages(
 ) {
   const images = new Map<string, ReplyImageSource>();
   const groups: GalleryTile[][] = [];
+  function containsImage(nodes: TextViewInline[]): boolean {
+    return nodes.some(
+      (node) =>
+        node.type === 'image' ||
+        ('content' in node && !!node.content && containsImage(node.content)),
+    );
+  }
   function visit(nodes: TextViewInline[], tiles: Map<string, GalleryTile>) {
     let linksOnly = true;
     for (const node of nodes) {
@@ -69,7 +77,7 @@ export function collectReplyImages(
           images.set(key, source);
           if (node.type === 'link') {
             // Keep linked images in TextView so the enclosing link still owns the tap.
-            if (groupPhotos && node.content.some((child) => child.type === 'image')) {
+            if (groupPhotos && containsImage(node.content)) {
               linksOnly = false;
               continue;
             }
@@ -93,12 +101,14 @@ export function collectReplyImages(
       });
       groups.push(tiles);
     }
-    let photos: GalleryTile[] = [];
+    let photos = new Map<string, GalleryTile>();
+    let photoCount = 0;
     let single: TextViewBlock | undefined;
     function flush() {
-      if (photos.length > 1) gallery(photos, 'reply-photos');
+      if (photoCount > 1) gallery(Array.from(photos.values()), 'reply-photos');
       else if (single) output.push(single);
-      photos = [];
+      photos = new Map();
+      photoCount = 0;
       single = undefined;
     }
     for (const block of input) {
@@ -114,14 +124,16 @@ export function collectReplyImages(
         });
         if (onlyPhotos && batch.length) {
           for (const tile of batch) {
-            images.set(replyImageKey(tile.source), tile.source);
-            photos.push(tile);
+            const key = replyImageKey(tile.source);
+            images.set(key, tile.source);
+            if (!photos.has(key)) photos.set(key, tile);
+            photoCount++;
           }
           single = block;
           continue;
         }
       }
-      if (photos.length) flush();
+      if (photoCount) flush();
       const tiles = new Map<string, GalleryTile>();
       const linksOnly =
         (block.type === 'paragraph' || block.type === 'heading') && visit(block.content, tiles);
@@ -136,7 +148,7 @@ export function collectReplyImages(
       if (block.type !== 'paragraph' || !linksOnly || !tiles.size) output.push(block);
       if (tiles.size) gallery(Array.from(tiles.values()), 'reply-gallery');
     }
-    if (photos.length) flush();
+    if (photoCount) flush();
     return output;
   }
   document.blocks = blocks(document.blocks);

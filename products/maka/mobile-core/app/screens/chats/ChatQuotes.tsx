@@ -86,6 +86,7 @@ import {
 import { AttachmentMenu } from './AttachmentStrip';
 import { canLocateSentQuote, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
+import { replyImageKey } from '../../state/replyImages';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -105,9 +106,16 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { source: ReplyImageSource; name: string; context?: TextViewImageContext },
+  props: ReplyImages & {
+    source: ReplyImageSource;
+    name: string;
+    context?: TextViewImageContext;
+    visible?: boolean;
+    maxHeight?: number;
+    initialWidth?: number;
+  },
 ) {
-  const loaded = props.inlineImage(() => props.source);
+  const loaded = props.inlineImage(() => (props.visible === false ? undefined : props.source));
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
   const linked = () => props.context?.link != null;
@@ -117,20 +125,39 @@ function ReplyImage(
       ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
       : undefined;
   const block = platform.os === 'ios' && props.context?.flow !== 'inline';
-  const available = signal(0);
+  const available = signal(props.initialWidth ?? windowSize().width);
+  const failed = signal<string | undefined>(undefined);
+  const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
   const frame = computed(() => {
     const image = size();
-    if (!block || !image)
-      return { width: thumbnail() ?? image?.width, height: thumbnail(), maxWidth: '100%' as const };
-    return fitReplyImage(image, available(), windowSize().height * 0.45);
+    if (block && imageUrl() && image) {
+      const fitted = fitReplyImage(
+        image,
+        available(),
+        props.maxHeight ?? windowSize().height * 0.45,
+      );
+      if (fitted) return { ...fitted, maxWidth: '100%' as const };
+    }
+    return {
+      width: thumbnail() ?? (!block ? image?.width : undefined),
+      height: thumbnail(),
+      maxWidth: '100%' as const,
+    };
   });
   const displayed = signal<string>();
   const imageDrag = chatDrag(() => {
     const url = displayed();
     if (url && url === loaded()?.url && !linked()) return { image: url };
   });
-  const failed = signal<string | undefined>(undefined);
-  const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const border = () =>
+    block && imageUrl()
+      ? {
+          borderWidth: spacing.hairline,
+          borderColor: token('border'),
+          borderRadius: 12,
+          overflow: 'hidden' as const,
+        }
+      : {};
   const zoomSource = () => (imageUrl() && !linked() ? 'reply-image-' + instance : undefined);
   const open = () =>
     props.onPreviewImage({
@@ -188,7 +215,13 @@ function ReplyImage(
   return (
     <View
       ref={imageDrag}
-      onLayout={block ? ({ bounds }) => available.set(bounds.size.width) : undefined}
+      onLayout={
+        block
+          ? ({ bounds }) => {
+              if (bounds.size.width > 0) available.set(bounds.size.width);
+            }
+          : undefined
+      }
       style={{
         width: block ? '100%' : undefined,
         maxWidth: '100%',
@@ -199,7 +232,7 @@ function ReplyImage(
       <If
         when={!linked()}
         else={
-          <View style={frame()}>
+          <View style={{ ...frame(), ...border() }}>
             {content()}
             <If
               when={
@@ -233,6 +266,7 @@ function ReplyImage(
             accessibilityLabel={tr('Preview {name}', { name: props.name })}
             style={{
               ...frame(),
+              ...border(),
               minHeight: spacing.rowMinHeight,
               minWidth: block ? Math.min(available(), spacing.rowMinHeight) : undefined,
               alignItems: 'flex-start',
@@ -414,17 +448,25 @@ export function ReplyMarkdown(
               style={{
                 display: 'grid',
                 gridTemplateColumns:
-                  group.length === 3 ? 'repeat(3, minmax(0, 1fr))' : 'repeat(2, minmax(0, 1fr))',
+                  group.length === 1
+                    ? 'repeat(1, minmax(0, 1fr))'
+                    : group.length === 3
+                      ? 'repeat(3, minmax(0, 1fr))'
+                      : 'repeat(2, minmax(0, 1fr))',
                 gap: 4,
                 width: '100%',
-                maxWidth: group.length === 4 ? 260 : 392,
+                maxWidth: 392,
               }}
             >
-              <Each of={group} key={(_, i) => i}>
+              <Each of={group} key={(tile) => replyImageKey(tile.source)}>
                 {(tile) => (
                   <ReplyImage
                     source={tile().source}
                     name={tile().label || tr('Original image')}
+                    initialWidth={
+                      Math.min(windowSize().width, 392) /
+                      (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
+                    }
                     inlineImage={props.media!.inlineImage}
                     imageActions={props.media!.imageActions}
                     onPreviewImage={(request) => open(tile().source, request.zoomSource)}
@@ -438,28 +480,53 @@ export function ReplyMarkdown(
         return (
           <List
             each={group}
+            keyExtractor={
+              node.name === 'reply-photos' ? (tile) => replyImageKey(tile.source) : undefined
+            }
             horizontal
             estimatedItemSize={104}
             scrollbar={false}
             keyboardShouldPersistTaps="handled"
             style={{
               flexGrow: 0,
-              height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
+              height:
+                node.name === 'reply-photos'
+                  ? 136
+                  : 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
             }}
             contentStyle={{ gap: 8, paddingVertical: 4 }}
             onViewableItemsChange={({ viewableItems }) =>
               visible.set(new Set(viewableItems.map(({ index }) => index)))
             }
           >
-            {(tile, index) => (
-              <GalleryThumbnail
-                tile={tile()}
-                visible={visible().has(index())}
-                media={props.media!}
-                open={() => open(tile().source)}
-                onShareFile={props.onShareFile}
-              />
-            )}
+            {(tile, index) =>
+              node.name === 'reply-photos' ? (
+                <View style={{ width: 104 }}>
+                  <Each of={[tile()]} key={(item) => replyImageKey(item.source)}>
+                    {(item) => (
+                      <ReplyImage
+                        source={item().source}
+                        name={item().label || tr('Original image')}
+                        visible={visible().has(index())}
+                        initialWidth={104}
+                        maxHeight={128}
+                        inlineImage={props.media!.inlineImage}
+                        imageActions={props.media!.imageActions}
+                        onPreviewImage={(request) => open(item().source, request.zoomSource)}
+                      />
+                    )}
+                  </Each>
+                </View>
+              ) : (
+                <GalleryThumbnail
+                  tile={tile()}
+                  visible={visible().has(index())}
+                  media={props.media!}
+                  open={() => open(tile().source)}
+                  onShareFile={props.onShareFile}
+                />
+              )
+            }
           </List>
         );
       }}
