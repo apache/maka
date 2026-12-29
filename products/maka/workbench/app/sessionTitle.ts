@@ -44,9 +44,11 @@ function normalizeRaw(raw: string): string {
     .trim();
 }
 
-function matchesPromptSuffix(content: string): boolean {
+function matchesPromptSuffix(content: string, unclosed: boolean): boolean {
   const trimmed = content.trim();
   if (!trimmed) return false;
+  if (!unclosed) return PROMPT_SUFFIX_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  if (Array.from(trimmed).length < 4) return false;
   return PROMPT_SUFFIX_PREFIXES.some(
     (prefix) => trimmed.startsWith(prefix) || prefix.startsWith(trimmed),
   );
@@ -56,13 +58,17 @@ function stripPromptSuffix(text: string): string {
   let value = text;
   for (;;) {
     const match = /\s*【([^【】]*)】\s*$/u.exec(value);
-    if (!match || !matchesPromptSuffix(match[1])) break;
+    if (!match || !matchesPromptSuffix(match[1], false)) break;
     value = value.slice(0, match.index).trim();
   }
   // Stored titles are cut to a fixed budget, so an appended bracketed
   // instruction can arrive without its closing bracket.
   const open = value.lastIndexOf('【');
-  if (open >= 0 && !value.includes('】', open) && matchesPromptSuffix(value.slice(open + 1))) {
+  if (
+    open >= 0 &&
+    !value.includes('】', open) &&
+    matchesPromptSuffix(value.slice(open + 1), true)
+  ) {
     value = value.slice(0, open).trim();
   }
   return value;

@@ -67,6 +67,15 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
   assert.equal(sessionTitleSummary('修复登录【P0】', labels), '修复登录【P0】');
   assert.equal(sessionTitleSummary('发布 v2 【WIP】', labels), '发布 v2 【WIP】');
   assert.equal(
+    sessionTitleSummary('比较《论语》中的语气词【若】', labels),
+    '比较《论语》中的语气词【若】',
+  );
+  assert.equal(
+    sessionTitleFull('比较《论语》中的语气词【若】', labels),
+    '比较《论语》中的语气词【若】',
+  );
+  assert.equal(sessionTitleSummary('实验【若你】', labels), '实验【若你】');
+  assert.equal(
     sessionTitleSummary(
       'Fix <command-name>/clear</command-name> parsing in transcript import',
       labels,
