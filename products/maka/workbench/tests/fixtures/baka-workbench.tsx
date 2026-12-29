@@ -188,6 +188,14 @@ function Fixture() {
     selfActivity.set(status === 'working' ? 'working' : 'idle');
     unread.set(status === 'unread');
   });
+  nshHost.on('many-tasks', () => {
+    const extra: WorkItem[] = [];
+    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 6; i++) extra.push(task(`rev-${i}`, `Review task ${i}`, 'to_review'));
+    for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
+    items = [...items, ...extra];
+    notify({ sessionId: 'baka-root', items });
+  });
   nshHost.on('remote-task', (connected: unknown) => {
     roots.set([
       {
@@ -219,7 +227,22 @@ function Fixture() {
       rootId: 'remote',
       sessionId: 'session-notes',
     };
-    notify({ sessionId: 'baka-root', items: [...items, remote] });
+    items = [...items.filter((item) => item.id !== remote.id), remote];
+    notify({ sessionId: 'baka-root', items });
+  });
+  let failAcceptId: string | null = null;
+  let holdAcceptWatch = false;
+  let acceptCalls = 0;
+  nshHost.on('accept-fail', (id: unknown) => {
+    failAcceptId = typeof id === 'string' ? id : null;
+  });
+  nshHost.on('accept-hold', (hold: unknown) => {
+    holdAcceptWatch = hold === true;
+    if (!holdAcceptWatch) notify({ sessionId: 'baka-root', items });
+  });
+  nshHost.on('accept-all-to-done', () => {
+    items = items.map((item) => ({ ...item, bucket: 'accepted', statusOverride: 'accepted' }));
+    notify({ sessionId: 'baka-root', items });
   });
   const remoteHost = {
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
@@ -384,9 +407,17 @@ function Fixture() {
       } else if (input.kind === 'set_mode') {
         items = items.map((item) => (item.id === input.id ? { ...item, mode: input.mode } : item));
       } else if (input.kind === 'accept') {
+        if (failAcceptId && input.id === failAcceptId) {
+          throw new UiError('The computer is unavailable.');
+        }
+        acceptCalls++;
         items = items.map((item) =>
           item.id === input.id ? { ...item, bucket: 'accepted', statusOverride: 'accepted' } : item,
         );
+        action.set(`accept-calls:${acceptCalls}`);
+        if (holdAcceptWatch) {
+          return reply({ id: input.id });
+        }
       } else throw new Error('Unexpected work change ' + JSON.stringify(input));
       notify({ sessionId: 'baka-root', items });
       return reply({ id: 'sessionId' in input ? input.sessionId : input.id });

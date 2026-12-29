@@ -22,6 +22,7 @@ import {
   normalizeLocaleTag,
   SUPPORTED_LOCALES,
 } from '../../../../packages/plugin-sdk/src/i18n.ts';
+import { allocateSidebarSectionHeights, type SidebarSectionInput } from './bakaWorkbenchCore.ts';
 
 const INLINE_CODE_RE = /\x60([^\x60]+)\x60/g;
 const CODE_FENCE = '\x60\x60\x60';
@@ -258,9 +259,17 @@ export const WHATS_NEW_FLOATING_HEIGHT_RESERVE = 160;
  * Decides from the measured flexible list+dock container height whether docking leaves enough
  * room for the scrollable list without overflowing the fixed sidebar footer.
  */
+export type WhatsNewSidebarSectionLayout = {
+  sectionGap: number;
+  tasks: SidebarSectionInput;
+  rooms: SidebarSectionInput;
+  chats: SidebarSectionInput;
+};
+
 export function canDockWhatsNewInSidebar(
   availableHeight: number | null | undefined,
   measuredCardHeight = 0,
+  sectionLayout?: WhatsNewSidebarSectionLayout | null,
 ): boolean {
   if (
     typeof availableHeight !== 'number' ||
@@ -273,10 +282,35 @@ export function canDockWhatsNewInSidebar(
     Number.isFinite(measuredCardHeight) && measuredCardHeight > 0
       ? Math.ceil(measuredCardHeight) + WHATS_NEW_SIDEBAR_DOCK_GAP
       : WHATS_NEW_SIDEBAR_CARD_ESTIMATE;
-  return (
-    availableHeight >=
-    WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT + Math.max(WHATS_NEW_SIDEBAR_CARD_ESTIMATE, cardFootprint)
+  const reservedCard = Math.max(WHATS_NEW_SIDEBAR_CARD_ESTIMATE, cardFootprint);
+  const remaining = availableHeight - reservedCard;
+  if (!sectionLayout) {
+    return remaining >= WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT;
+  }
+  if (remaining <= 0) return false;
+  const allocated = allocateSidebarSectionHeights({
+    availableHeight: remaining,
+    ...sectionLayout,
+  });
+  const hasUsableBody = (section: SidebarSectionInput, got: number, minRows: number) => {
+    if (!section.visible || !section.expanded || section.contentHeight <= 0) return true;
+    const needed = Math.min(Math.ceil(section.contentHeight), section.headerHeight * minRows);
+    return got >= needed;
+  };
+  if (!hasUsableBody(sectionLayout.tasks, allocated.tasks, 2)) return false;
+  if (!hasUsableBody(sectionLayout.rooms, allocated.rooms, 1)) return false;
+  if (!hasUsableBody(sectionLayout.chats, allocated.chats, 2)) return false;
+  const keys = ['tasks', 'rooms', 'chats'] as const;
+  const totalNeed = keys.reduce(
+    (sum, key) =>
+      sectionLayout[key].visible && sectionLayout[key].expanded
+        ? sum + Math.ceil(sectionLayout[key].contentHeight)
+        : sum,
+    0,
   );
+  if (totalNeed === 0) return true;
+  const totalGot = allocated.tasks + allocated.rooms + allocated.chats;
+  return totalGot >= Math.min(totalNeed, WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT);
 }
 
 export type WhatsNewTopRightLayoutInput = {

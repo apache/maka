@@ -5312,5 +5312,10 @@
   "Hand to {name}": "Confier à {name}",
   "Managed by {name}": "{name} s’en charge",
   "Tasks {name} is tracking appear here.": "Les tâches que vous confiez à {name} apparaissent ici.",
-  "Your call": "À vous"
+  "Your call": "À vous",
+  "Accept all": "Tout accepter",
+  "Open task board": "Ouvrir le tableau des tâches",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "Tout accepter dans {section}",
+  "Could not accept {failed} of {total} tasks: {reason}": "Impossible d’accepter {failed} tâches sur {total} : {reason}"
 }
