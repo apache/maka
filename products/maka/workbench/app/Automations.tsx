@@ -2718,7 +2718,14 @@ export function Automations(props: AutomationsProps) {
       for (const key of await Storage.keys()) {
         const owner = parseAutomationDraftKey(key);
         if (!owner || owner.rootId !== host.rootId) continue;
-        const saved = await readAutomationDraft(key);
+        let raw: string | null;
+        try {
+          raw = await Storage.getItem(key);
+        } catch (reason) {
+          console.warn('Could not read automation draft:', reason);
+          continue;
+        }
+        const saved = parseStoredAutomationDraft(raw);
         if (
           saved &&
           saved.rootId === owner.rootId &&
