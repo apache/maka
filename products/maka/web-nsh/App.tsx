@@ -42,13 +42,12 @@ import { currentLocale, resolveUiLocale, tr } from '../workbench/app/locale';
 import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
 import { createPlugins } from '../workbench/app/plugins/registry';
 import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
-import { SidebarNavRow } from '../workbench/app/ComputerModals';
-import { SettingsButton } from '../workbench/app/SettingsPage';
 import {
   initializeSidebarPreferences,
   sidebarPreferences,
 } from '../workbench/app/sidebarPreferences';
 import {
+  ActionButton,
   Button,
   C,
   captionTextStyle,
@@ -63,11 +62,13 @@ import {
 import { installWebWorkbenchModules } from './src/webCatalog';
 import {
   getBrowserHash,
+  getBrowserLocale,
   getServerOrigin,
   onBrowserEvent,
   replaceBrowserHash,
 } from './src/webBridge';
 import { webHostRuntime } from './src/webHost';
+import { loadWorkbenchLocale } from './src/webLocales';
 import { ConfigView } from './src/views/ConfigView';
 import { FleetView } from './src/views/FleetView';
 import { SignInView } from './src/views/SignInView';
@@ -98,6 +99,57 @@ type ConsoleSection = 'fleet' | 'config' | 'storage';
 type AppSurface = 'chat' | ConsoleSection;
 
 const COMPACT_BREAKPOINT = 768;
+
+function ConsoleSidebarRow(props: {
+  icon: Parameters<typeof Icon>[0]['name'];
+  label: string;
+  selected?: boolean;
+  onPress(): void;
+}) {
+  return (
+    <Button
+      accessibilityLabel={props.label}
+      selected={props.selected}
+      onPress={props.onPress}
+      style={{
+        height: 32,
+        paddingHorizontal: 8,
+        borderRadius: radius(8),
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'flex-start',
+        gap: 8,
+        backgroundColor: 'transparent',
+        ...(props.selected ? { backgroundColor: stateLayer('selected') } : {}),
+      }}
+      hoverStyle={{ backgroundColor: stateLayer(props.selected ? 'selected' : 'quiet') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
+      focusStyle={quietFocusStyle()}
+    >
+      <Icon
+        name={props.icon}
+        size={16}
+        color={props.selected ? C.text : C.secondary}
+        filled={props.selected}
+      />
+      <Text
+        style={[
+          {
+            fontSize: fontSizes.body,
+            lineHeight: 20,
+            fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+            color: props.selected ? C.text : C.secondary,
+            flex: 1,
+            minWidth: 0,
+          },
+          { numberOfLines: 1 },
+        ]}
+      >
+        {props.label}
+      </Text>
+    </Button>
+  );
+}
 
 function parseHashFragment(rawHash: string): {
   surface: AppSurface;
@@ -158,7 +210,6 @@ function SurfaceCrossFade(props: { surfaceKey(): string; children: JSX.Element }
 }
 
 export default function App() {
-  installWorkbenchLocaleCatalog();
   installWebWorkbenchModules();
   void initializeAppearance();
   initializeComposerToolbar();
@@ -219,9 +270,15 @@ export default function App() {
   };
 
   void (async () => {
-    const origin = await getServerOrigin();
-    await webHostRuntime.initialize(origin);
-    currentLocale.set(resolveUiLocale(webHostRuntime.locale()));
+    const [origin, browserLocale] = await Promise.all([getServerOrigin(), getBrowserLocale()]);
+    const locale = resolveUiLocale(browserLocale);
+    await Promise.all([
+      webHostRuntime.initialize(origin, browserLocale),
+      loadWorkbenchLocale(locale),
+    ]);
+    if (!alive) return;
+    currentLocale.set(locale);
+    installWorkbenchLocaleCatalog();
     const hash = await getBrowserHash();
     await consumeHash(hash);
     if (alive) ready.set(true);
@@ -420,7 +477,7 @@ export default function App() {
                                 {tr('Back to app')}
                               </Text>
                             </Button>
-                            <SettingsButton
+                            <ActionButton
                               label={tr('Sign out')}
                               tone="quiet"
                               onPress={handleSignOut}
@@ -429,7 +486,7 @@ export default function App() {
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                             <Each of={consoleSections()} key={(item) => item.id}>
                               {(item) => (
-                                <SettingsButton
+                                <ActionButton
                                   label={item().label}
                                   selected={surface() === item().id}
                                   tone={surface() === item().id ? undefined : 'quiet'}
@@ -452,7 +509,7 @@ export default function App() {
                           gap: 8,
                         }}
                       >
-                        <SidebarNavRow
+                        <ConsoleSidebarRow
                           icon="back"
                           label={tr('Back to app')}
                           onPress={() => navigate('chat')}
@@ -463,7 +520,7 @@ export default function App() {
                         >
                           <Each of={consoleSections()} key={(item) => item.id}>
                             {(item) => (
-                              <SidebarNavRow
+                              <ConsoleSidebarRow
                                 icon={item().icon}
                                 label={item().label}
                                 selected={surface() === item().id}
@@ -481,7 +538,7 @@ export default function App() {
                           >
                             {accountCaption()}
                           </Text>
-                          <SidebarNavRow
+                          <ConsoleSidebarRow
                             icon="close"
                             label={tr('Sign out')}
                             onPress={handleSignOut}

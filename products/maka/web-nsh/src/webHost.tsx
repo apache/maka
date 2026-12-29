@@ -418,9 +418,9 @@ class WebHostRuntime {
     this.uiCatalogProvider = provider;
   }
 
-  async initialize(origin: string) {
+  async initialize(origin: string, locale?: string) {
     this.origin = origin.replace(/\/+$/, '');
-    this.locale.set(await getBrowserLocale());
+    this.locale.set(locale ?? (await getBrowserLocale()));
     // Restore persisted credential without rewriting or downgrading its storage location.
     let savedToken: string | null = null;
     try {

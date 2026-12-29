@@ -17,38 +17,60 @@
  * under the License.
  */
 
-import de from '../../workbench/locales/de.json' with { type: 'json' };
 import en from '../../workbench/locales/en.json' with { type: 'json' };
-import es from '../../workbench/locales/es.json' with { type: 'json' };
-import fr from '../../workbench/locales/fr.json' with { type: 'json' };
-import it from '../../workbench/locales/it.json' with { type: 'json' };
-import ja from '../../workbench/locales/ja.json' with { type: 'json' };
-import ko from '../../workbench/locales/ko.json' with { type: 'json' };
-import ptBR from '../../workbench/locales/pt-BR.json' with { type: 'json' };
-import ru from '../../workbench/locales/ru.json' with { type: 'json' };
-import zhCN from '../../workbench/locales/zh-CN.json' with { type: 'json' };
-import zhHK from '../../workbench/locales/zh-HK.json' with { type: 'json' };
-import zhTW from '../../workbench/locales/zh-TW.json' with { type: 'json' };
+import { SUPPORTED_LOCALES, negotiateLocale } from '../../../../packages/plugin-sdk/src/i18n.ts';
 
-const CATALOGS: Readonly<Record<string, Record<string, string>>> = {
-  en,
-  de,
-  es,
-  fr,
-  it,
-  ja,
-  ko,
-  'pt-BR': ptBR,
-  ru,
-  'zh-CN': zhCN,
-  'zh-HK': zhHK,
-  'zh-TW': zhTW,
+type LocaleCatalog = Record<string, string>;
+
+const LOADERS: Readonly<Record<string, () => Promise<{ default: LocaleCatalog }>>> = {
+  de: () => import('../../workbench/locales/de.json', { with: { type: 'json' } }),
+  es: () => import('../../workbench/locales/es.json', { with: { type: 'json' } }),
+  fr: () => import('../../workbench/locales/fr.json', { with: { type: 'json' } }),
+  it: () => import('../../workbench/locales/it.json', { with: { type: 'json' } }),
+  ja: () => import('../../workbench/locales/ja.json', { with: { type: 'json' } }),
+  ko: () => import('../../workbench/locales/ko.json', { with: { type: 'json' } }),
+  'pt-BR': () => import('../../workbench/locales/pt-BR.json', { with: { type: 'json' } }),
+  ru: () => import('../../workbench/locales/ru.json', { with: { type: 'json' } }),
+  'zh-CN': () => import('../../workbench/locales/zh-CN.json', { with: { type: 'json' } }),
+  'zh-HK': () => import('../../workbench/locales/zh-HK.json', { with: { type: 'json' } }),
+  'zh-TW': () => import('../../workbench/locales/zh-TW.json', { with: { type: 'json' } }),
 };
+
+const catalogs: Record<string, LocaleCatalog> = { en };
+const inflight = new Map<string, Promise<void>>();
+
+function loadTag(tag: string): Promise<void> {
+  if (catalogs[tag]) return Promise.resolve();
+  const loader = LOADERS[tag];
+  if (!loader) return Promise.resolve();
+  const existing = inflight.get(tag);
+  if (existing) return existing;
+  const pending = loader()
+    .then((module) => {
+      catalogs[tag] = module.default;
+    })
+    .finally(() => {
+      inflight.delete(tag);
+    });
+  inflight.set(tag, pending);
+  return pending;
+}
+
+/** Load the requested catalog and every locale its overlay falls back to. */
+export async function loadWorkbenchLocale(tag: string): Promise<void> {
+  const canonical = negotiateLocale(tag);
+  const fallbacks =
+    SUPPORTED_LOCALES.find((entry) => entry.tag === canonical)?.fallbacks.filter(
+      (fallback) => fallback !== 'en',
+    ) ?? [];
+  await Promise.all([loadTag(canonical), ...fallbacks.map((fallback) => loadTag(fallback))]);
+}
 
 /** Browser drop-in replacement for native `maka/host` `workbenchLocales`. */
 export const workbenchLocales = {
   read(tag: string): string | null {
-    const catalog = CATALOGS[tag];
+    const catalog = catalogs[tag];
     return catalog ? JSON.stringify(catalog) : null;
   },
+  load: loadWorkbenchLocale,
 };

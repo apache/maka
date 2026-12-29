@@ -28,11 +28,22 @@ import {
   type SupportedLocaleTag,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import en from '../locales/en.json' with { type: 'json' };
-import { currentLocale, registerWorkbenchLocaleRuntime, type MessageKey } from './locale';
+import {
+  currentLocale,
+  registerWorkbenchLocaleLoader,
+  registerWorkbenchLocaleRuntime,
+  type MessageKey,
+} from './locale';
 
 const NON_ENGLISH_LOCALES: readonly Exclude<SupportedLocaleTag, 'en'>[] = SUPPORTED_LOCALES.map(
   (entry) => entry.tag,
 ).filter((tag): tag is Exclude<SupportedLocaleTag, 'en'> => tag !== 'en');
+
+type AsyncWorkbenchLocales = typeof workbenchLocales & {
+  load?: (tag: string) => Promise<void>;
+};
+
+const hostLocales = workbenchLocales as AsyncWorkbenchLocales;
 
 function createLazyBundle(): LocaleCatalogBundle<MessageKey> {
   const loaded = new Map<string, PartialLocaleMessages<MessageKey> | undefined>();
@@ -42,9 +53,9 @@ function createLazyBundle(): LocaleCatalogBundle<MessageKey> {
       enumerable: true,
       get(): PartialLocaleMessages<MessageKey> | undefined {
         if (loaded.has(tag)) return loaded.get(tag);
-        const raw =
-          typeof workbenchLocales?.read === 'function' ? workbenchLocales.read(tag) : null;
-        const parsed = raw ? (JSON.parse(raw) as PartialLocaleMessages<MessageKey>) : undefined;
+        const raw = typeof hostLocales?.read === 'function' ? hostLocales.read(tag) : null;
+        if (!raw) return undefined;
+        const parsed = JSON.parse(raw) as PartialLocaleMessages<MessageKey>;
         loaded.set(tag, parsed);
         return parsed;
       },
@@ -62,6 +73,9 @@ const catalog = createI18n<MessageKey>(createLazyBundle());
  * point (never from dynamically imported plugin UI bundles).
  */
 export function installWorkbenchLocaleCatalog() {
+  registerWorkbenchLocaleLoader(
+    typeof hostLocales?.load === 'function' ? (locale) => hostLocales.load!(locale) : null,
+  );
   registerWorkbenchLocaleRuntime(catalog.t, () => {
     let lastSynced: string | null = null;
     const sync = (locale: string) => {
