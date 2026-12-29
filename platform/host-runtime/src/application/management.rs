@@ -1006,6 +1006,24 @@ mod tests {
             .unwrap(),
         )]))
         .unwrap();
+        let ui_package = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.cache.ui",
+                    "application": { "ui": {
+                        "module": "ui.js",
+                        "configuration": { "type": "object" },
+                        "imports": {},
+                        "contributions": {}
+                    }}
+                }))
+                .unwrap(),
+            ),
+            ("ui.js".into(), b"export default {};".to_vec()),
+        ]))
+        .unwrap();
         let deployment = uuid::Uuid::new_v4();
         let key = uuid::Uuid::new_v4();
         let input = serde_json::from_value(json!({
@@ -1014,12 +1032,23 @@ mod tests {
                     "key": key,
                     "package": { "source": "pinned", "package": package.application_ref() },
                     "usePackage": "host"
+                },
+                "panel": {
+                    "key": uuid::Uuid::new_v4(),
+                    "package": { "source": "pinned", "package": ui_package.application_ref() },
+                    "usePackage": "ui"
                 }
             }
         }))
         .unwrap();
         let rev1 = store
-            .commit_application(deployment, 0, input, Vec::new(), vec![package.clone()])
+            .commit_application(
+                deployment,
+                0,
+                input,
+                Vec::new(),
+                vec![package.clone(), ui_package],
+            )
             .await
             .unwrap();
         let manager = ManagementTarget::from_source(store.clone(), rev1.clone())
@@ -1028,10 +1057,17 @@ mod tests {
             .0;
 
         let page = manager.instances(json!({ "kind": "start" })).await.unwrap();
-        let instance_id = page["instances"][0]["instance"].clone();
+        let instance_id = page["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|instance| instance["path"] == json!(["management"]))
+            .unwrap()["instance"]
+            .clone();
         assert!(!instance_id.is_null());
         let ui = manager.read_ui(json!({ "source": rev1 })).await.unwrap();
         assert_eq!(ui["source"], json!(rev1));
+        assert_eq!(ui["instances"][0]["module"], "ui.js");
         assert_eq!(manager.read_ui(json!({})).await.unwrap(), ui);
         let settings = manager
             .read_settings(json!({
@@ -1108,6 +1144,7 @@ mod tests {
         assert_eq!(rev2_page["instances"][0]["disabled"], json!(true));
         let rev2_ui = manager.read_ui(json!({})).await.unwrap();
         assert_eq!(rev2_ui["source"], json!(rev2));
+        assert_eq!(rev2_ui["instances"], json!([]));
 
         store.drain().await;
     }
