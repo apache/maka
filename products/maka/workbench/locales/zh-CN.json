@@ -5323,11 +5323,10 @@
   "Each dictionary term can be at most 64 characters.": "每条词典术语最多 64 个字符。",
   "You can add up to 200 dictionary terms.": "最多可添加 200 条词典术语。",
   "Dictionary terms cannot contain control characters.": "词典术语不能包含控制字符。",
-  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "复用已有 Maka 模型去除口癖、整理自我改口、修正专有名词并补全标点；不可用时自动保留原始转写。",
-  "Uses an existing Maka model connection or your default model.": "复用已有 Maka 模型连接，或沿用默认模型。",
-  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "转写后用于纠偏的首选拼写（每行一个或用逗号分隔，最多 {max} 条，每条最多 {maxChars} 个字符）。",
   "Optional names or terms sent to the speech-to-text engine before transcription.": "可选名称或术语，将在转写前发送给语音识别引擎作为提示。",
   "No polish model is available yet. Raw transcripts will be kept as-is.": "当前暂无可用的润色模型，将直接保留原始转写文本。",
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "本地音频仅在本机处理；转写文本与自定义词典将发送到本地连接 {connection} 进行润色。",
-  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音频仍仅在本机处理，但转写文本与完整自定义词典将发送到 {connection} 进行润色。"
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音频仍仅在本机处理，但转写文本与完整自定义词典将发送到 {connection} 进行润色。",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "去除口癖、整理自我改口、修正专有名词并补全标点；不可用时自动保留原始转写。",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "转写后用于纠偏的首选拼写（每行一个词条，最多 {max} 条，每条最多 {maxChars} 个字符）。"
 }

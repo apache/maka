@@ -178,7 +178,9 @@ export function createDictationDraft() {
         isTextDraftDirty(
           { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
           prevParsed,
-        ) || isPolishDictionaryDirty(untracked(dictionaryText), prevParsed.dictionaryText ?? '');
+        ) ||
+        (isPolishEnabled() &&
+          isPolishDictionaryDirty(untracked(dictionaryText), prevParsed.dictionaryText ?? ''));
       syncedRevision.set(currentStatus.revision);
       syncedSignature.set(signature);
       if (!wasDirty) {
@@ -910,7 +912,7 @@ export function DictationSettings(props: {
               <SettingsSwitch
                 label={tr('Polish transcripts')}
                 description={tr(
-                  'Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.',
+                  'Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.',
                 )}
                 checked={Boolean(polishPolicy().enabled)}
                 disabled={busy()}
@@ -922,20 +924,9 @@ export function DictationSettings(props: {
                 }
               />
               <If when={Boolean(polishPolicy().enabled)}>
-                <If when={polishRoutingNotice() !== null}>
-                  <View style={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: 4 }}>
-                    <InlineCallout
-                      tone={polishRoutingNotice()?.tone ?? 'info'}
-                      message={polishRoutingNotice()?.message ?? ''}
-                    />
-                  </View>
-                </If>
                 <SettingsAnchor id="dictation-polish-model">
                   <SettingsSelect
                     label={tr('Polish model')}
-                    description={tr(
-                      'Uses an existing Maka model connection or your default model.',
-                    )}
                     preview={
                       <If when={selectedPolishProvider() !== null}>
                         <BrandIcon id={selectedPolishProvider() ?? ''} size={16} />
@@ -963,11 +954,19 @@ export function DictationSettings(props: {
                     }}
                   />
                 </SettingsAnchor>
+                <If when={polishRoutingNotice() !== null}>
+                  <View style={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 10 }}>
+                    <InlineCallout
+                      tone={polishRoutingNotice()?.tone ?? 'info'}
+                      message={polishRoutingNotice()?.message ?? ''}
+                    />
+                  </View>
+                </If>
                 <SettingsAnchor id="dictation-polish-dictionary">
                   <SettingsRow
                     label={tr('Custom dictionary')}
                     description={tr(
-                      'Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).',
+                      'Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).',
                       {
                         max: MAX_DICTATION_POLISH_DICTIONARY_TERMS,
                         maxChars: MAX_DICTATION_POLISH_TERM_CHARS,
@@ -978,6 +977,7 @@ export function DictationSettings(props: {
                         style={{
                           fontSize: fontSizes.caption,
                           color: draft.dictionaryError() ? C.danger : C.muted,
+                          alignSelf: 'flex-start',
                         }}
                       >
                         {draft.dictionaryTerms().length +

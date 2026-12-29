@@ -5323,11 +5323,10 @@
   "Each dictionary term can be at most 64 characters.": "각 사전 용어는 최대 64자까지 입력할 수 있습니다.",
   "You can add up to 200 dictionary terms.": "사전 용어는 최대 200개까지 추가할 수 있습니다.",
   "Dictionary terms cannot contain control characters.": "사전 용어에는 제어 문자를 포함할 수 없습니다.",
-  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "기존 Maka 모델을 사용해 군더더기 말을 제거하고, 말 고침을 정리하며, 용어와 문장부호를 다듬습니다. 사용할 수 없으면 원본 텍스트를 유지합니다.",
-  "Uses an existing Maka model connection or your default model.": "기존 Maka 모델 연결 또는 기본 모델을 사용합니다.",
-  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "전사 후 적용할 선호 표기(한 줄에 하나 또는 쉼표로 구분, 최대 {max}개, 항목당 최대 {maxChars}자).",
   "Optional names or terms sent to the speech-to-text engine before transcription.": "전사 전에 음성 인식 엔진으로 전달할 선택적 이름 또는 용어.",
   "No polish model is available yet. Raw transcripts will be kept as-is.": "아직 사용 가능한 다듬기 모델이 없습니다. 원본 전사 텍스트가 그대로 유지됩니다.",
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "온디바이스 오디오는 로컬에 유지됩니다. 전사 텍스트와 사용자 지정 사전은 로컬 연결 {connection}(으)로 전송됩니다.",
-  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "오디오는 이 기기에 유지되지만, 전사 텍스트와 사용자 지정 사전은 다듬기를 위해 {connection}(으)로 전송됩니다."
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "오디오는 이 기기에 유지되지만, 전사 텍스트와 사용자 지정 사전은 다듬기를 위해 {connection}(으)로 전송됩니다.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "군더더기 말을 제거하고, 말 고침을 정리하며, 용어와 문장부호를 다듬습니다. 사용할 수 없으면 원본 텍스트를 유지합니다.",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "전사 후 적용할 선호 표기(한 줄에 하나씩, 최대 {max}개, 항목당 최대 {maxChars}자)."
 }

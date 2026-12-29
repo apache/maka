@@ -52,8 +52,16 @@ export const MAX_TRACKED_POLISH_EPOCHS = 256;
  * user never sends uninspected LLM rewrites. Polish is reserved for editable
  * draft paths where the user can inspect and Cmd+Z revert.
  */
-export function shouldPolishDictationOnFinish(sendOnFinish: boolean): boolean {
-  return !sendOnFinish;
+/**
+ * Post-processing only runs on editable-draft paths whose editor preserves
+ * isolated single-step undo back to rawText. Direct send and plain controlled
+ * inputs keep rawText intact.
+ */
+export function shouldPolishDictationOnFinish(
+  sendOnFinish: boolean,
+  undoableReplace = false,
+): boolean {
+  return !sendOnFinish && undoableReplace;
 }
 
 export function createPolishEpochTracker(maxEntries = MAX_TRACKED_POLISH_EPOCHS) {

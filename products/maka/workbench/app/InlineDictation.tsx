@@ -337,8 +337,11 @@ function controller(id: string, open: () => Recording) {
               rawText +
               expectedBefore.slice(insertRange.end);
             cancel();
-            if (!shouldPolishDictationOnFinish(send)) {
+            if (send) {
               if (original.quotes?.() === quotes) original.send(message, expectedBefore);
+              return;
+            }
+            if (!shouldPolishDictationOnFinish(send, editor.undoableReplace === true)) {
               return;
             }
             const epoch = polishEpochs.bump(id);
@@ -359,22 +362,9 @@ function controller(id: string, open: () => Recording) {
             return;
           }
         }
+        // Manual confirmation keeps the raw transcript verbatim in pendingText
+        // so the only copy of rawText is never overwritten in place.
         phase.set('insert');
-        if (shouldPolishDictationOnFinish(send)) {
-          const insertEpoch = polishEpochs.bump(id);
-          void dictationPreferences.polishTranscript(rawText).then((polished) => {
-            if (
-              polishEpochs.isCurrent(id, insertEpoch) &&
-              recorder === native &&
-              phase() === 'insert' &&
-              pendingText() === rawText &&
-              polished.polished &&
-              polished.text.trim()
-            ) {
-              pendingText.set(polished.text);
-            }
-          });
-        }
       } catch (reason) {
         if (recorder === native) {
           // Capture errors have no saved WAV to retry; only transcription can be retried.

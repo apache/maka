@@ -175,7 +175,7 @@ export function isDefaultDictationPolishPolicy(polish?: DictationPolishPolicy | 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
- * Parses user-entered custom dictionary text (newline- or comma-separated) into
+ * Parses user-entered custom dictionary text (strictly one term per line) into
  * deduplicated trimmed terms and validates length/count limits matching the Rust codec.
  */
 export function parsePolishDictionaryTerms(raw: string): {
@@ -183,7 +183,7 @@ export function parsePolishDictionaryTerms(raw: string): {
   errorKey: DictationDictionaryErrorKey | null;
 } {
   if (!raw) return { terms: [], errorKey: null };
-  const parts = raw.split(/[\r\n,，]+/);
+  const parts = raw.split(/\r\n|\n|\r/);
   const seen = new Set<string>();
   const terms: string[] = [];
   for (const part of parts) {

@@ -50,6 +50,7 @@ mount(() => {
     const node = nativeNode;
     return {
       anchor: node.node,
+      undoableReplace: true,
       focus: () => node.focus(),
       blur: () => node.blur(),
       composing: () => false,

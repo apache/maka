@@ -5323,11 +5323,10 @@
   "Each dictionary term can be at most 64 characters.": "Jeder Wörterbucheintrag darf höchstens 64 Zeichen lang sein.",
   "You can add up to 200 dictionary terms.": "Du kannst bis zu 200 Wörterbucheinträge hinzufügen.",
   "Dictionary terms cannot contain control characters.": "Wörterbucheinträge dürfen keine Steuerzeichen enthalten.",
-  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "Entfernt Füllwörter, bereinigt Selbstkorrekturen, verfeinert Fachbegriffe und ergänzt Satzzeichen mit einem bestehenden Maka-Modell. Bei Nichtverfügbarkeit bleibt der Rohtext erhalten.",
-  "Uses an existing Maka model connection or your default model.": "Verwendet eine bestehende Maka-Modellverbindung oder Ihr Standardmodell.",
-  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Bevorzugte Schreibweisen nach der Transkription (eine pro Zeile oder kommagetrennt, bis zu {max} Begriffe, je maximal {maxChars} Zeichen).",
   "Optional names or terms sent to the speech-to-text engine before transcription.": "Optionale Namen oder Begriffe, die vor der Transkription an die Spracherkennung gesendet werden.",
   "No polish model is available yet. Raw transcripts will be kept as-is.": "Derzeit ist kein Nachbearbeitungsmodell verfügbar. Rohtranskripte werden unverändert beibehalten.",
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "Geräte-Audio bleibt lokal. Transkripte und Ihr benutzerdefiniertes Wörterbuch werden an die lokale Verbindung {connection} gesendet.",
-  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio bleibt auf diesem Gerät, aber Transkripte und Ihr benutzerdefiniertes Wörterbuch werden zur Nachbearbeitung an {connection} gesendet."
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio bleibt auf diesem Gerät, aber Transkripte und Ihr benutzerdefiniertes Wörterbuch werden zur Nachbearbeitung an {connection} gesendet.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Entfernt Füllwörter, bereinigt Selbstkorrekturen, verfeinert Fachbegriffe und ergänzt Satzzeichen. Bei Nichtverfügbarkeit bleibt der Rohtext erhalten.",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Bevorzugte Schreibweisen nach der Transkription (ein Begriff pro Zeile, bis zu {max} Begriffe, je maximal {maxChars} Zeichen)."
 }

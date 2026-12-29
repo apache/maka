@@ -1882,11 +1882,26 @@ test('createVoiceAssetsController runs in background mode and survives page deta
   shared.dispose();
 });
 
-test('parsePolishDictionaryTerms splits, trims, deduplicates, and enforces term and count limits', () => {
-  const parsed = parsePolishDictionaryTerms('  Maka , Qwen3-ASR\nMaka，AppKit\n\n  TypeScript  ');
+test('parsePolishDictionaryTerms splits strictly by line, preserves commas losslessly, and enforces limits', () => {
+  const parsed = parsePolishDictionaryTerms(
+    '  ACME, Inc.  \nQwen3-ASR\nACME, Inc.\n\n  AppKit, UIKit  \r\n  TypeScript  ',
+  );
   assert.equal(parsed.errorKey, null);
-  assert.deepEqual(parsed.terms, ['Maka', 'Qwen3-ASR', 'AppKit', 'TypeScript']);
-  assert.equal(formatPolishDictionaryTerms(parsed.terms), 'Maka\nQwen3-ASR\nAppKit\nTypeScript');
+  assert.deepEqual(parsed.terms, ['ACME, Inc.', 'Qwen3-ASR', 'AppKit, UIKit', 'TypeScript']);
+  const formatted = formatPolishDictionaryTerms(parsed.terms);
+  assert.equal(formatted, 'ACME, Inc.\nQwen3-ASR\nAppKit, UIKit\nTypeScript');
+  assert.deepEqual(parsePolishDictionaryTerms(formatted).terms, parsed.terms);
+  assert.equal(isPolishDictionaryDirty(formatted, formatted), false);
+
+  // 200 valid terms containing commas must stay within limit and report clean.
+  const maxCommaTerms = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS },
+    (_, i) => `Corp ${i}, Inc.`,
+  ).join('\n');
+  const parsedMaxComma = parsePolishDictionaryTerms(maxCommaTerms);
+  assert.equal(parsedMaxComma.errorKey, null);
+  assert.equal(parsedMaxComma.terms.length, MAX_DICTATION_POLISH_DICTIONARY_TERMS);
+  assert.equal(isPolishDictionaryDirty(maxCommaTerms, maxCommaTerms), false);
 
   const overChar = parsePolishDictionaryTerms('a'.repeat(MAX_DICTATION_POLISH_TERM_CHARS + 1));
   assert.equal(overChar.errorKey, 'Each dictionary term can be at most 64 characters.');
@@ -1960,7 +1975,8 @@ test('polish model encoding, normalization, and dictionary dirty detection round
     resolved: null,
   });
   assert.equal(saved, 'Maka\nNSH');
-  assert.equal(isPolishDictionaryDirty('  Maka, NSH  ', saved), false);
+  assert.equal(isPolishDictionaryDirty('  Maka \n NSH  ', saved), false);
+  assert.equal(isPolishDictionaryDirty('Maka, NSH', saved), true);
   assert.equal(isPolishDictionaryDirty('Maka\nNSH\nAppKit', saved), true);
 });
 
@@ -2110,9 +2126,12 @@ test('applyPolishedSpan replaces only untouched raw span so Cmd+Z reverts to raw
   assert.equal(calls.length, callsBefore);
 });
 
-test('shouldPolishDictationOnFinish keeps direct send on raw text and reserves polish for editable drafts', () => {
-  assert.equal(shouldPolishDictationOnFinish(true), false);
-  assert.equal(shouldPolishDictationOnFinish(false), true);
+test('shouldPolishDictationOnFinish runs only on editable drafts with isolated undo support', () => {
+  assert.equal(shouldPolishDictationOnFinish(false, true), true);
+  assert.equal(shouldPolishDictationOnFinish(true, true), false);
+  assert.equal(shouldPolishDictationOnFinish(false, false), false);
+  assert.equal(shouldPolishDictationOnFinish(true, false), false);
+  assert.equal(shouldPolishDictationOnFinish(false), false);
 });
 
 test('createPolishEpochTracker bounds tracked composers and clears idle entries', () => {

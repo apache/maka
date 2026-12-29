@@ -1333,8 +1333,8 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
         "enabling polish should lazily fetch settings.models"
     );
 
-    // Editing custom dictionary shows sticky Save footer and persists normalized terms.
-    app.type_text("label:Custom dictionary", "Maka, Qwen3-ASR")
+    // Editing custom dictionary (one term per line, preserving commas losslessly) persists normalized terms.
+    app.type_text("label:Custom dictionary", "ACME, Inc.\nQwen3-ASR")
         .unwrap();
     app.wait_for("role:button[Save dictation settings]")
         .unwrap();
@@ -1343,12 +1343,12 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
     let saved_terms = state.lock().unwrap().polish_dictionary_terms.clone();
     assert_eq!(
         saved_terms,
-        vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
+        vec!["ACME, Inc.".to_string(), "Qwen3-ASR".to_string()]
     );
 
     // Enter an invalid >64-char dictionary term, then toggle Polish transcripts OFF:
     // the hidden dictionary error must not block saving Model changes.
-    let overlong = format!(", {}", "x".repeat(70));
+    let overlong = format!("\n{}", "x".repeat(70));
     app.type_text("label:Custom dictionary", &overlong).unwrap();
     app.wait_for("text:Each dictionary term can be at most 64 characters.")
         .unwrap();
@@ -1370,7 +1370,7 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
     // Previously saved valid dictionary terms remain intact (invalid hidden draft was not submitted).
     assert_eq!(
         state.lock().unwrap().polish_dictionary_terms,
-        vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
+        vec!["ACME, Inc.".to_string(), "Qwen3-ASR".to_string()]
     );
 }
 

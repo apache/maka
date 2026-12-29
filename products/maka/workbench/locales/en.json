@@ -5323,11 +5323,10 @@
   "Each dictionary term can be at most 64 characters.": "Each dictionary term can be at most 64 characters.",
   "You can add up to 200 dictionary terms.": "You can add up to 200 dictionary terms.",
   "Dictionary terms cannot contain control characters.": "Dictionary terms cannot contain control characters.",
-  "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.": "Remove fillers, resolve self-corrections, refine terms, and add punctuation using an existing Maka model. Falls back to raw text if unavailable.",
-  "Uses an existing Maka model connection or your default model.": "Uses an existing Maka model connection or your default model.",
-  "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one per line or comma-separated, up to {max} terms, {maxChars} characters each).",
   "Optional names or terms sent to the speech-to-text engine before transcription.": "Optional names or terms sent to the speech-to-text engine before transcription.",
   "No polish model is available yet. Raw transcripts will be kept as-is.": "No polish model is available yet. Raw transcripts will be kept as-is.",
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.",
-  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing."
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each)."
 }

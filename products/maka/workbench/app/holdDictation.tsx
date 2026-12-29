@@ -263,14 +263,13 @@ function createHoldDictationController() {
           if (!rawText.trim()) {
             toast.show({ tone: 'info', message: tr('No speech detected') });
           } else {
-            const polished = await dictationPreferences.polishTranscript(rawText);
-            if (token !== sessionToken) return;
-            const text = polished.polished && polished.text.trim() ? polished.text : rawText;
-            const inserted = await target.insertText(text, snapshot);
+            // Hold-to-dictate targets arbitrary inputs without guaranteed single-step
+            // undo back to rawText, so insert rawText immediately without blocking.
+            const inserted = await target.insertText(rawText, snapshot);
             if (!inserted) {
               toast.show({
                 tone: 'warning',
-                message: tr('Draft changed. Dictation: {text}', { text }),
+                message: tr('Draft changed. Dictation: {text}', { text: rawText }),
               });
             }
           }

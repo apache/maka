@@ -27,7 +27,16 @@
 //! - Zero conversation creation and strict fail-open guardrails.
 
 use super::*;
-use crate::owner::sample::DeltaBuffer;
+use crate::owner::sample::{DeltaBuffer, SampleOptions};
+
+/// Builds execution options for dictation polish: enables `final_answer_only`
+/// so Responses commentary parts are never concatenated into the transcript.
+pub(crate) fn polish_sample_options(cancellation: CancellationToken) -> SampleOptions {
+    SampleOptions {
+        cancellation,
+        final_answer_only: true,
+    }
+}
 use maka_agent_api::contract::{
     DictationPolishInput, DictationPolishResult, SampleInput, SampleMessage, SampleOutput,
     SampleRole, SampleThinking,
@@ -319,13 +328,13 @@ impl Owner {
         let _cancel_guard = polish_cancel.clone().drop_guard();
         let deltas = Arc::new(DeltaBuffer::default());
         let stream_ceiling = polish_stream_char_ceiling(raw_trimmed.chars().count());
-        let generation = self.sample_with_cancellation(
+        let generation = self.sample_with_options(
             sample_input,
             scope,
-            polish_cancel.clone(),
             operation,
             dispatch,
             deltas.clone(),
+            polish_sample_options(polish_cancel.clone()),
         );
         tokio::pin!(generation);
         let deadline = tokio::time::sleep(DEFAULT_POLISH_TIMEOUT);
@@ -482,5 +491,12 @@ mod tests {
             validate_polished_output("hello world", "Hello <transcript> world."),
             None
         );
+    }
+
+    #[test]
+    fn polish_sample_options_enable_final_answer_only_without_changing_default_sample() {
+        let token = CancellationToken::new();
+        assert!(polish_sample_options(token.clone()).final_answer_only);
+        assert!(!SampleOptions::for_cancellation(token).final_answer_only);
     }
 }
