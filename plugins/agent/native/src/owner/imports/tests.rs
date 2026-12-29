@@ -1175,6 +1175,508 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
 }
 
 #[tokio::test]
+async fn opencode_import_keeps_inline_media_only_in_original_records_and_artifacts() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use maka_agent_facts::{history_snapshot::ImportedPart, tool_output::ToolOutput};
+    let fixture = ImportFixture::open().await;
+    let source = fixture.source_root.join("opencode");
+    std::fs::create_dir(&source).unwrap();
+    let database = source.join("chat.sqlite");
+    let sizes = [32, 256 * 1024];
+    {
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE session(id, parent_id, directory, title, revert);
+            INSERT INTO session VALUES('chat', NULL, '/work', 'Media', NULL);
+            CREATE TABLE message(id, session_id, time_created, data);
+            INSERT INTO message VALUES('msg','chat',1,'{\"role\":\"assistant\"}');
+            CREATE TABLE part(id, session_id, message_id, data);
+        ",
+        )
+        .unwrap();
+        for (index, size) in sizes.into_iter().enumerate() {
+            let data = STANDARD.encode(vec![1; size]);
+            let part = json!({
+                "type":"tool", "tool":"Read", "callID":format!("call{index}"),
+                "state":{"status":"completed","input":{},"output":[
+                    {"type":"text","text":"here"},
+                    {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":data}},
+                    {"type":"encrypted_content","encrypted_content":"opaque"},
+                    {"type":"input_audio","input_audio":{"format":"wav","data":"YWJj"}}
+                ], "attachments":[{"type":"file","url":format!("data:image/png;base64,{data}")}]}
+            });
+            db.execute(
+                "INSERT INTO part VALUES(?1,'chat','msg',?2)",
+                rusqlite::params![format!("p{index}"), part.to_string()],
+            )
+            .unwrap();
+        }
+        for (key, status) in [("output", "completed"), ("error", "error")] {
+            let part = json!({"type":"tool","tool":"Read","callID":key,
+                "state":{"status":status,"input":{},(key):"x".repeat(128*1024)}});
+            db.execute(
+                "INSERT INTO part VALUES(?1,'chat','msg',?2)",
+                rusqlite::params![format!("z{key}"), part.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind":"save_source","revision":0,"id":null,"name":"OpenCode",
+                "location":{"kind":"open_code","path":source,"database":"chat.sqlite"}
+            }),
+        )
+        .await;
+    let (copied, _) = fixture
+        .copy_entry(
+            saved["sources"][0]["id"].as_str().unwrap(),
+            saved["revision"].as_u64().unwrap(),
+            "chat",
+            database.canonicalize().unwrap().to_str().unwrap(),
+            "Media",
+        )
+        .await;
+    let (owner, request) = fixture
+        .data
+        .query(AdoptedImport(copied.clone()))
+        .await
+        .unwrap();
+    let (_, snapshot) = fixture
+        .state
+        .session_history(owner, copied)
+        .captured_imported(request.id, CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let page = snapshot.model_messages(None, 10).await.unwrap();
+    assert_eq!(page.items.len(), 8);
+    for (_, message) in &page.items {
+        assert!(message.provider_metadata.as_ref().unwrap().bytes < 1024);
+    }
+    let mut lengths = vec![];
+    for (index, (ordinal, message)) in page.items[..4].iter().skip(1).step_by(2).enumerate() {
+        let reference = &message.parts[0];
+        lengths.push(reference.bytes);
+        let original = snapshot
+            .with_imported_content(*ordinal, &message.original, |reader| {
+                let mut bytes = String::new();
+                reader.read_to_string(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .unwrap();
+        assert!(original.contains(&STANDARD.encode(vec![1; sizes[index]])));
+        let part: ImportedPart = snapshot
+            .with_imported_content(*ordinal, reference, |reader| {
+                Ok(serde_json::from_reader(std::io::BufReader::new(reader))?)
+            })
+            .await
+            .unwrap();
+        let ImportedPart::ToolReturn { result, .. } = part else {
+            panic!("missing tool result")
+        };
+        assert_eq!(result.artifacts.len(), 3);
+        assert_eq!(
+            result.body.output,
+            ToolOutput::Json(json!([
+                {"type":"text","text":"here"},
+                {"type":"document","artifactIndex":0},
+                {"type":"encrypted_content","encrypted_content":"opaque"},
+                {"type":"input_audio","artifactIndex":1}
+            ]))
+        );
+        for i in [0, 2] {
+            assert_eq!(
+                snapshot
+                    .chunk(&result.artifacts[i].payload, 0, sizes[index] as u32)
+                    .await
+                    .unwrap(),
+                vec![1; sizes[index]]
+            );
+        }
+    }
+    assert!(lengths[0].abs_diff(lengths[1]) < 64, "{lengths:?}");
+    for (ordinal, message) in page.items[4..].iter().skip(1).step_by(2) {
+        let part: ImportedPart = snapshot
+            .with_imported_content(*ordinal, &message.parts[0], |reader| {
+                Ok(serde_json::from_reader(std::io::BufReader::new(reader))?)
+            })
+            .await
+            .unwrap();
+        let ImportedPart::ToolReturn {
+            call_id, result, ..
+        } = part
+        else {
+            panic!("missing text result")
+        };
+        assert_eq!(result.body.output, ToolOutput::Text("x".repeat(128 * 1024)));
+        assert_eq!(result.body.is_error, call_id == "error");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn continued_opencode_session_skips_legacy_tool_metadata() {
+    use crate::owner::driver_model::tests::{setup_connection, wait_run};
+    use maka_agent_facts::{
+        durable::{RunOrigin, UnixMillis},
+        history_snapshot::{HistoricalRole, ImportedTurnOrdinal, SnapshotId},
+        input::RunInput,
+        model::{ModelPart, ModelToolCall, ToolInput},
+        tool_output::ToolOutput,
+    };
+    use maka_agent_state::{ContentBlob, session_history::snapshot::ImportedCaptureRequest};
+    use maka_mock_ai::{
+        ControlPlaneConfig, MockAiBuilder, ModelEntry, NormalizedRequest, TurnPlan,
+    };
+    use maka_session_import::exact::{
+        ExactContent, ExactMessage, ExactPart, ExactRecord, ExactSink, ExactTranscript,
+    };
+
+    let request = Arc::new(std::sync::OnceLock::new());
+    let wire = request.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _| {
+            if req.raw_body["messages"]
+                .to_string()
+                .contains("Resume legacy OpenCode")
+            {
+                wire.set(req.raw_body.clone()).unwrap();
+            }
+            TurnPlan::text("continued")
+        })
+        .start()
+        .await
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let connection = setup_connection(temp.path(), &mock.base_url(), 128000, false).await;
+    let root = RootOwner::open(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("ownership"),
+            control: temp.path().join("control"),
+        },
+    )
+    .unwrap();
+    let fixture = ImportFixture::start(temp, root).await;
+    fixture.write_codex_rollout("rollout-seed.jsonl", "seed", "/work", "Read a file");
+    let (id, revision) = fixture.register_codex_source().await;
+    let (session, _) = fixture
+        .copy_entry(
+            &id,
+            revision,
+            "seed",
+            "sessions/2026/12/rollout-seed.jsonl",
+            "Legacy",
+        )
+        .await;
+    let (owner, seed) = fixture
+        .data
+        .query(AdoptedImport(session.clone()))
+        .await
+        .unwrap();
+    let history = fixture
+        .state
+        .session_history(owner.clone(), session.clone());
+    let seed_run = seed.id.as_uuid().try_into().unwrap();
+    let mut spec = history.run_source(seed_run).await.unwrap().spec;
+    let source = maka_agent_facts::import::Source {
+        adapter: "opencode".into(),
+        session_id: "legacy".into(),
+    };
+    let snapshot_id = SnapshotId::new();
+    spec.turn_id = format!("history:{}", snapshot_id.as_uuid());
+    let mut capture = super::capture::Capture::new(
+        owner,
+        session.clone(),
+        source.clone(),
+        snapshot_id.as_uuid(),
+        spec.turn_id.clone(),
+        1,
+    )
+    .await
+    .unwrap();
+
+    // The part and state objects bring this to depth 127. Only the stored metadata
+    // envelope pushes eager Value decoding past serde_json's recursion limit.
+    let deep = (0..125).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let data = "YWFh".repeat(256 * 1024);
+    let metadata = json!({"part":{"type":"tool","tool":"Read","callID":"old","state":{
+        "status":"completed","input":{},"output":[{"type":"text","text":"legacy chart"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}],
+        "attachments":[{"type":"file","url":format!("data:image/png;base64,{data}")}],
+        "metadata":deep
+    }}});
+    let raw_record = serde_json::to_vec(&metadata["part"]).unwrap();
+    let fingerprint = maka_session_import::Fingerprint {
+        bytes: raw_record.len() as u64,
+        sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&raw_record)),
+        incomplete_tail: false,
+    };
+    let message = |role, part| ExactMessage {
+        role,
+        reply_info: None,
+        source_message_id: None,
+        source_turn_id: None,
+        turn_ordinal: ImportedTurnOrdinal(0),
+        timestamp: None,
+        parts: vec![part],
+        provider_metadata: metadata.clone(),
+    };
+    capture
+        .record(ExactRecord {
+            raw_record,
+            messages: vec![
+                message(
+                    HistoricalRole::Assistant,
+                    ExactPart::Model {
+                        part: ModelPart::ToolCall {
+                            call: ModelToolCall {
+                                id: "old".into(),
+                                name: "Read".into(),
+                                input: ToolInput::Json(json!({})),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                    },
+                ),
+                message(
+                    HistoricalRole::Tool,
+                    ExactPart::ToolReturn {
+                        call_id: "old".into(),
+                        name: "Read".into(),
+                        is_error: false,
+                        output: ToolOutput::Text("legacy chart".into()),
+                        projection: vec![ExactContent::Text("legacy chart".into())],
+                    },
+                ),
+            ],
+        })
+        .await
+        .unwrap();
+    let (file, fingerprint) = capture
+        .finish(&ExactTranscript {
+            source: source.clone(),
+            cwd: None,
+            title: "Legacy".into(),
+            fingerprint,
+        })
+        .await
+        .unwrap();
+    let snapshot = history
+        .capture_imported(
+            ImportedCaptureRequest {
+                id: snapshot_id,
+                source,
+                fingerprint,
+                model_start: None,
+            },
+            file,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let source = snapshot.reference().clone();
+    let input = ContentBlob::json(&RunInput::HistorySource {
+        source: source.clone(),
+        resume_discovery: false,
+    })
+    .unwrap();
+    spec.origin = RunOrigin::Imported { source };
+    spec.input = input.reference().clone();
+    let tools = ContentBlob::new(
+        history
+            .content(seed_run, &spec.tool_selection)
+            .await
+            .unwrap(),
+    );
+    let system = ContentBlob::new(
+        history
+            .content(seed_run, &spec.system_prompt)
+            .await
+            .unwrap(),
+    );
+    fixture
+        .data
+        .write(
+            snapshot
+                .adopt(
+                    &history,
+                    snapshot_id.as_uuid(),
+                    spec,
+                    UnixMillis(super::super::now() as i64),
+                    vec![input, tools, system],
+                )
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sent = fixture
+        .mutate(
+            "send",
+            json!({"sessionId":session,"message":"Resume legacy OpenCode",
+        "backend":{"kind":"model","connectionId":connection,"modelId":"fixture-default"}}),
+        )
+        .await;
+    wait_run(
+        &fixture.services,
+        &session,
+        sent["messageId"].as_str().unwrap(),
+    )
+    .await;
+    let messages = &request.get().expect("provider request")["messages"];
+    assert!(
+        messages.as_array().unwrap().iter().any(
+            |m| m["tool_call_id"] == "old" && m["content"].to_string().contains("legacy chart")
+        ),
+        "{messages}"
+    );
+    assert!(!messages.to_string().contains("YWFhYWFh"));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn imported_tool_replays_existing_inline_output_and_pages_long_projections() {
+    use maka_agent_facts::{
+        durable::RunOwner,
+        history_snapshot::{HistoricalRole, ImportedTurnOrdinal, SnapshotId},
+        tool_output::ToolOutput,
+    };
+    use maka_agent_state::session_history::snapshot::ImportedCaptureRequest;
+    use maka_session_import::exact::{
+        ExactContent, ExactMedia, ExactMessage, ExactPart, ExactRecord, ExactSink, ExactTranscript,
+        MediaBody,
+    };
+    let fixture = ImportFixture::open().await;
+    let owner = RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![AGENT_KEY]),
+    };
+    let source = maka_agent_facts::import::Source {
+        adapter: "claude-code".into(),
+        session_id: "legacy".into(),
+    };
+    let history = fixture
+        .state
+        .session_history(owner.clone(), "legacy".into());
+    let mut capture = super::capture::Capture::new(
+        owner,
+        "legacy".into(),
+        source.clone(),
+        Uuid::new_v4(),
+        "turn".into(),
+        1,
+    )
+    .await
+    .unwrap();
+    let old = json!([{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YWFh".repeat(32768)}}]);
+    let raw_record = serde_json::to_vec(&old).unwrap();
+    let fingerprint = maka_session_import::Fingerprint {
+        bytes: raw_record.len() as u64,
+        sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&raw_record)),
+        incomplete_tail: false,
+    };
+    let parts = ["short".into(), "long".repeat(16384)]
+        .into_iter()
+        .map(|text| ExactPart::ToolReturn {
+            call_id: "read".into(),
+            name: "Read".into(),
+            is_error: true,
+            output: ToolOutput::Json(old.clone()),
+            projection: vec![
+                ExactContent::Text(text),
+                ExactContent::Media(ExactMedia {
+                    name: "sample.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    detail: None,
+                    body: MediaBody::Inline(vec![b'a'; 3 * 32768]),
+                }),
+            ],
+        })
+        .collect();
+    capture
+        .record(ExactRecord {
+            raw_record,
+            messages: vec![ExactMessage {
+                reply_info: None,
+                source_message_id: None,
+                source_turn_id: None,
+                turn_ordinal: ImportedTurnOrdinal(0),
+                timestamp: None,
+                role: HistoricalRole::Tool,
+                parts,
+                provider_metadata: Value::Null,
+            }],
+        })
+        .await
+        .unwrap();
+    let (file, fingerprint) = capture
+        .finish(&ExactTranscript {
+            source: source.clone(),
+            cwd: None,
+            title: "legacy".into(),
+            fingerprint,
+        })
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let snapshot = history
+        .capture_imported(
+            ImportedCaptureRequest {
+                id: SnapshotId::new(),
+                source,
+                fingerprint,
+                model_start: None,
+            },
+            file,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    let page = snapshot.model_messages(None, 1).await.unwrap();
+    let resources = maka_model::ModelPreparationResources::new(Default::default()).unwrap();
+    for (index, reference) in page.items[0].1.parts.iter().enumerate() {
+        let (id, name, projection, error) = crate::owner::driver_model::imported_tool(
+            &snapshot,
+            &[],
+            0,
+            index as u64,
+            reference,
+            &resources,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "read");
+        assert_eq!(name, "Read");
+        assert!(error);
+        let result = serde_json::to_string(&projection).unwrap();
+        assert!(
+            result.contains(if index == 0 {
+                "short"
+            } else {
+                "maka://history/tool-result/"
+            }),
+            "{result}"
+        );
+        if index == 0 {
+            assert!(result.contains("maka://runtime/attachments/"));
+        }
+        assert!(result.len() < 16384);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn claude_code_files_that_a_tool_returned_are_copied() {
     use crate::owner::driver_model::tests::{query, setup_connection, wait_run};
     use maka_agent_facts::{history_snapshot::ImportedPart, tool_output::ProjectionPart};

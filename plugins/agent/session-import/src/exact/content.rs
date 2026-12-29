@@ -203,41 +203,51 @@ pub(crate) async fn tool_result(
     is_error: bool,
     cwd: Option<&str>,
 ) -> Result<ExactPart, Error> {
-    let output = match body {
-        Value::String(text) => ToolOutput::Text(text.clone()),
-        _ => ToolOutput::Json(body.clone()),
-    };
     let mut projection = Vec::new();
-    match body {
-        Value::String(text) => projection.push(ExactContent::Text(text.clone())),
+    let output = match body {
+        Value::String(text) => {
+            projection.push(ExactContent::Text(text.clone()));
+            ToolOutput::Text(text.clone())
+        }
         Value::Array(blocks) => {
+            let mut output = Vec::with_capacity(blocks.len());
+            let mut artifact_index = 0usize;
             for block in blocks {
                 if let Some(text) = block.as_str() {
                     projection.push(ExactContent::Text(text.into()));
-                    continue;
+                } else {
+                    match string(block, "type")? {
+                        "text" | "input_text" | "output_text" => {
+                            projection.push(ExactContent::Text(string(block, "text")?.into()))
+                        }
+                        kind @ ("image" | "input_image" | "audio" | "input_audio" | "file"
+                        | "document") => {
+                            projection.push(ExactContent::Media(media(views, block, cwd).await?));
+                            output.push(json!({"type":kind,"artifactIndex":artifact_index}));
+                            artifact_index += 1;
+                            continue;
+                        }
+                        "tool_reference" => projection.push(ExactContent::Text(format!(
+                            "Tool loaded: {}",
+                            string(block, "tool_name")?
+                        ))),
+                        "encrypted_content" => validate_encrypted_content(block)?,
+                        kind => {
+                            return Err(Error::Unsupported(format!(
+                                "tool return content block {kind}"
+                            )));
+                        }
+                    }
                 }
-                match string(block, "type")? {
-                    "text" | "input_text" | "output_text" => {
-                        projection.push(ExactContent::Text(string(block, "text")?.into()))
-                    }
-                    "image" | "input_image" | "audio" | "input_audio" | "file" | "document" => {
-                        projection.push(ExactContent::Media(media(views, block, cwd).await?));
-                    }
-                    "tool_reference" => projection.push(ExactContent::Text(format!(
-                        "Tool loaded: {}",
-                        string(block, "tool_name")?
-                    ))),
-                    "encrypted_content" => validate_encrypted_content(block)?,
-                    kind => {
-                        return Err(Error::Unsupported(format!(
-                            "tool return content block {kind}"
-                        )));
-                    }
-                }
+                output.push(block.clone());
             }
+            ToolOutput::Json(Value::Array(output))
         }
-        value => projection.push(ExactContent::Text(serde_json::to_string(value)?)),
-    }
+        value => {
+            projection.push(ExactContent::Text(serde_json::to_string(value)?));
+            ToolOutput::Json(value.clone())
+        }
+    };
     Ok(ExactPart::ToolReturn {
         call_id: call_id.into(),
         name,

@@ -3050,6 +3050,39 @@ async fn imported_claude_thinking_is_sent_without_its_signature() {
 }
 
 #[tokio::test]
+async fn imported_media_continues_with_file_references_and_keeps_opaque_blocks_off_wire() {
+    let item = |payload: Value| json!({"type":"response_item","payload":payload});
+    let request = continue_imported_chat(
+        "codex",
+        &[
+            json!({"type":"session_meta","payload":{"id":"chat","cwd":"/work"}}),
+            item(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Read it"}]})),
+            item(json!({"type":"function_call","call_id":"read","name":"read_file","arguments":"{}"})),
+            item(json!({"type":"function_call_output","call_id":"read","output":[
+                {"type":"input_text","text":"file result"},
+                {"type":"encrypted_content","encrypted_content":"opaque-evidence"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YWFh".repeat(16384)}}
+            ]})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let output = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "read")
+        .unwrap()["output"]
+        .to_string();
+    assert!(
+        output.contains("file result") && output.contains("maka://runtime/attachments/"),
+        "{output}"
+    );
+    assert!(!output.contains("opaque-evidence") && !output.contains("YWFhYWFh"));
+}
+
+#[tokio::test]
 async fn imported_custom_calls_are_sent_as_custom_calls() {
     let item = |payload: Value| json!({"type": "response_item", "payload": payload});
     let request = continue_imported_chat(

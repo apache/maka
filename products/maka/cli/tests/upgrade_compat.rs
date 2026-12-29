@@ -1250,6 +1250,8 @@ struct CapsuleManifest {
     automatic_memory: Option<AutomaticMemoryCapsule>,
     #[serde(default)]
     import_sources: Option<Value>,
+    #[serde(default)]
+    imported_tool_session: Option<String>,
     checkpoint_revision: Value,
     portable_archive: String,
     session_data_key: String,
@@ -1709,6 +1711,17 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
         .find(|m| m["role"] == "user")
         .map(|m| m["content"].to_string())
         .unwrap_or_default();
+    if last_user_text.contains(RESUME_IMPORTED) {
+        let result = messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "compat-read")
+            .expect("replayed OpenCode tool");
+        assert!(
+            result["content"].to_string().contains("imported chart"),
+            "{result}"
+        );
+        return TurnPlan::text("Imported chart replayed");
+    }
     if last_user_text.contains("<annotated_excerpt") {
         return TurnPlan::new()
             .with_response_id("compat")
@@ -3882,7 +3895,164 @@ async fn seed_import_sources(client: &Client, home: &Path) -> Value {
     }
     assert_eq!(page["sources"][0]["location"]["kind"], "codex");
     assert_eq!(page["sources"][1]["location"]["kind"], "deepseek_harness");
-    page
+    let path = home.join("opencode");
+    fs::create_dir_all(&path).unwrap();
+    let saved = call(
+        client,
+        "agent",
+        "import",
+        json!({
+            "kind":"save_source","revision":page["revision"],"id":null,"name":"OpenCode",
+            "location":{"kind":"open_code","path":path,"database":"chat.sqlite"}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(saved["kind"], "sources", "{saved}");
+    saved
+}
+
+const RESUME_IMPORTED: &str = "Continue the imported chart session";
+const TOOL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+fn chart_part() -> Value {
+    json!({"type":"tool","tool":"Read","callID":"compat-read","state":{
+        "status":"completed","input":{},"output":[
+            {"type":"text","text":"imported chart"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":TOOL_PNG}}
+        ]
+    }})
+}
+
+async fn import_chart(client: &Client, dirs: &EnvDirs) -> String {
+    let path = dirs.home.join("opencode/chat.sqlite");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE session(id, parent_id, directory, title, revert);
+            INSERT INTO session VALUES('chart', NULL, '/work', 'Chart', NULL);
+            CREATE TABLE message(id, session_id, time_created, data);
+            INSERT INTO message VALUES('question','chart',1,'{"role":"user"}'),('answer','chart',2,'{"role":"assistant"}');
+            CREATE TABLE part(id, session_id, message_id, data);
+            INSERT INTO part VALUES('p1','chart','question','{"type":"text","text":"Read the chart"}');
+        "#).unwrap();
+        db.execute(
+            "INSERT INTO part VALUES('p2','chart','answer',?)",
+            [chart_part().to_string()],
+        )
+        .unwrap();
+    }
+    let sources = call(
+        client,
+        "agent",
+        "imports",
+        json!({"kind":"sources"}),
+        Attachments::new(),
+    )
+    .await;
+    let opencode = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["location"]["kind"] == "open_code")
+        .expect("registered OpenCode source");
+    let preview = call(
+        client,
+        "agent",
+        "imports",
+        json!({
+            "kind":"preview","source":{"id":opencode["id"],"revision":sources["revision"]},
+            "entry":{"sessionId":"chart","path":path.canonicalize().unwrap()},"digest":null,"after":0
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(preview["kind"], "preview", "{preview}");
+    let copied = call(
+        client,
+        "agent",
+        "import",
+        json!({
+            "kind":"copy","selection":preview["preview"]["selection"],"path":dirs.workspace,"title":"Imported chart"
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(copied["kind"], "imported", "{copied}");
+    fs::remove_file(path).unwrap();
+    copied["session"]["id"].as_str().unwrap().to_owned()
+}
+
+async fn verify_imported_chart(client: &Client, session: &str, connection: &str) {
+    let history = call(
+        client,
+        "agent",
+        "history",
+        json!({"sessionId":session,"position":{"kind":"tail"}}),
+        Attachments::new(),
+    )
+    .await;
+    let position = &history["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tool"]["toolUseId"] == "compat-read" && row["tool"]["result"].is_object())
+        .unwrap_or_else(|| panic!("missing imported result: {history}"))["tool"]["result"]["position"];
+    let original = call(
+        client,
+        "agent",
+        "source",
+        json!({
+            "sessionId":session,"through":history["through"],"source":{"kind":"row","position":position},
+            "field":"original","position":{"kind":"start"}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let record: Value = serde_json::from_str(original["source"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(record["table"], "part");
+    assert_eq!(record["cells"][3]["value"], chart_part().to_string());
+    let image = call(
+        client,
+        "agent",
+        "toolImage",
+        json!({
+            "sessionId":session,"through":history["through"],"position":position,"image":0,"offset":0
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(image["data"], TOOL_PNG);
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({
+            "sessionId":session,"message":RESUME_IMPORTED,
+            "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_run_completed(client, session, sent["messageId"].as_str().unwrap()).await;
+    let history = call(
+        client,
+        "agent",
+        "history",
+        json!({"sessionId":session,"position":{"kind":"tail"}}),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        history["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["role"] == "assistant" && row["text"] == "Imported chart replayed"),
+        "{history}"
+    );
 }
 
 async fn produce_capsule(
@@ -4353,6 +4523,7 @@ async fn produce_capsule(
             "missing checkpoint revision: {published}"
         );
 
+        let imported_tool_session = Some(import_chart(&client, &dirs).await);
         let portable_archive_name = "portable-checkpoint.tar.gz".to_owned();
         let portable_archive = capsule_dir.join(&portable_archive_name);
         let export_out = build_command(bin, &dirs)
@@ -4572,6 +4743,7 @@ async fn produce_capsule(
             automatic_memory,
             import_sources: Some(sources),
             checkpoint_revision,
+            imported_tool_session,
             portable_archive: portable_archive_name,
             session_data_key: "compat_capsule_state".into(),
             operation_ref,
@@ -5942,6 +6114,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             )
             .await;
             assert_eq!(&restored, sources);
+        }
+        if let Some(session) = &manifest.imported_tool_session {
+            verify_imported_chart(&client, session, &manifest.connection_id).await;
         }
         // Verify post-upgrade Baka Memory v2 CRUD + pin works cleanly on upgraded databases.
         let target_memory_id = if has_baka_memory_v2 {
