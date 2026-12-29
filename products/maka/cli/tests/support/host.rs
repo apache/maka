@@ -30,6 +30,58 @@ use tokio::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+pub async fn agent_call(client: &Client, method: &str, input: Value) -> Result<Value> {
+    plugin_call(client, "agent", method, input).await
+}
+
+pub async fn plugin_call(
+    client: &Client,
+    plugin: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value> {
+    use maka_host_runtime::application::transport::Reply;
+    use maka_plugin_core::operation::{
+        OperationCleanup, OperationOutcome, OperationResult, Receipt,
+    };
+
+    let mut call = client
+        .call(plugin, method.into(), input, Default::default())
+        .await?;
+    if let Err(error) = call.start().await {
+        call.close().await.unwrap();
+        return Err(error);
+    }
+    let reply = match call.receive().await.unwrap() {
+        Reply::Prepared { .. } => call
+            .confirm(serde_json::json!({"fixture":"enrolled-root"}))
+            .await
+            .unwrap(),
+        reply => reply,
+    };
+    call.close().await.unwrap();
+    match reply {
+        Reply::Finished { result, cleanup } => {
+            cleanup.unwrap();
+            result
+        }
+        Reply::Mutation { reply, cleanup } => {
+            cleanup.unwrap();
+            match reply.receipt {
+                Receipt::Recorded {
+                    outcome: OperationOutcome::Returned { result },
+                    cleanup: OperationCleanup::Confirmed,
+                } => match result {
+                    OperationResult::Success { value } => Ok(value),
+                    OperationResult::Failure { diagnostic } => Err(diagnostic),
+                },
+                unexpected => panic!("unsettled {plugin}.{method} mutation: {unexpected:?}"),
+            }
+        }
+        unexpected => panic!("unexpected {plugin}.{method} reply: {unexpected:?}"),
+    }
+}
+
 #[allow(dead_code)]
 pub struct Sandbox {
     pub directory: tempfile::TempDir,

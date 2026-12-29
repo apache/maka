@@ -20,6 +20,12 @@
 //! A Baka reports a worker's finished Run on the route it has now, not the one it
 //! cached when the worker was created.
 
+// The Unix peer suite also covers these IPC scenarios. Its other fixtures
+// depend on Unix files, while the Baka pair runs on Windows named pipes too.
+#[cfg(windows)]
+#[path = "integration/remote_transport/maka_server/baka_work.rs"]
+mod baka_work;
+
 use crate::host_support as host;
 use host::{Host, Sandbox};
 use maka_capabilities::call::Attachments;
