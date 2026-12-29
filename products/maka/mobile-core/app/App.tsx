@@ -65,7 +65,7 @@ import {
 import { formatCount, tr } from './locale';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
-import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
+import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
@@ -898,7 +898,7 @@ function MainTabShell() {
     isPairingModalOpen() ||
     codeBlockOpen() ||
     currentDeepLink()?.target === 'session';
-  let visibleRows: (() => Iterable<ScopedSession>) | undefined;
+  const catalogRows = signal<ChatListRows>();
   const openFromCatalog = (item: ScopedSession) =>
     openConversation(item.rootId, item.session.id, item.hostName, item, { fromCatalogRoot: true });
   const newChatSheet = () => (
@@ -1050,8 +1050,9 @@ function MainTabShell() {
               : undefined
           }
           onStepChat={(step) => {
-            if (!visibleRows) return;
-            const next = adjacentChat(visibleRows(), route.item.key, step);
+            const rows = catalogRows();
+            if (!rows) return;
+            const next = adjacentChat(rows.visible(), route.item.key, step);
             if (next) openFromCatalog(next);
           }}
           item={route.item}
@@ -1179,9 +1180,9 @@ function MainTabShell() {
         covered={chatsCovered()}
         onNewChat={compose}
         registerRows={(rows) => {
-          visibleRows = rows;
+          catalogRows.set(rows);
           return () => {
-            if (visibleRows === rows) visibleRows = undefined;
+            if (untracked(catalogRows) === rows) catalogRows.set(undefined);
           };
         }}
         onOpenJoinedRoom={(room, computer, generation) => {
@@ -1540,13 +1541,17 @@ function MainTabShell() {
 
   if (nativeTabs) {
     const placement = signal<TabAccessoryPlacement>('none');
-    const accessoryVisible = computed(
-      () =>
-        activeTab() !== homeTab &&
-        runningChats().length > 0 &&
-        !keyboardFrame().height &&
-        !isPairingModalOpen(),
-    );
+    const accessoryVisible = computed(() => {
+      if (activeTab() === homeTab || keyboardFrame().height || isPairingModalOpen()) return false;
+      const running = runningChats();
+      if (
+        activeTab() === chatsTab &&
+        running.length === 1 &&
+        catalogRows()?.hasRunning(running[0].key)
+      )
+        return false;
+      return running.length > 0;
+    });
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
         runningOpen.set(false);
@@ -1572,7 +1577,7 @@ function MainTabShell() {
           items={tabItems()}
           selectedIndex={activeTab()}
           tabBarHidden={selectingChats() || activeTab() === homeTab}
-          minimizeBehavior="onScrollDown"
+          minimizeBehavior="never"
           onChange={({ index }) => handleTabChange(index)}
           onReselect={({ index }) => handleTabChange(index)}
           accessory={

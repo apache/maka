@@ -1355,6 +1355,11 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
   );
 }
 
+export type ChatListRows = {
+  visible: () => Iterable<ScopedSession>;
+  hasRunning: (key: string) => boolean;
+};
+
 export function ChatListScreen(props: {
   hasBakaTab: boolean;
   active: () => boolean;
@@ -1362,7 +1367,7 @@ export function ChatListScreen(props: {
   selectedChats: Signal<Selection | null>;
   onNewChat: () => void;
   covered: boolean;
-  registerRows(rows: () => Iterable<ScopedSession>): () => void;
+  registerRows(rows: ChatListRows): () => void;
   onOpenMirror(rootId?: string): void;
   onOpenJoinedRoom(room: JoinedRoom, computer: RoomComputer, generation: number): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
@@ -1520,7 +1525,12 @@ export function ChatListScreen(props: {
     }
     yield* recent;
   }
-  cleanup(props.registerRows(visibleRows));
+  cleanup(
+    props.registerRows({
+      visible: visibleRows,
+      hasRunning: (key) => sections().working.some((item) => item.key === key),
+    }),
+  );
   const visibleKeys = computed(() => Array.from(visibleRows(), ({ key }) => key));
   const choices = (limit?: number) => {
     const generations = new Map(
@@ -1769,7 +1779,8 @@ export function ChatListScreen(props: {
     if (projects.selected()) projects.choose(null);
     setSessionSearchQuery('');
   };
-  const compactEmpty = () => searchAvailable() && keyboardFrame().height > 0;
+  const compactEmpty = () =>
+    (platform.os === 'ios' && hasFilters()) || (searchAvailable() && keyboardFrame().height > 0);
   const emptyAction = () => {
     if (hasFilters()) return { title: tr('Clear'), run: clearFilters };
     if (showingArchivedSessions())

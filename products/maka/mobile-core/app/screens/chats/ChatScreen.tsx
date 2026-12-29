@@ -3737,6 +3737,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
