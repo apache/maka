@@ -47,7 +47,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -1845,29 +1844,22 @@ impl VoiceAssetManager {
 
 #[derive(Clone)]
 struct CleanupSignal {
-    done: Arc<(AtomicBool, tokio::sync::Notify)>,
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl CleanupSignal {
     fn new() -> Self {
-        Self {
-            done: Arc::new((AtomicBool::new(false), tokio::sync::Notify::new())),
-        }
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx: Arc::new(tx) }
     }
 
     fn mark_done(&self) {
-        self.done.0.store(true, Ordering::Release);
-        self.done.1.notify_waiters();
+        let _ = self.tx.send_replace(true);
     }
 
     async fn wait(&self) {
-        loop {
-            let notified = self.done.1.notified();
-            if self.done.0.load(Ordering::Acquire) {
-                return;
-            }
-            notified.await;
-        }
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|&done| done).await;
     }
 }
 
@@ -1968,7 +1960,7 @@ fn extract_archive_entry_to_staging(
                     "Archive entry '{target}' not found in zip voice asset: {err}"
                 ))
             })?;
-            if entry.is_dir() || entry.is_symlink() {
+            if !entry.is_file() {
                 return Err(AssetError::UnsafePath(format!(
                     "Archive entry '{target}' is not a regular file"
                 )));
@@ -3265,6 +3257,30 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AssetError::ChecksumMismatch { .. }));
         assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_signal_handles_pre_notified_and_concurrent_mark_done_without_hanging() {
+        // 1. mark_done() called before wait() must resolve immediately.
+        let pre = CleanupSignal::new();
+        pre.mark_done();
+        tokio::time::timeout(Duration::from_secs(2), pre.wait())
+            .await
+            .expect("pre-notified CleanupSignal::wait must not hang");
+
+        // 2. Concurrent mark_done() racing with wait() must never lose wakeup.
+        for _ in 0..200 {
+            let signal = CleanupSignal::new();
+            let notifier = signal.clone();
+            let handle = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                notifier.mark_done();
+            });
+            tokio::time::timeout(Duration::from_secs(2), signal.wait())
+                .await
+                .expect("concurrent CleanupSignal::wait must not lose wakeup");
+            handle.await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -446,18 +446,21 @@ pub(crate) enum OrtRuntimeSource {
 
 /// Returns true iff `ensure_ort_initialized` has already loaded the runtime at `path`.
 pub(crate) fn is_ort_runtime_loaded_for(path: &Path) -> bool {
-    let guard = ORT_ENV_STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(loaded) = guard.as_ref() else {
-        return false;
+    let loaded_path = {
+        let guard = ORT_ENV_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(loaded) = guard.as_ref() else {
+            return false;
+        };
+        loaded.dylib_path.clone()
     };
-    if loaded.dylib_path == path {
+    if loaded_path == path {
         return true;
     }
     matches!(
         (
-            std::fs::canonicalize(&loaded.dylib_path),
+            std::fs::canonicalize(&loaded_path),
             std::fs::canonicalize(path)
         ),
         (Ok(a), Ok(b)) if a == b
@@ -509,19 +512,32 @@ pub(crate) fn verify_shared_library_header_for_target(
             let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
             let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
             if magic_le == 0xFEED_FACF {
-                let cputype = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                if cputype == expected_cpu {
-                    return Ok(());
+                if bytes.len() < 16 {
+                    return Err("file is too small to contain a Mach-O header".into());
                 }
-                return Err(format!(
-                    "Mach-O architecture mismatch (expected {target_arch}, got cputype 0x{cputype:08x})"
-                ));
+                let cputype = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                if cputype != expected_cpu {
+                    return Err(format!(
+                        "Mach-O architecture mismatch (expected {target_arch}, got cputype 0x{cputype:08x})"
+                    ));
+                }
+                let filetype = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                if filetype != 6 {
+                    return Err(format!(
+                        "Mach-O binary is not a dynamic library (filetype={filetype}, expected MH_DYLIB=6)"
+                    ));
+                }
+                return Ok(());
             }
             if magic_be == 0xCAFE_BABE || magic_be == 0xCAFE_BABF {
                 let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                if nfat == 0 || nfat > 16 {
+                    return Err(format!(
+                        "Universal Mach-O has invalid slice count (nfat={nfat})"
+                    ));
+                }
                 let entry_size = if magic_be == 0xCAFE_BABF { 32 } else { 20 };
-                let count = nfat.min(16);
-                for idx in 0..count {
+                for idx in 0..nfat {
                     let offset = 8 + idx * entry_size;
                     if offset + 4 > bytes.len() {
                         break;
@@ -1220,6 +1236,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             let cpu: u32 = 0x0100_0007;
             bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+            bytes[12..16].copy_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
             bytes
         }
         #[cfg(target_os = "linux")]
@@ -1254,14 +1271,17 @@ mod tests {
 
     #[test]
     fn shared_library_header_verification_accepts_matching_and_rejects_wrong_arch() {
-        // Mach-O arm64 vs x86_64
+        // Mach-O arm64 dylib vs x86_64 vs non-dylib executable (MH_EXECUTE=2)
         let mut macho_arm64 = vec![0u8; 32];
         macho_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
         macho_arm64[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        macho_arm64[12..16].copy_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
         assert!(verify_shared_library_header_for_target(&macho_arm64, "macos", "aarch64").is_ok());
         assert!(verify_shared_library_header_for_target(&macho_arm64, "macos", "x86_64").is_err());
+        macho_arm64[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        assert!(verify_shared_library_header_for_target(&macho_arm64, "macos", "aarch64").is_err());
 
-        // Universal Fat Mach-O with arm64 + x86_64 slices
+        // Universal Fat Mach-O with arm64 + x86_64 slices, plus nfat == 0 and nfat > 16 rejection
         let mut fat = vec![0u8; 64];
         fat[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
         fat[4..8].copy_from_slice(&2u32.to_be_bytes());
@@ -1269,6 +1289,10 @@ mod tests {
         fat[28..32].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
         assert!(verify_shared_library_header_for_target(&fat, "macos", "aarch64").is_ok());
         assert!(verify_shared_library_header_for_target(&fat, "macos", "x86_64").is_ok());
+        fat[4..8].copy_from_slice(&0u32.to_be_bytes());
+        assert!(verify_shared_library_header_for_target(&fat, "macos", "aarch64").is_err());
+        fat[4..8].copy_from_slice(&17u32.to_be_bytes());
+        assert!(verify_shared_library_header_for_target(&fat, "macos", "aarch64").is_err());
 
         // ELF x86_64 vs aarch64
         let mut elf_x64 = vec![0u8; 32];
