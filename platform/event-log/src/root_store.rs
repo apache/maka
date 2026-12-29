@@ -55,7 +55,7 @@ pub use checkpoints::{Checkout, HistoryCheckpoints, WorkspaceRestoreStart, hando
 mod plugins;
 mod recovery;
 mod retirement;
-pub use retirement::SessionArchive;
+pub use retirement::{SessionArchive, SessionRemoval};
 mod subscriptions;
 pub use subscriptions::RootSubscription;
 pub(crate) mod catalog;

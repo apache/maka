@@ -5657,11 +5657,16 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
         json!({"kind":"adopt","sessionId":fixture.session}),
     )
     .await;
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session, "message":"Check the plan",
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]}
+    })).await;
+    let mut worker = fixture.next_request().await;
     fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     client.close().await.unwrap();
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let task = "NSH real Agent, To review";
+    let task = "NSH real Agent, In progress";
     let row = desktop.control(task).await;
     desktop.press("Toggle right panel").await;
     desktop.press("Expand session browser").await;
@@ -5704,6 +5709,8 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     desktop.control("Focus message composer").await;
     assert!(desktop.controls("Mention a session").is_empty());
     desktop.close().await;
+    worker.delta("Checked").await;
+    worker.finish().await;
     fixture.finish().await;
 }
 

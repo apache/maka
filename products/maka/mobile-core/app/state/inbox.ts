@@ -49,6 +49,7 @@ export interface InboxItem {
   hostName: string;
   sessionId: string;
   sessionTitle: string;
+  homeRoomTitle?: string | null;
   incognito?: boolean;
   generation: number;
   workspaceName: string;
@@ -62,6 +63,7 @@ type SyncState = { kind: 'loading' } | { kind: 'ready' } | { kind: 'failed'; err
 interface InboxStatus {
   sync: SyncState;
   watchError?: string;
+  roomAgents?: AgentSession[];
 }
 const statusByHost = signal<Record<string, InboxStatus>>({});
 type InboxResponse = Promise<AgentInteractionRecord | null>;
@@ -76,6 +78,10 @@ export function hostInboxSync(rootId: string) {
   return status?.sync.kind === 'ready'
     ? ({ kind: 'idle' } as const)
     : ({ kind: 'syncing' } as const);
+}
+
+export function waitingRoomAgents(rootId: string) {
+  return statusByHost()[rootId]?.roomAgents ?? [];
 }
 
 export const allInboxItems = computed<InboxItem[]>(() => {
@@ -224,6 +230,7 @@ async function drainInbox(host: InboxHost) {
         setStatus(host, { sync: { kind: 'ready' } });
         continue;
       }
+      setStatus(host, { roomAgents: catalog.sessions.filter((session) => session.homeRoom) });
       const results = await readInboxItems(host, catalog.sessions);
       if (!current(host)) return;
       itemsByHost.update((prev) => ({
@@ -277,6 +284,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             hostName,
             sessionId: session.id,
             sessionTitle: session.title,
+            homeRoomTitle: session.homeRoomTitle,
             incognito: session.incognito,
             generation: host.connectionGeneration,
             workspaceName,

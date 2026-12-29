@@ -2027,6 +2027,14 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
                 .any(|s| s["id"] == session_b),
             "{replaced_list}"
         );
+        inline_mention_protects_remote_agent(
+            &local_a,
+            &a.workspace,
+            session_a,
+            &local_b,
+            session_b,
+        )
+        .await;
         pump.abort();
         let _ = pump.await;
         pump2.abort();
@@ -2057,6 +2065,106 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
     })
     .await
     .expect("co-located local peer test timed out");
+}
+
+async fn inline_mention_protects_remote_agent(
+    a: &Client,
+    workspace: &Path,
+    home: &str,
+    b: &Client,
+    room: &str,
+) {
+    use maka_mock_ai::{ControlPlaneConfig, MockAiBuilder, ModelEntry, TurnPlan};
+    let delivered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let wake = delivered.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request, _| {
+            if request
+                .messages
+                .iter()
+                .any(|m| m.text.contains("check this draft"))
+            {
+                wake.notify_one();
+            }
+            TurnPlan::text("Reviewed")
+        })
+        .start()
+        .await
+        .unwrap();
+    let connection = crate::baka_watch::save_connection(a, &server.base_url()).await;
+    let created = agent_call(
+        a,
+        "create",
+        json!({
+            "title":"Reviewer","labels":[],
+            "workspace":{"kind":"directory","path":workspace},
+            "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"},
+            "homeRoom":{"kind":"local","roomSessionId":home}
+        }),
+    )
+    .await
+    .unwrap();
+    let id = created["session"]["id"].as_str().unwrap();
+    let manage = async |action: Value| {
+        agent_call(a, "roomManage", json!({"sessionId":home, "action":action}))
+            .await
+            .unwrap()
+    };
+    manage(json!({"kind":"add_members","memberSessionIds":[id]})).await;
+    let preview = async || manage(json!({"kind":"preview_removal"})).await;
+    let before = preview().await;
+    assert_eq!(before["exclusiveSessionIds"], json!([id]));
+    let root = &a.source().state_domain;
+    let post = agent_call(
+        b,
+        "send",
+        json!({
+            "sessionId":room,
+            "message":format!("[@Reviewer](maka://root/{root}/session/{id}) check this draft")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post["deliveries"][0]["kind"], "remote_pending", "{post}");
+    let state = agent_call(b, "roomState", json!({"sessionId":room}))
+        .await
+        .unwrap();
+    assert!(
+        state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["rootId"] == *root && m["sessionId"] == id),
+        "{state}"
+    );
+    timeout(Duration::from_secs(15), delivered.notified())
+        .await
+        .expect("remote Agent wake");
+    assert_eq!(preview().await["exclusiveSessionIds"], json!([]));
+    let current = agent_call(a, "observe", json!({"sessionId":home}))
+        .await
+        .unwrap();
+    let removed = agent_call(
+        a,
+        "changeSession",
+        json!({
+            "sessionId":home,"expectedRevision":current["session"]["revision"],
+            "action":"remove","confirmedMemberIds":before["exclusiveSessionIds"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["kind"], "removed", "{removed}");
+    let survivor = agent_call(a, "observe", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert_eq!(survivor["session"]["archived"], false);
+    assert!(survivor["session"]["homeRoom"].is_null());
+    server.shutdown().await;
 }
 
 async fn watch_models(client: &Client, query: &str) -> LocalCall {

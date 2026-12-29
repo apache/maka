@@ -44,8 +44,16 @@ export type SessionMenuAction =
   | 'system_prompt'
   | 'pin'
   | 'unpin'
+  | 'move_to_conversations'
   | 'archive'
   | 'restore';
+
+export const isDirectSessionAction = (action: SessionMenuAction) =>
+  action === 'pin' ||
+  action === 'unpin' ||
+  action === 'move_to_conversations' ||
+  action === 'archive' ||
+  action === 'restore';
 
 export function SessionMenuItems(props: {
   session: SessionActionTarget | undefined;
@@ -128,6 +136,14 @@ export function SessionMenuItems(props: {
         icon="pin"
         disabled={archived()}
       />
+      <If when={props.session?.homeRoom && !archived()}>
+        <Item
+          action="move_to_conversations"
+          label={tr('Move to Conversations')}
+          text={tr('Move to Conversations')}
+          icon="conversation"
+        />
+      </If>
       <Item
         action="rename"
         label={tr('Rename conversation')}

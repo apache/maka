@@ -34,6 +34,8 @@ pub struct StoredSessionConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<crate::contract::HomeRoomRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::contract::BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_role: Option<crate::role::AppliedRole>,
@@ -77,6 +79,8 @@ pub struct ResolvedConfiguration {
     pub incognito: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<crate::contract::HomeRoomRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::contract::BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +139,7 @@ impl StoredSessionConfiguration {
             host_capability_ceiling: self.host_capability_ceiling,
             incognito: self.incognito,
             parent_session_id: self.parent_session_id,
+            home_room: self.home_room,
             backend: self.backend,
             applied_role: self.applied_role,
             collaboration_mode: self.collaboration_mode,

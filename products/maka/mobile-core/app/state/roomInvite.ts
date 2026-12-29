@@ -55,6 +55,14 @@ export function roomInviteAction(room: Preview | null | undefined, name: string)
   return name.trim() ? 'confirm' : 'name';
 }
 
+type JoinedRoomSummary = ServiceMethods['agent']['joinedRooms']['output']['rooms'][number];
+
+export function archivableGuestAgent(
+  room: Pick<JoinedRoomSummary, 'canArchiveAgent' | 'localSessionId'> | undefined,
+) {
+  return room?.canArchiveAgent ? room.localSessionId : undefined;
+}
+
 export function parseRoomInviteUri(raw: string): string | undefined {
   const uri = raw.trim();
   return /^maka:\/\/room-invite\/v1\?payload=[\w-]+$/.test(uri) ? uri : undefined;

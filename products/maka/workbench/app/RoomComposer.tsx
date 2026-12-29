@@ -75,6 +75,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
@@ -203,6 +204,27 @@ export function RoomComposer(props: {
   const query = signal('');
   const choices = signal<AgentSession[]>([]);
   const roles = signal<RoleSummary[]>([]);
+  const inlineRoles = computed(() =>
+    text().includes('maka://role/') ? extractInlineRoleMentions(text()) : [],
+  );
+  const activeRoles = computed(
+    () =>
+      new Map(
+        props
+          .members()
+          .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
+          .map((member) => [member.roleSlug!, member] as const),
+      ),
+  );
+  const createsFullAccessAgent = computed(
+    () =>
+      !guest &&
+      inlineRoles().some((slug) => {
+        if (activeRoles().has(slug)) return false;
+        const role = roles().find((item) => !item.overridden && item.slug === slug);
+        return !role || role.permissions === 'inherit';
+      }),
+  );
   const choice = signal(0);
   const searching = signal(false);
   const selection = signal({ start: 0, end: 0 });
@@ -489,6 +511,7 @@ export function RoomComposer(props: {
         !hasExistingDraft &&
         fileList.length === 0 &&
         hasRecipientMention &&
+        !createsFullAccessAgent() &&
         canSend()
       ) {
         void send();
@@ -595,7 +618,7 @@ export function RoomComposer(props: {
   const pendingRoleSessions = new Map<string, { id: string; title: string }>();
 
   const materializeRoleMentions = async () => {
-    const slugs = extractInlineRoleMentions(text());
+    const slugs = inlineRoles();
     if (slugs.length === 0) return;
     let nextText = text();
     const commitDraft = () => {
@@ -604,12 +627,7 @@ export function RoomComposer(props: {
         dirty = true;
       }
     };
-    const activeBySlug = new Map(
-      props
-        .members()
-        .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
-        .map((member) => [member.roleSlug!, member] as const),
-    );
+    const activeBySlug = activeRoles();
     const catalog = roles();
     for (const slug of slugs) {
       const existing = activeBySlug.get(slug);
@@ -644,6 +662,7 @@ export function RoomComposer(props: {
           (
             await host.control('create', {
               kind: 'agent',
+              homeRoom: { kind: 'local', roomSessionId: props.sessionId },
               title: role.name,
               labels: [],
               role: role.slug,
@@ -909,7 +928,7 @@ export function RoomComposer(props: {
       sessions: choices(),
       roles: roles(),
       alreadyMentioned: new Set(effectiveMentions()),
-      alreadyMentionedRoles: new Set(extractInlineRoleMentions(text())),
+      alreadyMentionedRoles: new Set(inlineRoles()),
       query: pickerQuery(),
       allLabel: tr('All room members'),
       allKeywords: tr('room.mention_all_keywords')
@@ -1122,6 +1141,8 @@ export function RoomComposer(props: {
   const hasFailure = () => Boolean(streamError() || error() || pending());
   const hasAttachmentWarning = () => Boolean(attachmentWarning());
   const hasWaiting = () => waiting().length > 0;
+  const showShelf = () =>
+    hasFailure() || hasAttachmentWarning() || hasWaiting() || createsFullAccessAgent();
   const failureMessage = () =>
     error() || (pending() ? tr('Could not send to the room.') : streamError());
   // The Host restores only sends it knows did not post.
@@ -1293,11 +1314,15 @@ export function RoomComposer(props: {
                   const cur = entry();
                   if (cur.kind === 'agent') return cur.roleName ?? null;
                   if (cur.kind !== 'role') return null;
-                  const parts: string[] = [];
+                  const parts = [roomRoleAccess(cur.permissions)];
                   if (cur.backendLabel) parts.push(cur.backendLabel);
-                  if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
                   if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
-                  return parts.join(' · ') || cur.description || null;
+                  if (parts.length === 1 && cur.description) parts.push(cur.description);
+                  return parts.join(' · ');
+                };
+                const homeRoomTitle = () => {
+                  const cur = entry();
+                  return cur.kind === 'agent' ? cur.homeRoomTitle : null;
                 };
                 const duplicateWorkspace = () => {
                   const cur = entry();
@@ -1334,6 +1359,7 @@ export function RoomComposer(props: {
                     </If>
                     <Button
                       accessibilityLabel={entry().title}
+                      accessibilityDescription={homeRoomTitle() ?? undefined}
                       onPress={() => void selectChoice(entry())}
                       style={{
                         flexDirection: 'row',
@@ -1436,6 +1462,7 @@ export function RoomComposer(props: {
                           </Text>
                         </If>
                       </View>
+                      <RoomHomeLabel title={homeRoomTitle} />
                       <If when={activity() !== 'idle'}>
                         <View
                           style={{
@@ -1463,13 +1490,19 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
-            ? composerTrayStyle(COMPOSER_CORNER)
-            : {}),
+          ...(showShelf() ? composerTrayStyle(COMPOSER_CORNER) : {}),
         }}
       >
-        <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
+        <If when={showShelf()}>
           <ComposerShelf inset={18}>
+            <If when={createsFullAccessAgent()}>
+              <ComposerShelfRow
+                tone="warning"
+                icon="sandboxOff"
+                message={tr('This agent will run with full access.')}
+                divided={hasFailure() || hasAttachmentWarning() || hasWaiting()}
+              />
+            </If>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1527,10 +1560,7 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...composerFieldStyle(
-              editorFocused(),
-              !(hasFailure() || hasAttachmentWarning() || hasWaiting()),
-            ),
+            ...composerFieldStyle(editorFocused(), !showShelf()),
             borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,

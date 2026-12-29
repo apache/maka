@@ -133,6 +133,9 @@
     "native_omitted_with_search": "ツール {search_tool} を使ってタスク・名前・説明で検索し、最新の revision を取得してください。"
   },
   "tool_title": {
+    "group_work": "タスクをまとめる",
+    "update_task": "タスクを更新",
+    "propose_task": "タスクを提案",
     "find_tools": "ツールを検索 · {query}",
     "run_script": "スクリプトを実行",
     "stop_script": "スクリプトを停止",

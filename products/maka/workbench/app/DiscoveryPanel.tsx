@@ -85,6 +85,7 @@ import {
   ModalDialog,
 } from './ModalDialog';
 import { type BackendIdentity, nativeModelSelection } from './modelSelection';
+import { COMPACT_HEADER_BUTTON_RADIUS, COMPACT_HEADER_BUTTON_SIZE } from './chrome';
 import { CARD_GAP } from './sideCardLayout';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -1533,12 +1534,23 @@ export function DiscoveryDialog(
       <>
         {props.header(
           <If when={!editing() && tasks().length > 0}>
-            <IconButton
-              icon="plus"
-              label={tr('New discovery plan')}
+            <Button
+              pressScale="icon"
+              accessibilityLabel={tr('New discovery plan')}
+              tooltip={textTooltip(() => tr('New discovery plan'), 'bottom')}
               disabled={busy() || deleting()}
               onPress={() => void edit(true)}
-            />
+              style={{
+                width: COMPACT_HEADER_BUTTON_SIZE,
+                height: COMPACT_HEADER_BUTTON_SIZE,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="plus" size={16} color={C.secondary} />
+            </Button>
           </If>,
         )}
         <View

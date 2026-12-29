@@ -2003,9 +2003,30 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
+  const openScoped = async (
+    ref: Selection,
+    anchor?: RecallAnchor,
+    homeRoomSessionId?: string | null,
+  ) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
+    if (
+      homeRoomSessionId &&
+      ref.sessionId &&
+      !terminal &&
+      workbenchLayout(sidebarWidth(), 0, false).sideLimit > 0
+    ) {
+      if (
+        !(await openSessionOn(ref.rootId, homeRoomSessionId, { kind: 'room', generation })) ||
+        !current()
+      )
+        return false;
+      const beside = roomWorkspace()?.openBeside;
+      if (beside) {
+        beside(ref.sessionId, anchor);
+        return true;
+      }
+    }
     const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
@@ -2941,7 +2962,7 @@ function App(
         tasks.some(
           (item) =>
             item.members.some((member) => member.failed && !member.archived) &&
-            item.bucket !== 'accepted',
+            item.bucket === 'needs_you',
         )
       )
         return 'error';
@@ -3012,6 +3033,10 @@ function App(
     },
     openAutomations: () => openAutomationsOn(rootId()),
     async openBoard() {
+      if (work.active() && work.isBakaSelected() && panel.current() === 'tasks') {
+        panel.close();
+        return;
+      }
       const root = managerRootId();
       if (!(work.active() && work.isBakaSelected()) && !(await openBakaOn(root))) return;
       panel.select('tasks');
@@ -3301,9 +3326,9 @@ function App(
       computerFilter.set(next);
       if (next !== null) chooseTarget(next);
     },
-    openSession: (ref) => {
+    openSession: (ref, homeRoomSessionId) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
-      void openScoped(ref);
+      void openScoped(ref, undefined, homeRoomSessionId);
     },
     newConversationOn: (targetId, nextCheckout) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
@@ -3553,6 +3578,17 @@ function App(
           pendingSideQuotes: () => (isLocal() ? pendingSideQuotes() : []),
         }),
   };
+  const withNavigationVisibility = (base: ConversationShell): ConversationShell =>
+    Object.defineProperty(
+      Object.create(
+        Object.getPrototypeOf(base),
+        Object.getOwnPropertyDescriptors(base),
+      ) as ConversationShell,
+      'visible',
+      { value: () => !settingsOpened(), enumerable: true, configurable: true },
+    );
+  const localSidebarShell = withNavigationVisibility(localNavShell);
+  const webSidebarShell = withNavigationVisibility(shell);
   const previewShell = (id: string): ConversationShell => {
     if (isLocalRoot(id)) return localNavShell;
     if (id === rootId()) return shell;
@@ -3589,7 +3625,7 @@ function App(
     <HostProvider value={appHost}>
       <WorkspaceBrowser
         docked={conversationSidebarDocked}
-        visible={shell.visible}
+        visible={() => !settingsOpened()}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3730,7 +3766,7 @@ function App(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell: localNavShell,
+                        shell: localSidebarShell,
                         fleet,
                         get pinSidebar() {
                           return peek() && canDockSidebar() ? shell.showSidebar : undefined;
@@ -3751,7 +3787,7 @@ function App(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell,
+                          shell: webSidebarShell,
                           fleet,
                           get pinSidebar() {
                             return peek() && canDockSidebar() ? shell.showSidebar : undefined;
@@ -4328,7 +4364,7 @@ function App(
             fleet={fleet}
             initialRootId={shellSearch()!}
             origin={null}
-            open={(_, target) => openScoped(target.ref, target.anchor)}
+            open={(_, target) => openScoped(target.ref, target.anchor, target.homeRoomSessionId)}
             close={() => shellSearch.set(null)}
           />
         </If>

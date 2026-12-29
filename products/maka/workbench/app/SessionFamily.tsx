@@ -34,7 +34,7 @@ import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js'
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { AgentLoader } from './Loading';
-import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
+import { isDirectSessionAction, SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { familySummary, sortFamilySessions, workspaceDifferenceLabel } from './sessionFamilyState';
@@ -67,9 +67,6 @@ export type FamilyParent = {
   hasGrandparent: boolean;
   rootId?: string | null;
 };
-
-const isDirectSessionAction = (action: SessionMenuAction) =>
-  action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
 
 function FamilyPopover(props: {
   open(): boolean;

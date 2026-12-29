@@ -365,10 +365,27 @@ pub enum SessionKind {
     Room,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentHomeRoomRef")]
+pub enum HomeRoomRef {
+    Local { room_session_id: String },
+    Joined { membership_id: String },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreate")]
 pub struct Create {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<HomeRoomRef>,
+    #[serde(default)]
+    pub guest_agent: bool,
     #[serde(default = "HostCapabilities::all")]
     pub host_capabilities: HostCapabilities,
     /// Immutable memory privacy boundary; descendants inherit it.
@@ -521,6 +538,8 @@ pub struct Workspace {
 pub struct Metadata {
     #[serde(default)]
     pub host_capabilities: Option<HostCapabilities>,
+    #[serde(default)]
+    pub move_to_conversations: bool,
     /// Omission preserves the conversation's position in the catalog.
     #[serde(default)]
     pub pinned: Option<bool>,
@@ -539,6 +558,8 @@ pub struct Metadata {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentChangeSession")]
 pub struct ChangeSession {
+    #[serde(default)]
+    pub confirmed_member_ids: Vec<String>,
     pub session_id: String,
     pub expected_revision: u64,
     pub action: SessionAction,
@@ -550,6 +571,7 @@ pub enum SessionAction {
     Archive,
     Restore,
     Remove,
+    RemoveKeepMembers,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -978,6 +1000,12 @@ pub struct DataSource {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSession")]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<HomeRoomRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_session_id: Option<String>,
     #[serde(default)]
     pub host_capabilities: HostCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2143,6 +2171,7 @@ pub struct RoomSearchResult {
 #[schemars(rename = "AgentRoomManageAction")]
 pub enum RoomManageAction {
     ReadCore,
+    PreviewRemoval,
     SetLayout {
         layout: maka_room_runtime::RoomLayout,
     },
@@ -2273,6 +2302,10 @@ pub struct RoomManage {
 )]
 #[schemars(rename = "AgentRoomManageResult")]
 pub enum RoomManageResult {
+    RemovalPreview {
+        exclusive_session_ids: Vec<String>,
+        external_human_count: u64,
+    },
     Core {
         core: maka_agent_facts::room::RoomCore,
     },
@@ -2287,6 +2320,8 @@ pub enum RoomManageResult {
     },
     MembersRemoved {
         removed: Vec<String>,
+        archived: Vec<String>,
+        promoted: Vec<String>,
     },
     ReactionUpdated {
         message_id: String,
@@ -2881,7 +2916,7 @@ pub fn contract() -> Contract {
                 ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
                 ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
                 ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
-                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<LeaveRoom, bool>(MethodMode::Mutation)),
                 ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
                 ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
                 ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),

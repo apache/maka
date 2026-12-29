@@ -167,5 +167,14 @@
   "Delete /{name}? This cannot be undone.": "確定刪除 /{name}？此操作無法還原。",
   "New from role": "從角色新建",
   "Shared context": "共享內容",
-  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {同時在 # 個房間} other {同時在 # 個房間}}"
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {同時在 # 個房間} other {同時在 # 個房間}}",
+  "This agent will run with full access.": "此 Agent 將以完整存取權限運行。",
+  "Move to Conversations": "移至對話",
+  "Moved “{title}” to Conversations": "已將「{title}」移至對話",
+  "Also archive this agent": "同時封存這個 Agent",
+  "Keep room agents in Conversations": "在對話中保留房間專屬 Agent",
+  "Room agents that will also be deleted ({count})": "亦會刪除 {count} 個房間專屬 Agent。",
+  "Others collaborating in this room ({count})": "房間內仍有 {count} 人正在協作。",
+  "Create a new agent": "新增 Agent",
+  "Group tasks": "整合任務"
 }

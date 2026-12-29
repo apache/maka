@@ -40,6 +40,13 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
 import {
+  fitImageScale,
+  inlineFitViewport,
+  inlineFrameBorderWidth,
+  inlineInitialScale,
+  nextInlineZoomKind,
+} from './stage/imagePreviewCore';
+import {
   Button,
   C,
   captionTextStyle,
@@ -119,7 +126,7 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
 
 type ImageSize = { width: number; height: number };
 
-function createImageCanvas(
+export function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
@@ -139,38 +146,33 @@ function createImageCanvas(
   const scale = createAnimatedValue(1);
   const x = createAnimatedValue(0);
   const y = createAnimatedValue(0);
-  const zoomPercent = signal(100);
-  let currentScale = 1;
+  const currentScale = signal(1);
+  const zoomPercent = () => Math.round(currentScale() * 100);
   let alive = true;
   cleanup(() => {
     alive = false;
   });
-  const fit = () => {
-    const area = viewport();
-    const shown = size();
-    if (!shown || area.width <= 0 || area.height <= 0 || shown.width <= 0 || shown.height <= 0)
-      return 1;
-    return Math.min(area.width / shown.width, area.height / shown.height);
-  };
+  const fit = () =>
+    fitImageScale(options.inline ? inlineFitViewport(viewport()) : viewport(), size());
+  const initialScale = () =>
+    options.inline ? inlineInitialScale(viewport(), size()) : Math.min(1, fit());
   const minScale = () => Math.min(MIN_ZOOM_FLOOR, fit() * 0.5);
   const maxScale = () => Math.max(MAX_ZOOM_CEIL, fit() * 8);
   const clampScale = (value: number) => Math.min(maxScale(), Math.max(minScale(), value));
   const reset = (zoom: number) => {
     const next = clampScale(zoom);
-    currentScale = next;
-    zoomPercent.set(Math.round(next * 100));
+    currentScale.set(next);
     scale.set(next);
     x.set(0);
     y.set(0);
   };
   const zoomBy = (factor: number, anchor?: { x: number; y: number }) => {
     if (!alive || !Number.isFinite(factor) || factor <= 0) return;
-    const previous = currentScale;
+    const previous = currentScale();
     const next = clampScale(previous * factor);
     const applied = next / previous;
     if (!Number.isFinite(applied) || Math.abs(applied - 1) < 1e-4) return;
-    currentScale = next;
-    zoomPercent.set(Math.round(next * 100));
+    currentScale.set(next);
     scale.adjust(applied, 0);
     if (anchor) {
       const size = viewport();
@@ -186,12 +188,17 @@ function createImageCanvas(
   const control = (target: { uri: string; kind: ImageControl }) => {
     if (!alive || target.uri !== image().uri) return;
     if (target.kind === 'fit' || target.kind === 'actual') {
-      reset(target.kind === 'fit' ? fit() : 1);
+      reset(target.kind === 'fit' ? (options.inline ? initialScale() : fit()) : 1);
     } else {
       zoomBy(target.kind === 'in' ? ZOOM_STEP : 1 / ZOOM_STEP);
     }
   };
-  const initialScale = () => (options.inline ? fit() : Math.min(1, fit()));
+  const nextToggleKind = () => nextInlineZoomKind(currentScale(), initialScale());
+  const toggleZoom = () =>
+    control({
+      uri: image().uri,
+      kind: nextToggleKind(),
+    });
   const move = (dx: number, dy: number) => {
     if (!alive) return;
     x.adjust(1, dx);
@@ -221,10 +228,9 @@ function createImageCanvas(
   };
   const handlePinchEnd = ({ scale: gestureScale }: { scale: number }) => {
     if (!alive || !Number.isFinite(gestureScale) || gestureScale <= 0) return;
-    const raw = currentScale * gestureScale;
+    const raw = currentScale() * gestureScale;
     const clamped = clampScale(raw);
-    currentScale = clamped;
-    zoomPercent.set(Math.round(clamped * 100));
+    currentScale.set(clamped);
     const correction = clamped / raw;
     if (Number.isFinite(correction) && Math.abs(correction - 1) > 1e-4) {
       scale.adjust(correction, 0);
@@ -233,11 +239,11 @@ function createImageCanvas(
   const handleViewportPress = (event?: PressEvent) => {
     if (!alive || event?.clickCount !== 2) return;
     const initial = initialScale();
-    if (currentScale > initial * 1.05) {
+    if (currentScale() > initial * 1.05) {
       reset(initial);
     } else {
       const target = initial < 0.98 ? 1 : 2;
-      zoomBy(target / currentScale, event.position);
+      zoomBy(target / currentScale(), event.position);
     }
   };
   const Canvas = () => (
@@ -263,6 +269,12 @@ function createImageCanvas(
         alignItems: 'center',
         justifyContent: 'center',
         cursor: 'grab',
+        ...(options.inline
+          ? {
+              backgroundColor: C.surface,
+              borderRadius: radius(8),
+            }
+          : {}),
       }}
     >
       {/* Trackpad pinches belong to onPinch alone; touchscreen pinches still reach the outer native binding. */}
@@ -307,32 +319,47 @@ function createImageCanvas(
               }
               return (
                 <If when={resolved() !== null}>
-                  <Image
-                    src={resolved()!}
-                    role="image"
-                    accessibilityLabel={item().title}
-                    onLoad={({ size: dimensions }) => {
-                      if (!alive || image().uri !== originalUri) return;
-                      const unknown = !size();
-                      measured.set({ uri: originalUri, ...dimensions });
-                      if (unknown) reset(initialScale());
-                      options.loaded?.(dimensions, resolved() ?? originalUri);
-                    }}
-                    onError={(reason) => {
-                      if (alive && image().uri === originalUri) options.failed(reason.message);
-                    }}
+                  <View
                     style={[
                       {
-                        // An unmeasured image loads unseen at one point, then takes its own size.
-                        width: size()?.width ?? 1,
-                        height: size()?.height ?? 1,
                         opacity: size() ? 1 : 0,
                         flexShrink: 0,
                         transform: [{ translateX: x }, { translateY: y }, { scale }],
+                        ...(options.inline && size()
+                          ? {
+                              borderWidth: inlineFrameBorderWidth(currentScale(), minScale()),
+                              borderColor: C.lineSoft,
+                            }
+                          : {}),
                       },
-                      { pointerEvents: 'none', objectFit: 'contain' },
+                      { pointerEvents: 'none' },
                     ]}
-                  />
+                  >
+                    <Image
+                      src={resolved()!}
+                      role="image"
+                      accessibilityLabel={item().title}
+                      onLoad={({ size: dimensions }) => {
+                        if (!alive || image().uri !== originalUri) return;
+                        const unknown = !size();
+                        measured.set({ uri: originalUri, ...dimensions });
+                        if (unknown) reset(initialScale());
+                        options.loaded?.(dimensions, resolved() ?? originalUri);
+                      }}
+                      onError={(reason) => {
+                        if (alive && image().uri === originalUri) options.failed(reason.message);
+                      }}
+                      style={[
+                        {
+                          // An unmeasured image loads unseen at one point, then takes its own size.
+                          width: size()?.width ?? 1,
+                          height: size()?.height ?? 1,
+                          flexShrink: 0,
+                        },
+                        { pointerEvents: 'none', objectFit: 'contain' },
+                      ]}
+                    />
+                  </View>
                 </If>
               );
             }}
@@ -341,7 +368,16 @@ function createImageCanvas(
       </View>
     </View>
   );
-  return { Canvas, control, move, size, zoomPercent, resetFit: () => reset(initialScale()) };
+  return {
+    Canvas,
+    control,
+    move,
+    size,
+    zoomPercent,
+    nextToggleKind,
+    toggleZoom,
+    resetFit: () => reset(initialScale()),
+  };
 }
 
 export function PreviewImageCanvas(props: {

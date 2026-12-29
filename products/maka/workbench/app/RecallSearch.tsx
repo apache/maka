@@ -38,7 +38,6 @@ import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
   AgentRecallPassage,
-  HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
@@ -56,6 +55,7 @@ import {
 } from './recallSearchCore';
 import { useHost } from './host';
 import { Icon } from './Icon';
+import { RoomHomeLabel } from './RoomAgentLabels';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
@@ -90,11 +90,7 @@ import {
 } from './ui';
 
 export type { SearchScope };
-export type RecallAnchor = {
-  messageId: string;
-  position: HistoryRowAddress;
-  through: number;
-};
+export type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 export type RecallTarget = ReturnType<typeof searchDestination>;
 type Request = {
   rootId: string;
@@ -446,6 +442,7 @@ export function RecallSearch(props: {
     const row = rows()[rowIndex];
     if (!current || row?.kind !== 'result' || row.id !== id || offline(row.result)) return;
     const target = searchDestination(current.request.rootId, row.result);
+    if (row.within) delete target.homeRoomSessionId;
     batch(() => {
       selected.set(rowIndex);
       opening.set(true);
@@ -994,7 +991,8 @@ export function RecallSearch(props: {
                                   </Text>
                                 </View>
                               </If>
-                              <If when={Boolean(folder())}>
+                              <RoomHomeLabel title={() => (task ? null : subject.homeRoomTitle)} />
+                              <If when={Boolean(folder()) && (task || !subject.homeRoomTitle)}>
                                 <Text
                                   style={[
                                     {

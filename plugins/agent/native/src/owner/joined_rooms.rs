@@ -63,7 +63,7 @@ pub struct Publication {
 }
 
 pub enum RoomJoinSource {
-    JoinRoom,
+    JoinRoom { new_agent: bool },
     SessionManage,
 }
 
@@ -133,7 +133,7 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         agent_display_name: Option<String>,
         source: RoomJoinSource,
     ) -> BoxFuture<'a, Result<RoomJoined, String>>;
-    fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn leave_committed(&self, id: &str);
     fn issue<'a>(
         &'a self,
         room: &'a str,
@@ -965,9 +965,63 @@ impl Owner {
             .ok_or_else(|| "Room not joined".into())
     }
 
+    pub(crate) async fn leave_and_archive(
+        self: &Arc<Self>,
+        uri: &str,
+        scope: &Scope,
+    ) -> Result<NativeMutation<bool>, String> {
+        let binding = self.joined_room(uri, scope).await?;
+        let id = binding.session.ok_or("Room has no local agent")?;
+        let session = self.scoped_session(scope, &id).await?;
+        if session.configuration.home_room
+            != Some(HomeRoomRef::Joined {
+                membership_id: binding.id.clone(),
+            })
+        {
+            return Err("Agent no longer belongs to this room".into());
+        }
+        self.network()?;
+        let archive = self
+            .prepare_lifecycle(
+                ChangeSession {
+                    confirmed_member_ids: Vec::new(),
+                    session_id: id,
+                    expected_revision: session.revision,
+                    action: SessionAction::Archive,
+                },
+                Some(lifecycle::LifecycleWork::LeaveRoom(binding.id)),
+            )
+            .await?;
+        match &archive {
+            NativeMutation::Commit {
+                value: SessionChanged::Changed { .. },
+                ..
+            } => archive.map_fixed(|_| true),
+            NativeMutation::Returned(SessionChanged::Rejected {
+                reason: Rejection::Busy,
+            }) => Err(
+                "The agent is busy. Wait for it to finish or leave without archiving it.".into(),
+            ),
+            NativeMutation::Returned(SessionChanged::Rejected { .. }) => {
+                Err("The agent is unavailable for archiving.".into())
+            }
+            _ => Err("Agent changed before leaving the room".into()),
+        }
+    }
+
     pub(crate) async fn leave_room(&self, uri: &str, scope: &Scope) -> Result<(), String> {
         let binding = self.joined_room(uri, scope).await?;
-        self.network()?.leave(&binding.id).await
+        let network = self.network()?;
+        self.message_writer(scope)?
+            .write(maka_agent_state::room::guest::Update {
+                membership_id: binding.id.clone(),
+                change: maka_agent_state::room::guest::Change::Leave,
+                at: now() as i64,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        network.leave_committed(&binding.id);
+        Ok(())
     }
 
     async fn authorize_room_invite_manage(
@@ -1060,6 +1114,7 @@ impl Owner {
         let bindings = self
             .message_writer(scope)?
             .query(ActiveRooms {
+                owner: self.run_owner(),
                 local_session: scope.identity.agent().map(|exec| exec.session_id.clone()),
             })
             .await
@@ -1068,6 +1123,8 @@ impl Owner {
             .into_iter()
             .map(|room| {
                 Ok(JoinedRoomSummary {
+                    can_archive_agent: room.can_archive_agent,
+                    activity: room.activity,
                     session_id: room.binding.uri(),
                     membership_id: room.binding.id,
                     title: room.binding.title,

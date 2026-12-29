@@ -4903,6 +4903,7 @@ mod tests {
             at: 2,
         };
         data.write(update(Change::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         }))

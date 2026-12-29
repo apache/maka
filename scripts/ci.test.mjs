@@ -1613,7 +1613,6 @@ test('shared history and Room changes select iOS without selecting it for unrela
   for (const file of [
     'bakaChoicesCore.ts',
     'bakaTranscriptCore.ts',
-    'bakaWorkerStatus.ts',
     'modelGroupingCore.ts',
     'modelSelectionCore.ts',
     'roleSettingsCore.ts',

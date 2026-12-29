@@ -132,6 +132,10 @@ pub enum QueueEdit {
     Retract {
         request: RequestId,
     },
+    ClaimCompletion {
+        request: RequestId,
+        reader: RunId,
+    },
     RetractAll,
     Promote {
         request: RequestId,
@@ -298,6 +302,16 @@ impl QueueStore {
             .query(ReadAdmittableFollowup(owner, session, completion_owner))
             .await
     }
+    pub async fn consumed_worker_reports(
+        &self,
+        session: String,
+        workers: Vec<(String, RunId)>,
+    ) -> Result<BTreeSet<RunId>, StoreError> {
+        self.data
+            .query(ConsumedWorkerReports { session, workers })
+            .await
+    }
+
     pub async fn entry(
         &self,
         session: String,
@@ -731,6 +745,44 @@ impl Query for IsHolding {
         sql::holding(c, &self.0)
     }
 }
+struct ConsumedWorkerReports {
+    session: String,
+    workers: Vec<(String, RunId)>,
+}
+
+impl Query for ConsumedWorkerReports {
+    type Output = BTreeSet<RunId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+        let mut completed = c.prepare_cached(
+            "WITH RECURSIVE recipients(run) AS (
+                 SELECT accepted_run FROM agent_queue_items
+                 WHERE session=?1 AND request IN (?2,?3) AND accepted_run IS NOT NULL
+                 UNION ALL
+                 SELECT s.run FROM recipients r
+                 JOIN agent_continuation_successors s ON s.source_run=r.run
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM recipients r JOIN agent_runs a ON a.run=r.run
+                 WHERE a.session=?1 AND a.terminal=json_quote('completed')
+                   AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+             )",
+        )?;
+        let mut consumed = BTreeSet::new();
+        for (worker, run) in self.workers {
+            let requests = [
+                &self.session,
+                &worker_wake_identity(&worker, run),
+                &finished_run_identity(&worker, run),
+            ];
+            if completed.query_row(requests, |row| row.get::<_, bool>(0))? {
+                consumed.insert(run);
+            }
+        }
+        Ok(consumed)
+    }
+}
+
 struct Resolve(String, String);
 impl Query for Resolve {
     type Output = MessageResolution;

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Scroll, signal, Text, View, windowSize } from 'nsh';
+import { computed, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Popover, Presence } from 'nsh/base';
 import { type BakaSessionSnapshot, visualState, workbenchAvatar } from './bakaAvatarState';
 import { bakaCapsuleColors, bakaCapsuleLayout } from './bakaCapsuleLayout';
@@ -42,6 +42,7 @@ import {
   isDark,
   lineWidth,
   menuRowStyle,
+  motion,
   selectedRowStyle,
   readingMotion,
   singleLineText,
@@ -111,6 +112,13 @@ export function BakaCapsule(props: {
   const navigation = useBakaNavigation()!;
   const panel = signal<'menu' | 'appearance' | 'restart' | null>(null);
   const popoverOpen = () => panel() === 'menu';
+  const hovered = signal(false);
+  const pressed = signal(false);
+  const active = () => pressed() || popoverOpen();
+  const glassTransition = () =>
+    platform.idiom === 'terminal'
+      ? undefined
+      : `colors ${active() ? motion.press : hovered() ? motion.hoverIn : motion.hoverOut}ms ${motion.easeOut}`;
   const close = () => panel.set(null);
   const run = (action: () => void) => {
     close();
@@ -367,7 +375,15 @@ export function BakaCapsule(props: {
           <Button
             testID="baka-capsule"
             accessibilityLabel={label()}
+            surface="bare"
             selected={popoverOpen()}
+            onMouseEnter={() => hovered.set(true)}
+            onMouseLeave={() => {
+              hovered.set(false);
+              pressed.set(false);
+            }}
+            onPressDown={() => pressed.set(true)}
+            onPressUp={() => pressed.set(false)}
             style={{
               maxWidth: '100%',
               alignItems: 'center',
@@ -396,13 +412,14 @@ export function BakaCapsule(props: {
                 flexDirection: 'row',
                 borderRadius: props.layout.bodyHeight / 2,
                 boxShadow: isDark() ? '0 4px 14px #00000038' : '0 3px 12px #0c121c14',
-                paddingHorizontal: capsuleWidth() < 96 ? 6 : 10,
+                paddingHorizontal: capsuleWidth() < 96 ? 8 : 12,
                 justifyContent: 'center',
                 alignItems: 'center',
                 pointerEvents: 'none',
               }}
             >
               <View
+                testID="baka-capsule-glass"
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -414,10 +431,19 @@ export function BakaCapsule(props: {
                   // A mask selects radius-exact PlainBlur instead of the system material on macOS.
                   maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
                   backdropFilter: 'blur(4px)',
-                  backgroundColor: colors().tint,
+                  backgroundColor: active()
+                    ? colors().activeTint
+                    : hovered()
+                      ? colors().hoverTint
+                      : colors().tint,
                   borderWidth: lineWidth(),
-                  borderColor: isDark() ? '#ffffff1a' : '#0000000f',
-                  boxShadow: isDark() ? 'inset 0 1px 0 #ffffff24' : 'inset 0 1px 0 #ffffff8c',
+                  borderColor: active()
+                    ? colors().activeBorder
+                    : hovered()
+                      ? colors().hoverBorder
+                      : colors().border,
+                  boxShadow: `inset 0 1px 0 ${colors().highlight}`,
+                  transition: glassTransition(),
                 }}
               />
               <View
@@ -426,9 +452,6 @@ export function BakaCapsule(props: {
                   minWidth: 0,
                   alignItems: 'center',
                   gap: 1,
-                  paddingHorizontal: 4,
-                  borderRadius: props.layout.bodyHeight / 2,
-                  backgroundColor: colors().labelBackground,
                 }}
               >
                 <View

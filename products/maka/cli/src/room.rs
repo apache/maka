@@ -58,7 +58,7 @@ enum Command {
         /// Bring an existing local Agent session.
         #[arg(long, group = "binding", value_name = "id")]
         session: Option<String>,
-        /// Create a session with this role in the current directory.
+        /// Create a room agent in the current directory with full access unless the role restricts it.
         #[arg(long, group = "binding", value_name = "slug")]
         new_role: Option<String>,
     },
@@ -151,10 +151,13 @@ impl Command {
                             return Err(format!("Baka unavailable: {reason:?}").into());
                         }
                     }
-                } else if let Some(role) = new_role {
+                } else if let Some(role) = &new_role {
                     let path = resolve_workspace(None).await?;
+                    eprintln!(
+                        "This room agent will run with full access unless the role restricts it."
+                    );
                     let input = json!({
-                        "title": role, "role": role, "labels": [],
+                        "title": role, "role": role, "labels": [], "guestAgent": true,
                         "workspace": {"kind": "directory", "path": path}
                     });
                     match mutate(host, "agent", "create", input).await? {
@@ -170,7 +173,7 @@ impl Command {
                 } else {
                     session
                 };
-                let mut input = json!({"uri": uri, "name": name});
+                let mut input = json!({"uri": uri, "name": name, "newAgent": new_role.is_some()});
                 if let Some(id) = session {
                     input["sessionId"] = Value::String(id);
                 }

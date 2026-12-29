@@ -25,7 +25,9 @@ import { activeHostInfo, hostById, hostStatusText, savedHosts } from '../../stat
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
-import { refreshJoinedRooms, type JoinedRoom } from '../../state/sessions';
+import { SettingChoice, SettingSwitch } from '../settings/SettingsForm';
+import { workspaceOptions } from './NewChatSheet';
+import { createHostSession, refreshJoinedRooms, type JoinedRoom } from '../../state/sessions';
 import {
   defaultInviteComputer,
   roomComputer,
@@ -176,7 +178,16 @@ function InvitationPreview(
   );
   const preview = resource(() => rpc.query('agent', 'previewRoomInvite', { uri }));
   const action = () => roomInviteAction(preview(), name());
-  const canConfirm = () => action() === 'confirm' || action() === 'refresh';
+  const withAgent = signal(false);
+  const workspaceId = signal('');
+  const workspaces = resource(
+    () => withAgent() && props.active(),
+    () => workspaceOptions(rootId, props.active),
+  );
+  const workspace = () => workspaces()?.find((item) => item.id === workspaceId());
+  const created = signal<string>();
+  const canConfirm = () =>
+    action() === 'refresh' || (action() === 'confirm' && (!withAgent() || !!workspace()));
   effect(() => {
     const room = preview();
     if (!room?.sessionId || !room.membershipId || !props.active() || action() !== 'open') return;
@@ -198,8 +209,22 @@ function InvitationPreview(
     props.busy(true);
     try {
       await work.run(async () => {
+        if (withAgent() && !created()) {
+          const agent = await createHostSession({
+            rootId,
+            generation: props.generation,
+            kind: 'agent',
+            title: room.title,
+            automaticTitle: false,
+            workspace: workspace()!.selection,
+            guestAgent: true,
+          });
+          if (!work.canWrite()) return;
+          created.set(agent.session.id);
+        }
         const joined = await rpc.mutate('agent', 'joinRoom', {
           uri,
+          ...(created() && { sessionId: created(), newAgent: true }),
           name: name().trim() || room.hostName || 'iOS',
         });
         if (computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation))
@@ -261,6 +286,38 @@ function InvitationPreview(
                     onChange={({ value }) => name.set(value)}
                   />
                 </View>
+              </InsetGroup>
+            </If>
+            <If when={!room().sessionId && room().mode === 'collaborate'}>
+              <InsetGroup
+                footer={withAgent() ? tr('This agent will run with full access.') : undefined}
+              >
+                <SettingSwitch
+                  title={tr('Create a new agent')}
+                  checked={withAgent()}
+                  change={withAgent.set}
+                  disabled={work.busy() || !!created()}
+                  divider={withAgent()}
+                />
+                <If when={withAgent()}>
+                  <If when={workspaces.error()}>
+                    <BannerNotice tone="destructive" title={String(workspaces.error())} />
+                  </If>
+                  <SettingChoice
+                    title={tr('Workspace')}
+                    value={workspaceId()}
+                    options={(workspaces() ?? []).map(({ id, label, subtitle }) => ({
+                      id,
+                      label: label + ' · ' + subtitle,
+                    }))}
+                    multiline
+                    disabled={work.busy() || !!created() || !workspaces()?.length}
+                    change={workspaceId.set}
+                  />
+                  <If when={workspaces.state() === 'ready' && !workspaces()?.length}>
+                    <GroupRow title={tr('Workspace required')} />
+                  </If>
+                </If>
               </InsetGroup>
             </If>
             <If when={work.error()}>

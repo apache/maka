@@ -490,6 +490,7 @@ export function createConversationUi(
 ) {
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
+  const navigationShell = signal<ConversationShell | null>(null);
   const bind = (next: ConversationShell) => {
     if (shell() !== next) shell.set(next);
   };
@@ -511,10 +512,13 @@ export function createConversationUi(
   };
   const resources = {
     shown: () => workspace()?.shown() ?? false,
+    filesOpen: (sessionId: string) => workspace()?.filesOpen?.(sessionId) ?? false,
     fullscreen: () => workspace()?.fullscreen?.() ?? false,
     setFullscreen: (value: boolean) => workspace()?.setFullscreen?.(value),
     hide: () => workspace()?.hide(),
     openFiles: (target: { sessionId: string }) => workspace()?.openFiles(target),
+    toggleFiles: (target: { sessionId: string }) =>
+      workspace()?.toggleFiles ? workspace()!.toggleFiles!(target) : workspace()?.openFiles(target),
     openChanges: (target: { sessionId: string; worktreePath?: string | null }) =>
       workspace()?.openChanges ? workspace()!.openChanges!(target) : workspace()?.openFiles(target),
     toggleStage: (target: { sessionId: string }) =>
@@ -3614,14 +3618,15 @@ export function createConversationUi(
       }
     });
   };
-  if (!side)
-    effect(() => {
-      const owner = handle();
-      if (!owner) return;
-      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
-      if (anchor)
-        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
-    });
+  effect(() => {
+    const owner = handle();
+    if (!owner) return;
+    const anchor = side
+      ? shell()?.takeRecallAnchor?.(owner.sessionId)
+      : effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+    if (anchor)
+      untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+  });
   const rawBakaOpenChoices = computed<readonly BakaOpenChoiceLike[]>(() => {
     const fromHead = notificationBakaHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.bakaStates().get(host.rootId)?.openChoices ?? [];
@@ -4679,13 +4684,15 @@ export function createConversationUi(
     bakaSession,
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
-      bind(input.shell);
+      if (navigationShell() !== input.shell) navigationShell.set(input.shell);
+      if (shell() === null) bind(input.shell);
       const nextFleet = (input.fleet ?? input.shell.fleet) as WorkspaceBrowserProps['fleet'];
       if (navigationFleet() !== nextFleet) navigationFleet.set(nextFleet);
       return (
         <WorkspaceBrowser
           {...browserProps}
-          active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
+          visible={() => navigationShell()?.visible() ?? true}
+          active={() => (navigationShell()?.visible() ?? false) && !hasOpenModalSurface()}
           fleet={nextFleet}
           pinSidebar={input.pinSidebar}
         />
@@ -4743,6 +4750,7 @@ export function createConversationUi(
                 work={work}
                 docked={input.docked}
                 fullscreen={resources.fullscreen()}
+                visible={() => shell()?.visible() ?? true}
                 newDiscovery={handle()?.newDiscovery?.() ?? false}
                 discovery={(header) => (
                   <DiscoveryWorkspace
@@ -5450,6 +5458,14 @@ export function createConversationUi(
                           })
                         : undefined
                     }
+                    toggleFiles={
+                      workspace()
+                        ? inputAction(resources.toggleFiles, {
+                            sessionId: id(),
+                          })
+                        : undefined
+                    }
+                    filesOpen={() => Boolean(workspace()) && resources.filesOpen(id())}
                     changes={
                       workspace()
                         ? inputAction(resources.openChanges, {
@@ -5515,6 +5531,16 @@ export function createConversationUi(
                     openSessionHere={(sessionId) => {
                       void shell()?.openSession(sessionId).catch(report);
                     }}
+                    openHomeRoom={
+                      side || !effectiveFleet()
+                        ? undefined
+                        : (sessionId) =>
+                            effectiveFleet()?.openSession({
+                              rootId: host.rootId,
+                              sessionId,
+                              kind: 'room',
+                            })
+                    }
                     focusComposer={focusComposer}
                     stopAction={stopAction}
                     restartBaka={restartBaka}
@@ -5953,8 +5979,14 @@ export function createConversationUi(
                 registerLeaveGuard={(guard) => {
                   automationsLeaveGuard = guard;
                 }}
-                openConversation={(id) => {
-                  void commitSelectBrowsed(id, selected());
+                openConversation={(id, homeRoomSessionId) => {
+                  const fleet = effectiveFleet();
+                  if (homeRoomSessionId && fleet)
+                    fleet.openSession(
+                      { rootId: host.rootId, sessionId: id, kind: 'agent' },
+                      homeRoomSessionId,
+                    );
+                  else void commitSelectBrowsed(id, selected());
                 }}
               />
             </If>
@@ -6012,9 +6044,15 @@ export function createConversationUi(
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>
-                        target.ref.rootId === host.rootId && target.ref.kind === 'agent'
+                        target.ref.rootId === host.rootId &&
+                        target.ref.kind === 'agent' &&
+                        (!target.homeRoomSessionId || !effectiveFleet()?.recall)
                           ? openRecalled(current.instance, origin, target)
-                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                          : effectiveFleet()!.recall!.open(
+                              target.ref,
+                              target.anchor,
+                              target.homeRoomSessionId,
+                            )
                       }
                       onImport={() => {
                         closeOverlay(current.instance);

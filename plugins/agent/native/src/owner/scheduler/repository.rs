@@ -902,6 +902,8 @@ impl Saved {
             session_id,
             room,
             session_title: None,
+            home_room_title: None,
+            home_room_session_id: None,
             workspace_path,
             schedule: ScheduleSummary::from(&self.plan.task.schedule),
             timezone: self.plan.timezone.clone(),

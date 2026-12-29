@@ -291,6 +291,10 @@ pub struct ScheduledSummary {
     pub room: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_session_id: Option<String>,
     pub workspace_path: String,
     pub schedule: ScheduleSummary,
     pub timezone: String,

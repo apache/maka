@@ -36,21 +36,18 @@ import {
   canHandOff,
   defaultCollapsedBoardWorkBuckets,
   defaultCollapsedSidebarWorkBuckets,
-  executeAcceptAllBatch,
   groupWorkItems,
   indexWorkMembers,
-  mergePendingAccepted,
   observeBakaStream,
-  prunePendingAccepted,
   sameSession,
   selectedBakaRoot,
-  selectAcceptTargets,
   shouldOpenBaka,
   SIDEBAR_WORK_BUCKETS,
   toggleWorkBucket,
-  visibleBucketItems,
-  workItemReviewVersion,
+  distinctWorkItemPreview,
+  workItemPreview,
   workItemsOn,
+  workItemTooltip,
   workMember,
 } from '../app/bakaWorkbenchCore.ts';
 
@@ -155,11 +152,10 @@ test('a computer filter keeps a mixed task intact and never opens its offline tw
 test('sidebar and board share the bucket list model without a five-item cap and hold slots stably on hover', () => {
   const first = { id: 'a', bucket: 'needs_you' };
   const middle = { id: 'b', bucket: 'needs_you' };
-  const review = { id: 'c', bucket: 'to_review' };
   const running = { id: 'd', bucket: 'in_progress' };
-  const done = { id: 'e', bucket: 'accepted' };
-  const initial = groupWorkItems([first, middle, review, running, done]);
-  assert.deepEqual(initial.counts, { needs_you: 2, to_review: 1, in_progress: 1, accepted: 1 });
+  const done = { id: 'e', bucket: 'done' };
+  const initial = groupWorkItems([first, middle, running, done]);
+  assert.deepEqual(initial.counts, { needs_you: 2, in_progress: 1, done: 1 });
 
   const sidebarModel = buildWorkListModel(
     initial,
@@ -172,49 +168,37 @@ test('sidebar and board share the bucket list model without a five-item cap and 
       'header:needs_you',
       'item:needs_you:a',
       'item:needs_you:b',
-      'header:to_review',
-      'item:to_review:c',
       'header:in_progress',
       'item:in_progress:d',
     ],
   );
-  assert.deepEqual(sidebarModel.stickyHeaderIndices, [0, 3, 5]);
+  assert.deepEqual(sidebarModel.stickyHeaderIndices, [0, 3]);
 
-  const updatedReview = { ...review, title: 'Ready' };
   const movedFirst = { ...first, bucket: 'in_progress' };
   const incoming = { id: 'f', bucket: 'needs_you' };
-  const incomingReview = { id: 'g', bucket: 'to_review' };
-  const held = groupWorkItems(
-    [updatedReview, movedFirst, running, incoming, incomingReview, done],
-    initial,
-  );
+  const held = groupWorkItems([movedFirst, running, incoming, done], initial);
   assert.deepEqual(held.slots.needs_you, [
     { kind: 'placeholder', previous: first },
     { kind: 'placeholder', previous: middle },
   ]);
-  assert.deepEqual(held.slots.to_review, [{ kind: 'item', item: updatedReview }]);
   assert.deepEqual(held.slots.in_progress, [{ kind: 'item', item: running }]);
-  assert.deepEqual(held.counts, { needs_you: 1, to_review: 2, in_progress: 2, accepted: 1 });
-
-  // Visible targets during hover must exclude newly arrived unseen to_review items.
-  assert.deepEqual(
-    visibleBucketItems(held, 'to_review').map((item) => item.id),
-    ['c'],
-  );
+  assert.deepEqual(held.counts, { needs_you: 1, in_progress: 2, done: 1 });
 
   const heldModel = buildWorkListModel(held, SIDEBAR_WORK_BUCKETS, new Set());
   assert.deepEqual(
-    heldModel.rows.map((row) => row.kind),
-    ['header', 'placeholder', 'placeholder', 'header', 'item', 'header', 'item'],
+    heldModel.rows.map((row) => row.key),
+    ['header:in_progress', 'item:in_progress:d'],
   );
-  assert.equal(heldModel.rows[1].kind === 'placeholder' && heldModel.rows[1].previous.id, 'a');
+  const cleared = groupWorkItems([done], held);
+  const board = buildWorkListModel(cleared, BOARD_WORK_BUCKETS, defaultCollapsedBoardWorkBuckets());
+  assert.deepEqual(
+    board.rows.map((row) => row.key),
+    ['header:done'],
+  );
+  assert.deepEqual(board.stickyHeaderIndices, [0]);
+  assert.deepEqual(buildWorkListModel(cleared, SIDEBAR_WORK_BUCKETS, new Set()).rows, []);
 
-  // Empty live bucket during hover preserves placeholder slots until pointer leaves.
-  const allClearedHeld = groupWorkItems([done], held);
-  assert.equal(allClearedHeld.counts.needs_you, 0);
-  assert.equal(allClearedHeld.slots.needs_you.length, 2);
-
-  const released = groupWorkItems([updatedReview, movedFirst, running, incoming, done]);
+  const released = groupWorkItems([movedFirst, running, incoming, done]);
   assert.deepEqual(
     released.slots.needs_you.map((slot) => (slot.kind === 'item' ? slot.item.id : null)),
     ['f'],
@@ -224,160 +208,19 @@ test('sidebar and board share the bucket list model without a five-item cap and 
     ['a', 'd'],
   );
 
-  const many = Array.from({ length: 1200 }, (_, i) => ({ id: `t-${i}`, bucket: 'to_review' }));
+  const many = Array.from({ length: 1200 }, (_, i) => ({ id: `t-${i}`, bucket: 'in_progress' }));
   const manyInitial = groupWorkItems(many);
   const manyHeld = groupWorkItems(many.slice(1), manyInitial);
-  assert.deepEqual(manyHeld.slots.to_review[0], { kind: 'placeholder', previous: many[0] });
+  assert.deepEqual(manyHeld.slots.in_progress[0], { kind: 'placeholder', previous: many[0] });
   assert.equal(
-    manyHeld.slots.to_review[1199]?.kind === 'item' && manyHeld.slots.to_review[1199].item.id,
+    manyHeld.slots.in_progress[1199]?.kind === 'item' && manyHeld.slots.in_progress[1199].item.id,
     't-1199',
   );
-  assert.equal(manyHeld.counts.to_review, 1199);
+  assert.equal(manyHeld.counts.in_progress, 1199);
 
-  // Versioned pending tracking blocks duplicate submits for the same review round and unblocks on new rounds.
-  const item = (id, bucket, updatedAt) => ({
-    id,
-    bucket,
-    updatedAt,
-    statusOverride: null,
-    members: [{ updatedAt }],
-  });
-  const r1v1 = item('r1', 'to_review', 100);
-  const r2v1 = item('r2', 'to_review', 100);
-  const r1v2 = item('r1', 'to_review', 200);
-  const pending = new Map([['r1', workItemReviewVersion(r1v1)]]);
-  assert.deepEqual(
-    selectAcceptTargets([r1v1, r1v1, r2v1, item('w1', 'needs_you', 100)], pending).map((x) => x.id),
-    ['r2'],
-  );
-  assert.deepEqual(
-    selectAcceptTargets([r1v2], pending).map((x) => x.id),
-    ['r1'],
-  );
-  assert.deepEqual(
-    [
-      ...prunePendingAccepted(
-        new Map([
-          ['r1', workItemReviewVersion(r1v1)],
-          ['r2', workItemReviewVersion(r2v1)],
-        ]),
-        [r1v2, r2v1],
-      ).keys(),
-    ],
-    ['r2'],
-  );
-});
-
-test('acceptAll batch never re-inserts pending after watch arrives early and unblocks next review round', async () => {
-  const mk = (id, bucket, updatedAt) => ({
-    id,
-    bucket,
-    updatedAt,
-    statusOverride: null,
-    members: [{ updatedAt }],
-  });
-  const r1v1 = mk('r1', 'to_review', 100);
-  const r2v1 = mk('r2', 'to_review', 100);
-  let live = new Map([
-    ['r1', r1v1],
-    ['r2', r2v1],
-  ]);
-
-  const result = await executeAcceptAllBatch({
-    queue: [r1v1, r2v1],
-    concurrency: 2,
-    liveItem: (id) => live.get(id),
-    accept: async (target) => {
-      if (target.id === 'r1') {
-        // Watch moves r1 to accepted before RPC resolves.
-        live.set('r1', mk('r1', 'accepted', 110));
-      }
-    },
-  });
-
-  // At settlement, only r2 is still to_review at its original version; r1 must NOT be added to pending.
-  const settledPending = mergePendingAccepted(new Map(), result.accepted, [...live.values()]);
-  assert.equal(settledPending.has('r1'), false);
-  assert.equal(settledPending.get('r2'), workItemReviewVersion(r2v1));
-
-  // When r1 re-enters to_review in a subsequent round, it can be accepted immediately.
-  const r1v2 = mk('r1', 'to_review', 200);
-  assert.deepEqual(
-    selectAcceptTargets([r1v2, r2v1], settledPending).map((x) => x.id),
-    ['r1'],
-  );
-});
-
-test('acceptAll batch skips queued items that leave to_review or change version before dispatch', async () => {
-  const mk = (id, bucket, updatedAt) => ({
-    id,
-    bucket,
-    updatedAt,
-    statusOverride: null,
-    members: [{ updatedAt }],
-  });
-  const r1 = mk('r1', 'to_review', 100);
-  const r2 = mk('r2', 'to_review', 100);
-  const r3 = mk('r3', 'to_review', 100);
-  const live = new Map([
-    ['r1', r1],
-    ['r2', r2],
-    ['r3', r3],
-  ]);
-  const sent = [];
-
-  const result = await executeAcceptAllBatch({
-    queue: [r1, r2, r3],
-    concurrency: 1,
-    liveItem: (id) => live.get(id),
-    accept: async (target) => {
-      sent.push(target.id);
-      if (target.id === 'r1') {
-        // While r2 and r3 wait in the queue, r2 returns to in_progress and r3 gets a newer review version.
-        live.set('r2', mk('r2', 'in_progress', 150));
-        live.set('r3', mk('r3', 'to_review', 250));
-      }
-    },
-  });
-
-  assert.deepEqual(sent, ['r1']);
-  assert.equal(result.attempted, 1);
-  assert.equal(result.failedCount, 0);
-  assert.deepEqual([...result.accepted.keys()], ['r1']);
-});
-
-test('workItemReviewVersion distinguishes non-max member updates and stays stable across member reordering', () => {
-  const base = {
-    id: 'multi',
-    bucket: 'to_review',
-    updatedAt: 200,
-    statusOverride: null,
-    members: [
-      { rootId: 'local', sessionId: 's1', updatedAt: 200 },
-      { rootId: 'remote', sessionId: 's2', updatedAt: 100 },
-    ],
-  };
-  const reordered = {
-    ...base,
-    members: [base.members[1], base.members[0]],
-  };
-  const memberUpdated = {
-    ...base,
-    members: [
-      { rootId: 'local', sessionId: 's1', updatedAt: 200 },
-      { rootId: 'remote', sessionId: 's2', updatedAt: 150 },
-    ],
-  };
-
-  assert.equal(workItemReviewVersion(base), workItemReviewVersion(reordered));
-  assert.notEqual(workItemReviewVersion(base), workItemReviewVersion(memberUpdated));
-
-  const pending = new Map([[base.id, workItemReviewVersion(base)]]);
-  assert.deepEqual(selectAcceptTargets([reordered], pending), []);
-  assert.equal(prunePendingAccepted(pending, [memberUpdated]).size, 0);
-  assert.deepEqual(
-    selectAcceptTargets([memberUpdated], pending).map((x) => x.id),
-    ['multi'],
+  assert.equal(
+    buildWorkListModel(manyHeld, SIDEBAR_WORK_BUCKETS, new Set()).rows[1].kind,
+    'placeholder',
   );
 });
 
@@ -438,7 +281,7 @@ test('sidebar section allocator shrinks short sections, preserves chats viewport
 
 test('the host snapshot replaces previous buckets and late frames cannot cross a root switch', async () => {
   const frames = [
-    { sessionId: 'root', items: [{ id: 'a', bucket: 'accepted' }] },
+    { sessionId: 'root', items: [{ id: 'a', bucket: 'done' }] },
     { sessionId: 'root', items: [] },
   ];
   const output = [];
@@ -576,7 +419,7 @@ test('short-lived initial snapshots back off to 10 seconds and a healthy watch r
   assert.equal(opens, 9);
 });
 
-test('an idle native child absent from root pages returns after detach, including grouped and keyboard views', () => {
+test('an idle native child absent from root pages returns on handoff or detach, including grouped and keyboard views', () => {
   const row = (id, parentSessionId, updatedAt) => ({
     id,
     parentSessionId,
@@ -595,9 +438,18 @@ test('an idle native child absent from root pages returns after detach, includin
       },
     ],
   });
+  const direct = indexWorkMembers({
+    items: [
+      {
+        mode: 'direct',
+        members: [adopted, { rootId: 'local', sessionId: 'child', adopted: false }],
+      },
+    ],
+  });
   const after = indexWorkMembers({ items: [{ members: [adopted] }] });
   for (const [ownership, expected] of [
     [before, ['main']],
+    [direct, ['child', 'main']],
     [after, ['child', 'main']],
   ]) {
     const native = ownership.native.get('local') ?? new Set();
@@ -640,7 +492,7 @@ test('only current work buckets and Baka itself drive the tab status', () => {
   assert.equal(workbenchAvatar([adopted('in_progress')], idle, true), 'thinking');
   const waiting = workbenchAvatar([adopted('in_progress'), adopted('needs_you')], idle, false);
   assert.equal(bakaAvatarStatusKey(waiting), 'Baka · Waiting for you');
-  assert.equal(workbenchAvatar([adopted('accepted'), adopted('to_review')], idle, false), 'idle');
+  assert.equal(workbenchAvatar([adopted('done')], idle, false), 'idle');
 });
 
 test('fleet merging respects each root watch even for matching child ids', () => {
@@ -683,26 +535,85 @@ test('fleet merging respects each root watch even for matching child ids', () =>
 });
 
 test('task board and sidebar bucket defaults and collapse toggles stay independent', () => {
-  assert.deepEqual(SIDEBAR_WORK_BUCKETS, ['needs_you', 'to_review', 'in_progress']);
-  assert.deepEqual(BOARD_WORK_BUCKETS, ['needs_you', 'to_review', 'in_progress', 'accepted']);
+  assert.deepEqual(SIDEBAR_WORK_BUCKETS, ['needs_you', 'in_progress']);
+  assert.deepEqual(BOARD_WORK_BUCKETS, ['needs_you', 'in_progress', 'done']);
 
   const sidebarInitial = defaultCollapsedSidebarWorkBuckets();
   assert.equal(sidebarInitial.size, 0);
 
   const boardInitial = defaultCollapsedBoardWorkBuckets();
   assert.equal(boardInitial.has('needs_you'), false);
-  assert.equal(boardInitial.has('to_review'), false);
   assert.equal(boardInitial.has('in_progress'), false);
-  assert.equal(boardInitial.has('accepted'), true);
+  assert.equal(boardInitial.has('done'), true);
 
   const afterCollapseNeedsYou = toggleWorkBucket(boardInitial, 'needs_you');
   assert.equal(afterCollapseNeedsYou.has('needs_you'), true);
-  assert.equal(afterCollapseNeedsYou.has('to_review'), false);
   assert.equal(afterCollapseNeedsYou.has('in_progress'), false);
-  assert.equal(afterCollapseNeedsYou.has('accepted'), true);
+  assert.equal(afterCollapseNeedsYou.has('done'), true);
   assert.equal(boardInitial.has('needs_you'), false);
 
-  const afterExpandDone = toggleWorkBucket(afterCollapseNeedsYou, 'accepted');
+  const afterExpandDone = toggleWorkBucket(afterCollapseNeedsYou, 'done');
   assert.equal(afterExpandDone.has('needs_you'), true);
-  assert.equal(afterExpandDone.has('accepted'), false);
+  assert.equal(afterExpandDone.has('done'), false);
+});
+
+test('workItemPreview picks the highest-priority non-empty member preview and normalizes whitespace', () => {
+  const item = {
+    members: [
+      { updatedAt: 400, preview: '   ' },
+      { updatedAt: 300, working: true, preview: 'Running\n  cargo   test' },
+      { updatedAt: 100, waiting: true, preview: 'Approve staging deploy?' },
+      { updatedAt: 50, failed: true, preview: 'Build failed with exit 101' },
+    ],
+  };
+  assert.equal(workItemPreview(item), 'Build failed with exit 101');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 3) }), 'Approve staging deploy?');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 2) }), 'Running cargo test');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 1) }), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', 'Build package'), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', '  Build package  '), undefined);
+  assert.equal(
+    distinctWorkItemPreview('Build package', 'Running cargo test'),
+    'Running cargo test',
+  );
+
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Running cargo test',
+    }),
+    'Running cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+    }),
+    undefined,
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+      preview: 'Running cargo test',
+    }),
+    'Build package on Studio\nRunning cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Build package',
+    }),
+    undefined,
+  );
 });

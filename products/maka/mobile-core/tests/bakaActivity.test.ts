@@ -110,6 +110,21 @@ test('Baka history keeps worker receipts in order while merging tool results and
   );
 });
 
+test('GroupWork shows a safe live action and its localized task title in history', () => {
+  const active = { ...preview, tools: [tool('GroupWork')] };
+  assert.equal(currentWorkStatus(run, active, false), 'Group tasks');
+  const call = {
+    name: 'GroupWork',
+    presentation: 'maka.agent.Builtin@1/GroupWork',
+    title: { fallback: '归并任务 · Release (2)' },
+  };
+  const rows = [{ first: { tool: { toolUseId: 'a', call } } }] as HistoryRow[];
+  assert.deepEqual(
+    bakaHistorySteps(rows, (key) => key),
+    [{ kind: 'tool', key: 'tool:a', label: '归并任务 · Release (2)', isError: false }],
+  );
+});
+
 test('ordinary conversations preview the last thought paragraph alongside the current action', () => {
   const active = { ...preview, thinking: 'Old\n\n**Checking**\nchanges', tools: [tool('Shell')] };
   assert.equal(

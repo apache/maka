@@ -23,7 +23,6 @@ import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loadi
 import {
   Button,
   DisclosureChevron,
-  motion,
   radius,
   textTooltip,
   fontSizes,
@@ -94,6 +93,7 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
 import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
+import { SidebarStatusDot } from './SidebarStatusDot';
 import { handoffLabel } from './BakaTaskHeader';
 import type { ObservedState } from './bakaTranscriptCore';
 import { Icon } from './Icon';
@@ -443,7 +443,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listDockHeight = signal<number | null>(null);
   const listDockWidth = signal<number | null>(null);
   const sectionsHeight = signal<number | null>(null);
-  const sidebarWork = work ? createSidebarWorkSection(work, hovered) : null;
+  const browserVisible = () => props.visible?.() ?? true;
+  const sidebarWork = work ? createSidebarWorkSection(work, hovered, browserVisible) : null;
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     return collectUnread(browser.sessions(), {
@@ -1640,6 +1641,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     appearance().displayName
       ? `${bakaName()} · ${tr('{count} waiting on you', { count: pendingCount() })}`
       : tr('Baka tasks needing attention', { count: pendingCount() });
+  const boardOpen = () =>
+    Boolean(work && work.active() && work.isBakaSelected() && work.panel.current() === 'tasks');
+  const pendingTooltip = () =>
+    work ? (boardOpen() ? tr('Close task board') : tr('Open task board')) : pendingLabel();
   const unpinHovered = () => isDropTargetHovered('drop:conversations');
   const sidebarSectionGap = 8;
   const listContentStyle = () =>
@@ -1699,11 +1704,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     <View style={{ flexShrink: 0 }}>
       <If when={platform.idiom !== 'terminal'}>
         <If
-          when={browser.filter() !== 'archived'}
+          when={browser.filter() === 'all'}
           else={
             <Button
               accessibilityLabel={tr('Show active conversations')}
-              onPress={() => browser.setFilter('all')}
+              onPress={() => chooseFilter('all')}
               style={{
                 ...controlStyle(),
                 flexDirection: 'row',
@@ -1727,7 +1732,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   fontWeight: fontWeights.medium,
                 }}
               >
-                {tr('Archived')}
+                {browser.filter() === 'needs_you' ? tr('Needs you') : tr('Archived')}
               </Text>
             </Button>
           }
@@ -1783,6 +1788,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   </Button>
                 }
               >
+                <MenuItem
+                  accessibilityLabel={tr('Needs you')}
+                  onSelect={() => chooseFilter('needs_you')}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="inbox" size={14} color={C.secondary} />
+                  <Text style={{ ...sidebarLabelStyle, color: C.text }}>{tr('Needs you')}</Text>
+                </MenuItem>
                 <MenuItem
                   accessibilityLabel={tr('Show archived conversations')}
                   onSelect={() => browser.setFilter('archived')}
@@ -2008,6 +2023,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <If when={pendingCount() > 0}>
               <Button
                 accessibilityLabel={pendingLabel()}
+                tooltip={textTooltip(pendingTooltip)}
+                selected={boardOpen()}
+                expanded={boardOpen()}
                 disabled={props.switching()}
                 onPress={work ? work.openBoard : inputAction(openBakaNav, props.selected())}
                 style={{
@@ -2015,8 +2033,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   paddingHorizontal: 8,
                   justifyContent: 'center',
                   borderRadius: radius(CONTROL_RADIUS),
+                  backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
                 }}
                 surface="subtle"
+                hoverStyle={{
+                  backgroundColor: boardOpen() ? stateLayer('selected') : stateLayer('quiet'),
+                }}
+                activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <View
@@ -2303,12 +2326,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               <Text style={{ color: C.muted }}>
                                 {browser.filter() === 'archived'
                                   ? tr('No archived conversations.')
-                                  : tr('No conversations yet.')}
+                                  : browser.filter() === 'needs_you'
+                                    ? tr('No pending requests')
+                                    : tr('No conversations yet.')}
                               </Text>
                               <If
                                 when={
-                                  browser.filter() !== 'archived' &&
-                                  Boolean(props.importConversation)
+                                  browser.filter() === 'all' && Boolean(props.importConversation)
                                 }
                               >
                                 <Button
@@ -3584,7 +3608,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       const subtitleTokens = () => {
                         const current = session();
                         if (!current || isBubble() || platform.idiom === 'terminal') return [];
-                        const parentLabel = current.pinned ? creatorTitle() : '';
+                        const parentLabel =
+                          current.homeRoomTitle || (current.pinned ? creatorTitle() : '');
                         const pinnedFrom = parentLabel
                           ? tr('From {title}', { title: parentLabel })
                           : '';
@@ -3745,10 +3770,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   if (!isRemote()) prefetchNow(key());
                                 }}
                                 onPress={() => {
-                                  if (isRemote()) {
+                                  if (isRemote() || (props.fleet && session()?.homeRoomSessionId)) {
                                     selectSequence += 1;
                                     invalidateRemoteActionIntent();
-                                    props.fleet?.openSession(entry()!.ref);
+                                    props.fleet?.openSession(
+                                      entry()!.ref,
+                                      session()?.homeRoomSessionId,
+                                    );
                                     return;
                                   }
                                   inputAction(select, { id: key(), origin: props.selected() })();
@@ -3826,7 +3854,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       style={[
                                         {
                                           ...captionTextStyle,
-                                          color: C.accentText,
+                                          color: C.warning,
                                           fontWeight: fontWeights.medium,
                                           flexShrink: 0,
                                         },
@@ -3904,7 +3932,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                                   ...menuDetailTextStyle,
                                                   color:
                                                     tok().kind === 'waiting'
-                                                      ? C.accentText
+                                                      ? C.warning
                                                       : computerTok()?.offline
                                                         ? C.warning
                                                         : C.muted,
@@ -3944,9 +3972,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     {session() && branchCaption(session()!)
                                       ? `${branchCaption(session()!)} · `
                                       : ''}
-                                    {session()?.workspace.path
-                                      ? pathBasename(session()!.workspace.path)
-                                      : undefined}
+                                    {session()?.homeRoomTitle
+                                      ? tr('From {title}', { title: session()!.homeRoomTitle! })
+                                      : session()?.workspace.path
+                                        ? pathBasename(session()!.workspace.path)
+                                        : undefined}
                                   </Text>
                                 </If>
                               </Button>
@@ -3973,42 +4003,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       { pointerEvents: 'none' },
                                     ]}
                                   >
-                                    <If
-                                      when={lane() === 'working' || lane() === 'waiting'}
-                                      else={
-                                        <View
-                                          style={{
-                                            width: 6,
-                                            height: 6,
-                                            borderRadius: 3,
-                                            backgroundColor: C.accent,
-                                          }}
-                                        />
+                                    <SidebarStatusDot
+                                      testID={`sidebar-session-status-${key()}`}
+                                      kind={() =>
+                                        lane() === 'waiting'
+                                          ? 'waiting'
+                                          : lane() === 'working'
+                                            ? 'working'
+                                            : 'unread'
                                       }
-                                    >
-                                      <View
-                                        style={{
-                                          width: 14,
-                                          height: 14,
-                                          animationName:
-                                            lane() === 'working' &&
-                                            (props.visible?.() ?? true) &&
-                                            !reduceMotion()
-                                              ? 'spin'
-                                              : 'none',
-                                          animationDuration: motion.spin,
-                                          animationTimingFunction: 'linear',
-                                          animationIterationCount: 'infinite',
-                                          animationFrameRate: 30,
-                                        }}
-                                      >
-                                        <Icon
-                                          name={lane() === 'waiting' ? 'activity' : 'loader'}
-                                          size={14}
-                                          color={C.text}
-                                        />
-                                      </View>
-                                    </If>
+                                      visible={browserVisible}
+                                    />
                                   </View>
                                 }
                               >

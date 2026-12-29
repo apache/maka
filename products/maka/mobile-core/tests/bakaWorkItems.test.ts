@@ -30,7 +30,6 @@ import {
   groupBakaWorkItems,
   indexManagedWorkItems,
   insertWorkMemberReferenceDraft,
-  isWorkActionDisabled,
   pickPrimaryWorkMember,
   replaceMemberRoutes,
   showManualBadge,
@@ -61,7 +60,7 @@ function workItem(id: string, overrides: Partial<AgentWorkItem> = {}): AgentWork
     id,
     title: 'Task ' + id,
     mode: 'delegated',
-    bucket: 'to_review',
+    bucket: 'in_progress',
     statusOverride: null,
     members: [member(id)],
     openChoices: [],
@@ -71,13 +70,12 @@ function workItem(id: string, overrides: Partial<AgentWorkItem> = {}): AgentWork
   };
 }
 
-test('groupBakaWorkItems projects the four authoritative buckets in order and hides empty buckets', () => {
+test('groupBakaWorkItems projects the three authoritative buckets in order and hides empty buckets', () => {
   const items: AgentWorkItem[] = [
-    workItem('done-old', { bucket: 'accepted', updatedAt: 10 }),
-    workItem('review-1', { bucket: 'to_review', updatedAt: 40 }),
+    workItem('done-old', { bucket: 'done', updatedAt: 10 }),
     workItem('run-older', { bucket: 'in_progress', updatedAt: 20 }),
     workItem('run-newer', { bucket: 'in_progress', updatedAt: 50 }),
-    workItem('done-new', { bucket: 'accepted', updatedAt: 90 }),
+    workItem('done-new', { bucket: 'done', updatedAt: 90 }),
   ];
 
   const grouped = groupBakaWorkItems(items);
@@ -85,25 +83,23 @@ test('groupBakaWorkItems projects the four authoritative buckets in order and hi
     grouped.buckets.map((group) => [group.bucket, group.items.map((item) => item.id)]),
     [
       ['in_progress', ['run-newer', 'run-older']],
-      ['to_review', ['review-1']],
-      ['accepted', ['done-new', 'done-old']],
+      ['done', ['done-new', 'done-old']],
     ],
   );
   assert.equal(grouped.needsYou, 0);
   assert.equal(grouped.inProgress, 2);
-  assert.equal(grouped.toReview, 1);
-  assert.equal(grouped.accepted, 2);
-  assert.equal(grouped.activeCount, 3);
-  assert.equal(grouped.total, 5);
+  assert.equal(grouped.done, 2);
+  assert.equal(grouped.activeCount, 2);
+  assert.equal(grouped.total, 4);
   assert.equal(grouped.leadItem?.id, 'run-newer');
 
-  const onlyAccepted = groupBakaWorkItems([workItem('done', { bucket: 'accepted' })]);
+  const onlyDone = groupBakaWorkItems([workItem('done', { bucket: 'done' })]);
   assert.deepEqual(
-    onlyAccepted.buckets.map((group) => group.bucket),
-    ['accepted'],
+    onlyDone.buckets.map((group) => group.bucket),
+    ['done'],
   );
-  assert.equal(onlyAccepted.activeCount, 0);
-  assert.equal(onlyAccepted.leadItem, undefined);
+  assert.equal(onlyDone.activeCount, 0);
+  assert.equal(onlyDone.leadItem, undefined);
 });
 
 test('1:N member selection prioritizes reachable members, needs-you over in-progress over recency', () => {
@@ -150,7 +146,7 @@ test('showManualBadge displays a badge only in direct mode with at least one act
   assert.equal(showManualBadge(workItem('d4', { mode: 'direct', members: [] })), false);
 });
 
-test('workItemActions aligns handoff, mute, mark as done, and detach gating with desktop and Host contract', () => {
+test('workItemActions aligns handoff, mute, and detach gating with desktop and Host contract', () => {
   const running = workItem('w1', {
     mode: 'delegated',
     bucket: 'in_progress',
@@ -188,25 +184,24 @@ test('workItemActions aligns handoff, mute, mark as done, and detach gating with
     { kind: 'detach_item', id: 'w-needs' },
   ]);
 
-  const toReview = workItem('w-review', {
+  const muted = workItem('w-muted', {
     mode: 'direct',
-    bucket: 'to_review',
+    bucket: 'in_progress',
     mutedNeedsYou: true,
-    members: [member('s-review')],
+    members: [member('s-muted')],
   });
-  assert.deepEqual(workItemActions(toReview), [
-    { kind: 'set_mode', id: 'w-review', mode: 'delegated' },
-    { kind: 'mute_needs_you', id: 'w-review', muted: false },
-    { kind: 'accept', id: 'w-review', disabled: false },
-    { kind: 'detach_item', id: 'w-review' },
+  assert.deepEqual(workItemActions(muted), [
+    { kind: 'set_mode', id: 'w-muted', mode: 'delegated' },
+    { kind: 'mute_needs_you', id: 'w-muted', muted: false },
+    { kind: 'detach_item', id: 'w-muted' },
   ]);
 
-  const archivedAccepted = workItem('w-archived', {
+  const archivedDone = workItem('w-archived', {
     mode: 'direct',
-    bucket: 'accepted',
+    bucket: 'done',
     members: [member('s-arch', { archived: true })],
   });
-  assert.deepEqual(workItemActions(archivedAccepted), []);
+  assert.deepEqual(workItemActions(archivedDone), []);
 
   const proposed = workItem('w3', {
     mode: 'delegated',
@@ -262,19 +257,16 @@ test('workMemberMenuId produces stable unique keys independent of member orderin
   assert.equal(a, workMemberMenuId('host:a', 'session:1'));
 });
 
-test('disabled actions are omitted from accessibilityActions and blocked at dispatch', () => {
+test('disabled actions are omitted from accessibilityActions', () => {
   const actions = [
     { id: 'take-over', label: 'Take over' },
-    { id: 'done', label: 'Mark as done', disabled: true },
+    { id: 'mute', label: 'Mute reminder', disabled: true },
     { id: 'detach', label: 'Move to Chats', disabled: false },
   ];
   assert.deepEqual(enabledAccessibilityActions(actions), [
     { name: 'take-over', label: 'Take over' },
     { name: 'detach', label: 'Move to Chats' },
   ]);
-  assert.equal(isWorkActionDisabled({ kind: 'accept', id: 'w1', disabled: true }), true);
-  assert.equal(isWorkActionDisabled({ kind: 'accept', id: 'w1', disabled: false }), false);
-  assert.equal(isWorkActionDisabled({ kind: 'mute_needs_you', id: 'w1', muted: true }), false);
 });
 
 test('watch error recovery clears the error once the re-subscribed watch delivers a fresh snapshot', () => {
@@ -350,7 +342,7 @@ test('indexManagedWorkItems builds an O(1) lookup with precomputed availability 
   const items = [
     workItem('work_1', {
       mode: 'direct',
-      bucket: 'to_review',
+      bucket: 'in_progress',
       members: [
         member('s-a', { rootId: 'host-a', adopted: true, working: true }),
         member('s-b', { rootId: 'host-b' }),
@@ -376,7 +368,6 @@ test('indexManagedWorkItems builds an O(1) lookup with precomputed availability 
   assert.deepEqual(crossMatch?.availability, {
     hasActiveMember: true,
     canHandOff: false,
-    hasWorkingMember: true,
   });
   assert.equal(showManualBadge(crossMatch!.item, crossMatch!.availability.hasActiveMember), true);
   assert.deepEqual(
@@ -384,10 +375,7 @@ test('indexManagedWorkItems builds an O(1) lookup with precomputed availability 
       target: { rootId: 'host-b', sessionId: 's-b' },
       availability: crossMatch!.availability,
     }),
-    [
-      { kind: 'accept', id: 'work_1', disabled: true },
-      { kind: 'detach', rootId: 'host-b', sessionId: 's-b' },
-    ],
+    [{ kind: 'detach', rootId: 'host-b', sessionId: 's-b' }],
   );
   assert.equal(crossIndex.get(workMemberKey('host-a', 's-b')), undefined);
 

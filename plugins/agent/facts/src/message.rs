@@ -116,6 +116,16 @@ pub enum MessageOrigin {
         title: String,
     },
 }
+pub fn worker_wake_identity(worker: &str, run: crate::durable::RunId) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("baka-worker/{worker}/{run}")))[..32].to_owned()
+}
+
+pub fn finished_run_identity(worker: &str, run: crate::durable::RunId) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("session-completion/{worker}/{run}")))[..32].to_owned()
+}
+
 impl MessageOrigin {
     pub fn prompt_header(&self, language: crate::language::Language) -> String {
         use crate::room::RoomAuthor;

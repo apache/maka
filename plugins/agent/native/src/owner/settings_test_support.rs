@@ -965,10 +965,10 @@ impl Boundary {
         });
         if baka {
             values["baka"] = json!(true);
-            values["tools"]
-                .as_array_mut()
-                .unwrap()
-                .push(service_tool("ManageMemory", "manageMemory"));
+            values["tools"].as_array_mut().unwrap().extend([
+                service_tool("ManageMemory", "manageMemory"),
+                service_tool("SessionRead", "sessionRead"),
+            ]);
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);

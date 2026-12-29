@@ -278,6 +278,7 @@ export type RoomMentionChoice =
       title: string;
       roleName?: string | null;
       roleSlug?: string | null;
+      homeRoomTitle?: string | null;
       workspacePath: string;
       activity: 'idle' | 'working' | 'waiting';
       isMember: boolean;
@@ -445,6 +446,7 @@ export function buildRoomMentionChoices(options: {
       title: session.title,
       roleName: session.appliedRole?.name ?? null,
       roleSlug: session.appliedRole?.slug ?? null,
+      homeRoomTitle: session.homeRoomTitle,
       workspacePath: session.workspace.path,
       activity: session.activity,
       isMember: false,

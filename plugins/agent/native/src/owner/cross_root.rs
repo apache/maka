@@ -906,6 +906,16 @@ impl Owner {
                 self.receive_work_binding(inbox, manager_session_id, worker_session_id, binding)
                     .await
             }
+            Action::CheckWorkArchive {
+                worker_session_id,
+                archive_id,
+            } => {
+                validate_id(&worker_session_id)?;
+                let current = self
+                    .archive_intent_current(&inbox.source_root, &worker_session_id, archive_id)
+                    .await?;
+                Ok(NativeMutation::Returned(Value::Bool(current)))
+            }
             Action::WorkUpdate { update } => {
                 validate_id(&update.manager_session_id)?;
                 validate_id(&update.snapshot.member.session_id)?;
@@ -1603,7 +1613,7 @@ impl Owner {
         });
     }
 
-    async fn dispatch_outbox_entry(
+    pub(super) async fn dispatch_outbox_entry(
         &self,
         router: &dyn maka_host_runtime::application::RootRouter,
         writer: DataWriter,
@@ -1626,22 +1636,38 @@ impl Owner {
         } else {
             None
         };
+        let archive = action == Some("work_binding")
+            && entry.request["operation"]["action"]["binding"]["kind"] == "archive";
         let attachments = if action == Some("wake") {
             self.wake_outbox_attachments(&entry.request).await
         } else {
             Attachments::new()
         };
-        let call = tokio::select! {
-            biased;
-            () = stop.cancelled() => return Ok((target_root, false)),
-            result = router.call(
-                &target_root,
-                ENDPOINT,
-                DELIVER,
-                entry.request,
-                attachments,
-                Some(Uuid::new_v4()),
-            ) => result,
+        let call = if archive
+            && !self
+                .archive_intent_current(
+                    &target_root,
+                    entry.request["operation"]["action"]["workerSessionId"]
+                        .as_str()
+                        .ok_or("cross_root_invalid_worker")?,
+                    Uuid::parse_str(&entry.op_id).map_err(|e| e.to_string())?,
+                )
+                .await?
+        {
+            Ok(Value::Null)
+        } else {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return Ok((target_root, false)),
+                result = router.call(
+                    &target_root,
+                    ENDPOINT,
+                    DELIVER,
+                    entry.request,
+                    attachments,
+                    Some(Uuid::new_v4()),
+                ) => result,
+            }
         };
         let dispatch = match call {
             Ok(value) => match next_update {
@@ -1652,7 +1678,7 @@ impl Owner {
                 Some(next) => Dispatch::WorkDelivered { next },
                 None => Dispatch::Settled(value),
             },
-            Err(RootCallError::Rejected(error)) if next_update.is_none() => {
+            Err(RootCallError::Rejected(error)) if next_update.is_none() && !archive => {
                 Dispatch::Settled(serde_json::json!({ "error": error }))
             }
             Err(RootCallError::Unavailable(error) | RootCallError::Rejected(error)) => {
