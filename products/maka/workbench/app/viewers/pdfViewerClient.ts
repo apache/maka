@@ -772,11 +772,7 @@ function setZoom(mode: ZoomMode, requestedScale?: number): void {
 
 async function getPageText(pageNumber: number, docId: number): Promise<string> {
   const cached = pageTextCache.get(pageNumber);
-  if (cached !== undefined) {
-    pageTextCache.delete(pageNumber);
-    pageTextCache.set(pageNumber, cached);
-    return cached;
-  }
+  if (cached !== undefined) return cached;
   if (!pdfDoc || docId !== activeDocId) return '';
   const page = await pdfDoc.getPage(pageNumber);
   try {
@@ -786,13 +782,8 @@ async function getPageText(pageNumber: number, docId: number): Promise<string> {
       if ('str' in item && item.str.length > 0) parts.push(item.str);
     }
     const joined = parts.join('');
-    if (docId === activeDocId) {
+    if (docId === activeDocId && pageNumber <= MAX_CACHED_TEXT_PAGES) {
       pageTextCache.set(pageNumber, joined);
-      while (pageTextCache.size > MAX_CACHED_TEXT_PAGES) {
-        const oldestKey = pageTextCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        pageTextCache.delete(oldestKey);
-      }
     }
     return joined;
   } finally {
