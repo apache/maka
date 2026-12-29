@@ -773,7 +773,7 @@ fn project_message(
             Some(display_name),
             owner_name,
         ),
-        RoomAuthor::Scheduled => (participant_id("scheduled", room, "scheduled"), None, None),
+        RoomAuthor::Scheduled => ("scheduled".into(), None, None),
     };
     let mut item = ProjectedMessage {
         id: message.id,

@@ -167,9 +167,10 @@ fn default_timezone() -> String {
     "UTC".into()
 }
 pub(super) fn agent_can_access_plan(is_baka: bool, session_id: &str, plan: &Plan) -> bool {
-    is_baka
-        || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
-            && plan.task.effect.session_id() == Some(session_id))
+    !plan.task.effect.is_room_message()
+        && (is_baka
+            || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
+                && plan.task.effect.session_id() == Some(session_id)))
 }
 #[derive(Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -914,7 +915,10 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use super::{Plan, agent_can_access_plan};
     use crate::owner::settings_test_support::*;
+    use maka_agent_api::contract::{ScheduledEffect, TaskSchedule};
+    use maka_scheduler::task::{Create, Creator};
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
@@ -2976,7 +2980,57 @@ mod tests {
             settled["detail"]["task"]["runs"][0]["outcome"], "ok",
             "{settled}"
         );
+        let global_clear = fx
+            .mutate("schedule", json!({"kind": "clear_finished"}))
+            .await;
+        assert_eq!(global_clear["kind"], "cleared", "{global_clear}");
+        assert_eq!(global_clear["count"], 0, "{global_clear}");
+        let retained = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert!(
+            !retained["detail"].is_null(),
+            "global clear-finished must not delete Room schedules: {retained}"
+        );
+        let room_clear = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "clear_finished", "sessionId": room}),
+            )
+            .await;
+        assert_eq!(room_clear["kind"], "cleared", "{room_clear}");
+        assert_eq!(room_clear["count"], 1, "{room_clear}");
+        let cleared = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert!(cleared["detail"].is_null(), "{cleared}");
         fx.shutdown().await;
+    }
+
+    #[test]
+    fn baka_cannot_access_room_schedules() {
+        let plan = Plan::create(
+            "task-room".into(),
+            Create {
+                title: "Room reminder".into(),
+                intent_body: "Scheduled room message".into(),
+                schedule: TaskSchedule::Once {
+                    run_at: now_ms() + 3_600_000,
+                },
+                effect: ScheduledEffect::RoomMessage {
+                    room_id: "room".into(),
+                    mentions: Vec::new(),
+                },
+                max_fires: None,
+                expires_at: None,
+            },
+            Creator::User,
+            "UTC".into(),
+            now_ms(),
+        )
+        .expect("valid Room schedule plan");
+        assert!(!agent_can_access_plan(true, "baka", &plan));
+        assert!(!agent_can_access_plan(false, "baka", &plan));
     }
 
     #[tokio::test]
@@ -3044,6 +3098,22 @@ mod tests {
             .await;
         assert_eq!(invalid_mention["kind"], "rejected", "{invalid_mention}");
         assert_eq!(invalid_mention["reason"], "scheduler_room_mention_invalid");
+        let self_mention = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "Self mention",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        vec![room.clone()]
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(self_mention["kind"], "rejected", "{self_mention}");
+        assert_eq!(self_mention["reason"], "scheduler_room_mention_invalid");
         let created = fx
             .mutate(
                 "schedule",
@@ -3069,19 +3139,13 @@ mod tests {
             )
             .await;
         assert_eq!(archived["kind"], "changed", "{archived}");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let detail = fx
-                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
-                    .await;
-                if detail["detail"]["task"]["status"] == "paused" {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("archiving a Room should pause its schedules");
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert_eq!(
+            detail["detail"]["task"]["status"], "paused",
+            "archiving a Room must pause its schedules in the same transaction: {detail}"
+        );
         let revision = archived["session"]["revision"].as_u64().unwrap();
         let restored = fx
             .mutate(
@@ -3090,7 +3154,6 @@ mod tests {
             )
             .await;
         assert_eq!(restored["kind"], "changed", "{restored}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let detail = fx
             .query("schedules", json!({"kind": "get", "taskId": task_id}))
             .await;
@@ -3106,19 +3169,13 @@ mod tests {
             )
             .await;
         assert_eq!(removed["kind"], "removed", "{removed}");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let detail = fx
-                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
-                    .await;
-                if detail["detail"].is_null() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("removing a Room should delete its schedules");
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert!(
+            detail["detail"].is_null(),
+            "removing a Room must delete its schedules in the same transaction: {detail}"
+        );
         fx.shutdown().await;
     }
 

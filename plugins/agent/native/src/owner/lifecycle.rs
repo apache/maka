@@ -349,6 +349,16 @@ impl Owner {
             }
             None
         };
+        // Scheduler dispatch holds the gate while awaiting session ordering, so take it before session locks.
+        let mut schedule_gate = if record.is_room
+            && matches!(
+                input.action,
+                SessionAction::Archive | SessionAction::Remove | SessionAction::RemoveKeepMembers
+            ) {
+            Some(Arc::new(self.scheduler.gate.clone().lock_owned().await))
+        } else {
+            None
+        };
         if matches!(input.action, SessionAction::Archive) {
             self.baka.load().await.map_err(|error| error.to_string())?;
         }
@@ -490,6 +500,9 @@ impl Owner {
         } else {
             None
         };
+        if room_schedule.is_none() {
+            schedule_gate = None;
+        }
         let statement = SessionLifecycle {
             work,
             owner: self.clone(),
@@ -501,7 +514,7 @@ impl Owner {
             room_homes,
             action: input.action,
             room_schedule,
-            runtime: tokio::runtime::Handle::current(),
+            schedule_gate,
             cascade_root: cascade_descendants
                 .then(|| (self.prefix.clone(), input.session_id.clone())),
         };
@@ -870,7 +883,7 @@ struct SessionLifecycle {
     room_homes: Option<RoomHomes>,
     action: SessionAction,
     room_schedule: Option<(String, scheduler::RoomScheduleLifecycle)>,
-    runtime: tokio::runtime::Handle,
+    schedule_gate: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     work: Option<LifecycleWork>,
     guard: SessionQuiescenceGuard,
     additional_guards: Vec<SessionQuiescenceGuard>,
@@ -946,8 +959,7 @@ impl Statement for SessionLifecycle {
             String,
             Vec<maka_agent_state::room::guest::RemovedGuestBinding>,
         )>,
-        Option<(String, scheduler::RoomScheduleLifecycle)>,
-        tokio::runtime::Handle,
+        Option<scheduler::RoomLifecycleSync>,
     );
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
@@ -959,6 +971,9 @@ impl Statement for SessionLifecycle {
             .collect();
         if let Some(producer) = &self.producer {
             retained.push(producer.clone());
+        }
+        if let Some(gate) = &self.schedule_gate {
+            retained.push(gate.clone());
         }
         retained
     }
@@ -1079,6 +1094,25 @@ impl Statement for SessionLifecycle {
                 }
             }
         };
+        let (changed, notification, schedule_sync) =
+            if let Some((room_id, lifecycle)) = &self.room_schedule {
+                match scheduler::room_lifecycle_sync(
+                    &self.owner.scheduler,
+                    self.guard.data_writer(),
+                    connection,
+                    room_id,
+                    *lifecycle,
+                )? {
+                    Some(sync) => (
+                        changed || sync.changed,
+                        notification.combine(sync.notification),
+                        Some(sync.value),
+                    ),
+                    None => (changed, notification, None),
+                }
+            } else {
+                (changed, notification, None)
+            };
         Ok(Prepared {
             value: (
                 self.owner.clone(),
@@ -1086,29 +1120,16 @@ impl Statement for SessionLifecycle {
                 self.cleanup.clone(),
                 leaving,
                 guest_bindings,
-                self.room_schedule.clone(),
-                self.runtime.clone(),
+                schedule_sync,
             ),
             changed,
             notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
-    fn committed(
-        (owner, session, cleanup, leaving, guest_bindings, room_schedule, runtime): Self::Value,
-    ) {
+    fn committed((owner, session, cleanup, leaving, guest_bindings, schedule_sync): Self::Value) {
         owner.baka.session_changed(&session);
-        if let Some((room_id, lifecycle)) = room_schedule
-            && !owner.stop.is_cancelled()
-        {
-            let task_owner = owner.clone();
-            runtime.spawn(async move {
-                if let Err(error) = task_owner
-                    .sync_room_schedules_after_lifecycle(&room_id, lifecycle)
-                    .await
-                {
-                    tracing::warn!(%room_id, %error, "failed to sync Room schedules after lifecycle change");
-                }
-            });
+        if let Some(sync) = schedule_sync {
+            sync.commit();
         }
         if let Some(membership) = leaving {
             owner

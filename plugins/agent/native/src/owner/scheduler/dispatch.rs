@@ -150,11 +150,6 @@ impl Owner {
         sandbox_ceiling: Option<&maka_sandbox::Sandbox>,
         allow_baka_memory: bool,
     ) -> Result<Approval, String> {
-        if let ScheduledEffect::RoomMessage { room_id, .. } = &plan.task.effect {
-            return Ok(Approval::RoomMessage {
-                room_id: room_id.clone(),
-            });
-        }
         let (target, model, thinking) = match &plan.task.effect {
             ScheduledEffect::Session {
                 target,
@@ -173,7 +168,9 @@ impl Owner {
                 model,
                 thinking_level,
             } => (target, model, thinking_level),
-            ScheduledEffect::RoomMessage { .. } => unreachable!("handled above"),
+            ScheduledEffect::RoomMessage { .. } => {
+                unreachable!("Room schedules are approved before execution approval")
+            }
             ScheduledEffect::ExecutorSession { target, selection } => {
                 let approval = ExecutorApproval {
                     allow_baka_memory,
@@ -590,12 +587,12 @@ impl Owner {
                 };
                 let room = match (&plan.authorization, &plan.task.effect) {
                     (
-                        Some(Approval::RoomMessage { room_id }),
+                        Some(approval @ Approval::RoomMessage { target, .. }),
                         ScheduledEffect::RoomMessage {
                             room_id: effect_room_id,
                             ..
                         },
-                    ) if room_id == effect_room_id => Some(room_id.clone()),
+                    ) if target.session_id == *effect_room_id => Some(approval.clone()),
                     _ => None,
                 };
                 let discovery_stale = match &discovery {
@@ -631,9 +628,13 @@ impl Owner {
                                         state.as_deref(),
                                     )
                                     .await
-                            } else if let Some(room_id) = room {
+                            } else if let Some(approval) = room {
                                 owner
-                                    .check_room_scheduled_script(&room_id, source, state.as_deref())
+                                    .check_room_scheduled_script(
+                                        &approval,
+                                        source,
+                                        state.as_deref(),
+                                    )
                                     .await
                             } else {
                                 unreachable!("script approval checked above")
@@ -744,6 +745,7 @@ impl Owner {
         fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
         active: bool,
         expired: bool,
+        retries_exhausted: bool,
     ) -> Result<Option<Run>, String> {
         let (room_id, mentions) = match &fire.effect {
             ScheduledEffect::RoomMessage { room_id, mentions } => {
@@ -759,11 +761,35 @@ impl Owner {
         if expired {
             return Ok(Some(blocked("Automation expired before delivery")));
         }
+        let Some(Approval::RoomMessage { target, .. }) = &fire.authorization else {
+            return Ok(Some(blocked(
+                "Automation execution configuration is unavailable",
+            )));
+        };
+        if target.session_id != room_id {
+            return Ok(Some(blocked("scheduler_authorization_changed")));
+        }
         if !self.owns(&room_id) || !self.rooms()?.exists(&room_id).await.map_err(reason)? {
             return Ok(Some(blocked("Room is unavailable")));
         }
-        if self.session(&room_id).await.map_err(reason)?.archived {
+        let current = self.session(&room_id).await.map_err(reason)?;
+        if current.archived {
             return Ok(Some(blocked("Room is archived")));
+        }
+        if current.configuration.binding != target.binding
+            || current.configuration.boundary_revision != target.boundary_revision
+            || current.configuration.workspace != target.workspace
+            || current.configuration.permissions != target.permissions
+        {
+            return Ok(Some(blocked("scheduler_authorization_changed")));
+        }
+        if fire.intent.body().trim().is_empty() {
+            return Ok(Some(blocked("agent_message_invalid")));
+        }
+        for mention in &mentions {
+            if super::validate_room_schedule_mention(&room_id, mention).is_err() {
+                return Ok(Some(blocked("scheduler_room_mention_invalid")));
+            }
         }
         let message_id = format!("m_{}", hex::encode(Sha256::digest(fire.id.as_bytes())));
         if self
@@ -806,7 +832,17 @@ impl Owner {
             .send_scheduled_room_message(send, &operation, native.scope(), message_id)
             .await;
         native.finish().await.map_err(reason)?;
-        let run = match sent? {
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error)
+                if (retries_exhausted && error != "agent_closed" && !self.stop.is_cancelled())
+                    || permanent_room_post_error(&error) =>
+            {
+                return Ok(Some(blocked(&error)));
+            }
+            Err(error) => return Err(error),
+        };
+        let run = match sent {
             SendResult::Posted { .. } => {
                 settlement(fire, Outcome::Ok, "Message posted", Some(room_id), None)
             }
@@ -856,7 +892,7 @@ impl Owner {
         }
         if matches!(fire.effect, ScheduledEffect::RoomMessage { .. }) {
             return self
-                .dispatch_room_message(fire, active && !expired, expired)
+                .dispatch_room_message(fire, active && !expired, expired, retries_exhausted)
                 .await;
         }
         let Some(Approval::Execution { approval }) = &fire.authorization else {
@@ -1183,6 +1219,22 @@ fn scheduled_room_operation(
         },
         recovery: RecoveryProtocol::JournalV1,
     }
+}
+
+fn permanent_room_post_error(error: &str) -> bool {
+    matches!(
+        error,
+        "agent_session_unavailable"
+            | "agent_room_quotes_unsupported"
+            | "agent_room_has_no_backend"
+            | "agent_room_expected_run_unsupported"
+            | "agent_message_invalid"
+            | "agent_room_delivery_invalid"
+            | "agent_room_scheduled_commit_missing"
+            | "scheduler_room_unavailable"
+            | "scheduler_room_mention_invalid"
+            | "scheduler_authorization_changed"
+    )
 }
 
 fn settlement(
