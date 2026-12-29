@@ -24,8 +24,10 @@ import type {
   AgentSessionListScope,
   AgentSessionPage,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
 import { loadDraft, saveDraft, useHost } from '../../../../products/maka/workbench/app/host';
+import { forwardQuoteToUnmountedSession } from './draftReload';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { readOriginal } from '../../../../products/maka/workbench/app/MessageCopy';
 import {
@@ -183,14 +185,17 @@ function ForwardMessagesDialog(props: {
     if (!(await host.query('agent', 'sessionWorkspaceAvailable', { sessionId: id })))
       throw new UiError('The workspace for this task is unavailable.');
     const client = host.session(id);
-    const { revision, ...draft } = await loadDraft(client);
-    if (!alive || props.destinations.target(id) !== null)
-      throw new UiError('This conversation action is no longer current.');
-    const quotes = restoredDraftQuotes(draft.quotes ?? [], [quote]);
-    const limit = draftQuoteLimit(quotes);
-    if (limit) return limit;
-    await saveDraft(client, revision, { ...draft, quotes });
-    return 'saved';
+    const result = await forwardQuoteToUnmountedSession({
+      queue: draftWriteQueue,
+      scope: host,
+      sessionId: id,
+      quote,
+      loadFromHost: () => loadDraft(client),
+      saveToHost: (revision, edit) => saveDraft(client, revision, edit),
+      stillUnmounted: () => alive && props.destinations.target(id) === null,
+    });
+    if (result === 'stale') throw new UiError('This conversation action is no longer current.');
+    return result;
   };
 
   const submit = async (destination: Destination) => {

@@ -38,6 +38,7 @@ import {
   canDockPreview,
   createPreviewDialog,
 } from '../../../../products/maka/workbench/app/Workbench';
+import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -335,6 +336,7 @@ export function RoomView(props: {
         if ((await sideHandle.flushDraft?.()) === false)
           throw new Error(tr('Could not save the draft.'));
       }
+      await draftWriteQueue.drainAll(props.host);
       await whenSessionScrollIdle();
     },
     async leave(current = () => true) {
@@ -344,11 +346,12 @@ export function RoomView(props: {
       if (side !== null && sideHandle) {
         if (!(await sideHandle.leave(valid))) return false;
       }
-      await rooms.flush();
+      await rooms.flushForLeave();
+      if (!valid()) return false;
       if (side && !(await resources.confirmLeaveSession(side, valid))) return false;
       if (!valid() || (room !== null && !(await resources.confirmLeaveSession(room, valid))))
         return false;
-      return valid() && (side === null || !sideHandle?.hasUnsavedDraft?.());
+      return valid();
     },
     sidePane: () => ({
       sessionId: sideId,

@@ -138,6 +138,7 @@ import {
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
 import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
@@ -2431,11 +2432,19 @@ export function createConversationUi(
     const owner = handle();
     if (action.kind === 'remove' || action.kind === 'archive') {
       const surface = shell();
-      const flushed = surface?.flushSessionDraft
-        ? await surface.flushSessionDraft(action.session.id)
-        : owner?.sessionId === action.session.id
-          ? await owner.flushDraft()
-          : true;
+      let queueFlushed = true;
+      try {
+        await draftWriteQueue.drain(host, action.session.id);
+      } catch {
+        queueFlushed = false;
+      }
+      const flushed =
+        queueFlushed &&
+        (surface?.flushSessionDraft
+          ? await surface.flushSessionDraft(action.session.id)
+          : owner?.sessionId === action.session.id
+            ? await owner.flushDraft()
+            : true);
       if (!flushed)
         throw new UiError(
           'The draft is not ready to save. Return to the conversation to check its status.',
@@ -2447,6 +2456,7 @@ export function createConversationUi(
     const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
     if (result.kind === 'removed') {
+      draftWriteQueue.clear(host, result.sessionId);
       await removeSelected(result.sessionId);
       if (alive) await browsing.refresh();
       return false;
@@ -4574,8 +4584,12 @@ export function createConversationUi(
       await pendingIntake();
       if (!canLeave()) return false;
       if (owner) {
-        await owner.captureScrollPosition();
-        if (!(await owner.flushDraft())) return false;
+        if (owner.needsLeaveFlush()) {
+          if (!(await owner.flushDraft())) return false;
+        } else {
+          void owner.captureScrollPosition();
+          owner.flushDraftBackground();
+        }
       }
       if (!canLeave()) return false;
       if (
@@ -6398,6 +6412,7 @@ export function createConversationUi(
         throw new UiError(
           'Draft could not be saved or restored. Its existing contents are preserved.',
         );
+      await draftWriteQueue.drainAll(host);
       await whenSessionScrollIdle();
       if (!alive || handle() !== owner) throw new UiError('Conversation navigation was cancelled.');
       return null;

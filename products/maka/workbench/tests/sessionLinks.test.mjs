@@ -26,8 +26,10 @@ import {
   attachmentProbeTarget,
   buildTurnWindowBounds,
   compareAnchors,
+  createDocumentTargetsCache,
   createScanPublishScheduler,
   documentTargets,
+  mayContainMarkdownTarget,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractFoldedWorkerReportSummaries,
@@ -1447,6 +1449,52 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
   });
 });
 
+test('createDocumentTargetsCache enforces total char budget and skips caching oversized entries', () => {
+  let parseCount = 0;
+  const parse = (source) => {
+    parseCount += 1;
+    return {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'link',
+              url: source.slice(4, -1),
+              content: [{ type: 'text', text: 'item' }],
+            },
+          ],
+        },
+      ],
+    };
+  };
+  const cache = createDocumentTargetsCache({ maxEntries: 10, maxChars: 60, maxEntryChars: 35 });
+
+  const a = '[a](file:///111111111111111)';
+  const b = '[b](file:///222222222222222)';
+  const c = '[c](file:///333333333333333)';
+  const huge = '[h](file:///' + 'x'.repeat(50) + ')';
+
+  cache.get(a, parse);
+  cache.get(a, parse);
+  assert.equal(parseCount, 1);
+
+  cache.get(b, parse);
+  cache.get(a, parse);
+  assert.equal(parseCount, 2);
+
+  cache.get(c, parse);
+  assert.equal(parseCount, 3);
+  cache.get(a, parse);
+  assert.equal(parseCount, 3);
+  cache.get(b, parse);
+  assert.equal(parseCount, 4);
+
+  cache.get(huge, parse);
+  cache.get(huge, parse);
+  assert.equal(parseCount, 6);
+});
+
 test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {
   assert.equal(isAmbiguousAttachmentTarget('attachment:a1'), true);
   assert.equal(isAmbiguousAttachmentTarget('maka://runtime/attachments/a1'), true);
@@ -2604,4 +2652,42 @@ test('extractFoldedWorkerReportSummaries preserves multi-worker attachment attri
     'worker-a',
   );
   assert.equal(reportedImageSessionFromSummaries(summaries, 'attachment:img_shared'), undefined);
+});
+
+test('createDocumentTargetsCache skips plain prose and reuses parsed targets across lookups', () => {
+  const cache = createDocumentTargetsCache(2);
+  let parseCount = 0;
+  const parse = (source) => {
+    parseCount += 1;
+    return {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'link', url: source.includes('a.ts') ? './a.ts' : './b.ts', content: [] },
+          ],
+        },
+      ],
+    };
+  };
+
+  assert.equal(mayContainMarkdownTarget('Plain response without links or images.'), false);
+  assert.deepEqual(cache.get('Plain response without links or images.', parse), []);
+  assert.equal(parseCount, 0);
+
+  const first = cache.get('Inspect [a](./a.ts)', parse);
+  const second = cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 1);
+  assert.equal(second, first);
+  assert.equal(first[0].target, './a.ts');
+
+  cache.get('Inspect [b](./b.ts)', parse);
+  cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 2);
+
+  // Evicts least recently used ('./b.ts'), keeping './a.ts' hot.
+  cache.get('Inspect [c](./c.ts)', parse);
+  assert.equal(parseCount, 3);
+  cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 3);
 });
