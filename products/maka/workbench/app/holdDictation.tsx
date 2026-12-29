@@ -45,9 +45,10 @@ import { toast } from './toastStore';
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
+  slicePreviewTailForViewport,
   type LiveDictationPreview,
 } from './streamingDictationCore';
-import { C, floatingStyle, fontSizes, lineWidth, PILL, radius } from './ui';
+import { C, floatingStyle, fontSizes, PILL, radius } from './ui';
 
 export { hasActiveHoldDictation };
 
@@ -457,6 +458,13 @@ export function HoldDictationCapsule(props: {
   const currentPreview = () => props.preview?.() ?? emptyLiveDictationPreview();
   const hasLivePreview = () =>
     (props.phase() === 'recording' || props.phase() === 'transcribing') && currentPreview().hasText;
+  const previewWidth = signal(396);
+  const visiblePreview = () =>
+    slicePreviewTailForViewport(currentPreview().stableText, currentPreview().unstableTail, {
+      widthPx: previewWidth(),
+      fontSizePx: fontSizes.secondary,
+      maxLines: 2,
+    });
 
   return (
     <View
@@ -478,10 +486,8 @@ export function HoldDictationCapsule(props: {
       <If when={hasLivePreview()}>
         <View
           testID="hold-dictation-live-preview"
-          style={{
-            paddingBottom: 6,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
+          onLayout={({ bounds }) => {
+            if (bounds.size.width > 120) previewWidth.set(bounds.size.width);
           }}
         >
           <Text
@@ -490,18 +496,16 @@ export function HoldDictationCapsule(props: {
               fontSize: fontSizes.secondary,
               lineHeight: 19,
               color: C.text,
-              numberOfLines: 2,
-              textOverflow: 'ellipsis',
             }}
           >
-            <If when={currentPreview().stableText.length > 0}>
+            <If when={visiblePreview().stableText.length > 0}>
               <Text testID="hold-dictation-preview-stable" style={{ color: C.text }}>
-                {currentPreview().stableText}
+                {visiblePreview().stableText}
               </Text>
             </If>
-            <If when={currentPreview().unstableTail.length > 0}>
+            <If when={visiblePreview().unstableTail.length > 0}>
               <Text testID="hold-dictation-preview-unstable" style={{ color: C.muted }}>
-                {currentPreview().unstableTail}
+                {visiblePreview().unstableTail}
               </Text>
             </If>
           </Text>

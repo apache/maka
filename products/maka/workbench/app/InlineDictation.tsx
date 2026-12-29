@@ -29,7 +29,6 @@ import {
   C,
   composerIconSlot,
   layered,
-  lineWidth,
   PILL,
   quietHoverStyle,
   radius,
@@ -44,6 +43,7 @@ import { dictateIntoDraft, speechEndpoint } from './composerDictation';
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
+  slicePreviewTailForViewport,
   type LiveDictationPreview,
 } from './streamingDictationCore';
 
@@ -429,20 +429,32 @@ export function DictationLivePreview(props: {
 }) {
   const preview = () => props.state.livePreview();
   const finalizing = () => props.state.phase() === 'upload';
+  const fontSize = props.compact ? fontSizes.small : fontSizes.secondary;
+  const maxLines = props.compact ? 2 : 3;
+  const horizontalPadding = props.compact ? 10 : 10;
+  const textWidth = signal(props.compact ? 420 : 540);
+  const visible = () =>
+    slicePreviewTailForViewport(preview().stableText, preview().unstableTail, {
+      widthPx: textWidth(),
+      fontSizePx: fontSize,
+      maxLines,
+    });
   return (
     <View
       testID="dictation-live-preview"
       accessibilityLabel={tr('Live transcript')}
+      onLayout={({ bounds }) => {
+        const available = bounds.size.width - horizontalPadding * 2 - (finalizing() ? 22 : 0);
+        if (available > 120) textWidth.set(available);
+      }}
       style={{
         flexDirection: 'row',
         alignItems: 'flex-start',
         gap: 8,
-        paddingHorizontal: props.compact ? 10 : 12,
-        paddingVertical: props.compact ? 6 : 8,
-        borderRadius: radius(props.compact ? 8 : 10),
+        paddingHorizontal: horizontalPadding,
+        paddingVertical: props.compact ? 5 : 6,
+        borderRadius: radius(8),
         backgroundColor: C.chrome,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
       }}
     >
       <If when={finalizing()}>
@@ -463,21 +475,19 @@ export function DictationLivePreview(props: {
         style={{
           flex: 1,
           minWidth: 0,
-          fontSize: props.compact ? fontSizes.small : fontSizes.secondary,
+          fontSize,
           lineHeight: props.compact ? 18 : 20,
           color: C.text,
-          numberOfLines: props.compact ? 2 : 3,
-          textOverflow: 'ellipsis',
         }}
       >
-        <If when={preview().stableText.length > 0}>
+        <If when={visible().stableText.length > 0}>
           <Text testID="dictation-preview-stable" style={{ color: C.text }}>
-            {preview().stableText}
+            {visible().stableText}
           </Text>
         </If>
-        <If when={preview().unstableTail.length > 0}>
+        <If when={visible().unstableTail.length > 0}>
           <Text testID="dictation-preview-unstable" style={{ color: C.muted }}>
-            {preview().unstableTail}
+            {visible().unstableTail}
           </Text>
         </If>
       </Text>

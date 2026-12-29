@@ -48,6 +48,10 @@ use super::streaming::{
 use super::vad::{EndpointReason, EndpointTracker, SampleEndpointEvent, VadDetector};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -528,6 +532,7 @@ pub struct StreamingVoiceCoordinator {
     format: AudioFormat,
     cmd_tx: mpsc::Sender<CoordinatorCommand>,
     cancel_token: CancellationToken,
+    finishing: Arc<AtomicBool>,
     state_rx: watch::Receiver<VoiceSessionState>,
     task_handle: Option<JoinHandle<Option<TranscriptEvent>>>,
 }
@@ -618,6 +623,7 @@ impl StreamingVoiceCoordinator {
         let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);
         let (terminal_tx, terminal_rx) = oneshot::channel();
         let cancel_token = CancellationToken::new();
+        let finishing = Arc::new(AtomicBool::new(false));
         let (state_tx, state_rx) = watch::channel(VoiceSessionState::Active);
 
         let vad_worker = tracker.map(|t| VadWorker::spawn(t, cancel_token.clone()));
@@ -647,6 +653,7 @@ impl StreamingVoiceCoordinator {
             event_tx,
             terminal_tx: Some(terminal_tx),
             cancel_token: cancel_token.clone(),
+            finishing: Arc::clone(&finishing),
             state_tx,
             next_seq: 2,
         }));
@@ -659,6 +666,7 @@ impl StreamingVoiceCoordinator {
                 format,
                 cmd_tx,
                 cancel_token,
+                finishing,
                 state_rx,
                 task_handle: Some(task_handle),
             },
@@ -693,6 +701,17 @@ impl StreamingVoiceCoordinator {
         VoiceCancellationHandle {
             token: self.cancel_token.clone(),
         }
+    }
+
+    /// Obtain a cloneable atomic flag that signals capture has stopped and remaining queued
+    /// PCM should be drained solely for finalization (skipping intermediate partial decodes).
+    pub fn finishing_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finishing)
+    }
+
+    /// Signal that capture has stopped so remaining queued pushes skip intermediate partials.
+    pub fn mark_finishing(&self) {
+        self.finishing.store(true, Ordering::Release);
     }
 
     /// Push a validated 16 kHz mono PCM16 chunk into the coordinator.
@@ -819,6 +838,7 @@ struct CoordinatorActor {
     /// deadlock `finish()`/`cancel()` and never lose terminal events.
     terminal_tx: Option<oneshot::Sender<Vec<SequencedVoiceEvent>>>,
     cancel_token: CancellationToken,
+    finishing: Arc<AtomicBool>,
     state_tx: watch::Sender<VoiceSessionState>,
     next_seq: u64,
 }
@@ -944,6 +964,9 @@ impl CoordinatorActor {
     }
 
     async fn handle_push_audio(&mut self, chunk: AudioChunk) -> Result<(), VoiceError> {
+        if self.finishing.load(Ordering::Acquire) {
+            self.session.set_finishing();
+        }
         if self.capabilities.streaming
             && !self.capabilities.built_in_vad
             && self.vad_worker.is_some()
@@ -1091,6 +1114,7 @@ impl CoordinatorActor {
         for op in ops {
             match op {
                 VadSliceOp::SpeechStarted { start_ms } => {
+                    self.session.on_speech_started();
                     if self
                         .emit_cancellable(StreamingVoiceEvent::SpeechStarted { start_ms })
                         .await
@@ -1215,6 +1239,8 @@ impl CoordinatorActor {
             None
         };
 
+        self.finishing.store(true, Ordering::Release);
+        self.session.set_finishing();
         let _ = self.state_tx.send(VoiceSessionState::Finishing);
         let outcome = tokio::select! {
             biased;

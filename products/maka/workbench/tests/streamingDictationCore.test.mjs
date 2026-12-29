@@ -24,6 +24,7 @@ import {
   emptyLiveDictationPreview,
   joinDictationSegments,
   parseDictationStreamEvent,
+  slicePreviewTailForViewport,
 } from '../app/streamingDictationCore.ts';
 
 test('joinDictationSegments applies CJK and punctuation-aware spacing', () => {
@@ -248,4 +249,44 @@ test('maxChars ceiling clamps long transcripts from the oldest prefix while keep
   assert.ok(snap?.stableText.startsWith('…'));
   assert.equal(snap?.unstableTail, ' live tail');
   assert.ok((snap?.stableText.length ?? 0) + (snap?.unstableTail.length ?? 0) <= 24);
+});
+
+test('slicePreviewTailForViewport keeps live CJK and Latin unstableTail visible by trimming head', () => {
+  const short = slicePreviewTailForViewport('今天天气', '不错', {
+    widthPx: 396,
+    fontSizePx: 13,
+    maxLines: 2,
+  });
+  assert.equal(short.headTrimmed, false);
+  assert.equal(short.stableText, '今天天气');
+  assert.equal(short.unstableTail, '不错');
+
+  // >60 CJK chars inside 396px × 2 lines capsule: trims oldest head, keeps live tail intact
+  const longCjkStable =
+    '这是一段非常长的连续中文口述内容，用于验证在用户持续说话超过六十个汉字之后，预览容器会从最旧的头部开始裁剪，绝不会把末尾正在实时识别的新词截断。';
+  const liveCjkTail = '正在识别的最新结尾';
+  const slicedCjk = slicePreviewTailForViewport(longCjkStable, liveCjkTail, {
+    widthPx: 396,
+    fontSizePx: 13,
+    maxLines: 2,
+  });
+  assert.equal(slicedCjk.headTrimmed, true);
+  assert.ok(slicedCjk.stableText.startsWith('…'));
+  assert.ok(!slicedCjk.stableText.startsWith('……'));
+  assert.equal(slicedCjk.unstableTail, liveCjkTail);
+  assert.ok(slicedCjk.stableText.length < longCjkStable.length);
+
+  // Long Latin transcript trims on word boundary and keeps unstableTail intact
+  const longLatinStable =
+    'We need to ensure that continuous live streaming dictation always keeps the latest spoken words anchored in view even when someone dictates multiple sentences in a single turn';
+  const liveLatinTail = ' right now';
+  const slicedLatin = slicePreviewTailForViewport(longLatinStable, liveLatinTail, {
+    widthPx: 396,
+    fontSizePx: 13,
+    maxLines: 2,
+  });
+  assert.equal(slicedLatin.headTrimmed, true);
+  assert.ok(slicedLatin.stableText.startsWith('…'));
+  assert.equal(slicedLatin.unstableTail, liveLatinTail);
+  assert.ok(slicedLatin.stableText.length < longLatinStable.length);
 });

@@ -224,10 +224,7 @@ impl Stream {
             })
         }
     }
-    fn packet(
-        &mut self,
-        pcm_tx: Option<&tokio::sync::mpsc::Sender<Vec<i16>>>,
-    ) -> Result<Option<f64>, String> {
+    fn packet(&mut self, pcm_sink: Option<&PcmSink>) -> Result<Option<f64>, String> {
         let selected = self.selected;
         let problem = |e| endpoint_problem(e, selected);
         let before = self.pcm.sample_count();
@@ -243,10 +240,15 @@ impl Stream {
                 self.capture.ReleaseBuffer(frames).map_err(problem)
             })?
         };
-        if let Some(tx) = pcm_tx {
+        if let Some(sink) = pcm_sink {
             let delta = self.pcm.samples_since(before);
-            if !delta.is_empty() {
-                let _ = tx.try_send(delta.to_vec());
+            if !delta.is_empty()
+                && matches!(
+                    sink.tx.try_send(delta.to_vec()),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+                )
+            {
+                sink.dropped.store(true, Ordering::Release);
             }
         }
         Ok(level)
@@ -319,11 +321,16 @@ impl Drop for Lease {
     }
 }
 
+pub(super) struct PcmSink {
+    pub(super) tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+    pub(super) dropped: Arc<AtomicBool>,
+}
+
 impl Recorder {
     pub(super) fn start(
         &self,
         id: String,
-        pcm_tx: Option<tokio::sync::mpsc::Sender<Vec<i16>>>,
+        pcm_sink: Option<PcmSink>,
     ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let mut slot = self.worker.lock().unwrap();
         if slot.is_some() || ACTIVE.swap(true, Ordering::AcqRel) {
@@ -356,7 +363,7 @@ impl Recorder {
                         if rx.try_recv().is_ok() || stream.pcm.full() {
                             break;
                         }
-                        if let Some(value) = stream.packet(pcm_tx.as_ref())? {
+                        if let Some(value) = stream.packet(pcm_sink.as_ref())? {
                             level.lock().unwrap().value = value;
                         } else if !matches!(
                             rx.recv_timeout(Duration::from_millis(5)),

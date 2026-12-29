@@ -64,9 +64,16 @@ use tokio_util::sync::CancellationToken;
 /// Bounded PCM chunk channel capacity (~10 seconds even with 10 ms Windows WASAPI packets).
 #[cfg(any(target_os = "macos", windows, test))]
 const PCM_CHANNEL_CAPACITY: usize = 1024;
-/// Coalesce queued mic chunks up to 1 second per coordinator push to avoid falling behind real time.
+/// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
 #[cfg(any(target_os = "macos", windows, test))]
-const MAX_COALESCED_SAMPLES: usize = VOICE_SAMPLE_RATE_HZ as usize;
+const MAX_COALESCED_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 10;
+
+#[cfg(any(target_os = "macos", test))]
+fn try_send_pcm_chunk(tx: &mpsc::Sender<Vec<i16>>, dropped: &AtomicBool, chunk: Vec<i16>) {
+    if matches!(tx.try_send(chunk), Err(mpsc::error::TrySendError::Full(_))) {
+        dropped.store(true, Ordering::Release);
+    }
+}
 
 #[cfg(target_os = "macos")]
 type Capture = Result<Option<String>, String>;
@@ -109,6 +116,7 @@ unsafe extern "C" {
 struct PcmStreamSink {
     tx: mpsc::Sender<Vec<i16>>,
     cancelled: CancellationToken,
+    dropped: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "macos")]
@@ -124,7 +132,7 @@ extern "C" fn on_pcm_chunk(context: *mut c_void, samples: *const i16, count: u32
             return;
         }
         let slice = std::slice::from_raw_parts(samples, count as usize);
-        let _ = sink.tx.try_send(slice.to_vec());
+        try_send_pcm_chunk(&sink.tx, &sink.dropped, slice.to_vec());
     }
 }
 
@@ -336,42 +344,58 @@ async fn run_pcm_pump(
             continue;
         }
 
-        let timestamp_ms = AudioFormat::PCM_16KHZ_MONO.duration_ms_for_samples(pushed_samples);
-        let sample_count = batch.len();
-        let chunk = match AudioChunk::pcm_16khz_mono(batch, Some(timestamp_ms)) {
-            Ok(chunk) => chunk,
-            Err(err) => {
-                fatal_error = Some(err.to_string());
-                break;
-            }
-        };
+        let mut stop_loop = false;
+        let mut offset = 0usize;
+        while offset < batch.len() {
+            let end = (offset + MAX_COALESCED_SAMPLES).min(batch.len());
+            let slice = batch[offset..end].to_vec();
+            offset = end;
+            let timestamp_ms = AudioFormat::PCM_16KHZ_MONO.duration_ms_for_samples(pushed_samples);
+            let sample_count = slice.len();
+            let chunk = match AudioChunk::pcm_16khz_mono(slice, Some(timestamp_ms)) {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    fatal_error = Some(err.to_string());
+                    stop_loop = true;
+                    break;
+                }
+            };
 
-        let push_result = tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => {
-                let _ = coordinator.cancel().await;
-                break;
-            }
-            res = coordinator.push_audio(chunk) => res,
-        };
+            let push_result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    let _ = coordinator.cancel().await;
+                    stop_loop = true;
+                    break;
+                }
+                res = coordinator.push_audio(chunk) => res,
+            };
 
-        match push_result {
-            Ok(()) => {
-                pushed_samples = pushed_samples.saturating_add(sample_count);
+            match push_result {
+                Ok(()) => {
+                    pushed_samples = pushed_samples.saturating_add(sample_count);
+                }
+                Err(
+                    VoiceError::BufferLimitExceeded { .. }
+                    | VoiceError::DurationLimitExceeded { .. },
+                ) => {
+                    // Stop accepting further chunks at ceiling while keeping buffered speech committable.
+                    stop_loop = true;
+                    break;
+                }
+                Err(VoiceError::SessionCancelled) => {
+                    stop_loop = true;
+                    break;
+                }
+                Err(err) => {
+                    fatal_error = Some(err.to_string());
+                    stop_loop = true;
+                    break;
+                }
             }
-            Err(
-                VoiceError::BufferLimitExceeded { .. } | VoiceError::DurationLimitExceeded { .. },
-            ) => {
-                // Stop accepting further chunks at ceiling while keeping buffered speech committable.
-                break;
-            }
-            Err(VoiceError::SessionCancelled) => {
-                break;
-            }
-            Err(err) => {
-                fatal_error = Some(err.to_string());
-                break;
-            }
+        }
+        if stop_loop {
+            break;
         }
     }
 
@@ -482,6 +506,8 @@ fn serialize_stream_event(envelope: SequencedVoiceEvent) -> serde_json::Value {
 struct StreamingSessionBridge {
     pump_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<PcmPumpOutcome>>>,
     events_rx: tokio::sync::Mutex<Option<StreamingEventReceiver>>,
+    finishing: Arc<AtomicBool>,
+    dropped_pcm: Arc<AtomicBool>,
 }
 
 pub(super) fn microphones() -> Vec<serde_json::Value> {
@@ -719,14 +745,18 @@ impl MessageDictation {
                     .await
                     .map_err(|err| err.to_string())?;
                     let cancel_handle = coordinator.cancellation_handle();
+                    let finishing = coordinator.finishing_handle();
+                    let dropped_pcm = Arc::new(AtomicBool::new(false));
                     let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(PCM_CHANNEL_CAPACITY);
                     let pump_task = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled));
                     Ok::<_, String>((
-                        pcm_tx,
+                        (pcm_tx, dropped_pcm.clone()),
                         cancel_handle,
                         Arc::new(StreamingSessionBridge {
                             pump_task: tokio::sync::Mutex::new(Some(pump_task)),
                             events_rx: tokio::sync::Mutex::new(Some(events_rx)),
+                            finishing,
+                            dropped_pcm,
                         }),
                     ))
                 })
@@ -771,7 +801,8 @@ impl MessageDictation {
                     if r.cancelled.is_cancelled() {
                         return Err("Dictation cancelled".into());
                     }
-                    r.capture.start(device, pcm_tx)
+                    let pcm_sink = pcm_tx.map(|(tx, dropped)| wasapi::PcmSink { tx, dropped });
+                    r.capture.start(device, pcm_sink)
                 });
                 let ready = match ready {
                     Ok(ready) => ready,
@@ -803,10 +834,11 @@ impl MessageDictation {
                         return Err("Dictation cancelled".to_string());
                     }
                     let (pcm_ctx, on_pcm, drop_pcm) = match pcm_tx {
-                        Some(tx) => {
+                        Some((tx, dropped)) => {
                             let sink = PcmStreamSink {
                                 tx,
                                 cancelled: recording.cancelled.clone(),
+                                dropped,
                             };
                             (
                                 Box::into_raw(Box::new(sink)).cast::<c_void>(),
@@ -1009,6 +1041,56 @@ impl MessageDictation {
                 }
             };
 
+            let transcribe_wav = |wav: Vec<u8>| async move {
+                if let Some((client, connection)) = model {
+                    let payload = tokio::task::spawn_blocking(move || {
+                        let encoded = STANDARD.encode(wav);
+                        if connection
+                            .get("localNative")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            let mut obj = serde_json::json!({
+                                "localNative": true,
+                                "audio": encoded,
+                            });
+                            if let Some(model_id) = connection
+                                .get("modelId")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                obj["model"] = serde_json::Value::String(model_id.to_owned());
+                            }
+                            if let Some(language) = connection
+                                .get("language")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                obj["language"] = serde_json::Value::String(language.to_owned());
+                            }
+                            obj
+                        } else {
+                            serde_json::json!({
+                                "connection": connection,
+                                "audio": encoded,
+                            })
+                        }
+                    })
+                    .await
+                    .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
+                    let result = client
+                        .query("settings", "transcribeDictation", payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    result
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Missing transcript".into())
+                } else {
+                    transcribe(wav, &key).await
+                }
+            };
+
             // Live local streaming path: stop mic capture (closing PCM channel), drain pump,
             // and commit final transcript via StreamingVoiceCoordinator.
             if let Some(bridge) = streaming
@@ -1019,6 +1101,10 @@ impl MessageDictation {
                     if cancelled.is_cancelled() {
                         return Err("Dictation cancelled".into());
                     }
+                    // Skip any remaining intermediate partials immediately while capture stops
+                    // and queued PCM packets finish draining.
+                    bridge.finishing.store(true, Ordering::Release);
+
                     let stopped = tokio::select! {
                         biased;
                         _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
@@ -1044,6 +1130,28 @@ impl MessageDictation {
                         let _ = outcome.coordinator.cancel().await;
                         return Err("Dictation cancelled".into());
                     }
+
+                    // If the bounded live PCM queue overflowed during capture, never return a
+                    // silently truncated streaming transcript: fall back to transcribing the
+                    // complete saved WAV file from disk.
+                    if bridge.dropped_pcm.load(Ordering::Acquire) {
+                        let _ = outcome.coordinator.cancel().await;
+                        if !recorded.load(Ordering::Acquire) {
+                            return Err(
+                                "Streaming audio buffer overflowed and no fallback recording was saved"
+                                    .into(),
+                            );
+                        }
+                        return finish_audio(
+                            &wav_path,
+                            &recorded,
+                            &cancelled,
+                            || async { Ok(true) },
+                            transcribe_wav,
+                        )
+                        .await;
+                    }
+
                     if let Some(err) = outcome.fatal_error {
                         return Err(err);
                     }
@@ -1077,62 +1185,7 @@ impl MessageDictation {
 
             // Batch cloud STT (Deepgram / DashScope / Volcengine / OpenAI / DeepSeek), legacy key,
             // or retry from saved WAV buffer.
-            finish_audio(
-                &wav_path,
-                &recorded,
-                &cancelled,
-                stop_capture,
-                |wav| async move {
-                    if let Some((client, connection)) = model {
-                        let payload = tokio::task::spawn_blocking(move || {
-                            let encoded = STANDARD.encode(wav);
-                            if connection
-                                .get("localNative")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                            {
-                                let mut obj = serde_json::json!({
-                                    "localNative": true,
-                                    "audio": encoded,
-                                });
-                                if let Some(model_id) = connection
-                                    .get("modelId")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    obj["model"] = serde_json::Value::String(model_id.to_owned());
-                                }
-                                if let Some(language) = connection
-                                    .get("language")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    obj["language"] = serde_json::Value::String(language.to_owned());
-                                }
-                                obj
-                            } else {
-                                serde_json::json!({
-                                    "connection": connection,
-                                    "audio": encoded,
-                                })
-                            }
-                        })
-                        .await
-                        .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
-                        let result = client
-                            .query("settings", "transcribeDictation", payload)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        result
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| "Missing transcript".into())
-                    } else {
-                        transcribe(wav, &key).await
-                    }
-                },
-            )
-            .await
+            finish_audio(&wav_path, &recorded, &cancelled, stop_capture, transcribe_wav).await
         })
         .await
     }
@@ -1310,7 +1363,9 @@ mod tests {
                 test_token_table(),
             ))
         });
-        let engine = LocalWhisperEngine::with_worker(worker).with_partial_cadence(2048, 2048);
+        let engine = LocalWhisperEngine::with_worker(worker)
+            .with_partial_cadence(2048, 2048)
+            .with_blocking_partials(true);
         let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
             &engine,
             StreamingPipelineConfig {
@@ -1331,15 +1386,18 @@ mod tests {
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
         let pump = tokio::spawn(run_pcm_pump(pcm_rx, coordinator, cancelled));
 
-        // Send 2048 samples then pause briefly so partial #1 runs, then send another 2048 for partial #2
+        // Chunk 1 covers VAD speech onset (1536 samples) + 2560 active samples so partial #1 runs;
+        // chunk 2 adds another 2048 active samples so partial #2 runs and finish() reuses its exact decode.
+        pcm_tx.send(vec![3000i16; 4096]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         pcm_tx.send(vec![3000i16; 2048]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        pcm_tx.send(vec![3000i16; 2048]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pcm_tx.send(vec![3000i16; 512]).await.unwrap();
         drop(pcm_tx);
 
         let mut outcome = pump.await.unwrap();
         assert!(outcome.fatal_error.is_none());
-        assert_eq!(outcome.pushed_samples, 4096);
+        assert_eq!(outcome.pushed_samples, 6656);
 
         let final_ev = outcome.coordinator.finish().await.unwrap();
         assert_eq!(
@@ -1471,6 +1529,139 @@ mod tests {
                 text: "你好世界".into(),
                 refined: false,
             }
+        );
+    }
+
+    #[test]
+    fn try_send_pcm_chunk_marks_dropped_only_on_channel_full() {
+        let (tx, rx) = mpsc::channel::<Vec<i16>>(1);
+        let dropped = AtomicBool::new(false);
+
+        try_send_pcm_chunk(&tx, &dropped, vec![1, 2, 3]);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Channel is now full: overflow must be recorded so finish() falls back to full WAV.
+        try_send_pcm_chunk(&tx, &dropped, vec![4, 5, 6]);
+        assert!(dropped.load(Ordering::Acquire));
+
+        // Closing receiver without overflow must not falsely flag dropped frames.
+        let (tx2, rx2) = mpsc::channel::<Vec<i16>>(1);
+        let dropped2 = AtomicBool::new(false);
+        drop(rx2);
+        try_send_pcm_chunk(&tx2, &dropped2, vec![7, 8, 9]);
+        assert!(!dropped2.load(Ordering::Acquire));
+
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn pcm_pump_skips_intermediate_partials_when_finishing_and_coalesces_backlog() {
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decode_calls_clone = decode_calls.clone();
+        struct CountingBackend {
+            config: WhisperModelConfig,
+            tokens: VecDeque<i64>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl WhisperInferenceBackend for CountingBackend {
+            fn config(&self) -> &WhisperModelConfig {
+                &self.config
+            }
+            fn encode(
+                &mut self,
+                _mel: &[f32],
+                _n_mels: usize,
+                _n_frames: usize,
+            ) -> Result<WhisperCrossCache, VoiceError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(WhisperCrossCache {
+                    k: vec![0.0; 2],
+                    v: vec![0.0; 2],
+                    layers: 1,
+                    audio_ctx: 1,
+                    state_dim: 2,
+                })
+            }
+            fn decode_step(
+                &mut self,
+                tokens: &[i64],
+                offset: i64,
+                _self_cache: &mut WhisperSelfCache,
+                _cross_cache: &WhisperCrossCache,
+            ) -> Result<Vec<f32>, VoiceError> {
+                let mut logits = vec![-10.0f32; self.config.n_vocab];
+                if tokens == [self.config.sot] && offset == 0 {
+                    logits[50_260] = 10.0;
+                    return Ok(logits);
+                }
+                let next = self.tokens.pop_front().unwrap_or(self.config.eot);
+                logits[next as usize] = 10.0;
+                Ok(logits)
+            }
+        }
+
+        let worker = LocalAsrWorker::spawn_with_loader(move || {
+            let backend = CountingBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, 11, WHISPER_DEFAULT_EOT]),
+                calls: decode_calls_clone.clone(),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker).with_partial_cadence(1600, 1600);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Mark finishing before draining 3 seconds of queued PCM chunks (>1s old coalesce cap).
+        coordinator.mark_finishing();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(64);
+        for _ in 0..30 {
+            pcm_tx.try_send(vec![3000i16; 1600]).unwrap();
+        }
+        drop(pcm_tx);
+
+        let mut outcome = run_pcm_pump(pcm_rx, coordinator, CancellationToken::new()).await;
+        assert!(outcome.fatal_error.is_none());
+        assert_eq!(outcome.pushed_samples, 48_000);
+
+        let final_ev = outcome.coordinator.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false,
+            }
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            1,
+            "finishing drain must skip intermediate partials and run exactly one final decode"
+        );
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(
+            !collected.iter().any(|ev| ev["type"] == "partial"),
+            "no intermediate partial should be emitted once finishing is signaled"
         );
     }
 }

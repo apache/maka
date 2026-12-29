@@ -754,6 +754,13 @@ pub trait VoiceSession: Send {
     /// Current lifecycle state of this session.
     fn state(&self) -> VoiceSessionState;
 
+    /// Optional notification from an external VAD coordinator when speech onset is confirmed.
+    fn on_speech_started(&mut self) {}
+
+    /// Optional notification that capture has stopped and remaining queued audio is only
+    /// being drained for finalization (intermediate partial decodes should be skipped).
+    fn set_finishing(&mut self) {}
+
     /// Push a validated 16 kHz mono PCM16 chunk and return any immediate
     /// `Partial` / `Endpoint` events emitted.
     fn push_audio(

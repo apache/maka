@@ -507,3 +507,121 @@ export function createStreamingDictationTracker(options?: {
     reset,
   };
 }
+
+export interface PreviewViewportOptions {
+  /** Available horizontal width for the preview text in logical points/pixels. */
+  widthPx: number;
+  /** Font size in logical points/pixels. */
+  fontSizePx: number;
+  /** Maximum number of visual lines to keep in view (default 2). */
+  maxLines: number;
+}
+
+export interface SlicedPreviewTail {
+  stableText: string;
+  unstableTail: string;
+  headTrimmed: boolean;
+}
+
+function glyphWidthUnits(ch: string): number {
+  const code = ch.codePointAt(0);
+  if (code === undefined) return 0;
+  if (isCjkOrIdeograph(ch) || code >= 0x1f000) return 2;
+  return 1;
+}
+
+function isAsciiWordChar(ch: string): boolean {
+  return /^[A-Za-z0-9]$/.test(ch);
+}
+
+/**
+ * Anchors a live dictation preview to its trailing edge so long multi-sentence speech
+ * trims from the oldest head with a leading `…` instead of letting CoreText ellipsis
+ * cut off the live `unstableTail` the user is actively speaking.
+ */
+export function slicePreviewTailForViewport(
+  stableText: string,
+  unstableTail: string,
+  options: PreviewViewportOptions,
+): SlicedPreviewTail {
+  const safeWidth = Math.max(120, options.widthPx);
+  const safeFont = Math.max(10, options.fontSizePx);
+  const safeLines = Math.max(1, options.maxLines);
+
+  // Conservative 0.56em half-width factor + 10% wrap slack keeps wrapped text within
+  // maxLines without relying on tail-truncating numberOfLines/textOverflow ellipsis.
+  const unitsPerLine = Math.max(16, Math.floor((safeWidth / (safeFont * 0.56)) * 0.9));
+  const totalBudget = Math.max(16, unitsPerLine * safeLines);
+
+  const stableChars = Array.from(stableText);
+  const unstableChars = Array.from(unstableTail);
+
+  let totalUnits = 0;
+  for (const ch of stableChars) totalUnits += glyphWidthUnits(ch);
+  for (const ch of unstableChars) totalUnits += glyphWidthUnits(ch);
+
+  if (totalUnits <= totalBudget) {
+    return { stableText, unstableTail, headTrimmed: false };
+  }
+
+  // Reserve 2 half-width units for the leading '…' glyph.
+  const keepBudget = Math.max(8, totalBudget - 2);
+
+  let unstableUnits = 0;
+  for (const ch of unstableChars) unstableUnits += glyphWidthUnits(ch);
+
+  if (unstableUnits >= keepBudget) {
+    let used = 0;
+    let start = unstableChars.length;
+    while (start > 0) {
+      const w = glyphWidthUnits(unstableChars[start - 1]!);
+      if (used + w > keepBudget) break;
+      used += w;
+      start -= 1;
+    }
+    const kept = unstableChars.slice(start).join('').replace(/^…+/, '').trimStart();
+    return {
+      stableText: '',
+      unstableTail: '…' + kept,
+      headTrimmed: true,
+    };
+  }
+
+  const stableBudget = keepBudget - unstableUnits;
+  let used = 0;
+  let start = stableChars.length;
+  while (start > 0) {
+    const w = glyphWidthUnits(stableChars[start - 1]!);
+    if (used + w > stableBudget) break;
+    used += w;
+    start -= 1;
+  }
+
+  // Avoid chopping an ASCII word in half at the leading ellipsis when a nearby word
+  // boundary exists.
+  if (
+    start > 0 &&
+    start < stableChars.length &&
+    isAsciiWordChar(stableChars[start - 1]!) &&
+    isAsciiWordChar(stableChars[start]!)
+  ) {
+    const limit = Math.min(stableChars.length, start + 12);
+    for (let i = start; i < limit; i++) {
+      if (/s/.test(stableChars[i]!)) {
+        let nextWord = i + 1;
+        while (nextWord < stableChars.length && /s/.test(stableChars[nextWord]!)) {
+          nextWord += 1;
+        }
+        start = nextWord;
+        break;
+      }
+    }
+  }
+
+  const keptStable = stableChars.slice(start).join('').replace(/^…+/, '').trimStart();
+  return {
+    stableText: keptStable ? '…' + keptStable : '…',
+    unstableTail,
+    headTrimmed: true,
+  };
+}
