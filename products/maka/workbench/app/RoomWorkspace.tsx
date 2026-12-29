@@ -2364,9 +2364,9 @@ export function RoomTimeline(props: {
       await runTimeline(async () => {
         atEnd.set(true);
         publish(await read({ kind: 'tail' }), 'replace');
+        if (alive) scroll?.scrollToEnd({ animated: !reduceMotion() });
         await loadState();
       });
-      if (alive) scroll?.scrollToEnd({ animated: !reduceMotion() });
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     }
