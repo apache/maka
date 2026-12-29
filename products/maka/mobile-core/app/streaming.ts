@@ -38,7 +38,7 @@ function historyPartKey(row: AgentHistoryChunk) {
 }
 
 export function historyBodyKey(row: AgentHistoryChunk) {
-  return JSON.stringify([historyPartKey(row) ?? row.order, row.offset]);
+  return historyPartKey(row) ?? JSON.stringify(row.order);
 }
 
 export interface LiveToolPreview {
@@ -56,7 +56,7 @@ export interface LivePreviewSnapshot {
   runId: string | null;
   thinking: string;
   body: string;
-  bodyParts: { key: string; text: string }[];
+  bodyParts: { key: string; offset: number; text: string }[];
   tools: LiveToolPreview[];
   activity: LiveActivityEntry[];
 }
@@ -434,7 +434,7 @@ export class LivePreviewAccumulator {
           }
         } else if (part.kind === 'body') {
           if (part.text.length > 0)
-            bodyParts.push({ key: JSON.stringify([part.key, part.startBytes]), text: part.text });
+            bodyParts.push({ key: part.key, offset: part.startBytes, text: part.text });
         } else if (part.toolUseId && part.toolName) {
           const tool = {
             toolUseId: part.toolUseId,

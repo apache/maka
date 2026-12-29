@@ -41,6 +41,8 @@ import {
   MenuButton,
   type MenuButtonItem,
   TextView,
+  type TextViewBlock,
+  type TextViewCustomNode,
   type TextViewHeading,
   type TextViewProps,
   type TextViewRef,
@@ -306,6 +308,26 @@ function GalleryThumbnail(props: {
   );
 }
 
+// Use the opening fence's absolute UTF-8 position, not a page-relative slot.
+// Advance incrementally: encoding each prefix would be quadratic on long replies.
+function replySegments(key: string, text: string, offset: number) {
+  let previous = 0;
+  return splitSpecMarkdown(text).map((segment) => {
+    offset += Buffer.byteLength(text.slice(previous, segment.start));
+    previous = segment.start;
+    return { ...segment, key: key + '/' + segment.kind + ':' + offset };
+  });
+}
+
+function collectSpecNodes(blocks: TextViewBlock[], nodes: TextViewCustomNode[]) {
+  for (const block of blocks) {
+    if (block.type === 'custom' && block.name === 'spec') nodes.push(block);
+    else if (block.type === 'list')
+      for (const item of block.items) collectSpecNodes(item.children, nodes);
+    else if ('children' in block && block.children) collectSpecNodes(block.children, nodes);
+  }
+}
+
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
@@ -337,11 +359,17 @@ export function ReplyMarkdown(
     if (!images && !historySpec) return;
     const document = TextView.parse(props.body, props.options, specExtensions);
     if (historySpec) {
-      // Native custom nodes with identical text compare equal during List recycling.
-      let slot = 0;
-      for (const block of document.blocks) {
-        if (block.type === 'custom' && block.name === 'spec') block.data = part + '/s:' + slot++;
-      }
+      const offset = props.sourceOffset ?? 0;
+      const cards = replySegments(part, props.body, offset).filter((s) => s.kind === 'spec');
+      const nodes: TextViewCustomNode[] = [];
+      collectSpecNodes(document.blocks, nodes);
+      for (const note of document.footnotes ?? []) collectSpecNodes(note.children, nodes);
+      // NSH also accepts Markdown constructs outside the streaming grammar.
+      // Never transfer an edit to a different card when the parsers disagree.
+      const aligned =
+        cards.length === nodes.length && cards.every((card, i) => card.source === nodes[i]!.text);
+      for (const [i, node] of nodes.entries())
+        node.data = aligned ? cards[i]!.key : part + '/native:' + offset + ':' + i;
     }
     const gallery = images ? collectReplyImages(document, resolve) : undefined;
     return { document, gallery };
@@ -432,9 +460,7 @@ export function ReplyMarkdown(
   const parts = computed(() => {
     const live = props.part;
     if (typeof live === 'string') return [];
-    return live.flatMap(({ key, text }) =>
-      splitSpecMarkdown(text).map((segment) => ({ ...segment, key: key + '/' + segment.key })),
-    );
+    return live.flatMap(({ key, text, offset }) => replySegments(key, text, offset));
   });
   return (
     <View style={{ gap: 12 }}>

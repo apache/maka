@@ -54,6 +54,7 @@ fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut app = start_form("tests/specForm.tsx", HostChannel::new(), &runtime);
     app.wait_for("text:Pending").unwrap();
+    app.type_text("text:Local note", "Remember").unwrap();
     app.press("role:button[Accept]").unwrap();
     app.wait_for("text:Accepted").unwrap();
     app.press("role:button[Append]").unwrap();
@@ -71,12 +72,42 @@ fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical
     app.wait_for("text:Could not display this interface.")
         .unwrap();
     app.wait_for("text:Accepted").unwrap();
+    assert_eq!(
+        app.screen().input_text("text:Remember").unwrap(),
+        Some("Remember")
+    );
+    assert!(
+        app.shows("Pending"),
+        "top-level card inherited the nested edit"
+    );
     // Reuse the history view with byte-identical Markdown from another message.
     app.press("role:button[Other message]").unwrap();
     app.wait_for("text:Pending").unwrap();
     assert!(!app.screen().matches("text:Accepted").unwrap());
+    assert!(!app.screen().matches("text:Remember").unwrap());
     app.press("role:button[Back]").unwrap();
     app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Load earlier]").unwrap();
+    app.wait_for("text:早些时候").unwrap();
+    assert!(app.shows("Accepted"));
+    assert_eq!(
+        app.screen().input_text("text:Remember").unwrap(),
+        Some("Remember")
+    );
+
+    app.press("role:button[Baka first]").unwrap();
+    app.wait_for("role:button[Baka second]").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Baka second]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    assert!(!app.shows("Accepted"));
+    app.type_text("text:Local note", "Second only").unwrap();
+    app.press("role:button[Baka back]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    assert!(!app.screen().matches("text:Second only").unwrap());
+    app.press("role:button[Baka second]").unwrap();
+    app.wait_for("text:Second only").unwrap();
 }
 
 #[test]

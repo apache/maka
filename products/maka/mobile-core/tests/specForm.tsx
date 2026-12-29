@@ -20,48 +20,86 @@
 import { mount, signal, View } from 'nsh';
 import { createSpecSessions } from '../app/spec/SpecView';
 import { ReplyMarkdown } from '../app/screens/chats/ChatQuotes';
+import { bakaRows } from '../app/screens/chats/bakaTranscript';
 import { installTheme } from '../app/theme/tokens';
 import { ActionButton } from '../app/ui/ActionButton';
 
 const stream = [
   '{"op":"add","path":"/root","value":"card"}',
   '{"op":"add","path":"/state/status","value":"Pending"}',
-  '{"op":"add","path":"/elements/card","value":{"type":"Card","children":["status","accept","extra"]}}',
+  '{"op":"add","path":"/elements/card","value":{"type":"Card","children":["status","accept","note","extra"]}}',
   '{"op":"add","path":"/elements/status","value":{"type":"Text","props":{"text":{"$state":"/status"}}}}',
   '{"op":"add","path":"/elements/accept","value":{"type":"Button","props":{"label":"Accept"},"on":{"press":{"action":"setState","params":{"statePath":"/status","value":"Accepted"}}}}}',
+  '{"op":"add","path":"/elements/note","value":{"type":"TextInput","props":{"placeholder":"Local note"}}}',
   '{"op":"add","path":"/elements/extra","value":{"type":"Text","props":{"text":"New field"}}}',
 ];
 installTheme();
 mount(() => {
   const stage = signal(0);
   const sessions = createSpecSessions();
+  const prefix = '早些时候\n\n';
+  const offset = Buffer.byteLength(prefix);
+  const published = bakaRows(
+    7,
+    [1, 2].map((sequence) => ({
+      sequence,
+      turnId: 'same',
+      text: '~~~spec\n' + stream.join('\n') + '\n~~~',
+    })),
+  ).get('same')!;
   const body = () =>
-    'Review\n\n~~~spec\n' +
-    stream.slice(0, stage() === 0 ? -1 : undefined).join('\n') +
-    (stage() >= 2 ? '\n~~~\n\nEnd of reply' : '');
+    '- Review\n\n  ~~~spec\n  ' +
+    stream.slice(0, stage() === 0 ? -1 : undefined).join('\n  ') +
+    (stage() >= 2 ? '\n  ~~~\n\nEnd of reply\n\n' + published[0]!.text : '');
   const onLink = () => {
     throw new Error('Unexpected link');
   };
   const live = () => {
-    const first = { key: 'A', text: body() };
-    const next = { key: 'B', text: body() };
+    const first = { key: 'A', offset, text: body() };
+    const next = { key: 'B', offset, text: body() };
     return stage() === 2 ? [first, next] : stage() === 3 ? [next] : [first];
   };
   return (
     <View>
       <ActionButton
-        title={['Append', 'Finish', 'Commit first', 'History', 'Other message', 'Back'][stage()]!}
-        onPress={() => stage.set(stage() === 5 ? 4 : stage() + 1)}
+        title={
+          [
+            'Append',
+            'Finish',
+            'Commit first',
+            'History',
+            'Other message',
+            'Back',
+            'Load earlier',
+            'Baka first',
+            'Baka second',
+            'Baka back',
+          ][stage()]!
+        }
+        onPress={() => stage.set(stage() === 9 ? 8 : stage() + 1)}
       />
       <If
         when={stage() < 4}
         else={
-          <ReplyMarkdown
-            sessions={sessions}
-            part={stage() === 5 ? 'B' : 'A'}
-            body={body() + '\n\n~~~spec\ninvalid\n~~~'}
-            onLink={onLink}
-          />
+          <If
+            when={stage() >= 8}
+            else={
+              <ReplyMarkdown
+                sessions={sessions}
+                part={stage() === 5 ? 'B' : 'A'}
+                sourceOffset={stage() === 7 ? 0 : offset}
+                body={(stage() === 7 ? prefix : '') + body() + '\n\n~~~spec\ninvalid\n~~~'}
+                onLink={onLink}
+              />
+            }
+          >
+            <ReplyMarkdown
+              sessions={sessions}
+              part={published[stage() - 8]!.key}
+              body={published[stage() - 8]!.text}
+              onLink={onLink}
+            />
+          </If>
         }
       >
         <ReplyMarkdown
