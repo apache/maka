@@ -86,7 +86,7 @@ pub(crate) async fn session_source(
     let input = SourceCursor::resolve(input)?;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     check_cancelled(scope)?;

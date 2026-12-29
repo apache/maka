@@ -78,7 +78,7 @@ pub(in crate::service) async fn read(
 ) -> Result<ui::HistoryRequestContext, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let item = tree

@@ -586,6 +586,39 @@ async fn recall_head_digest_mismatch_recovers_on_search_and_catch_up() {
 }
 
 #[tokio::test]
+async fn live_history_catches_up_only_to_the_requested_cut() {
+    use maka_agent_state::session_history::source_tree::SourceTree;
+
+    let fx = RecallHeadFixture::open().await;
+    let session = "ma_pinned_history";
+    fx.create_session(session, 1_000).await;
+    let history = fx.store.session_history(fx.owner.clone(), session.into());
+    fx.append_turn(session, "t-1", "first", 2_000).await;
+    let first = history.capture().await.unwrap();
+    fx.append_turn(session, "t-2", "second", 3_000).await;
+    let latest = history.capture().await.unwrap();
+    assert!(latest.through_sequence > first.through_sequence);
+
+    let tree = SourceTree::live(&history, &first).await.unwrap();
+    let rows = tree.positions(None, false, false, 10).await.unwrap();
+    assert!(!rows.is_empty());
+    let pinned = head(&fx, session).await.unwrap();
+    assert_eq!(pinned.0 as u64, first.through_sequence);
+
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(
+        SourceTree::live_with_stop(&history, &latest, Some(&stop))
+            .await
+            .is_err()
+    );
+    assert_eq!(head(&fx, session).await.unwrap(), pinned);
+
+    let tree = SourceTree::live(&history, &latest).await.unwrap();
+    assert!(tree.positions(None, false, false, 10).await.unwrap().len() > rows.len());
+}
+
+#[tokio::test]
 async fn recall_head_divergence_recovers_on_cut_scoped_reads() {
     let fx = RecallHeadFixture::open().await;
     let session = "ma_head_cut_scoped_reads";

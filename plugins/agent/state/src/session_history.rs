@@ -603,17 +603,26 @@ impl SessionHistory {
         self.query_hot(ToolCall(self.clone(), cut.clone(), run, key.clone()))
             .await
     }
+    async fn ensure_recall(
+        &self,
+        cut: &HistoryCut,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<(), StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(cut.through_sequence),
+            stop,
+        )
+        .await
+    }
     pub async fn tool_position(
         &self,
         cut: &HistoryCut,
         id: &str,
     ) -> Result<Option<maka_agent_facts::history::RowPosition>, StoreError> {
-        crate::recall::ensure_session_caught_up(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-        )
-        .await?;
+        self.ensure_recall(cut, None).await?;
         self.query_hot(ToolPosition(self.clone(), cut.clone(), id.into()))
             .await
     }
@@ -624,12 +633,7 @@ impl SessionHistory {
         after: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
-        crate::recall::ensure_session_caught_up(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-        )
-        .await?;
+        self.ensure_recall(cut, None).await?;
         self.query_hot(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
             .await
     }

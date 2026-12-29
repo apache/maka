@@ -205,7 +205,7 @@ pub(super) async fn transcript(
     use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|e| e.to_string())?;
     let item = tree
@@ -282,7 +282,7 @@ pub(super) async fn images(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let item = tree
@@ -345,7 +345,7 @@ pub(super) async fn requests(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let (item, order) = tree
@@ -448,9 +448,13 @@ async fn window(
     baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
-    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
+        history,
+        cut,
+        Some(&scope.cancellation),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     tree_window_inner(
         &tree,
         Some(cut.through_sequence),
@@ -1525,12 +1529,13 @@ pub(crate) enum BoundedReadableContext {
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
 
 async fn open_context_tree(
+    stop: &tokio_util::sync::CancellationToken,
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
 ) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
     use maka_agent_state::session_history::source_tree::SourceTree;
-    let mut tree = SourceTree::live(history, cut)
+    let mut tree = SourceTree::live_with_stop(history, cut, Some(stop))
         .await
         .map_err(|error| error.to_string())?;
     if let Some(run) = after_run {
@@ -1673,7 +1678,7 @@ pub(crate) async fn readable_context_into(
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(stop, history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     loop {
@@ -2198,7 +2203,7 @@ async fn produce_external_history_chunks(
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(&history, &cut, after_run).await?;
+    let tree = open_context_tree(&stop, &history, &cut, after_run).await?;
     let mut tree_anchor = resume.anchor;
     let mut include_first_anchor = resume.anchor_inclusive;
     let mut skip_first_row_bytes = resume.in_row_byte_offset;
@@ -2764,7 +2769,7 @@ pub(crate) async fn readable_context_tail(
     max_bytes: usize,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ReadableContextTail, String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(stop, history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     let mut entries = Vec::new();

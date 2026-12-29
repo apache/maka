@@ -424,10 +424,13 @@ pub(crate) async fn read_attachment_bytes(
             let history = scoped_state(owner, scope)?
                 .session_history(owner.run_owner(), session_id.to_owned());
             let cut = cut(&history, Some(*through)).await?;
-            let tree =
-                maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
+                &history,
+                &cut,
+                Some(stop),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             let selected = source::selected(
                 &tree,
                 position,
@@ -852,10 +855,13 @@ pub(crate) async fn attachment_chunk(
             let history = scoped_state(owner, scope)?
                 .session_history(owner.run_owner(), session_id.to_owned());
             let cut = cut(&history, Some(*through)).await?;
-            let tree =
-                maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
+                &history,
+                &cut,
+                Some(&scope.cancellation),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             let selected = source::selected(
                 &tree,
                 position,
@@ -996,10 +1002,13 @@ pub(crate) async fn attachment_image(
             let history = scoped_state(owner, scope)?
                 .session_history(owner.run_owner(), input.session_id.clone());
             let cut = cut(&history, Some(*through)).await?;
-            let tree =
-                maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
+                &history,
+                &cut,
+                Some(&scope.cancellation),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             let selected = source::selected(
                 &tree,
                 position,
@@ -1082,9 +1091,13 @@ pub(crate) async fn tool_image(
 ) -> Result<ui::ToolImagePage, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
+        &history,
+        &cut,
+        Some(&scope.cancellation),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let selected = source::selected(
         &tree,
         &input.position,
