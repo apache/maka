@@ -511,6 +511,7 @@ pub struct MediaSource {
     pub bytes: SourceBytes,
     pub media_type: TextSource,
     pub detail: Option<TextSource>,
+    pub degradable: bool,
 }
 
 pub type NextRecipe<'a, T> = Pin<Box<dyn Future<Output = io::Result<Option<T>>> + Send + 'a>>;
@@ -617,6 +618,7 @@ pub enum MessageRecipe {
     },
     User {
         is_pinned_memory: bool,
+        degradable_media: bool,
         content: Arc<dyn RecipeSource<ContentRecipe>>,
         provider_options: Option<JsonSource>,
     },
@@ -636,6 +638,16 @@ impl MessageRecipe {
             self,
             Self::User {
                 is_pinned_memory: true,
+                ..
+            }
+        )
+    }
+
+    pub fn degradable_media(&self) -> bool {
+        matches!(
+            self,
+            Self::User {
+                degradable_media: true,
                 ..
             }
         )
