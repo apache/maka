@@ -21,7 +21,10 @@
 
 use super::source::{self, SourceFragment as F, SourceItem};
 use crate::ModelError;
-use crate::adapters::responses::files::{self, StagedFiles};
+use crate::adapters::responses::{
+    files::{self, StagedFiles},
+    request::freeform_tools,
+};
 use bytes::Bytes;
 use maka_agent_facts::{
     configuration::MediaTransportCapabilities,
@@ -531,6 +534,7 @@ async fn encode_message(
     staged: Option<&StagedFiles>,
     budget: Arc<dyn SourceBudget>,
 ) -> Result<Vec<SourceItem>, ModelError> {
+    let freeform = freeform_tools(plaintext, options);
     let namespace = if plaintext.is_some() {
         "openResponses"
     } else {
@@ -779,7 +783,7 @@ async fn encode_message(
                                 }
                                 _ => false,
                             };
-                        let custom = custom_source && plaintext.is_none();
+                        let custom = custom_source && freeform;
                         let kind = if custom {
                             "custom_tool_call"
                         } else {
@@ -806,7 +810,6 @@ async fn encode_message(
                             ),
                             ToolInputRecipe::Json(value)
                                 if custom_source
-                                    && plaintext.is_some()
                                     && source::escaped_equals(
                                         &tool_name,
                                         b"exec",
@@ -835,7 +838,7 @@ async fn encode_message(
                             ("name", text(tool_name)),
                             (if custom { "input" } else { "arguments" }, payload),
                         ];
-                        let replay = if plaintext.is_none() {
+                        let replay = if plaintext.is_none() && (custom || !custom_source) {
                             field(&provider_options, &["openai", "responsesReplay"], &budget)
                                 .await?
                         } else {
@@ -960,7 +963,7 @@ async fn encode_message(
                 tokio::task::coop::consume_budget().await;
                 let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
                 sub_idx += 1;
-                let custom = result.call_kind == ToolCallKind::Custom && plaintext.is_none();
+                let custom = result.call_kind == ToolCallKind::Custom && freeform;
                 if result.kind == ToolResultKind::Notification {
                     let mut owned = 0;
                     let parts = super::chat_source::notification_content(
