@@ -510,14 +510,29 @@ impl Owner {
                     .map(|run| (id.clone(), run))
             })
             .collect();
-        let consumed = if awaiting.is_empty() {
-            BTreeSet::new()
+        let (consumed, orphaned) = if awaiting.is_empty() {
+            (BTreeSet::new(), BTreeSet::new())
         } else {
-            self.durable
+            let consumed = self
+                .durable
                 .queue()
-                .consumed_worker_reports(baka.clone(), awaiting)
+                .consumed_worker_reports(baka.clone(), awaiting.clone())
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let unconsumed: Vec<_> = awaiting
+                .into_iter()
+                .filter(|(_, run)| !consumed.contains(run))
+                .collect();
+            let orphaned = if unconsumed.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.durable
+                    .queue()
+                    .orphaned_worker_reports(baka.clone(), unconsumed)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            (consumed, orphaned)
         };
         let worker_ids: Vec<String> = watches
             .iter()
@@ -565,9 +580,14 @@ impl Owner {
                         .await?;
                     continue;
                 }
+                let recoverable_orphan = watch.report == Report::Pending
+                    && watch.notified == Some(run)
+                    && !snapshot.member.working
+                    && snapshot.terminal.is_some()
+                    && orphaned.contains(&run);
                 if watch.mode == WorkMode::Direct
                     || snapshot.member.archived
-                    || watch.notified == Some(run)
+                    || (watch.notified == Some(run) && !recoverable_orphan)
                 {
                     continue;
                 }
@@ -649,8 +669,14 @@ impl Owner {
                     .then(|| (worker.clone(), latest.run));
                     self.settle_worker(&baka, &worker, Some(revision), watch, mark_read)
                         .await?;
+                    continue;
                 }
-                continue;
+                if !(watch.report == Report::Pending
+                    && orphaned.contains(&latest.run)
+                    && latest.terminal.is_some())
+                {
+                    continue;
+                }
             }
             let source = WakeSource {
                 worker,
@@ -774,10 +800,9 @@ impl Owner {
             if self
                 .durable
                 .queue()
-                .entry(baka.clone(), reported)
+                .has_effective_entry(baka.clone(), reported)
                 .await
                 .map_err(|e| e.to_string())?
-                .is_some()
             {
                 if !self.remember(&wake, watch).await? {
                     outcome.needs_poll_retry |= self.owns(worker);
@@ -1086,6 +1111,14 @@ impl Owner {
     }
 
     async fn remember(&self, wake: &WakeSource, watch: Watch) -> Result<bool, String> {
+        let expected_report = if watch.mode == WorkMode::Delegated {
+            Report::Pending
+        } else {
+            Report::Idle
+        };
+        if watch.notified == Some(wake.run) && watch.report == expected_report {
+            return Ok(true);
+        }
         match self
             .baka
             .mark_notified(&wake.worker, Some(wake.revision), watch, wake.run)
@@ -3648,6 +3681,967 @@ mod tests {
             "an active run must not produce a terminal worker notification"
         );
 
+        fx.close().await;
+    }
+    #[tokio::test]
+    async fn steering_interrupt_handoff_settles_baka_work_item_after_successor_completes() {
+        use maka_agent_facts::{
+            durable::FactId,
+            input::{DeliveredMessage, MessageInput},
+            message::{
+                MessageDisposition, Placement as MessagePlacement, RootSourceMessage,
+                finished_run_identity,
+            },
+        };
+        use maka_agent_state::queue::{
+            Consume, Followup, Placement as QueuePlacement, PreparedEnqueue, PreparedRequest,
+            QueueCommand, QueueEdit, RequestId,
+        };
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("w_handoff_settle");
+        fx.create_worker_from(&baka, &worker, "Steering Handoff", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let _ordered = fx.owner.runs.ordered(&baka).await;
+        let (worker_run, successor_run) = {
+            let _runs = fx.owner.runs.state().await;
+            let worker_run = fx.admit_run(&worker, 100).await;
+            fx.finish_run(worker_run, Terminal::Completed, 101).await;
+
+            let report_id = finished_run_identity(&worker, worker_run);
+            let first_baka_run = fx
+                .admit_queued_message(&baka, &report_id, &format!("m_{report_id}"), 110)
+                .await;
+            fx.owner
+                .baka
+                .mark_completion(&worker, worker_run)
+                .await
+                .expect("mark completion");
+
+            let first_view = fx
+                .owner
+                .durable
+                .frontier(first_baka_run)
+                .await
+                .expect("first view");
+            let mut handoff_spec = first_view.spec.clone();
+            handoff_spec.turn_id = Uuid::new_v4().to_string();
+            handoff_spec.trigger = Trigger::Message {
+                message_id: "m_steering_handoff".into(),
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content: "interrupt baka".to_owned().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })
+            .expect("input");
+            let reference = input.reference().clone();
+            handoff_spec.input = reference.clone();
+            handoff_spec.system_prompt = reference.clone();
+            handoff_spec.tool_selection = reference.clone();
+            if let BackendSpec::Model { descriptor, .. } = &mut handoff_spec.backend {
+                *descriptor = reference.clone();
+            }
+            let msg: MessageInput = "interrupt baka".to_owned().into();
+            let source = ContentBlob::json(&RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: "m_steering_handoff".into(),
+                    origin: None,
+                    submitted_content_digest: msg.content_digest().expect("digest"),
+                    content: msg.clone(),
+                },
+                unprepared_content: msg,
+                submitted_placement: MessagePlacement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            })
+            .expect("source");
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev");
+            fx.store
+                .data_writer()
+                .expect("writer")
+                .write(PreparedEnqueue {
+                    session: baka.clone(),
+                    command: QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(120),
+                        expected_revision: rev,
+                        edit: QueueEdit::Enqueue {
+                            request: Box::new(PreparedRequest {
+                                id: RequestId("steering_handoff".into()),
+                                message_id: "m_steering_handoff".into(),
+                                enqueue_memory_epoch: None,
+                                source: source.reference().clone(),
+                                resources: reference,
+                                spec: handoff_spec.clone(),
+                                required_tools: Default::default(),
+                            }),
+                            placement: QueuePlacement::Followup,
+                        },
+                    },
+                    contents: vec![input.clone(), source],
+                    followup: Some(Followup::Interrupt {
+                        run: first_baka_run,
+                        stop: FactId::new(),
+                    }),
+                })
+                .await
+                .expect("interrupt enqueue");
+            fx.finish_run(first_baka_run, Terminal::Cancelled, 121)
+                .await;
+
+            let rev_after = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev after");
+            let successor_run = fx
+                .owner
+                .durable
+                .admit(
+                    maka_agent_state::Admission::new(handoff_spec, UnixMillis(122), vec![input])
+                        .with_queue(Consume {
+                            session: baka.clone(),
+                            requests: vec![RequestId("steering_handoff".into())],
+                            expected_revision: rev_after,
+                        }),
+                )
+                .await
+                .expect("admit successor")
+                .facts[0]
+                .run;
+            (worker_run, successor_run)
+        };
+        let _ = worker_run;
+
+        fx.owner.wake_baka_pass().await.expect("wake while running");
+        let items = fx.owner.baka_work_items().await.expect("work items");
+        let item = items
+            .items
+            .iter()
+            .find(|item| item.members[0].session_id == worker)
+            .expect("worker item");
+        assert_eq!(item.bucket, WorkBucket::InProgress);
+
+        fx.finish_run(successor_run, Terminal::Completed, 130).await;
+        fx.owner.wake_baka_pass().await.expect("wake after settle");
+        let items = fx.owner.baka_work_items().await.expect("work items");
+        let item = items
+            .items
+            .iter()
+            .find(|item| item.members[0].session_id == worker)
+            .expect("worker item");
+        assert_eq!(item.bucket, WorkBucket::Done);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn non_baka_parent_stopped_by_steering_interrupt_receives_completion_as_followup() {
+        use maka_agent_facts::{
+            durable::FactId,
+            input::{DeliveredMessage, MessageInput},
+            message::{
+                MessageDisposition, Placement as MessagePlacement, RootSourceMessage,
+                finished_run_identity,
+            },
+        };
+        use maka_agent_state::queue::{
+            Followup, Placement as QueuePlacement, PreparedEnqueue, PreparedRequest, QueueCommand,
+            QueueEdit, RequestId,
+        };
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka_template = fx.open_baka().await;
+        let parent = fx.session_id("parent_non_baka");
+        let worker = fx.session_id("worker_non_baka");
+        fx.create_worker_from(&baka_template, &parent, "Parent", None)
+            .await;
+        fx.create_worker_from(&parent, &worker, "Child", None).await;
+
+        let worker_run = {
+            let _ordered = fx.owner.runs.ordered(&parent).await;
+            let parent_run = fx.admit_run(&parent, 110).await;
+            let parent_view = fx
+                .owner
+                .durable
+                .frontier(parent_run)
+                .await
+                .expect("parent view");
+            let parent_resolved = fx.owner.session(&parent).await.expect("parent resolved");
+            let worker_run = fx
+                .admit_queued_message(&worker, "req_child", "msg_child", 120)
+                .await;
+            fx.finish_run(worker_run, Terminal::Completed, 121).await;
+
+            fx.store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker,
+                    "msg_child",
+                    &parent,
+                    json!({
+                        "source": {
+                            "sessionId": parent,
+                            "turnId": parent_view.spec.turn_id,
+                            "runId": parent_run,
+                        },
+                        "model": {
+                            "connectionId": fx.connection_id,
+                            "modelId": TEST_MODEL,
+                        },
+                        "workspace": parent_resolved.configuration.workspace,
+                        "binding": parent_resolved.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register completion");
+
+            let mut steer_spec = parent_view.spec.clone();
+            steer_spec.turn_id = Uuid::new_v4().to_string();
+            steer_spec.trigger = Trigger::Message {
+                message_id: "m_parent_interrupt".into(),
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content: "interrupt parent".to_owned().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })
+            .expect("input");
+            let reference = input.reference().clone();
+            steer_spec.input = reference.clone();
+            steer_spec.system_prompt = reference.clone();
+            steer_spec.tool_selection = reference.clone();
+            if let BackendSpec::Model { descriptor, .. } = &mut steer_spec.backend {
+                *descriptor = reference.clone();
+            }
+            let msg: MessageInput = "interrupt parent".to_owned().into();
+            let source = ContentBlob::json(&RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: "m_parent_interrupt".into(),
+                    origin: None,
+                    submitted_content_digest: msg.content_digest().expect("digest"),
+                    content: msg.clone(),
+                },
+                unprepared_content: msg,
+                submitted_placement: MessagePlacement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            })
+            .expect("source");
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(parent.clone())
+                .await
+                .expect("rev");
+            fx.store
+                .data_writer()
+                .expect("writer")
+                .write(PreparedEnqueue {
+                    session: parent.clone(),
+                    command: QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(130),
+                        expected_revision: rev,
+                        edit: QueueEdit::Enqueue {
+                            request: Box::new(PreparedRequest {
+                                id: RequestId("parent_interrupt".into()),
+                                message_id: "m_parent_interrupt".into(),
+                                enqueue_memory_epoch: None,
+                                source: source.reference().clone(),
+                                resources: reference,
+                                spec: steer_spec,
+                                required_tools: Default::default(),
+                            }),
+                            placement: QueuePlacement::Followup,
+                        },
+                    },
+                    contents: vec![input, source],
+                    followup: Some(Followup::Interrupt {
+                        run: parent_run,
+                        stop: FactId::new(),
+                    }),
+                })
+                .await
+                .expect("stop parent with steering_interrupt");
+            fx.finish_run(parent_run, Terminal::Cancelled, 131).await;
+            worker_run
+        };
+
+        fx.owner
+            .deliver_completions_at(140)
+            .await
+            .expect("deliver completions");
+        let comp_id = RequestId(finished_run_identity(&worker, worker_run));
+        let queued = fx
+            .owner
+            .durable
+            .queue()
+            .entry(parent.clone(), comp_id)
+            .await
+            .expect("queue entry")
+            .expect("completion must be preserved for a STEERING_INTERRUPT parent");
+        assert_eq!(queued.placement, QueuePlacement::Followup);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn wake_baka_pass_recovers_orphaned_cancelled_completion_once_and_settles() {
+        use maka_agent_facts::{
+            durable::FactId,
+            input::{DeliveredMessage, MessageInput},
+            message::{
+                MessageDisposition, MessageOrigin, Placement as MessagePlacement,
+                RootSourceMessage, finished_run_identity,
+            },
+        };
+        use maka_agent_state::queue::{
+            Consume, Followup, MessageResolution, Placement as QueuePlacement, PreparedEnqueue,
+            PreparedRequest, QueueCommand, QueueEdit, RequestId,
+        };
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        fx.complete_run(&baka, 100).await;
+
+        let orphan_worker = fx.session_id("w_orphan");
+        let claimed_worker = fx.session_id("w_claimed");
+        for (worker, title) in [
+            (&orphan_worker, "Orphan Worker"),
+            (&claimed_worker, "Claimed Worker"),
+        ] {
+            fx.create_worker_from(&baka, worker, title, Some(&baka))
+                .await;
+            fx.watch_worker(worker, None).await;
+        }
+        let orphan_run = fx.admit_run(&orphan_worker, 110).await;
+        fx.finish_run(orphan_run, Terminal::Completed, 111).await;
+        let claimed_run = fx.admit_run(&claimed_worker, 112).await;
+        fx.finish_run(claimed_run, Terminal::Completed, 113).await;
+
+        let enqueue_comp = |worker: &str,
+                            run: RunId,
+                            caller: RunId,
+                            caller_view: maka_agent_state::fold::RunView,
+                            at: i64| {
+            let fx = &fx;
+            let baka = baka.clone();
+            let worker = worker.to_owned();
+            async move {
+                let comp_id = finished_run_identity(&worker, run);
+                let mut spec = caller_view.spec.clone();
+                spec.turn_id = Uuid::new_v4().to_string();
+                spec.trigger = Trigger::Message {
+                    message_id: format!("m_{comp_id}"),
+                };
+                let input = ContentBlob::json(&RunInput::Message {
+                    content: "completion".to_owned().into(),
+                    request_fingerprint: None,
+                    source_messages: vec![],
+                })
+                .expect("input");
+                let reference = input.reference().clone();
+                spec.input = reference.clone();
+                spec.system_prompt = reference.clone();
+                spec.tool_selection = reference.clone();
+                if let BackendSpec::Model { descriptor, .. } = &mut spec.backend {
+                    *descriptor = reference.clone();
+                }
+                let msg: MessageInput = "completion".to_owned().into();
+                let source = ContentBlob::json(&RootSourceMessage {
+                    message: DeliveredMessage {
+                        message_id: format!("m_{comp_id}"),
+                        origin: Some(MessageOrigin::SessionCompletion {
+                            session_id: worker.clone(),
+                            message_id: "m_worker".into(),
+                        }),
+                        submitted_content_digest: msg.content_digest().expect("digest"),
+                        content: msg.clone(),
+                    },
+                    unprepared_content: msg,
+                    submitted_placement: MessagePlacement::NextTurn,
+                    disposition: MessageDisposition::Followup,
+                    submitted_intent: None,
+                    from_channel: false,
+                })
+                .expect("source");
+                let rev = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .revision(baka.clone())
+                    .await
+                    .expect("rev");
+                fx.owner
+                    .durable
+                    .queue()
+                    .execute(
+                        baka,
+                        QueueCommand {
+                            id: FactId::new(),
+                            at: UnixMillis(at),
+                            expected_revision: rev,
+                            edit: QueueEdit::Enqueue {
+                                request: Box::new(PreparedRequest {
+                                    id: RequestId(comp_id.clone()),
+                                    message_id: format!("m_{comp_id}"),
+                                    enqueue_memory_epoch: None,
+                                    source: source.reference().clone(),
+                                    resources: reference,
+                                    spec,
+                                    required_tools: Default::default(),
+                                }),
+                                placement: QueuePlacement::Completion { caller },
+                            },
+                        },
+                        vec![input, source],
+                    )
+                    .await
+                    .expect("enqueue comp");
+                RequestId(comp_id)
+            }
+        };
+
+        // 1. Historical orphan: Placement::Completion whose caller stopped via STEERING_INTERRUPT,
+        // cancelled before delivery (accepted_run IS NULL) by pre-fix stop_completions.
+        {
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            let interrupted_caller = fx.admit_run(&baka, 115).await;
+            let caller_view = fx
+                .owner
+                .durable
+                .frontier(interrupted_caller)
+                .await
+                .expect("caller view");
+            let orphan_comp = enqueue_comp(
+                &orphan_worker,
+                orphan_run,
+                interrupted_caller,
+                caller_view.clone(),
+                120,
+            )
+            .await;
+
+            let mut steer_spec = caller_view.spec.clone();
+            steer_spec.turn_id = Uuid::new_v4().to_string();
+            steer_spec.trigger = Trigger::Message {
+                message_id: "m_orphan_interrupt".into(),
+            };
+            let steer_input = ContentBlob::json(&RunInput::Message {
+                content: "interrupt baka".to_owned().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })
+            .expect("steer input");
+            let steer_ref = steer_input.reference().clone();
+            steer_spec.input = steer_ref.clone();
+            steer_spec.system_prompt = steer_ref.clone();
+            steer_spec.tool_selection = steer_ref.clone();
+            if let BackendSpec::Model { descriptor, .. } = &mut steer_spec.backend {
+                *descriptor = steer_ref.clone();
+            }
+            let steer_msg: MessageInput = "interrupt baka".to_owned().into();
+            let steer_source = ContentBlob::json(&RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: "m_orphan_interrupt".into(),
+                    origin: None,
+                    submitted_content_digest: steer_msg.content_digest().expect("digest"),
+                    content: steer_msg.clone(),
+                },
+                unprepared_content: steer_msg,
+                submitted_placement: MessagePlacement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            })
+            .expect("steer source");
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev");
+            fx.store
+                .data_writer()
+                .expect("writer")
+                .write(PreparedEnqueue {
+                    session: baka.clone(),
+                    command: QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(121),
+                        expected_revision: rev,
+                        edit: QueueEdit::Enqueue {
+                            request: Box::new(PreparedRequest {
+                                id: RequestId("orphan_interrupt".into()),
+                                message_id: "m_orphan_interrupt".into(),
+                                enqueue_memory_epoch: None,
+                                source: steer_source.reference().clone(),
+                                resources: steer_ref,
+                                spec: steer_spec.clone(),
+                                required_tools: Default::default(),
+                            }),
+                            placement: QueuePlacement::Followup,
+                        },
+                    },
+                    contents: vec![steer_input.clone(), steer_source],
+                    followup: Some(Followup::Interrupt {
+                        run: interrupted_caller,
+                        stop: FactId::new(),
+                    }),
+                })
+                .await
+                .expect("steering interrupt");
+            fx.finish_run(interrupted_caller, Terminal::Cancelled, 122)
+                .await;
+
+            // Simulate pre-fix stop_completions retracting orphan_comp before delivery.
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev");
+            fx.owner
+                .durable
+                .queue()
+                .execute(
+                    baka.clone(),
+                    QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(123),
+                        expected_revision: rev,
+                        edit: QueueEdit::Retract {
+                            request: orphan_comp,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .expect("simulate pre-fix cancellation");
+
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev");
+            let handoff_run = fx
+                .owner
+                .durable
+                .admit(
+                    maka_agent_state::Admission::new(
+                        steer_spec,
+                        UnixMillis(124),
+                        vec![steer_input],
+                    )
+                    .with_queue(Consume {
+                        session: baka.clone(),
+                        requests: vec![RequestId("orphan_interrupt".into())],
+                        expected_revision: rev,
+                    }),
+                )
+                .await
+                .expect("admit handoff")
+                .facts[0]
+                .run;
+            fx.finish_run(handoff_run, Terminal::Completed, 125).await;
+        }
+        fx.owner
+            .baka
+            .mark_completion(&orphan_worker, orphan_run)
+            .await
+            .expect("mark orphan pending");
+
+        // 2. Control: claimed completion (state='cancelled' AND accepted_run IS NOT NULL) where the
+        // reader run was cancelled must NOT be treated as an orphan.
+        {
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            let reader_run = fx.admit_run(&baka, 126).await;
+            let reader_view = fx
+                .owner
+                .durable
+                .frontier(reader_run)
+                .await
+                .expect("reader view");
+            let claimed_comp =
+                enqueue_comp(&claimed_worker, claimed_run, reader_run, reader_view, 127).await;
+            let rev = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev");
+            fx.owner
+                .durable
+                .queue()
+                .execute(
+                    baka.clone(),
+                    QueueCommand {
+                        id: FactId::new(),
+                        at: UnixMillis(128),
+                        expected_revision: rev,
+                        edit: QueueEdit::ClaimCompletion {
+                            request: claimed_comp,
+                            reader: reader_run,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .expect("claim completion");
+            fx.finish_run(reader_run, Terminal::Cancelled, 129).await;
+        }
+        fx.owner
+            .baka
+            .mark_completion(&claimed_worker, claimed_run)
+            .await
+            .expect("mark claimed pending");
+
+        // Keep an unrelated active run on Baka while testing wake-pass queueing so
+        // admit_notification leaves the replacement wake Pending until this test admits it.
+        let active_baka_run = {
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            fx.admit_run(&baka, 130).await
+        };
+
+        fx.owner
+            .wake_baka_pass()
+            .await
+            .expect("first orphan recovery pass");
+        let orphan_wake = wake_request_id(&orphan_worker, orphan_run);
+        assert_eq!(
+            fx.owner
+                .durable
+                .queue()
+                .resolve_message(baka.clone(), format!("m_{}", orphan_wake.0))
+                .await
+                .expect("resolve orphan wake"),
+            MessageResolution::Pending,
+            "orphan watch must receive a replacement baka_worker wake"
+        );
+        let claimed_wake = wake_request_id(&claimed_worker, claimed_run);
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(baka.clone(), claimed_wake)
+                .await
+                .expect("claimed wake entry")
+                .is_none(),
+            "claimed completion with accepted_run IS NOT NULL must not be re-emitted as an orphan"
+        );
+
+        let rev_after_recovery = fx
+            .owner
+            .durable
+            .queue()
+            .revision(baka.clone())
+            .await
+            .expect("rev after recovery");
+        fx.owner
+            .wake_baka_pass()
+            .await
+            .expect("second pass must be idempotent");
+        assert_eq!(
+            fx.owner
+                .durable
+                .queue()
+                .revision(baka.clone())
+                .await
+                .expect("rev after second pass"),
+            rev_after_recovery,
+            "orphan recovery must enqueue the replacement wake at most once"
+        );
+
+        {
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            fx.finish_run(active_baka_run, Terminal::Completed, 149)
+                .await;
+            let wake_entry = fx
+                .owner
+                .durable
+                .queue()
+                .entry(baka.clone(), orphan_wake.clone())
+                .await
+                .expect("wake entry")
+                .expect("queued wake entry");
+            let wake_run = fx
+                .owner
+                .durable
+                .admit(
+                    maka_agent_state::Admission::new(
+                        wake_entry.request.spec,
+                        UnixMillis(150),
+                        vec![],
+                    )
+                    .with_queue(Consume {
+                        session: baka.clone(),
+                        requests: vec![orphan_wake],
+                        expected_revision: rev_after_recovery,
+                    }),
+                )
+                .await
+                .expect("admit replacement wake")
+                .facts[0]
+                .run;
+            fx.finish_run(wake_run, Terminal::Completed, 151).await;
+        }
+
+        fx.owner
+            .wake_baka_pass()
+            .await
+            .expect("settle after replacement wake completes");
+        let items = fx.owner.baka_work_items().await.expect("work items");
+        let orphan_item = items
+            .items
+            .iter()
+            .find(|item| item.members[0].session_id == orphan_worker)
+            .expect("orphan item");
+        assert_eq!(orphan_item.bucket, WorkBucket::Done);
+        let claimed_item = items
+            .items
+            .iter()
+            .find(|item| item.members[0].session_id == claimed_worker)
+            .expect("claimed item");
+        assert_eq!(claimed_item.bucket, WorkBucket::InProgress);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_stop_cancelled_completion_is_not_resurrected_by_baka_wake_pass() {
+        use maka_agent_facts::{
+            durable::{FactId, StopRequester},
+            input::{DeliveredMessage, MessageInput},
+            message::{
+                MessageDisposition, MessageOrigin, Placement as MessagePlacement,
+                RootSourceMessage, finished_run_identity,
+            },
+        };
+        use maka_agent_state::queue::{
+            MessageResolution, Placement as QueuePlacement, PreparedRequest, QueueCommand,
+            QueueEdit, RequestId,
+        };
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        fx.complete_run(&baka, 100).await;
+
+        let pending_worker = fx.session_id("w_session_stop_pending");
+        let unnotified_worker = fx.session_id("w_session_stop_unnotified");
+        for (worker, title) in [
+            (&pending_worker, "Session Stopped Pending"),
+            (&unnotified_worker, "Session Stopped Unnotified"),
+        ] {
+            fx.create_worker_from(&baka, worker, title, Some(&baka))
+                .await;
+            fx.watch_worker(worker, None).await;
+        }
+        let pending_run = fx.admit_run(&pending_worker, 110).await;
+        fx.finish_run(pending_run, Terminal::Completed, 111).await;
+        let unnotified_run = fx.admit_run(&unnotified_worker, 112).await;
+        fx.finish_run(unnotified_run, Terminal::Completed, 113)
+            .await;
+
+        {
+            let _ordered = fx.owner.runs.ordered(&baka).await;
+            let caller_run = fx.admit_run(&baka, 115).await;
+            let caller_view = fx
+                .owner
+                .durable
+                .frontier(caller_run)
+                .await
+                .expect("caller view");
+
+            for (worker, run, at) in [
+                (&pending_worker, pending_run, 120),
+                (&unnotified_worker, unnotified_run, 121),
+            ] {
+                let comp_id = finished_run_identity(worker, run);
+                let mut spec = caller_view.spec.clone();
+                spec.turn_id = Uuid::new_v4().to_string();
+                spec.trigger = Trigger::Message {
+                    message_id: format!("m_{comp_id}"),
+                };
+                let input = ContentBlob::json(&RunInput::Message {
+                    content: "completion".to_owned().into(),
+                    request_fingerprint: None,
+                    source_messages: vec![],
+                })
+                .expect("input");
+                let reference = input.reference().clone();
+                spec.input = reference.clone();
+                spec.system_prompt = reference.clone();
+                spec.tool_selection = reference.clone();
+                if let BackendSpec::Model { descriptor, .. } = &mut spec.backend {
+                    *descriptor = reference.clone();
+                }
+                let msg: MessageInput = "completion".to_owned().into();
+                let source = ContentBlob::json(&RootSourceMessage {
+                    message: DeliveredMessage {
+                        message_id: format!("m_{comp_id}"),
+                        origin: Some(MessageOrigin::SessionCompletion {
+                            session_id: worker.clone(),
+                            message_id: "m_worker".into(),
+                        }),
+                        submitted_content_digest: msg.content_digest().expect("digest"),
+                        content: msg.clone(),
+                    },
+                    unprepared_content: msg,
+                    submitted_placement: MessagePlacement::NextTurn,
+                    disposition: MessageDisposition::Followup,
+                    submitted_intent: None,
+                    from_channel: false,
+                })
+                .expect("source");
+                let rev = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .revision(baka.clone())
+                    .await
+                    .expect("rev");
+                fx.owner
+                    .durable
+                    .queue()
+                    .execute(
+                        baka.clone(),
+                        QueueCommand {
+                            id: FactId::new(),
+                            at: UnixMillis(at),
+                            expected_revision: rev,
+                            edit: QueueEdit::Enqueue {
+                                request: Box::new(PreparedRequest {
+                                    id: RequestId(comp_id.clone()),
+                                    message_id: format!("m_{comp_id}"),
+                                    enqueue_memory_epoch: None,
+                                    source: source.reference().clone(),
+                                    resources: reference,
+                                    spec,
+                                    required_tools: Default::default(),
+                                }),
+                                placement: QueuePlacement::Completion { caller: caller_run },
+                            },
+                        },
+                        vec![input, source],
+                    )
+                    .await
+                    .expect("enqueue completion");
+            }
+
+            // Real SessionStop triggers stop_completions, cancelling both completions before delivery.
+            fx.store
+                .data_writer()
+                .expect("writer")
+                .write(fx.owner.durable.stop_run_statement(
+                    caller_run,
+                    FactId::new(),
+                    UnixMillis(125),
+                    StopRequester::Session {
+                        session_id: "s_peer_controller".into(),
+                    },
+                ))
+                .await
+                .expect("stop caller via SessionStop");
+            fx.finish_run(caller_run, Terminal::Cancelled, 126).await;
+        }
+
+        for (worker, run) in [
+            (&pending_worker, pending_run),
+            (&unnotified_worker, unnotified_run),
+        ] {
+            let comp_id = finished_run_identity(worker, run);
+            assert_eq!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .resolve_message(baka.clone(), format!("m_{comp_id}"))
+                    .await
+                    .expect("resolve cancelled completion"),
+                MessageResolution::Cancelled
+            );
+            assert!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .has_effective_entry(baka.clone(), RequestId(comp_id))
+                    .await
+                    .expect("has_effective_entry"),
+                "intentionally cancelled SessionStop completion must stay effective so wake pass will not resurrect it"
+            );
+        }
+
+        // Pending watch exercises OrphanedWorkerReports; unnotified watch exercises has_effective_entry.
+        fx.owner
+            .baka
+            .mark_completion(&pending_worker, pending_run)
+            .await
+            .expect("mark pending watch");
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .orphaned_worker_reports(
+                    baka.clone(),
+                    vec![
+                        (pending_worker.clone(), pending_run),
+                        (unnotified_worker.clone(), unnotified_run),
+                    ],
+                )
+                .await
+                .expect("orphaned_worker_reports")
+                .is_empty(),
+            "SessionStop cancellations must never qualify as steering_interrupt orphans"
+        );
+
+        fx.owner
+            .wake_baka_pass()
+            .await
+            .expect("wake pass after SessionStop");
+        for (worker, run) in [
+            (&pending_worker, pending_run),
+            (&unnotified_worker, unnotified_run),
+        ] {
+            let wake_id = wake_request_id(worker, run);
+            assert!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .entry(baka.clone(), wake_id)
+                    .await
+                    .expect("check wake entry")
+                    .is_none(),
+                "SessionStop cancelled completion must not be resurrected as a baka_worker wake"
+            );
+        }
+
+        drop(gate);
         fx.close().await;
     }
 }

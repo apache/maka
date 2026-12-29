@@ -284,6 +284,34 @@ pub(crate) fn stopped_by_user(c: &Connection, run: RunId) -> Result<bool, StoreE
     )?
     .query_row([run.to_string()], |row| row.get(0))?)
 }
+fn stopped_by_steering_interrupt(c: &Connection, run: RunId) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2)",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
+pub(crate) fn preserves_completions_after_stop(
+    c: &Connection,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND (
+             json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='user'
+             OR json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2
+         ))",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
 fn has_held(c: &Connection, session: &str) -> Result<bool, StoreError> {
     Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE session=? AND state='pending' AND lane='held')",
@@ -1343,6 +1371,72 @@ pub(super) fn entry(
     id(&request.0)?;
     Ok(row_entry(c, session, request)?.map(|row| row.0))
 }
+macro_rules! steering_interrupt_orphan_sql {
+    () => {
+        "q.state='cancelled'
+         AND q.accepted_run IS NULL
+         AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
+         AND EXISTS(
+             SELECT 1 FROM agent_runs r
+             JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+             JOIN contents b ON b.id=f.body_content_id
+             WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
+               AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
+         )"
+    };
+}
+
+pub(super) fn has_effective_entry(
+    c: &Connection,
+    session: &str,
+    request: &RequestId,
+) -> Result<bool, StoreError> {
+    id(session)?;
+    id(&request.0)?;
+    Ok(c.prepare_cached(concat!(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_queue_items q
+             WHERE q.session=?1 AND q.request=?2 AND NOT (",
+        steering_interrupt_orphan_sql!(),
+        "))"
+    ))?
+    .query_row(params![session, request.0, STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
+pub(super) fn orphaned_worker_reports(
+    c: &Connection,
+    session: &str,
+    workers: &[(String, RunId)],
+) -> Result<BTreeSet<RunId>, StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    id(session)?;
+    let mut orphaned_query = c.prepare_cached(concat!(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_queue_items q
+             WHERE q.session=?1 AND q.request=?2 AND ",
+        steering_interrupt_orphan_sql!(),
+        ") AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items
+             WHERE session=?1 AND request=?4
+         )"
+    ))?;
+    let mut orphaned = BTreeSet::new();
+    for (worker, run) in workers {
+        if orphaned_query.query_row(
+            params![
+                session,
+                finished_run_identity(worker, *run),
+                STEERING_INTERRUPT,
+                worker_wake_identity(worker, *run),
+            ],
+            |row| row.get::<_, bool>(0),
+        )? {
+            orphaned.insert(*run);
+        }
+    }
+    Ok(orphaned)
+}
 pub(super) fn entry_enqueued_at(
     c: &Connection,
     session: &str,
@@ -1600,7 +1694,7 @@ pub(crate) fn consume(
     }
     if let Placement::Completion { caller } = entry.placement {
         let (_, _, stopped, terminal) = run_head(c, caller)?;
-        if stopped || !terminal {
+        if !terminal || (stopped && !stopped_by_steering_interrupt(c, caller)?) {
             return Err(invalid(
                 "completion followup requires a finished, unstopped caller",
             ));

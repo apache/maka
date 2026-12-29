@@ -481,6 +481,10 @@
       "plugins/agent/state/migrations/0121_restore_scheduled_baka_workers.sql": {
         "version": 121,
         "sha384": "47ea2a717156b7153aa635b9aa16e7d8f565a417aaf9e42a08aa4150aace8a88ee37498811655cac4abb42620b3c3a02"
+      },
+      "plugins/agent/state/migrations/0122_agent_queue_items_interrupted_run.sql": {
+        "version": 122,
+        "sha384": "6ac96d4c769aae42c12c0226f3f2d5496a57bb758ad9e760d319e562bbfadca58ea50847f5b1610679e3e70d7a80eb38"
       }
     },
     "checkpoint-repository": {
