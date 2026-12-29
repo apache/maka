@@ -57,6 +57,7 @@ import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './
 import { settingsValue } from './settingsOperations';
 import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
+import { chatMarkdownStyles } from './MarkdownBody';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -2130,6 +2131,7 @@ function SourceEditorView(props: {
                 caret: { backgroundColor: C.text },
                 nodes: { paragraph: bodyTextStyle },
               }}
+              previewStyles={chatMarkdownStyles({ reading: bodyTextStyle, color: C.text })}
               style={{ flex: 1, minHeight: 0 }}
               onChange={({ value }) => model.edit(value)}
               onSave={() => void model.save()}

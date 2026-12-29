@@ -50,6 +50,8 @@ mod hold_dictation;
 mod import_settings;
 #[path = "workbench_ui/interaction_question_stepper.rs"]
 mod interaction_question_stepper;
+#[path = "workbench_ui/markdown_file_editor_tables.rs"]
+mod markdown_file_editor_tables;
 #[path = "workbench_ui/markdown_image_layout.rs"]
 mod markdown_image_layout;
 #[path = "workbench_ui/memory_tool_cards.rs"]

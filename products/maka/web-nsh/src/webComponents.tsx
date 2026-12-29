@@ -476,6 +476,7 @@ export function MarkdownFileEditor(props: {
   accessibilityLabel?: string;
   linkColor?: string;
   renderDiagram?(source: string): JSX.Element;
+  previewStyles?: Record<string, unknown>;
   styles?: {
     root?: TextStyle;
     content?: ViewStyle;
