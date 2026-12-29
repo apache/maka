@@ -108,7 +108,10 @@ export function isRtlLayout() {
 }
 
 export function setLocaleAuthorityRoot(rootId: string | null): void {
-  state.authorityRootId = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  const next = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  if (next === state.authorityRootId) return;
+  state.authorityRootId = next;
+  localeApplyGeneration += 1;
 }
 
 export function localeAuthorityRoot(): string | null {
@@ -134,7 +137,8 @@ export function applyLanguagePreference(
   resolvedLanguage?: string,
   rootId?: string | null,
 ): Promise<void> {
-  const key = typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_LOCALE_ROOT;
+  const authorityRoot = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  const key = authorityRoot ?? DEFAULT_LOCALE_ROOT;
   const previous = state.observedRevisions.get(key) ?? -1;
   if (revision < previous) return Promise.resolve();
   state.observedRevisions.set(key, revision);
@@ -155,7 +159,9 @@ export function applyLanguagePreference(
   const generation = ++localeApplyGeneration;
   return localeLoader(target)
     .then(() => {
-      if (generation === localeApplyGeneration) currentLocale.set(target);
+      if (generation !== localeApplyGeneration) return;
+      if (authorityRoot && state.authorityRootId && state.authorityRootId !== authorityRoot) return;
+      currentLocale.set(target);
     })
     .catch((reason: unknown) => {
       console.error(`Could not load locale catalog ${target}:`, reason);
