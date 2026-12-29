@@ -5312,5 +5312,10 @@
   "Hand to {name}": "Передать {name}",
   "Managed by {name}": "Ведёт {name}",
   "Tasks {name} is tracking appear here.": "Здесь появятся задачи, которые вы поручите {name}.",
-  "Your call": "Вам решать"
+  "Your call": "Вам решать",
+  "Accept all": "Принять все",
+  "Open task board": "Открыть доску задач",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "Принять все задачи в разделе «{section}»",
+  "Could not accept {failed} of {total} tasks: {reason}": "Не удалось принять {failed} из {total} задач: {reason}"
 }

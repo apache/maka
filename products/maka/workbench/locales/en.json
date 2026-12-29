@@ -5312,5 +5312,10 @@
   "Hand to {name}": "Hand to {name}",
   "Managed by {name}": "Managed by {name}",
   "Tasks {name} is tracking appear here.": "Tasks {name} is tracking appear here.",
-  "Your call": "Your call"
+  "Your call": "Your call",
+  "Accept all": "Accept all",
+  "Open task board": "Open task board",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "Accept all {section} tasks",
+  "Could not accept {failed} of {total} tasks: {reason}": "Could not accept {failed} of {total} tasks: {reason}"
 }

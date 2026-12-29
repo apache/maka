@@ -271,6 +271,8 @@ export function RoomView(props: {
       hover: input.sidebarHover,
     },
     navigation: rooms.navigation,
+    navigationExpanded: rooms.navigationExpanded,
+    navigationContentHeight: rooms.navigationContentHeight,
     sides: sidePanes,
     closeSide: () => void setSide(null),
     preferredSide,

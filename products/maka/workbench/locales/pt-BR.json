@@ -5312,5 +5312,10 @@
   "Hand to {name}": "Delegar para {name}",
   "Managed by {name}": "Sob os cuidados de {name}",
   "Tasks {name} is tracking appear here.": "As tarefas que você delegar para {name} aparecerão aqui.",
-  "Your call": "Sua vez"
+  "Your call": "Sua vez",
+  "Accept all": "Aceitar tudo",
+  "Open task board": "Abrir quadro de tarefas",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "Aceitar todas as tarefas em {section}",
+  "Could not accept {failed} of {total} tasks: {reason}": "Não foi possível aceitar {failed} de {total} tarefas: {reason}"
 }

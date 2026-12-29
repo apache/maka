@@ -5312,5 +5312,10 @@
   "Hand to {name}": "Affida a {name}",
   "Managed by {name}": "In carico a {name}",
   "Tasks {name} is tracking appear here.": "Qui appaiono le attività che affidi a {name}.",
-  "Your call": "Decidi tu"
+  "Your call": "Decidi tu",
+  "Accept all": "Accetta tutto",
+  "Open task board": "Apri bacheca attività",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "Accetta tutte le attività in {section}",
+  "Could not accept {failed} of {total} tasks: {reason}": "Impossibile accettare {failed} attività su {total}: {reason}"
 }

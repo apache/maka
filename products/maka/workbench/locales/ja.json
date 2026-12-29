@@ -5312,5 +5312,10 @@
   "Hand to {name}": "{name} に任せる",
   "Managed by {name}": "{name} が対応中",
   "Tasks {name} is tracking appear here.": "{name} に任せたタスクがここに表示されます。",
-  "Your call": "判断待ち"
+  "Your call": "判断待ち",
+  "Accept all": "すべて承認",
+  "Open task board": "タスクボードを開く",
+  "{label} ({count})": "{label} ({count})",
+  "Accept all {section} tasks": "「{section}」のタスクをすべて承認",
+  "Could not accept {failed} of {total} tasks: {reason}": "{total} 件中 {failed} 件のタスクを承認できませんでした: {reason}"
 }
