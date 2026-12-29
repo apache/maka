@@ -26,8 +26,10 @@ import {
   bakaHistorySteps,
   currentThinkingSummary,
   currentWorkStatus,
+  currentRunningAction,
   bakaLiveSteps,
   runningAction,
+  liveActivitySegment,
   liveHistoryTurn,
   liveStartedAt,
 } from '../app/screens/chats/bakaActivity.ts';
@@ -273,4 +275,38 @@ test('live activity joins only the last matching live run and uses its unfinishe
   assert.equal(liveHistoryTurn([turn, previous], run), undefined);
   assert.equal(liveHistoryTurn([turn], { ...run, turnId: 'other' }), undefined);
   assert.equal(liveHistoryTurn([turn], { ...run, runId: 'other' }), undefined);
+});
+
+test('priority statuses suppress a running tool subline', () => {
+  const active = { ...preview, tools: [tool('Shell')] };
+  for (const status of [
+    'Waiting for your response',
+    'Stopping reply…',
+    'Waiting to retry',
+  ] as const) {
+    assert.equal(currentRunningAction(status, active), undefined);
+  }
+  assert.equal(
+    currentRunningAction(currentWorkStatus(run, active, false), active),
+    'Running a command',
+  );
+});
+
+test('live footer identity survives its history handoff but not a steer in the same run', () => {
+  const run = { runId: 'r', turnId: 't' };
+  const user = { role: 'user', key: 'first' } as DisplayTurn;
+  const followup = { role: 'user', key: 'followup' } as DisplayTurn;
+  const work = {
+    role: 'assistant',
+    first: { runId: 'r', turnId: 't', position: { kind: 'live' } },
+    activity: [{}],
+    groups: [],
+  } as unknown as DisplayTurn;
+  const before = liveActivitySegment([user], run);
+  assert.equal(liveHistoryTurn([user], run), undefined);
+  assert.equal(liveActivitySegment([user, work], run), before);
+  assert.equal(liveHistoryTurn([user, work], run), work);
+  assert.notEqual(liveActivitySegment([user, work, followup], run), before);
+  assert.equal(liveHistoryTurn([user, work, followup], run), undefined);
+  assert.notEqual(liveActivitySegment([user], { ...run, turnId: 'next' }), before);
 });

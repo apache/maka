@@ -320,7 +320,9 @@ import {
   bakaLiveSteps,
   actionLabel,
   currentThinkingSummary,
-  runningAction,
+  currentRunningAction,
+  isPriorityWorkStatus,
+  liveActivitySegment,
   liveHistoryTurn,
   liveStartedAt,
 } from './bakaActivity';
@@ -575,9 +577,10 @@ function CollapsibleActivity(props: {
     onToggle: () => void;
     onRetry: () => void;
   };
+  expanded?: boolean;
+  onToggle?: () => void;
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
-  const localExpanded = signal(false);
   const clock = signal<number | undefined>(undefined);
   const ticking = computed(() => props.live?.active && props.live.startedAt != null);
   effect(() => {
@@ -587,11 +590,11 @@ function CollapsibleActivity(props: {
     cleanup(() => clearInterval(timer));
   });
   const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
-  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const expanded = () => props.history?.expanded ?? (canExpand() && !!props.expanded);
   const toggle = () => {
     hapticSelection();
     if (props.history) props.history.onToggle();
-    else localExpanded.update((value) => !value);
+    else props.onToggle?.();
   };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
@@ -633,13 +636,7 @@ function CollapsibleActivity(props: {
   const summaryText = () => {
     if (props.live) {
       const status = props.live.workStatus;
-      if (
-        props.live.lightweight &&
-        status !== 'Waiting for your response' &&
-        status !== 'Waiting to retry' &&
-        status !== 'Stopping reply…'
-      )
-        return tr('Working…');
+      if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
       return tr(status);
     }
     if (props.history?.bakaTurn) return tr('Activity');
@@ -656,14 +653,13 @@ function CollapsibleActivity(props: {
     platform.os === 'ios' &&
     !props.history?.bakaTurn &&
     (props.live?.lightweight || (!props.live && !!props.history));
-  const label = () => {
+  const elapsedText = () => {
     const start = props.live?.startedAt;
     const now = clock();
     const elapsed = start != null && now != null ? now - start : 0;
-    return props.live?.lightweight && elapsed >= 1000
-      ? `${summaryText()} · ${formatDuration(elapsed)}`
-      : summaryText();
+    return props.live?.lightweight && elapsed >= 1000 ? formatDuration(elapsed) : '';
   };
+  const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
 
   return (
     <If when={visible()}>
@@ -677,6 +673,12 @@ function CollapsibleActivity(props: {
           style={{
             alignSelf: 'flex-start',
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
+            marginBottom:
+              lightweight() && !expanded() && (props.live?.action || props.live?.detail)
+                ? canExpand()
+                  ? -8
+                  : -2
+                : 0,
             paddingHorizontal: lightweight() ? 0 : 10,
             paddingVertical: 5,
             borderRadius: 8,
@@ -710,15 +712,26 @@ function CollapsibleActivity(props: {
               when={!props.live?.waiting}
               else={
                 <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                  {label()}
+                  {summaryText()}
                 </Text>
               }
             >
               <ShimmerText
-                text={label()}
+                text={summaryText()}
                 style={type.footnote}
                 surface={lightweight() ? 'canvas' : 'inline-card'}
               />
+            </If>
+            <If when={elapsedText()}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                · {elapsedText()}
+              </Text>
             </If>
           </If>
           <If when={canExpand()}>
@@ -2018,7 +2031,9 @@ export function ChatScreen(
     const ordinaryIos = platform.os === 'ios' && !isBaka();
     const sameRun = run && run.runId === ctrl.runTarget()?.runId;
     const action =
-      ordinaryIos && sameRun && preview.runId === run.runId ? runningAction(preview) : undefined;
+      ordinaryIos && sameRun && preview.runId === run.runId
+        ? currentRunningAction(status, preview)
+        : undefined;
     const activeTool = action ? preview.tools.findLast((tool) => tool.running) : undefined;
     return {
       compact: isBaka(),
@@ -2365,6 +2380,25 @@ export function ChatScreen(
       return next;
     });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
+  const footerExpanded = signal<string | undefined>(undefined);
+  const liveSegment = () => {
+    const run = ctrl.observation()?.run;
+    if (!run || !workStatus()) return undefined;
+    return liveActivitySegment(turns(), run);
+  };
+  effect(() => {
+    const expanded = footerExpanded();
+    if (!expanded) return;
+    const segment = liveSegment();
+    if (expanded !== segment) {
+      footerExpanded.set(undefined);
+      return;
+    }
+    const turn = liveTurn();
+    if (!turn) return;
+    expandedTurns.update((previous) => new Set([...previous, turn.activityKey]));
+    footerExpanded.set(undefined);
+  });
   const activityReads = signal<Record<string, ActivityRead | undefined>>({});
   effect(() => {
     expandedTurns();
@@ -5216,7 +5250,16 @@ export function ChatScreen(
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
                   <If when={workStatus() && !liveTurn()}>
-                    <CollapsibleActivity activity={liveActivity()} live={liveProps()} />
+                    <CollapsibleActivity
+                      activity={liveActivity()}
+                      live={liveProps()}
+                      expanded={footerExpanded() === liveSegment() && !!liveSegment()}
+                      onToggle={() =>
+                        footerExpanded.set(
+                          footerExpanded() === liveSegment() ? undefined : liveSegment(),
+                        )
+                      }
+                    />
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
