@@ -869,8 +869,9 @@ export function ChangesStudio(props: {
     for (const s of secs) byPath.set(s.path, s);
 
     const list: DiffAnnotation[] = [];
+    const worktreePath = props.prDetail ? undefined : (activeWorktree() ?? undefined);
     const draft = activeDraft();
-    if (draft) {
+    if (draft && draft.target.worktreePath === worktreePath) {
       const liveSec = byPath.get(draft.section.path);
       if (liveSec) {
         const at = draft.side === 'old' ? liveSec.oldAt : liveSec.newAt;
@@ -883,7 +884,8 @@ export function ChangesStudio(props: {
     }
 
     for (const note of sessionNotes()) {
-      if (draft?.editingNoteId === note.id) continue;
+      if (draft?.editingNoteId === note.id || note.diffTarget?.worktreePath !== worktreePath)
+        continue;
       const sec = byPath.get(note.pathLabel);
       if (!sec) continue;
       const at = note.side === 'old' ? sec.oldAt : sec.newAt;
