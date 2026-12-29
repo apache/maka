@@ -700,6 +700,12 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
             id: "app".into(),
         })
     );
+    let (_, _, definition, binding) = plan
+        .ui_instances()
+        .find(|(instance, ..)| instance.identity == ui_id)
+        .unwrap();
+    assert_eq!(definition, plan.definition_basis(&ui_id).unwrap());
+    assert_eq!(binding, plan.binding_basis(&ui_id).unwrap());
     let mut runtime = crate::runtime::Runtime::<()>::new(plan);
     assert!(matches!(
         runtime.begin(&ui_id),
