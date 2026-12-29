@@ -61,6 +61,7 @@ import {
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen } from '../../CodeBlockModal';
+import { inlineCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -2684,6 +2685,7 @@ export function ChatScreen(
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
+    citations?: ReturnType<typeof inlineCitations>;
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
@@ -2711,6 +2713,7 @@ export function ChatScreen(
         onLink={onLink}
         onShareFile={shareWorkspaceFile}
         row={props.row}
+        citations={props.citations?.markers.get(props.row.key)}
         media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
@@ -2950,6 +2953,9 @@ export function ChatScreen(
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
 
+    const citations = computed(() =>
+      platform.os === 'ios' ? inlineCitations(props.turn.bodies) : undefined,
+    );
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -3004,83 +3010,93 @@ export function ChatScreen(
                   onRetry: () => retryActivity(props.turn.activityKey),
                 }}
                 renderBody={(entry) => (
-                  <If
-                    when={workerReceipt(entry().row)}
-                    else={
-                      <AssistantBody
-                        turn={props.turn}
-                        row={entry().row}
-                        projected={entry().projected}
-                      />
-                    }
-                  >
-                    {(receipt) => {
-                      const title = () =>
-                        childrenCatalog
-                          .sessions()
-                          ?.find((child) => child.id === receipt().sessionId)?.title ||
-                        tr('Open Conversation');
-                      return (
-                        <Button
-                          accessibilityLabel={[title(), receipt().excerpt]
-                            .filter(Boolean)
-                            .join(' · ')}
-                          onPress={() => onLink('maka://session/' + receipt().sessionId)}
-                          style={{
-                            minHeight: spacing.rowMinHeight,
-                            justifyContent: 'center',
-                            gap: 3,
-                          }}
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <Text
-                              style={{
-                                ...type.footnote,
-                                color: token('glass-accent'),
-                                flexShrink: 1,
-                                numberOfLines: 1,
-                                textOverflow: 'ellipsis',
-                              }}
-                            >
-                              {title()}
-                            </Text>
-                            <Icon name="chevronRight" size={12} color={token('muted-foreground')} />
-                          </View>
-                          <If when={receipt().excerpt}>
-                            <Text
-                              style={{
-                                ...type.footnote,
-                                color: token('muted-foreground'),
-                                numberOfLines: 2,
-                                textOverflow: 'ellipsis',
-                              }}
-                            >
-                              {receipt().excerpt}
-                            </Text>
-                          </If>
-                        </Button>
-                      );
-                    }}
+                  <If when={!citations()?.hidden.has(entry().row.key)}>
+                    <If
+                      when={workerReceipt(entry().row)}
+                      else={
+                        <AssistantBody
+                          turn={props.turn}
+                          row={entry().row}
+                          citations={citations()}
+                          projected={entry().projected}
+                        />
+                      }
+                    >
+                      {(receipt) => {
+                        const title = () =>
+                          childrenCatalog
+                            .sessions()
+                            ?.find((child) => child.id === receipt().sessionId)?.title ||
+                          tr('Open Conversation');
+                        return (
+                          <Button
+                            accessibilityLabel={[title(), receipt().excerpt]
+                              .filter(Boolean)
+                              .join(' · ')}
+                            onPress={() => onLink('maka://session/' + receipt().sessionId)}
+                            style={{
+                              minHeight: spacing.rowMinHeight,
+                              justifyContent: 'center',
+                              gap: 3,
+                            }}
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Text
+                                style={{
+                                  ...type.footnote,
+                                  color: token('glass-accent'),
+                                  flexShrink: 1,
+                                  numberOfLines: 1,
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {title()}
+                              </Text>
+                              <Icon
+                                name="chevronRight"
+                                size={12}
+                                color={token('muted-foreground')}
+                              />
+                            </View>
+                            <If when={receipt().excerpt}>
+                              <Text
+                                style={{
+                                  ...type.footnote,
+                                  color: token('muted-foreground'),
+                                  numberOfLines: 2,
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {receipt().excerpt}
+                              </Text>
+                            </If>
+                          </Button>
+                        );
+                      }}
+                    </If>
                   </If>
                 )}
               />
               <Each of={bodies().tail} key={(row) => row.key}>
                 {(row) => (
-                  <AssistantBody
-                    turn={props.turn}
-                    row={row()}
-                    projected
-                    share={props.share}
-                    publishOutline={
-                      props.turn.bodies.length === 1 &&
-                      !expanded() &&
-                      (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-                        ? publishOutline
-                        : undefined
-                    }
-                    hasReplyMenu={props.hasReply}
-                    onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
-                  />
+                  <If when={!citations()?.hidden.has(row().key)}>
+                    <AssistantBody
+                      turn={props.turn}
+                      row={row()}
+                      citations={citations()}
+                      projected
+                      share={props.share}
+                      publishOutline={
+                        props.turn.bodies.length === 1 &&
+                        !expanded() &&
+                        (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                          ? publishOutline
+                          : undefined
+                      }
+                      hasReplyMenu={props.hasReply}
+                      onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
+                    />
+                  </If>
                 )}
               </Each>
             </ReplyActions>

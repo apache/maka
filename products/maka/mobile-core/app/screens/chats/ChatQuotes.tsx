@@ -27,6 +27,7 @@ import {
   reduceMotion,
   Image,
   List,
+  platform,
   Scroll,
   signal,
   Text,
@@ -56,6 +57,7 @@ import {
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
 import { collectReplyImages, replyMarkdownInput, type GalleryTile } from './replyGallery';
+import { standaloneCitation, type CitationLink, type InlineCitation } from './inlineCitations';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -303,14 +305,57 @@ function GalleryThumbnail(props: {
   );
 }
 
+function CitationChip(props: { citation: CitationLink; onLink: (url: string) => void }) {
+  return (
+    <Button
+      role="link"
+      accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+      onPress={() => props.onLink(props.citation.url)}
+      hitSlop={{ top: 10, bottom: 10 }}
+      class="active:opacity-60"
+      style={{
+        verticalAlign: 'middle',
+        alignSelf: 'flex-start',
+        backgroundColor: token('surface-muted'),
+        borderRadius: spacing.pillRadius,
+        paddingHorizontal: 6,
+        marginHorizontal: 2,
+      }}
+    >
+      <Text
+        style={{
+          ...type.caption,
+          color: token('muted-foreground'),
+          maxWidth: 180,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {props.citation.site}
+      </Text>
+    </Button>
+  );
+}
+
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
+    citations?: readonly InlineCitation[];
   },
 ) {
+  const extensions = () =>
+    props.citations?.length
+      ? [
+          ...(props.extensions ?? []),
+          ...(props.citations ?? []).map((citation, index) => ({
+            name: `source-${index}`,
+            afterByte: citation.afterByte,
+          })),
+        ]
+      : props.extensions;
   const resolve = (url: string): ReplyImageSource | undefined => {
     const artifact = props.media?.artifact(url);
     if (artifact) return artifact;
@@ -323,7 +368,7 @@ export function ReplyMarkdown(
     /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
   const gallery = computed(() =>
     candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options), resolve)
+      ? collectReplyImages(TextView.parse(props.body, props.options, extensions()), resolve)
       : undefined,
   );
   const open = (source: ReplyImageSource, zoomSource?: string) =>
@@ -339,6 +384,7 @@ export function ReplyMarkdown(
       {...props}
       markdown={markdownInput().markdown}
       document={markdownInput().document}
+      extensions={extensions()}
       onLinkPress={({ url }) => link(url)}
       renderImage={
         candidate()
@@ -353,6 +399,10 @@ export function ReplyMarkdown(
           : undefined
       }
       renderCustom={(node) => {
+        const citation = node.name.startsWith('source-')
+          ? props.citations?.[Number(node.name.slice(7))]
+          : undefined;
+        if (citation) return <CitationChip citation={citation} onLink={props.onLink} />;
         const group = gallery()?.groups[Number(node.attributes?.group)];
         if (node.name !== 'reply-gallery' || !group) return null;
         const visible = signal(new Set<number>());
@@ -401,6 +451,7 @@ export function MessageBody(props: {
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
+  citations?: readonly InlineCitation[];
   media?: ReplyMedia;
   share?: ReplyShare;
   selecting?: boolean;
@@ -411,6 +462,11 @@ export function MessageBody(props: {
   onComment?: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
+  const source = computed(() =>
+    platform.os === 'ios' && props.row.first.sourceCitation
+      ? standaloneCitation(props.row, TextView.parse(props.row.text))
+      : undefined,
+  );
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
     const selected = selection();
@@ -546,22 +602,30 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <ReplyMarkdown
-              codeBlockActions={props.selecting ? [] : undefined}
-              ref={(view) => document.set(view)}
-              onHeadingsChange={({ headings }) =>
-                outline.set(headings.length >= 2 ? headings : undefined)
+            <If
+              when={source()}
+              else={
+                <ReplyMarkdown
+                  codeBlockActions={props.selecting ? [] : undefined}
+                  ref={(view) => document.set(view)}
+                  onHeadingsChange={({ headings }) =>
+                    outline.set(headings.length >= 2 ? headings : undefined)
+                  }
+                  body={props.row.text}
+                  citations={props.citations}
+                  media={props.media}
+                  sourceId={sourceId()}
+                  sourceOffset={props.row.first.offset}
+                  styles={{
+                    paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                  }}
+                  onShareFile={props.onShareFile}
+                  onLink={props.onLink}
+                />
               }
-              body={props.row.text}
-              media={props.media}
-              sourceId={sourceId()}
-              sourceOffset={props.row.first.offset}
-              styles={{
-                paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-              }}
-              onShareFile={props.onShareFile}
-              onLink={props.onLink}
-            />
+            >
+              {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
+            </If>
           }
         >
           <UserText
