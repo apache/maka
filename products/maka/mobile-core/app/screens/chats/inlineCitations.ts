@@ -166,3 +166,32 @@ export function mountedCitations(
   }
   return { markers, hidden };
 }
+
+export function citationRowKind(
+  row: HistoryRow,
+  hidden: ReadonlySet<string>,
+  parse: () => TextViewDocument,
+) {
+  if (hidden.has(row.key)) return 'hidden' as const;
+  return standaloneCitation(row, parse) ? ('source' as const) : ('other' as const);
+}
+
+export function groupCitationItems<T extends { key: string }>(
+  items: readonly T[],
+  classify: (item: T) => 'source' | 'hidden' | 'other',
+) {
+  const groups: { key: string; source: boolean; items: T[] }[] = [];
+  for (const item of items) {
+    const kind = classify(item);
+    if (kind === 'hidden') continue;
+    const last = groups.at(-1);
+    if (kind === 'source' && last?.source) last.items.push(item);
+    else
+      groups.push({
+        key: JSON.stringify([kind, item.key]),
+        source: kind === 'source',
+        items: [item],
+      });
+  }
+  return groups;
+}

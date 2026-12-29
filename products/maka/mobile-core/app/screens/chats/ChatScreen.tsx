@@ -61,7 +61,7 @@ import {
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen } from '../../CodeBlockModal';
-import { mountedCitations } from './inlineCitations';
+import { citationRowKind, groupCitationItems, mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -550,6 +550,27 @@ type ActivityRead = {
   value?: HistoryRow[];
 };
 
+function CitationGroups<T extends { key: string }>(props: {
+  items: readonly T[];
+  classify: (item: T) => 'source' | 'hidden' | 'other';
+  render: (item: Accessor<T>) => JSX.Element;
+}) {
+  const groups = computed(() => groupCitationItems(props.items, props.classify));
+  return (
+    <Each of={groups()} key={(group) => group.key}>
+      {(group) => (
+        <If when={group().source} else={props.render(() => group().items[0]!)}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            <Each of={group().items} key={(item) => item.key}>
+              {(item) => props.render(item)}
+            </Each>
+          </View>
+        </If>
+      )}
+    </Each>
+  );
+}
+
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: {
@@ -568,6 +589,7 @@ function CollapsibleActivity(props: {
     onRetry: () => void;
   };
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
+  classifyBody?: (row: HistoryRow) => 'source' | 'hidden' | 'other';
 }) {
   const localExpanded = signal(false);
   const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
@@ -719,8 +741,12 @@ function CollapsibleActivity(props: {
                 onPress={() => props.history?.onRetry()}
               />
             </If>
-            <Each of={steps()} key={(entry) => entry.key}>
-              {(entry) => {
+            <CitationGroups
+              items={steps()}
+              classify={(entry) =>
+                entry.kind === 'body' ? (props.classifyBody?.(entry.row) ?? 'other') : 'other'
+              }
+              render={(entry) => {
                 const thought = () => {
                   const item = entry();
                   return item.kind === 'thinking' ? item : undefined;
@@ -788,12 +814,14 @@ function CollapsibleActivity(props: {
                   </>
                 );
               }}
-            </Each>
+            />
           </View>
         </If>
-        <Each of={prose()} key={(entry) => entry.key}>
-          {(entry) => props.renderBody?.(entry)}
-        </Each>
+        <CitationGroups
+          items={prose()}
+          classify={(entry) => props.classifyBody?.(entry.row) ?? 'other'}
+          render={(entry) => props.renderBody?.(entry)}
+        />
       </View>
     </If>
   );
@@ -2982,6 +3010,10 @@ export function ChatScreen(
           )
         : undefined,
     );
+    const classifyBody = (body: HistoryRow) =>
+      platform.os === 'ios' && !workerReceipt(body)
+        ? citationRowKind(body, citations()!.hidden, () => TextView.parse(body.text))
+        : ('other' as const);
     return (
       <If
         when={props.turn.role === 'user'}
@@ -3017,6 +3049,7 @@ export function ChatScreen(
             >
               <CollapsibleActivity
                 activity={activity()}
+                classifyBody={classifyBody}
                 history={{
                   summary: historyActivitySummary(props.turn),
                   bakaTurn: isBaka() ? props.turn : undefined,
@@ -3093,8 +3126,10 @@ export function ChatScreen(
                   </If>
                 )}
               />
-              <Each of={bodies().tail} key={(row) => row.key}>
-                {(row) => (
+              <CitationGroups
+                items={bodies().tail}
+                classify={classifyBody}
+                render={(row) => (
                   <If when={!citations()?.hidden.has(row().key)}>
                     <AssistantBody
                       turn={props.turn}
@@ -3115,7 +3150,7 @@ export function ChatScreen(
                     />
                   </If>
                 )}
-              </Each>
+              />
             </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}

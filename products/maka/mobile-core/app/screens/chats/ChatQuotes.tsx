@@ -305,34 +305,57 @@ function GalleryThumbnail(props: {
   );
 }
 
-function CitationChip(props: { citation: CitationLink; onLink: (url: string) => void }) {
+function CitationLabel(props: { citation: CitationLink }) {
+  return (
+    <Text
+      style={{
+        ...type.caption,
+        color: token('muted-foreground'),
+        maxWidth: 180,
+        numberOfLines: 1,
+        textOverflow: 'ellipsis',
+      }}
+    >
+      {props.citation.site}
+    </Text>
+  );
+}
+
+function CitationChip(props: {
+  citation: CitationLink;
+  onLink: (url: string) => void;
+  standalone?: boolean;
+}) {
+  const pill = () => ({
+    backgroundColor: token('surface-muted'),
+    borderRadius: spacing.pillRadius,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  });
+  if (props.standalone) {
+    return (
+      <Button
+        role="link"
+        accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+        onPress={() => props.onLink(props.citation.url)}
+        class="active:opacity-60"
+        style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+      >
+        <View style={pill()}>
+          <CitationLabel citation={props.citation} />
+        </View>
+      </Button>
+    );
+  }
   return (
     <Button
       role="link"
       accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
       onPress={() => props.onLink(props.citation.url)}
       class="active:opacity-60"
-      style={{
-        verticalAlign: 'middle',
-        alignSelf: 'flex-start',
-        backgroundColor: token('surface-muted'),
-        borderRadius: spacing.pillRadius,
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-        marginHorizontal: 2,
-      }}
+      style={{ ...pill(), verticalAlign: 'middle', alignSelf: 'flex-start', marginHorizontal: 2 }}
     >
-      <Text
-        style={{
-          ...type.caption,
-          color: token('muted-foreground'),
-          maxWidth: 180,
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {props.citation.site}
-      </Text>
+      <CitationLabel citation={props.citation} />
     </Button>
   );
 }
@@ -629,7 +652,9 @@ export function MessageBody(props: {
                 />
               }
             >
-              {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
+              {(citation) => (
+                <CitationChip citation={citation()} onLink={props.onLink} standalone />
+              )}
             </If>
           }
         >
