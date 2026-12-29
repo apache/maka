@@ -2189,6 +2189,8 @@ pub struct Core<M: TextEngine> {
     parent_lists: Vec<Key>,
     /// Views moved in a tree with such lists: their views are found again.
     outer_moved: bool,
+    /// Frames can move after lists ran (followers), and scroll bounds can change without layout.
+    outer_geometry_changed: bool,
     /// Such a list changed length: the commit lays the page out again.
     extent_changed: bool,
     /// Scroll views cull their content ([`Core::set_content_culling`]).

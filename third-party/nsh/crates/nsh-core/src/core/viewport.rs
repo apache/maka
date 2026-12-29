@@ -470,8 +470,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let Ok(key) = self.key(id) else { return };
-        if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+        if let Some(scroll) = self.nodes[key as usize].scroll.as_mut()
+            && scroll.zoom != scale
+        {
             scroll.zoom = scale;
+            self.outer_geometry_changed |= !scroll.dependents.is_empty();
         }
     }
 

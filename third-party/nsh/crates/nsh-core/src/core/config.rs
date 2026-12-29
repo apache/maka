@@ -79,6 +79,7 @@ impl<M: TextEngine> Core<M> {
             lists: Vec::new(),
             parent_lists: Vec::new(),
             outer_moved: false,
+            outer_geometry_changed: false,
             extent_changed: false,
             culls_content: true,
             culling: Vec::new(),

@@ -125,6 +125,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(scroll) = node.scroll.as_mut()
             && scroll.content != Some(size)
         {
+            self.outer_geometry_changed |= !scroll.dependents.is_empty();
             let old = scroll.content.replace(size);
             // Items are only inserted before it since (a `ScrollBy`, the
             // layout animation), so it is at its index or later.
@@ -262,6 +263,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_lists(&mut self, relayout: bool) {
         // Source providers must already have their logical reader while its
         // own window is updated, even before a new parent list is measured.
+        let mut update_parents = self.outer_moved || relayout || !self.commands.is_empty();
         if self.outer_moved {
             self.resolve_outer();
         }
@@ -307,18 +309,18 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             // Lists in their parent's viewport come after, outer ones first.
-            if self.nodes[key as usize]
-                .list
-                .as_ref()
-                .is_some_and(|l| l.parent)
-            {
+            let node = &self.nodes[key as usize];
+            let list = node.list.as_ref().expect("list");
+            update_parents |= node.created && (list.dirty || list.can_settle_pin());
+            if list.parent {
                 continue;
             }
             if self.update_list(key, relayout, None) {
                 settle_pins.push(key);
             }
         }
-        if !self.parent_lists.is_empty() {
+        update_parents |= std::mem::take(&mut self.outer_geometry_changed);
+        if update_parents {
             for i in 0..self.parent_lists.len() {
                 let key = self.parent_lists[i];
                 if !self.nodes[key as usize].created {
