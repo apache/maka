@@ -205,7 +205,7 @@ pub(super) async fn transcript(
     use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|e| e.to_string())?;
     let item = tree
@@ -282,7 +282,7 @@ pub(super) async fn images(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let item = tree
@@ -345,7 +345,7 @@ pub(super) async fn requests(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let (item, order) = tree
@@ -448,9 +448,13 @@ async fn window(
     baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
-    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
+        history,
+        cut,
+        Some(&scope.cancellation),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     tree_window_inner(
         &tree,
         Some(cut.through_sequence),
@@ -1248,66 +1252,17 @@ pub(super) async fn observation(
     let mut last_completed_turn_id = None;
     let mut compacting = None;
     let mut tool_seeds = Vec::new();
-    if let Some(latest) = &observed.latest
-        && let Some(terminal) = &latest.model_terminal
-    {
-        latest_run_id = Some(latest.source.run);
-        if *terminal == Terminal::Completed {
-            last_completed_turn_id = Some(latest.source.spec.turn_id.clone());
-        }
-    } else if let Some(latest) = observed.latest {
+    if let Some(latest) = observed.latest {
         let pending_interactions = latest.pending_interactions;
-        let latest = latest.source;
-        let view = history
-            .view_at(&cut, latest.run)
-            .await
-            .map_err(|e| e.to_string())?;
-        if view.terminal.is_none() {
-            let progress = if matches!(view.spec.trigger, Trigger::ContextCompact) {
-                Some((latest.admission.id.to_string(), latest.admission.at))
-            } else if !view.stopped
-                && let Some((attempt, summary)) = view.proactive_summary_attempt()
-                && summary.closed.is_none()
-                && summary.interrupted.is_none()
-                && view.waits.values().any(|wait| {
-                    wait.satisfied.is_none()
-                        && wait.cancelled.is_none()
-                        && matches!(wait.reason, WaitReason::Model { attempt: id } if id == attempt)
-                })
-            {
-                let (_, prepared_at) = history
-                    .request_preparation(&cut, view.run, summary.step)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Some((summary.step.to_string(), prepared_at))
-            } else if !view.stopped
-                && let Some(step) = view.current_step
-                && !view
-                    .current_attempt
-                    .and_then(|id| view.attempts.get(&id))
-                    .is_some_and(|attempt| {
-                        attempt.step == step
-                            && (attempt.closed.is_some() || attempt.interrupted.is_some())
-                    })
-            {
-                let (request, prepared_at) = history
-                    .request_preparation(&cut, view.run, step)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                (request.accounting.purpose == ModelPurpose::Summary)
-                    .then(|| (step.to_string(), prepared_at))
-            } else {
-                None
-            };
-            if let Some((id, started)) = progress {
-                compacting = Some(ui::CompactionProgress {
-                    id,
-                    started_at: started
-                        .0
-                        .try_into()
-                        .map_err(|_| "agent_compaction_timestamp_invalid")?,
-                });
-            }
+        let view = &latest.view;
+        if let Some((id, started)) = latest.compacting {
+            compacting = Some(ui::CompactionProgress {
+                id,
+                started_at: started
+                    .0
+                    .try_into()
+                    .map_err(|_| "agent_compaction_timestamp_invalid")?,
+            });
         }
         let backend = match &view.spec.backend {
             BackendSpec::Model { .. } => Some(ui::RunBackend::Model),
@@ -1372,40 +1327,30 @@ pub(super) async fn observation(
                 } else {
                     ui::RunState::Running
                 },
-                recovery: run_recovery(&view),
+                recovery: run_recovery(view),
             });
-            let mut active_tools: Vec<_> = view
-                .tools
-                .values()
-                .filter(|tool| tool.accepted.is_none())
-                .map(|tool| super::delivery::tool_id(view.run, &tool.key))
-                .collect();
-            if let Some(task) = view.external.as_ref().filter(|task| task.closed.is_none()) {
-                active_tools.extend(
-                    task.active_tools
-                        .iter()
-                        .map(|id| super::delivery::executor_tool_id(view.run, task.task, id)),
-                );
-            }
-            for tool_use_id in active_tools {
-                if let Some(position) = history
-                    .tool_position(&cut, &tool_use_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    tool_seeds.push(ui::ToolSeed {
-                        tool_use_id,
-                        start_sequence: position.source_sequence,
-                    });
-                }
-            }
+            tool_seeds.extend(latest.tool_seeds.into_iter().map(
+                |(tool_use_id, start_sequence)| ui::ToolSeed {
+                    tool_use_id,
+                    start_sequence,
+                },
+            ));
         }
     }
     let session = owner
         .session_summary(&input.session_id, &scope.cancellation)
         .await?;
     let remembered_backend = if session.backend.is_none() {
-        owner.remembered_backend(&input.session_id).await?
+        observed
+            .remembered_backend
+            .as_ref()
+            .map(|remembered| {
+                Owner::decode_remembered_backend(
+                    &remembered.backend,
+                    remembered.descriptor.as_deref(),
+                )
+            })
+            .transpose()?
     } else {
         None
     };
@@ -1528,9 +1473,10 @@ async fn open_context_tree(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
     use maka_agent_state::session_history::source_tree::SourceTree;
-    let mut tree = SourceTree::live(history, cut)
+    let mut tree = SourceTree::live(history, cut, Some(stop))
         .await
         .map_err(|error| error.to_string())?;
     if let Some(run) = after_run {
@@ -1673,7 +1619,7 @@ pub(crate) async fn readable_context_into(
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run, stop).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     loop {
@@ -2198,7 +2144,7 @@ async fn produce_external_history_chunks(
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(&history, &cut, after_run).await?;
+    let tree = open_context_tree(&history, &cut, after_run, &stop).await?;
     let mut tree_anchor = resume.anchor;
     let mut include_first_anchor = resume.anchor_inclusive;
     let mut skip_first_row_bytes = resume.in_row_byte_offset;
@@ -2764,7 +2710,7 @@ pub(crate) async fn readable_context_tail(
     max_bytes: usize,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ReadableContextTail, String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run, stop).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     let mut entries = Vec::new();
@@ -3385,7 +3331,7 @@ mod readable_context_tail_tests {
             )
             .await;
             let cut = fx.history.capture().await.unwrap();
-            let live = SourceTree::live(&fx.history, &cut).await.unwrap();
+            let live = SourceTree::live(&fx.history, &cut, None).await.unwrap();
             let snapshot = fx.snapshot(cut.clone()).await;
             let recall = RecallStore::new(
                 fx._root.data_writer().unwrap(),
@@ -3833,7 +3779,7 @@ mod readable_context_tail_tests {
             .unwrap();
 
         let cut1 = fx.history.capture().await.unwrap();
-        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1, None).await.unwrap();
         let page1 = tree_window(
             &tree1,
             Some(cut1.through_sequence),
@@ -4020,7 +3966,7 @@ mod readable_context_tail_tests {
             .unwrap();
 
         let cut2 = fx.history.capture().await.unwrap();
-        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2, None).await.unwrap();
         let page2 = tree_window(
             &tree2,
             Some(cut2.through_sequence),
@@ -4209,7 +4155,7 @@ mod readable_context_tail_tests {
             work_through: Option<u64>,
             stop: &CancellationToken,
         ) -> Vec<wire::Chunk> {
-            let tree = SourceTree::live(history, cut).await.unwrap();
+            let tree = SourceTree::live(history, cut, None).await.unwrap();
             let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
                 &tree,
                 Some(cut.through_sequence),
@@ -4521,7 +4467,7 @@ mod readable_context_tail_tests {
         position: P,
         view: V,
     ) -> (Option<Address>, Vec<wire::Chunk>) {
-        let tree = SourceTree::live(history, cut).await.unwrap();
+        let tree = SourceTree::live(history, cut, None).await.unwrap();
         let wire::Page::Ready {
             resolved_anchor,
             chunks,
@@ -5062,7 +5008,7 @@ mod readable_context_tail_tests {
 
         // Verify `projection::input_quotes` resolves quotes from the ExternalSteering::Admitted position.
         let cut = cut(&fx.history, None).await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
         let item = tree.item(&steered.position).await.unwrap();
         let data = tree
             .source_for_path(
@@ -5626,7 +5572,7 @@ mod readable_context_tail_tests {
             append_baka_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         let wire::Page::Ready {
             chunks: chat_chunks,
@@ -6119,7 +6065,7 @@ mod readable_context_tail_tests {
         fx.store.append(&claim, head, changes, blobs).await.unwrap();
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         // B1 + B2 + B3 + B4 on indexed tool_name rows: ZERO canonical item BLOBs loaded.
         let mut cache = source::Cache::default();
@@ -7047,7 +6993,7 @@ mod readable_context_tail_tests {
         }
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         // Check turns 1–4 via source::window to assert lightweight zero-BLOB folding on all 4.
         let mut cache = source::Cache::new(
@@ -7248,7 +7194,7 @@ mod readable_context_tail_tests {
         }
         let cut = fx.history.capture().await.unwrap();
         fx.admit_message("after cut", None).await;
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
         let stop = CancellationToken::new();
         let mut position = P::Tail;
         let mut messages = Vec::new();
@@ -7287,7 +7233,7 @@ mod readable_context_tail_tests {
         let _ = fx.admit_message(&newer_text, None).await;
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         let wire::Page::Ready {
             chunks: tail_chunks,
@@ -7341,7 +7287,7 @@ mod readable_context_tail_tests {
         let _ = fx.admit_message(&oversized, None).await;
 
         let cut2 = fx.history.capture().await.unwrap();
-        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2, None).await.unwrap();
         let wire::Page::Ready {
             chunks: over_tail,
             before: over_before,

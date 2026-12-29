@@ -18,6 +18,7 @@
  */
 
 pub mod core;
+pub use core::strip_guest_layout;
 pub mod guest;
 pub mod invite;
 pub mod lifecycle;
@@ -1663,7 +1664,14 @@ impl Query for StateQuery {
 
     fn execute(self, c: &Connection) -> Result<RoomState, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
-        core::require_chat(c, &owner, &self.session)?;
+        let layout = core::layout(c, &owner, &self.session)?;
+        if !layout
+            .spaces
+            .iter()
+            .any(|space| space.package.as_str() == maka_room_runtime::CHAT_PACKAGE)
+        {
+            return Err(invalid("Chat is not mounted in this Room"));
+        }
         let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
             "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
@@ -1693,6 +1701,7 @@ impl Query for StateQuery {
             owner_avatar_id,
             members,
             pinned,
+            layout: Some(layout),
         })
     }
 }

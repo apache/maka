@@ -242,7 +242,7 @@ async fn discovery_openings_fold_as_activity_without_becoming_human_input_or_wor
         .await;
 
     let history = fx.history(session);
-    let tree = SourceTree::live(&history, &history.capture().await.unwrap())
+    let tree = SourceTree::live(&history, &history.capture().await.unwrap(), None)
         .await
         .unwrap();
     let stop = CancellationToken::new();
@@ -373,7 +373,7 @@ async fn live_landmarks_with_extra_turns_includes_baka_reports_without_exposing_
     let history = fx.history(session);
     let stop = CancellationToken::new();
     let cut = history.capture().await.unwrap();
-    let tree = SourceTree::live(&history, &cut).await.unwrap();
+    let tree = SourceTree::live(&history, &cut, None).await.unwrap();
 
     // Ordinary landmarks (no extra turns) remain human-only.
     let ordinary = tree.landmarks(64, &[], stop.clone()).await.unwrap();

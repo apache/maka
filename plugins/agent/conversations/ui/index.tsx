@@ -63,8 +63,11 @@ import { Header, IconButton } from '../../../../products/maka/workbench/app/ui';
 import { createText, errorText, UiError } from '../../../../products/maka/workbench/app/text';
 
 type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
-type SplitTarget = AgentSession | JoinedRoom;
-const splitId = (target: SplitTarget) => ('membershipId' in target ? target.sessionId : target.id);
+type SessionMetadataItem = Output<'agent', 'sessionMetadata'>['sessions'][number];
+type SplitTarget = SessionMetadataItem | JoinedRoom;
+const isJoinedRoom = (target: SplitTarget): target is JoinedRoom =>
+  typeof (target as JoinedRoom).membershipId === 'string';
+const splitId = (target: SplitTarget) => (isJoinedRoom(target) ? target.sessionId : target.id);
 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
@@ -167,7 +170,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   ) => {
     const { shell } = props.input;
     const room = props.room();
-    const guest = 'membershipId' in room ? room : undefined;
+    const guest = isJoinedRoom(room) ? room : undefined;
     const id = splitId(room);
     const directory = guest ? undefined : shell.roomDirectory;
     const people = createRoomPeople(host, directory);
@@ -175,7 +178,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     const title = () => props.room().title;
     const guestLocalSessionId = () => {
       const current = props.room();
-      return 'membershipId' in current ? (current.localSessionId ?? undefined) : undefined;
+      return isJoinedRoom(current) ? (current.localSessionId ?? undefined) : undefined;
     };
     let composer: RoomComposerHandle | null = null;
     const pane = {
@@ -233,7 +236,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           visible={shell.paneVisible ?? shell.visible}
           foreground={foreground}
           title={title}
-          workspacePath={'workspace' in room ? () => room.workspace.path : undefined}
+          workspacePath={!isJoinedRoom(room) ? () => room.workspacePath ?? undefined : undefined}
           name={people.name}
           resolveNames={people.resolveNames}
           rememberParticipants={people.rememberParticipants}
@@ -280,7 +283,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           if (!guest) throw new UiError('Could not open the conversation.');
           next = guest;
         } else {
-          next = (await host.query('agent', 'observe', { sessionId })).session;
+          const meta = (await host.query('agent', 'sessionMetadata', { sessionIds: [sessionId] }))
+            .sessions[0];
+          if (!meta) throw new UiError('Could not open the conversation.');
+          next = meta;
         }
         if (current()) target.set(next);
       } catch (reason) {
@@ -292,7 +298,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     effect(() => void resolve());
     const agentId = () => {
       const current = target();
-      return current && 'kind' in current && current.kind === 'agent' ? current.id : null;
+      return current && !isJoinedRoom(current) && current.kind === 'agent' ? current.id : null;
     };
     const ready = () => {
       const current = target();
@@ -317,7 +323,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         <If when={!agentId()} else={<AgentSide input={agentInput} />}>
           <Each
             of={(props.input.active?.() ?? true) ? [target()!] : []}
-            key={(room) => ('membershipId' in room ? room.membershipId : room.id)}
+            key={(room) => (isJoinedRoom(room) ? room.membershipId : room.id)}
           >
             {(room) => (
               <RoomSide

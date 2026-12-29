@@ -2089,6 +2089,7 @@ export function ChatScreen(
     generation,
     active: props.active,
     enabled: ctrl.isRoom,
+    roomState: ctrl.roomState,
     guest: false,
   });
   const tocOpen = signal(false);

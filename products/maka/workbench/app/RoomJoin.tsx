@@ -177,11 +177,13 @@ function JoinDialog(props: Props & { uri: string }) {
             let resolvedBakaTitle: string | null = null;
             if (head.sessionId) {
               try {
-                const observed = await host.query('agent', 'observe', {
-                  sessionId: head.sessionId,
-                });
+                const meta = (
+                  await host.query('agent', 'sessionMetadata', {
+                    sessionIds: [head.sessionId],
+                  })
+                ).sessions[0];
                 if (!alive || seq !== submitSeq) return;
-                resolvedBakaTitle = observed.session.title || null;
+                resolvedBakaTitle = meta?.title || null;
               } catch {
                 resolvedBakaTitle = null;
               }

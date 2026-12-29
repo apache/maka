@@ -21,6 +21,7 @@ use super::*;
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt};
 use maka_plugin_core::shell_result::{ShellOutput, ShellStatus};
 use maka_web_api::probe::{Endpoint, Input};
+use maka_workspace_api::processes::HealthStatus;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -40,24 +41,19 @@ struct Process {
     logs: Option<ShellOutput>,
 }
 impl Processes {
-    pub(super) async fn health(
+    async fn read_process_health<'a>(
         &self,
         context: &Context,
-        input: Value,
+        reference: &'a str,
+        include_logs: bool,
         access: &dyn NativeCallAccess,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<(&'a str, Process), ToolError> {
         let tool = access.call();
-        let input: Health = serde_json::from_value(input).map_err(failed)?;
-        let target = input
-            .url
-            .map(|url| Input { url }.target())
-            .transpose()
-            .map_err(failed)?;
         cancelled(&context.scope().cancellation)?;
         access.current().await?;
-        let id = maka_host_runtime::shell::request::require_ref(&input.reference)?;
+        let id = maka_host_runtime::shell::request::require_ref(reference)?;
         let record = self.read_model(tool, id).await?;
-        let snapshot = if input.include_logs {
+        let snapshot = if include_logs {
             maka_presentation::shell::local_observation(record).map(|update| update.result)
         } else {
             maka_presentation::shell::local_state((*record.record).clone())
@@ -73,6 +69,39 @@ impl Processes {
             failure_message: snapshot.failure_message,
             logs: snapshot.output,
         };
+        Ok((id, process))
+    }
+
+    pub(super) async fn health_status(
+        &self,
+        context: &Context,
+        input: Value,
+        access: &dyn NativeCallAccess,
+    ) -> Result<Value, ToolError> {
+        let input: HealthStatus = serde_json::from_value(input).map_err(failed)?;
+        let (_, process) = self
+            .read_process_health(context, &input.reference, input.include_logs, access)
+            .await?;
+        cancelled(&context.scope().cancellation)?;
+        Ok(serde_json::json!({"process": process, "endpoint": Endpoint::NotChecked}))
+    }
+
+    pub(super) async fn health(
+        &self,
+        context: &Context,
+        input: Value,
+        access: &dyn NativeCallAccess,
+    ) -> Result<Value, ToolError> {
+        let tool = access.call();
+        let input: Health = serde_json::from_value(input).map_err(failed)?;
+        let target = input
+            .url
+            .map(|url| Input { url }.target())
+            .transpose()
+            .map_err(failed)?;
+        let (id, process) = self
+            .read_process_health(context, &input.reference, input.include_logs, access)
+            .await?;
         let endpoint = match target {
             None => Endpoint::NotChecked,
             Some(target) => probe_endpoint(context, tool, id, target).await?,

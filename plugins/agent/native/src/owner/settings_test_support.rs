@@ -981,6 +981,7 @@ impl Boundary {
                 ("RoomSpaceObserve", "roomSpaceObserve"),
                 ("ListChildren", "sessionList"),
                 ("PostToRoom", "sessionSend"),
+                ("AgentRole", "agentRole"),
                 ("SessionManage", "sessionManage"),
                 ("SessionRespond", "respond"),
                 ("RawSend", "send"),
@@ -996,6 +997,14 @@ impl Boundary {
             }
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
+                (
+                    "BackgroundTaskHealth",
+                    "processes",
+                    "health",
+                    "json",
+                    "json",
+                ),
+                ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
             ] {

@@ -1854,6 +1854,7 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
         &history,
         &history.capture().await.unwrap(),
+        None,
     )
     .await
     .unwrap();
