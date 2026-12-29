@@ -253,6 +253,7 @@ impl Owner {
             mode,
             adopted,
             notified: finished,
+            created_at: now(),
             remote: Some(RemoteWork {
                 manager_session_id: intent.manager,
                 binding_id: binding,
@@ -314,26 +315,6 @@ impl Owner {
             .map_err(|e| e.to_string())?
             .1
             .is_some())
-    }
-
-    pub(in crate::owner) async fn archive_intent_current(
-        &self,
-        root: &str,
-        session: &str,
-        archive_id: Uuid,
-    ) -> Result<bool, String> {
-        let member = WorkMemberRef {
-            root_id: root.into(),
-            session_id: session.into(),
-        };
-        let (_, watch) = self
-            .baka
-            .read::<Watch>(&watch_key(&member.qualified_id()))
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(watch.is_some_and(|watch| {
-            watch.mode == WorkMode::Delegated && watch.report == Report::Archiving(archive_id)
-        }))
     }
 
     pub(in crate::owner) async fn receive_work_update(
@@ -409,13 +390,6 @@ impl Owner {
                         next.summary.as_deref(),
                     );
                     write.put(cursor_key, rev, &cursor)?;
-                }
-                if matches!(watch.report, Report::Archiving(_)) {
-                    if next.run != watch.notified {
-                        watch.report = Report::Idle;
-                    } else if next.member.archived {
-                        watch.report = Report::Archived;
-                    }
                 }
                 remote.version = update.version;
                 remote.snapshot = next;

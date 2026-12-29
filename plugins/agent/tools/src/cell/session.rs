@@ -1397,7 +1397,7 @@ impl CodeCells {
                 CellOutput::Image { image } => ToolContent::Image(image),
                 CellOutput::Audio { audio } => ToolContent::Audio(audio),
                 CellOutput::Video { video } => ToolContent::Video(video),
-                CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
+                CellOutput::Media { content, detail } => project_cell_media(content, detail),
             });
         }
         ToolSuccess::content(
@@ -1412,6 +1412,98 @@ impl CodeCells {
             max_tokens,
         ))
         .reporting_error(is_error)
+    }
+}
+
+fn project_cell_media(
+    content: maka_agent_facts::capability::ContentBlock,
+    detail: Option<maka_agent_facts::tool_output::ImageDetail>,
+) -> ToolContent {
+    use maka_agent_facts::{
+        attachment::normalize_media_mime,
+        capability::ContentBlock,
+        tool_output::{
+            decode_strict_base64, omitted_cell_media_notice, validate_audio_base64,
+            validate_image_base64, validate_video_base64,
+        },
+    };
+    match content {
+        ContentBlock::Image { data, mime_type } => match validate_image_base64(&data, &mime_type) {
+            Ok((normalized_mime, _)) => ToolContent::Media {
+                content: ContentBlock::Image {
+                    data,
+                    mime_type: normalized_mime,
+                },
+                detail,
+            },
+            Err(reason) => {
+                ToolContent::Text(omitted_cell_media_notice("image", Some(&mime_type), reason))
+            }
+        },
+        ContentBlock::Audio { data, mime_type } => match validate_audio_base64(&data, &mime_type) {
+            Ok((normalized_mime, _)) => ToolContent::Media {
+                content: ContentBlock::Audio {
+                    data,
+                    mime_type: normalized_mime,
+                },
+                detail: None,
+            },
+            Err(reason) => {
+                ToolContent::Text(omitted_cell_media_notice("audio", Some(&mime_type), reason))
+            }
+        },
+        ContentBlock::Resource {
+            uri,
+            mime_type: Some(mime),
+            text,
+            blob: Some(data),
+        } => {
+            let normalized = normalize_media_mime(&mime);
+            let validated = if normalized.starts_with("audio/") {
+                validate_audio_base64(&data, &normalized).map(|(mime, _)| mime)
+            } else if normalized.starts_with("video/") {
+                validate_video_base64(&data, &normalized).map(|(mime, _)| mime)
+            } else if normalized.starts_with("image/") {
+                validate_image_base64(&data, &normalized).map(|(mime, _)| mime)
+            } else {
+                decode_strict_base64(&data).map(|_| mime.clone())
+            };
+            match validated {
+                Ok(mime_type) => ToolContent::Media {
+                    content: ContentBlock::Resource {
+                        uri,
+                        mime_type: Some(mime_type),
+                        text,
+                        blob: Some(data),
+                    },
+                    detail,
+                },
+                Err(reason) => {
+                    ToolContent::Text(omitted_cell_media_notice("resource", Some(&mime), reason))
+                }
+            }
+        }
+        ContentBlock::Resource {
+            uri,
+            mime_type: None,
+            text,
+            blob: Some(data),
+        } => match decode_strict_base64(&data) {
+            Ok(_) => ToolContent::Media {
+                content: ContentBlock::Resource {
+                    uri,
+                    mime_type: None,
+                    text,
+                    blob: Some(data),
+                },
+                detail,
+            },
+            Err(reason) => ToolContent::Text(omitted_cell_media_notice("resource", None, reason)),
+        },
+        other => ToolContent::Media {
+            content: other,
+            detail,
+        },
     }
 }
 
@@ -1504,5 +1596,102 @@ mod frame_tests {
             frame.into_cell_value(&context),
             Err(ToolError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn project_observation_degrades_invalid_media_per_block_without_dropping_valid_parts() {
+        use maka_agent_facts::{
+            capability::ContentBlock,
+            durable::{ExecutionIdentity, RunId},
+            tool_output::{DurableToolProjection, ProjectionPart},
+        };
+
+        const VALID_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let cell_id = CellId::new();
+        let observed = ObservedCell {
+            state: CellReplyState::Completed {
+                result: ContentRef {
+                    digest: format!("sha256:{}", "0".repeat(64)),
+                    bytes: 0,
+                },
+            },
+            observation: CellObservation::Completed {
+                cell_id,
+                content: vec![
+                    CellOutput::Text {
+                        text: "keep-me".into(),
+                    },
+                    CellOutput::Media {
+                        content: ContentBlock::Image {
+                            data: String::new(),
+                            mime_type: "image/jpeg".into(),
+                        },
+                        detail: None,
+                    },
+                    CellOutput::Media {
+                        content: ContentBlock::Image {
+                            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".into(),
+                            mime_type: "image/png".into(),
+                        },
+                        detail: None,
+                    },
+                    CellOutput::Media {
+                        content: ContentBlock::Audio {
+                            data: VALID_PNG_B64.into(),
+                            mime_type: "audio/wav".into(),
+                        },
+                        detail: None,
+                    },
+                    CellOutput::Media {
+                        content: ContentBlock::Image {
+                            data: VALID_PNG_B64.into(),
+                            mime_type: "image/png".into(),
+                        },
+                        detail: None,
+                    },
+                ],
+                result: serde_json::json!({"ok": true}),
+            },
+            prior_output: Vec::new(),
+            display_from: 0,
+        };
+
+        let success = CodeCells::project_observation(cell_id, observed, 10_000);
+        let durable = success
+            .into_durable(
+                "evt-1",
+                std::time::SystemTime::UNIX_EPOCH,
+                &ExecutionIdentity {
+                    session_id: "sess-cell".into(),
+                    turn_id: "turn-1".into(),
+                    run_id: RunId::new(),
+                },
+            )
+            .expect("cell projection must succeed");
+
+        let DurableToolProjection::Content { parts } = durable.projection else {
+            panic!("expected Content projection, got {:?}", durable.projection);
+        };
+        assert_eq!(durable.artifacts.len(), 1);
+        assert!(parts.iter().any(|part| matches!(
+            part,
+            ProjectionPart::Text { text } if text == "keep-me"
+        )));
+        assert!(parts.iter().any(|part| matches!(
+            part,
+            ProjectionPart::Text { text } if text.contains("Omitted invalid cell image (image/jpeg)")
+        )));
+        assert!(parts.iter().any(|part| matches!(
+            part,
+            ProjectionPart::Text { text } if text.contains("Omitted invalid cell image (image/png)")
+        )));
+        assert!(parts.iter().any(|part| matches!(
+            part,
+            ProjectionPart::Text { text } if text.contains("Omitted invalid cell audio (audio/wav)")
+        )));
+        assert!(parts.iter().any(|part| matches!(
+            part,
+            ProjectionPart::Artifact { image } if image.mime_type == "image/png"
+        )));
     }
 }

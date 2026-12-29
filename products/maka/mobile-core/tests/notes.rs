@@ -31,7 +31,7 @@ use std::{
 fn snapshot(generation: u64) -> Value {
     json!({
         "revision": generation, "devicePeerId": "test-device",
-        "hosts": [{"rootId":"studio", "hostName":"Studio", "peerId":"peer", "endpoints":[]}],
+        "hosts": [{"rootId":"studio", "hostName":"Studio", "peerId":"peer", "paired":true, "endpoints":[]}],
         "connections": {"studio": {"status":"connected", "connection":{
             "rootId":"studio", "generation":generation, "hostName":"Studio",
             "session":"test", "epoch":"test", "transport":"quic", "endpoints":["notes"]

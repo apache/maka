@@ -772,7 +772,7 @@ export function createResources(
     if (tab?.kind === 'diff' && stampedAnchor) {
       tab.model.setAnchor?.(stampedAnchor);
     }
-    recordStep({ kind: 'diff', target: enriched });
+    recordStep({ kind: 'diff', target: enriched, identity });
     if (restoreFocus) {
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
@@ -1506,15 +1506,17 @@ export function createResources(
         return err instanceof Error ? err.message : tr('Failed to post GitHub reply.');
       }
     },
-    openFileAt(line) {
-      openFile({
-        sessionId: target.sessionId,
-        path: target.path,
-        parent: parentPathOf(target.path),
-        title: target.title,
-        anchor: { line },
-      });
-    },
+    // The file editor only addresses the session's default workspace.
+    openFileAt: target.worktreePath
+      ? undefined
+      : (line) =>
+          openFile({
+            sessionId: target.sessionId,
+            path: target.path,
+            parent: parentPathOf(target.path),
+            title: target.title,
+            anchor: { line },
+          }),
     lookupSymbol(kind, symbol, line) {
       if (kind === 'definition') {
         return runDefinitionLookup(target.sessionId, target.path, { line, column: 0 }, symbol);

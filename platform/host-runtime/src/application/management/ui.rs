@@ -28,21 +28,27 @@ impl Manager {
             None => self.metadata().await?.source.reference,
         };
         let snapshot = self.read_snapshot(&source).await?;
+        snapshot
+            .ui_catalog
+            .get_or_try_init(|| async {
+                let snapshot = Arc::clone(&snapshot);
+                tokio::task::spawn_blocking(move || Self::ui_catalog(&snapshot))
+                    .await
+                    .map_err(|error| error.to_string())?
+            })
+            .await
+            .cloned()
+    }
+
+    fn ui_catalog(snapshot: &ReadSnapshot) -> Result<Value> {
         let plan = &snapshot.plan;
         let instances = plan
-            .instances()
-            .values()
-            .filter(|instance| !instance.disabled)
-            .filter_map(|instance| instance.ui_entry().map(|entry| (instance, entry)))
-            .map(|(instance, entry)| {
-                Ok(UiInstance {
+            .ui_instances()
+            .map(
+                |(instance, entry, definition_basis, binding_basis)| UiInstance {
                     instance: instance.identity.clone(),
-                    definition_basis: plan
-                        .definition_basis(&instance.identity)
-                        .map_err(|error| error.to_string())?,
-                    binding_basis: plan
-                        .binding_basis(&instance.identity)
-                        .map_err(|error| error.to_string())?,
+                    definition_basis,
+                    binding_basis,
                     path: instance.path.clone(),
                     package: instance.package.clone(),
                     presentation: snapshot.presentation(&instance.package),
@@ -55,9 +61,9 @@ impl Manager {
                         .iter()
                         .map(|(name, bindings)| (name.clone(), bindings.len()))
                         .collect(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                },
+            )
+            .collect();
         serde_json::to_value(UiCatalog {
             source: snapshot.source.clone(),
             ui: plan.ui().cloned(),

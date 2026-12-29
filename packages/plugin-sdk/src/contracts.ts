@@ -12657,24 +12657,6 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'check_work_archive',
-                      },
-                      workerSessionId: {
-                        type: 'string',
-                      },
-                      archiveId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'workerSessionId', 'archiveId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -13222,7 +13204,7 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'archive',
+                        const: 'mark_read',
                       },
                       bindingId: {
                         type: 'string',

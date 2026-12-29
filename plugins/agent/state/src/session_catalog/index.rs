@@ -592,26 +592,63 @@ pub(super) fn mark_read(
 }
 
 pub fn mark_archived_worker_read_in_tx(c: &Connection, session: &str) -> Result<(), StoreError> {
-    let tail: Option<(String, Option<String>)> = c.prepare_cached(
-        "SELECT a.owner, (SELECT message FROM agent_catalog_messages m
-                          WHERE m.owner=a.owner AND m.session=a.session ORDER BY sequence DESC LIMIT 1)
-         FROM agent_catalog_sessions a
-         LEFT JOIN agent_catalog_controls k ON k.owner=a.owner AND k.session=a.session
-         WHERE a.owner=(SELECT owner FROM agent_runs WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1)
-           AND a.session=?1 AND (a.terminal_sequence>COALESCE(k.read_through,0) OR EXISTS (
-               SELECT 1 FROM agent_catalog_runs r WHERE r.owner=a.owner AND r.session=a.session
-                 AND r.late_sequence>COALESCE(k.read_through,0)
-           ))"
-    )?.query_row([session], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    let Some((owner, message)) = tail else {
-        return Ok(());
+    mark_worker_read_in_tx(c, session, None).map(|_| ())
+}
+
+pub fn mark_worker_run_read_in_tx(
+    c: &Connection,
+    session: &str,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    mark_worker_read_in_tx(c, session, Some(run))
+}
+
+fn mark_worker_read_in_tx(
+    c: &Connection,
+    session: &str,
+    expected_run: Option<RunId>,
+) -> Result<bool, StoreError> {
+    let latest: Option<(String, String, Option<String>)> = c
+        .prepare_cached(
+            "SELECT owner, run, terminal FROM agent_runs
+             WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((owner, run, terminal)) = latest else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected_run
+        && (run != expected.to_string()
+            || terminal.is_none()
+            || terminal.as_deref() == Some(r#""failed""#))
+    {
+        return Ok(false);
+    }
+    let tail: Option<Option<String>> = c
+        .prepare_cached(
+            "SELECT (SELECT message FROM agent_catalog_messages m
+                     WHERE m.owner=a.owner AND m.session=a.session ORDER BY sequence DESC LIMIT 1)
+             FROM agent_catalog_sessions a
+             LEFT JOIN agent_catalog_controls k ON k.owner=a.owner AND k.session=a.session
+             WHERE a.owner=?1 AND a.session=?2
+               AND (a.terminal_sequence>COALESCE(k.read_through,0) OR EXISTS (
+                   SELECT 1 FROM agent_catalog_runs r WHERE r.owner=a.owner AND r.session=a.session
+                     AND r.late_sequence>COALESCE(k.read_through,0)
+               ))",
+        )?
+        .query_row(params![&owner, session], |row| row.get(0))
+        .optional()?;
+    let Some(message) = tail else {
+        return Ok(false);
     };
     let command = MarkReadCommand {
         id: FactId::new(),
         at: crate::sql::now()?,
         expected_message_id: None,
     };
-    append_read_through(c, &owner, session, command, message)
+    append_read_through(c, &owner, session, command, message)?;
+    Ok(true)
 }
 
 fn append_read_through(
