@@ -548,7 +548,7 @@ impl<'tree> Reader<'_, '_, 'tree> {
                 _ => {}
             }
         }
-        let is_container = matches!(node, Blockquote(_) | ListItem(_));
+        let is_container = matches!(node, Blockquote(_) | ListItem(_) | FootnoteDefinition(_));
         let entered_table = if let Table(_) = node
             && self.in_container == 0
             && let Some(range) = bounds(node)
@@ -877,12 +877,32 @@ mod tests {
     }
 
     #[test]
-    fn nested_tables_inside_blockquote_or_list_do_not_collapse_container() {
+    fn nested_tables_and_rules_inside_containers_do_not_collapse() {
         let quoted = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |";
         assert!(table_specs(&file_decorations(quoted, false, None)).is_empty());
 
         let listed = "- | A | B |\n  | --- | --- |\n  | 1 | 2 |";
         assert!(table_specs(&file_decorations(listed, false, None)).is_empty());
+
+        let footnote_table_inline = "[^1]: | A | B |\n    | --- | --- |\n    | 1 | 2 |";
+        assert!(table_specs(&file_decorations(footnote_table_inline, false, None)).is_empty());
+
+        let footnote_table_indented = "[^1]:\n    | A | B |\n    | --- | --- |\n    | 1 | 2 |";
+        assert!(table_specs(&file_decorations(footnote_table_indented, false, None)).is_empty());
+
+        let footnote_rule_inline = "[^1]: ---";
+        assert!(
+            file_decorations(footnote_rule_inline, false, None)
+                .iter()
+                .all(|d| !d.spec.contains_key("rule"))
+        );
+
+        let footnote_rule_indented = "[^1]:\n    ---";
+        assert!(
+            file_decorations(footnote_rule_indented, false, None)
+                .iter()
+                .all(|d| !d.spec.contains_key("rule"))
+        );
     }
 
     #[test]

@@ -217,7 +217,6 @@ impl NodeView for FileParagraph {
                     let (session, position) = (session.clone(), position.clone());
                     view()
                         .w_full()
-                        .py(px(8.0))
                         .cursor(Cursor::Pointer)
                         .on_press(move |_: &()| focus_paragraph(&session, position.as_ref()))
                         .child(
@@ -225,6 +224,7 @@ impl NodeView for FileParagraph {
                                 .w_full()
                                 .border_t_1()
                                 .border_color(move || nsh_base::theme().border)
+                                .my(px(6.0))
                                 .inline_style(move || {
                                     preview_styles
                                         .get()
