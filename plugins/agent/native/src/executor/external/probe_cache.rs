@@ -21,7 +21,7 @@ use super::*;
 use maka_agent_api::external::ExternalUsageLimits;
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,7 @@ use std::{
 const CACHE_FILE_NAME: &str = ".external-probe-cache-v1.json";
 const CACHE_VERSION: u32 = 1;
 const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FINGERPRINT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -38,6 +39,8 @@ pub(super) struct ProbeFingerprint {
     pub binary_mtime_secs: u64,
     pub binary_mtime_nanos: u32,
     pub binary_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
     pub config_digest: String,
 }
 
@@ -133,6 +136,7 @@ impl ProbeCache {
     }
 
     pub(super) async fn get_usage_limits(&self, fingerprint: &ProbeFingerprint) -> Option<Value> {
+        fingerprint.content_digest.as_ref()?;
         let mut state = self.state.lock().await;
         self.ensure_loaded(&mut state).await;
         state
@@ -161,6 +165,9 @@ impl ProbeCache {
         snapshot: &Value,
         stop: &CancellationToken,
     ) {
+        if fingerprint.content_digest.is_none() {
+            return;
+        }
         let Some(validated) = validate_usage_limits_snapshot(snapshot) else {
             return;
         };
@@ -246,22 +253,60 @@ pub(super) async fn compute_fingerprint(
     ))
     .ok()?;
     let config_digest = hex::encode(Sha256::digest(digest_input));
+    let binary_size = metadata.len();
+    let path = binary_path.to_string_lossy().into_owned();
+    let content_digest = tokio::task::spawn_blocking(move || {
+        let mut digest = Sha256::new();
+        hash_file(&mut digest, &binary_path, binary_size)?;
+        if let Some((script, size, ..)) = entrypoint {
+            hash_file(&mut digest, &script, size)?;
+        }
+        Some(hex::encode(digest.finalize()))
+    })
+    .await
+    .ok()
+    .flatten();
 
     Some(ProbeFingerprint {
         runtime: runtime.as_str().to_owned(),
-        binary_path: binary_path.to_string_lossy().into_owned(),
+        binary_path: path,
         binary_mtime_secs: modified.as_secs(),
         binary_mtime_nanos: modified.subsec_nanos(),
-        binary_size: metadata.len(),
+        binary_size,
+        content_digest,
         config_digest,
     })
+}
+
+fn hash_file(digest: &mut Sha256, path: &Path, size: u64) -> Option<()> {
+    const SAMPLE_BYTES: u64 = 64 * 1024;
+
+    let mut file = fs::File::open(path).ok()?;
+    if size <= MAX_FINGERPRINT_BYTES {
+        digest.update(b"full");
+        digest.update(size.to_le_bytes());
+        let mut bytes = vec![0; size as usize];
+        file.read_exact(&mut bytes).ok()?;
+        digest.update(bytes);
+    } else {
+        digest.update(b"sampled");
+        digest.update(size.to_le_bytes());
+        let mut bytes = vec![0; SAMPLE_BYTES as usize];
+        let last = size - SAMPLE_BYTES;
+        for offset in [0, last / 2, last] {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            digest.update(&bytes);
+        }
+    }
+    (file.metadata().ok()?.len() == size).then_some(())
 }
 
 async fn script_entrypoint_fingerprint(
     command: &NativeCommand,
     shim_target: Option<&Path>,
     cwd: &str,
-) -> Option<(String, u64, u64, u32)> {
+) -> Option<(PathBuf, u64, u64, u32)> {
     let candidate = if let Some(target) = shim_target {
         target.to_path_buf()
     } else {
@@ -285,7 +330,7 @@ async fn script_entrypoint_fingerprint(
         .unwrap_or(candidate);
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some((
-        canonical.to_string_lossy().into_owned(),
+        canonical,
         metadata.len(),
         modified.as_secs(),
         modified.subsec_nanos(),
@@ -456,6 +501,7 @@ mod tests {
             binary_mtime_secs: mtime_secs,
             binary_mtime_nanos: 0,
             binary_size: 4096,
+            content_digest: Some("c".repeat(64)),
             config_digest: "a".repeat(64),
         }
     }
@@ -566,6 +612,98 @@ mod tests {
 
         let other_root = ProbeCache::new(dir.path().to_path_buf(), "root-2".into());
         assert!(other_root.get_catalog(&fp).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_usage_requires_unchanged_executable_and_script_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("stub-agy");
+        let script = dir.path().join("run.sh");
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |path: &Path, bytes: &[u8]| {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        write(&bin, b"#!/bin/sh\necho upgraded-v2\n");
+        write(&script, b"#!/bin/sh\necho upgraded-v2\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cmd = NativeCommand {
+            executable: bin.to_string_lossy().into_owned(),
+            args: vec!["run.sh".into()],
+            env: BTreeMap::new(),
+        };
+        let cwd = dir.path().to_str().unwrap();
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+        let fingerprint = || compute_fingerprint(&runtime, "Antigravity", &cmd, cwd);
+        let cache = || ProbeCache::new(dir.path().to_owned(), "root-1".into());
+        let stop = CancellationToken::new();
+        let usage = serde_json::json!({"kind": "ready", "limits": []});
+        let catalog = serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown"},
+            "models": {"kind": "ok", "models": []}
+        });
+        cache()
+            .store_catalog(fingerprint().await.unwrap(), &catalog, &stop)
+            .await;
+        let assert_rewrite = async |path: &Path, bytes: &[u8]| {
+            let fp = fingerprint().await.unwrap();
+            cache().store_usage_limits(fp, &usage, &stop).await;
+            let unchanged = fingerprint().await.unwrap();
+            assert_eq!(cache().get_usage_limits(&unchanged).await.unwrap(), usage);
+
+            write(path, bytes);
+            let changed = fingerprint().await.unwrap();
+            assert_eq!(changed.binary_size, unchanged.binary_size);
+            assert_eq!(changed.binary_mtime_secs, unchanged.binary_mtime_secs);
+            assert_eq!(changed.binary_mtime_nanos, unchanged.binary_mtime_nanos);
+            assert!(changed.content_digest.is_some());
+            assert!(cache().get_usage_limits(&changed).await.is_none());
+            assert_eq!(cache().get_catalog(&changed).await.unwrap(), catalog);
+        };
+        for path in [&bin, &script] {
+            assert_rewrite(path, b"#!/bin/sh\necho upgraded-v3\n").await;
+        }
+
+        let mut large = vec![0; MAX_FINGERPRINT_BYTES as usize + 1];
+        write(&bin, &large);
+        for offset in [0, large.len() / 2, large.len() - 1] {
+            large[offset] = 1;
+            assert_rewrite(&bin, &large).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_without_content_digest_reuses_only_catalog_until_usage_is_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = || ProbeCache::new(dir.path().to_owned(), "root-1".into());
+        let fp = test_fingerprint("antigravity", 100);
+        let mut legacy = serde_json::to_value(&fp).unwrap();
+        legacy.as_object_mut().unwrap().remove("contentDigest");
+        let usage = serde_json::json!({"kind": "ready", "limits": []});
+        let file = serde_json::json!({
+            "version": 1, "rootId": "root-1",
+            "catalog": [{"fingerprint": legacy, "cachedAtUnixMs": 1, "snapshot": {
+                "runtime": "antigravity",
+                "installation": {"kind": "available"},
+                "authentication": {"kind": "unknown"},
+                "models": {"kind": "unsupported"}
+            }}],
+            "usageLimits": [{"fingerprint": legacy, "cachedAtUnixMs": 1, "snapshot": usage}]
+        });
+        fs::write(cache().file_path(), file.to_string()).unwrap();
+        assert!(cache().get_catalog(&fp).await.is_some());
+        assert!(cache().get_usage_limits(&fp).await.is_none());
+        cache()
+            .store_usage_limits(fp.clone(), &usage, &CancellationToken::new())
+            .await;
+        assert_eq!(cache().get_usage_limits(&fp).await.unwrap(), usage);
     }
 
     #[tokio::test]
