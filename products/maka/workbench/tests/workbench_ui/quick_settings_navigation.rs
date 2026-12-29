@@ -1733,6 +1733,79 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
 }
 
 #[test]
+fn sidebar_spins_only_for_visible_work_and_stops_on_idle() {
+    use nsh_core::{Keyframes, MountItem};
+    use std::sync::{Arc, Mutex};
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-row-stability.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:Working review").unwrap();
+    let activity = |app: &mut nsh_testing::Headless, state: &str| {
+        app.send_host_event(
+            "catalog-tick",
+            serde_json::json!({"id": "s-working", "activity": state}),
+        )
+        .unwrap();
+    };
+    activity(&mut app, "idle");
+    let spin = Arc::new(Mutex::new(None));
+    let observed = spin.clone();
+    app.observe(move |_, batch| {
+        let mut active = observed.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { id, style }
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
+                {
+                    *active = Some(*id);
+                }
+                MountItem::Delete { id } | MountItem::ViewStyle { id, .. }
+                    if *active == Some(*id) =>
+                {
+                    *active = None;
+                }
+                _ => {}
+            }
+        }
+    });
+    let spinning = || spin.lock().unwrap().is_some();
+    activity(&mut app, "working");
+    assert!(spinning());
+    app.send_host_event("sidebar-visible", false.into())
+        .unwrap();
+    assert!(!spinning());
+    app.send_host_event("sidebar-visible", true.into()).unwrap();
+    assert!(spinning());
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!spinning());
+    app.set_environment("restore motion", |env| env.reduce_motion = false)
+        .unwrap();
+    assert!(spinning());
+    activity(&mut app, "waiting");
+    assert!(!spinning());
+    assert!(
+        app.screen()
+            .matches("role:button[Open conversation Working review · Waiting for you]")
+            .unwrap()
+    );
+    activity(&mut app, "working");
+    assert!(spinning());
+    activity(&mut app, "idle");
+    assert!(!spinning());
+}
+
+#[test]
 fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
     use std::sync::{
         Arc,

@@ -68,6 +68,8 @@ function makeSession(
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const baseNow = Date.now();
+  const visible = signal(true);
+  nshHost.on('sidebar-visible', (value: unknown) => visible.set(value === true));
   const selected = signal<string | null>('s-selected');
   const beside = signal<string[]>([]);
   const sessions = signal<BrowserSession[]>([
@@ -138,6 +140,7 @@ function Fixture() {
         <WorkspaceBrowser
           browsing={browsing}
           docked={() => true}
+          visible={visible}
           connectionLost={() => false}
           selected={selected}
           canOpenBeside={() => true}
