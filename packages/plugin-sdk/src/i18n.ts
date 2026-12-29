@@ -597,8 +597,14 @@ export function createI18n<K extends string>(bundle: LocaleCatalogBundle<K>) {
       : formatMessage(message, locale, values);
   };
 
+  const invalidate = (locale?: string) => {
+    if (locale === undefined) resolved.clear();
+    else resolved.delete(negotiateLocale(locale));
+  };
+
   return {
     catalogFor,
+    invalidate,
     t,
     /** Bind to a reactive locale getter (such as UiContext.locale). */
     bind(getLocale: () => string) {

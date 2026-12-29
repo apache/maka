@@ -39,7 +39,10 @@ import { PANEL_INSET } from '../workbench/app/chrome';
 import { initializeComposerToolbar } from '../workbench/app/composerToolbar';
 import { Icon } from '../workbench/app/Icon';
 import { currentLocale, resolveUiLocale, tr } from '../workbench/app/locale';
-import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
+import {
+  installWorkbenchLocaleCatalog,
+  reloadWorkbenchLocale,
+} from '../workbench/app/localeCatalog';
 import { createPlugins } from '../workbench/app/plugins/registry';
 import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
 import {
@@ -68,7 +71,6 @@ import {
   replaceBrowserHash,
 } from './src/webBridge';
 import { webHostRuntime } from './src/webHost';
-import { loadWorkbenchLocale } from './src/webLocales';
 import { ConfigView } from './src/views/ConfigView';
 import { FleetView } from './src/views/FleetView';
 import { SignInView } from './src/views/SignInView';
@@ -272,12 +274,14 @@ export default function App() {
   void (async () => {
     const [origin, browserLocale] = await Promise.all([getServerOrigin(), getBrowserLocale()]);
     const locale = resolveUiLocale(browserLocale);
-    await Promise.all([
-      webHostRuntime.initialize(origin, browserLocale),
-      loadWorkbenchLocale(locale),
-    ]);
+    let localeLoaded = true;
+    const localeLoad = reloadWorkbenchLocale(locale).catch((reason: unknown) => {
+      console.error(`Could not load locale catalog ${locale}:`, reason);
+      localeLoaded = false;
+    });
+    await Promise.all([webHostRuntime.initialize(origin, browserLocale), localeLoad]);
     if (!alive) return;
-    currentLocale.set(locale);
+    currentLocale.set(localeLoaded ? locale : 'en');
     installWorkbenchLocaleCatalog();
     const hash = await getBrowserHash();
     await consumeHash(hash);

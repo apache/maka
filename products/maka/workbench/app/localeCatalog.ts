@@ -66,6 +66,13 @@ function createLazyBundle(): LocaleCatalogBundle<MessageKey> {
 
 const catalog = createI18n<MessageKey>(createLazyBundle());
 
+/** Load a locale chunk and drop any earlier English-only cache for it. */
+export async function reloadWorkbenchLocale(locale: string): Promise<void> {
+  if (typeof hostLocales?.load !== 'function') return;
+  await hostLocales.load(locale);
+  catalog.invalidate();
+}
+
 /**
  * Install the single window-owned workbench translation catalog and bind NSH's
  * native locale (Intl, system menus, and CoreText/DirectWrite/Pango CJK glyph
@@ -74,7 +81,7 @@ const catalog = createI18n<MessageKey>(createLazyBundle());
  */
 export function installWorkbenchLocaleCatalog() {
   registerWorkbenchLocaleLoader(
-    typeof hostLocales?.load === 'function' ? (locale) => hostLocales.load!(locale) : null,
+    typeof hostLocales?.load === 'function' ? reloadWorkbenchLocale : null,
   );
   registerWorkbenchLocaleRuntime(catalog.t, () => {
     let lastSynced: string | null = null;

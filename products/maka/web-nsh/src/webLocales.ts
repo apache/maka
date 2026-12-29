@@ -18,6 +18,7 @@
  */
 
 import en from '../../workbench/locales/en.json' with { type: 'json' };
+import zhCN from '../../workbench/locales/zh-CN.json' with { type: 'json' };
 import { SUPPORTED_LOCALES, negotiateLocale } from '../../../../packages/plugin-sdk/src/i18n.ts';
 
 type LocaleCatalog = Record<string, string>;
@@ -31,12 +32,12 @@ const LOADERS: Readonly<Record<string, () => Promise<{ default: LocaleCatalog }>
   ko: () => import('../../workbench/locales/ko.json', { with: { type: 'json' } }),
   'pt-BR': () => import('../../workbench/locales/pt-BR.json', { with: { type: 'json' } }),
   ru: () => import('../../workbench/locales/ru.json', { with: { type: 'json' } }),
-  'zh-CN': () => import('../../workbench/locales/zh-CN.json', { with: { type: 'json' } }),
   'zh-HK': () => import('../../workbench/locales/zh-HK.json', { with: { type: 'json' } }),
   'zh-TW': () => import('../../workbench/locales/zh-TW.json', { with: { type: 'json' } }),
 };
 
-const catalogs: Record<string, LocaleCatalog> = { en };
+// Simplified Chinese stays bundled because synchronous search labels include it.
+const catalogs: Record<string, LocaleCatalog> = { en, 'zh-CN': zhCN };
 const inflight = new Map<string, Promise<void>>();
 
 function loadTag(tag: string): Promise<void> {
