@@ -55,6 +55,7 @@ const actions = new Map<string, MessageKey>([
   ['SessionList', 'Find conversations'],
   ['SessionRead', 'Inspect conversation'],
   ['SessionCreate', 'Create conversation'],
+  ['GroupWork', 'Group tasks'],
   ['SessionSend', 'Send message to agent'],
   ['SessionStop', 'Stop conversation run'],
   ['SessionManage', 'Manage conversation'],
@@ -141,12 +142,16 @@ export function bakaHistorySteps(rows: readonly HistoryRow[], tr: (key: MessageK
     }
     const key = 'tool:' + (tool.toolUseId || row.key);
     const step = steps.get(key);
+    const title =
+      tool.call?.presentation === 'maka.agent.Builtin@1/GroupWork'
+        ? tool.call.title?.fallback
+        : undefined;
     const previous = step?.kind === 'tool' ? step : undefined;
     steps.set(key, {
       kind: 'tool',
       key,
       label: tool.call
-        ? tr(actions.get(tool.call.name) ?? 'Tool call')
+        ? (title ?? tr(actions.get(tool.call.name) ?? 'Tool call'))
         : (previous?.label ?? tr('Tool call')),
       isError: !!(previous?.isError || tool.result?.isError),
     });

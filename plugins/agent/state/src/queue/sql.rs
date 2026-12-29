@@ -1024,6 +1024,14 @@ fn project_with_encoding(
                     pending(c, session, request)?;
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND request=?",params![session,request.0])?;
                 }
+                QueueEdit::ClaimCompletion { request, reader } => {
+                    pending(c, session, request)?;
+                    c.execute(
+                        "UPDATE agent_queue_items SET state='cancelled',accepted_run=?
+                         WHERE session=? AND request=?",
+                        params![reader.to_string(), session, request.0],
+                    )?;
+                }
                 QueueEdit::RetractAll => {
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND state='pending'",[session])?;
                 }

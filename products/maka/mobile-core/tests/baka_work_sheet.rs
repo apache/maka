@@ -81,8 +81,9 @@ fn baka_work_sheet_preserves_narrow_pill_title_touch_targets_spacing_and_cross_h
         title.size.width
     );
     let pill_texts = app.screen().texts().join(" ");
+    assert!(pill_texts.contains("Tasks · PR #8912: Fix OAuth refresh race"));
     assert!(pill_texts.contains("1 needs you"));
-    assert!(!pill_texts.contains("1 in progress"));
+    assert!(!pill_texts.contains("2 in progress"));
 
     app.press("id:baka-tasks").unwrap();
     app.wait_for("id:baka-work-sheet").unwrap();
@@ -275,7 +276,7 @@ fn baka_work_sheet_explicit_retry_resubscribes_watch_and_recovers_items() {
                                 "id": "work-recovered",
                                 "title": "Recovered work item",
                                 "mode": "delegated",
-                                "bucket": "to_review",
+                                "bucket": "in_progress",
                                 "statusOverride": null,
                                 "members": [{
                                     "rootId": "host-a",
@@ -286,7 +287,7 @@ fn baka_work_sheet_explicit_retry_resubscribes_watch_and_recovers_items() {
                                     "working": false,
                                     "waiting": false,
                                     "failed": false,
-                                    "preview": "Ready to review",
+                                    "preview": "Reconnected",
                                     "updatedAt": 500
                                 }],
                                 "openChoices": [],

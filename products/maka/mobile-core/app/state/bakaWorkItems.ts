@@ -33,8 +33,7 @@ export type BakaWorkChangeInput = ServiceMethods['agent']['changeBakaWorkItem'][
 export const BAKA_WORK_BUCKETS = [
   'needs_you',
   'in_progress',
-  'to_review',
-  'accepted',
+  'done',
 ] as const satisfies readonly AgentWorkBucket[];
 
 export interface BakaWorkBucketGroup {
@@ -46,8 +45,7 @@ export interface BakaWorkGroups {
   readonly buckets: readonly BakaWorkBucketGroup[];
   readonly needsYou: number;
   readonly inProgress: number;
-  readonly toReview: number;
-  readonly accepted: number;
+  readonly done: number;
   readonly activeCount: number;
   readonly total: number;
   readonly leadItem?: AgentWorkItem;
@@ -56,7 +54,6 @@ export interface BakaWorkGroups {
 export interface BakaWorkItemAvailability {
   readonly hasActiveMember: boolean;
   readonly canHandOff: boolean;
-  readonly hasWorkingMember: boolean;
 }
 
 export interface BakaWorkSessionMatch {
@@ -74,7 +71,6 @@ export interface BakaWorkMemberTarget {
 export type BakaWorkAction =
   | { readonly kind: 'set_mode'; readonly id: string; readonly mode: AgentWorkMode }
   | { readonly kind: 'mute_needs_you'; readonly id: string; readonly muted: boolean }
-  | { readonly kind: 'accept'; readonly id: string; readonly disabled: boolean }
   | { readonly kind: 'detach_item'; readonly id: string }
   | { readonly kind: 'detach'; readonly rootId: string; readonly sessionId: string };
 
@@ -123,8 +119,7 @@ export function groupBakaWorkItems(items: readonly AgentWorkItem[]): BakaWorkGro
   const byBucket: Record<AgentWorkBucket, AgentWorkItem[]> = {
     needs_you: [],
     in_progress: [],
-    to_review: [],
-    accepted: [],
+    done: [],
   };
   for (const item of items) {
     byBucket[item.bucket].push(item);
@@ -138,31 +133,27 @@ export function groupBakaWorkItems(items: readonly AgentWorkItem[]): BakaWorkGro
   }
   const needsYou = byBucket.needs_you.length;
   const inProgress = byBucket.in_progress.length;
-  const toReview = byBucket.to_review.length;
-  const accepted = byBucket.accepted.length;
+  const done = byBucket.done.length;
   return {
     buckets,
     needsYou,
     inProgress,
-    toReview,
-    accepted,
-    activeCount: needsYou + inProgress + toReview,
+    done,
+    activeCount: needsYou + inProgress,
     total: items.length,
-    leadItem: byBucket.needs_you[0] ?? byBucket.in_progress[0] ?? byBucket.to_review[0],
+    leadItem: byBucket.needs_you[0] ?? byBucket.in_progress[0],
   };
 }
 
 export function computeWorkItemAvailability(
   item: {
-    readonly members: readonly Pick<AgentWorkMember, 'rootId' | 'archived' | 'working'>[];
+    readonly members: readonly Pick<AgentWorkMember, 'rootId' | 'archived'>[];
   },
   isOnline?: (rootId: string) => boolean,
 ): BakaWorkItemAvailability {
   let hasActiveMember = false;
   let allActiveOnline = true;
-  let hasWorkingMember = false;
   for (const member of item.members) {
-    if (member.working) hasWorkingMember = true;
     if (member.archived) continue;
     hasActiveMember = true;
     if (isOnline && !isOnline(member.rootId)) allActiveOnline = false;
@@ -170,7 +161,6 @@ export function computeWorkItemAvailability(
   return {
     hasActiveMember,
     canHandOff: hasActiveMember && allActiveOnline,
-    hasWorkingMember,
   };
 }
 
@@ -253,13 +243,6 @@ export function workItemActions(
   } else if (item.bucket === 'needs_you') {
     actions.push({ kind: 'mute_needs_you', id: item.id, muted: true });
   }
-  if (item.bucket === 'to_review') {
-    actions.push({
-      kind: 'accept',
-      id: item.id,
-      disabled: availability.hasWorkingMember,
-    });
-  }
   if (availability.hasActiveMember) {
     if (options?.target) {
       actions.push({
@@ -272,10 +255,6 @@ export function workItemActions(
     }
   }
   return actions;
-}
-
-export function isWorkActionDisabled(action: BakaWorkAction): boolean {
-  return action.kind === 'accept' && action.disabled;
 }
 
 export function enabledAccessibilityActions(

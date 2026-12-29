@@ -729,7 +729,50 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room agent membership and archive ownership",
         include_str!("../migrations/0119_room_agent_home.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        120,
+        "remove work acceptance",
+        include_str!("../migrations/0120_remove_work_acceptance.sql"),
+    )
+    .with_data(migrate_worker_reports),
 ];
+
+fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    let mut watches = c.prepare(
+        "SELECT w.key, substr(w.key,instr(w.key,'watch/')+6),
+                w.value_json -> 'notified', b.value_json ->> 'sessionId'
+         FROM plugin_data w JOIN plugin_data b
+           ON b.package_id=w.package_id AND b.scope_id=w.scope_id
+          AND b.key=substr(w.key,1,instr(w.key,'watch/')-1)||'baka'
+         WHERE w.package_id='maka.baka' AND w.scope_id='profile'
+           AND (w.key GLOB 'watch/*' OR w.key GLOB 'ma_*_watch/*')
+           AND w.value_json ->> 'mode'='delegated' AND w.value_json ->> 'notified' IS NOT NULL
+           AND b.value_json ->> 'sessionId' IS NOT NULL
+           AND coalesce(w.value_json ->> '$.remote.snapshot.member.archived', 0)=0
+           AND NOT EXISTS (SELECT 1 FROM session_control s
+               WHERE s.id=substr(w.key,instr(w.key,'watch/')+6) AND s.archived=1)",
+    )?;
+    let mut resume = c.prepare(
+        "UPDATE plugin_data SET value_json=json_set(value_json,'$.report','pending'),revision=revision+1
+         WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1
+           AND EXISTS(SELECT 1 FROM agent_queue_items
+                      WHERE session=?2 AND request IN (?3,?4)
+                        AND (state='pending' OR accepted_run IS NOT NULL))"
+    )?;
+    let mut rows = watches.query([])?;
+    while let Some(row) = rows.next()? {
+        let worker: String = row.get(1)?;
+        let run = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        resume.execute(rusqlite::params![
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(3)?,
+            worker_wake_identity(&worker, run),
+            finished_run_identity(&worker, run)
+        ])?;
+    }
+    Ok(())
+}
 
 fn v87_session_is_quiescent(
     c: &rusqlite::Connection,

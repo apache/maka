@@ -473,6 +473,10 @@
       "plugins/agent/state/migrations/0119_room_agent_home.sql": {
         "version": 119,
         "sha384": "8fc79ef92c2bc23e818e4037783e18b24c89b004ab6b2f3bd40b141fdb47bf7067e80ee3d90fedbefcf43ce7857bc82a"
+      },
+      "plugins/agent/state/migrations/0120_remove_work_acceptance.sql": {
+        "version": 120,
+        "sha384": "65c349b5f0c27b884e69898e44cc796cbbf0ae6bab0a1151aa0ead8bae805e2e2c0f14e4eb73b3d798286ea1362a70da"
       }
     },
     "checkpoint-repository": {

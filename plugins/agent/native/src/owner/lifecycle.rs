@@ -20,6 +20,7 @@
 use super::cross_root::workers::WorkArchive;
 use super::scheduler::Retry;
 use super::*;
+use maka_agent_facts::durable::RunId;
 use maka_agent_state::{
     SessionQuiescenceGuard, room::lifecycle::RoomHomes, session_catalog::promote_to_conversations,
     unarchived_descendants_in_tx,
@@ -246,16 +247,16 @@ impl Owner {
         input: ChangeSession,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_session_change(input, Vec::new(), None).await
+        self.prepare_lifecycle(input, None).await
     }
 
-    pub(super) async fn prepare_session_change(
+    pub(super) async fn archive_reported_worker(
         self: &Arc<Self>,
         input: ChangeSession,
-        additional: Vec<String>,
-        work: Option<baka::WorkWrite>,
+        run: RunId,
+        work: baka::WorkWrite,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_lifecycle(input, additional, work.map(LifecycleWork::Local))
+        self.prepare_lifecycle(input, Some(LifecycleWork::Local(run, work)))
             .await
     }
 
@@ -264,14 +265,13 @@ impl Owner {
         input: ChangeSession,
         archive: WorkArchive,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_lifecycle(input, Vec::new(), Some(LifecycleWork::Remote(archive)))
+        self.prepare_lifecycle(input, Some(LifecycleWork::Remote(archive)))
             .await
     }
 
     pub(super) async fn prepare_lifecycle(
         self: &Arc<Self>,
         input: ChangeSession,
-        additional: Vec<String>,
         work: Option<LifecycleWork>,
     ) -> Result<NativeMutation<SessionChanged>, String> {
         if !self.owns(&input.session_id) {
@@ -311,7 +311,7 @@ impl Owner {
                 actual: record.metadata.revision,
             }));
         }
-        let mut additional = additional;
+        let mut additional = Vec::new();
         let mut restore = Vec::new();
         let room_homes = if record.is_room {
             let mut homes = self
@@ -435,6 +435,21 @@ impl Owner {
             }
             additional_guards.push(descendant_guard);
         }
+        let worker_run = match &work {
+            Some(LifecycleWork::Local(run, _)) => Some(*run),
+            Some(LifecycleWork::Remote(archive)) => Some(archive.run),
+            Some(LifecycleWork::LeaveRoom(_)) | None => None,
+        };
+        if let Some(run) = worker_run
+            && self
+                .durable
+                .latest_run(input.session_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+                != Some(run)
+        {
+            return Ok(session_rejected(Rejection::Busy));
+        }
         if !matches!(input.action, SessionAction::Restore) {
             for id in std::iter::once(&input.session_id).chain(&descendants) {
                 self.titles
@@ -452,6 +467,7 @@ impl Owner {
             self.retire_caller_completions(id).await?;
         }
         let writer = guard.data_writer().clone();
+        let background = matches!(work, Some(LifecycleWork::Local(..)));
         let statement = SessionLifecycle {
             work,
             owner: self.clone(),
@@ -491,7 +507,7 @@ impl Owner {
             },
             SessionAction::Archive | SessionAction::Restore => match self
                 .store
-                .prepare_sessions_archived::<serde_json::Value, _>(
+                .sessions_archive_statement::<serde_json::Value, _>(
                     SessionArchive {
                         id: &input.session_id,
                         expected: input.expected_revision,
@@ -506,12 +522,24 @@ impl Owner {
             {
                 Ok((metadata, change)) => {
                     record.metadata = metadata;
-                    Ok(NativeMutation::Commit {
-                        value: SessionChanged::Changed {
-                            session: Box::new(crate::service::summary(self, record)?),
-                        },
-                        change,
-                    })
+                    let value = SessionChanged::Changed {
+                        session: Box::new(crate::service::summary(self, record)?),
+                    };
+                    if background {
+                        if let Err(error) = writer.write(change).await {
+                            return if worker_archive_conflict(&error) {
+                                Ok(session_rejected(Rejection::Busy))
+                            } else {
+                                Err(error.to_string())
+                            };
+                        }
+                        Ok(NativeMutation::Returned(value))
+                    } else {
+                        Ok(NativeMutation::Commit {
+                            value,
+                            change: writer.prepare(change),
+                        })
+                    }
                 }
                 Err(error) => session_change_error(error),
             },
@@ -810,7 +838,7 @@ impl Owner {
 }
 pub(super) enum LifecycleWork {
     LeaveRoom(String),
-    Local(baka::WorkWrite),
+    Local(RunId, baka::WorkWrite),
     Remote(WorkArchive),
 }
 
@@ -982,7 +1010,7 @@ impl Statement for SessionLifecycle {
                 if matches!(self.action, SessionAction::Archive)
                     && matches!(
                         self.work,
-                        Some(LifecycleWork::Local(_) | LifecycleWork::Remote(_))
+                        Some(LifecycleWork::Local(..) | LifecycleWork::Remote(_))
                     )
                 {
                     maka_agent_state::session_catalog::mark_archived_worker_read_in_tx(
@@ -1011,7 +1039,7 @@ impl Statement for SessionLifecycle {
                         leaving = Some(membership.clone());
                         (true, notification, Vec::new())
                     }
-                    Some(LifecycleWork::Local(work)) => {
+                    Some(LifecycleWork::Local(_, work)) => {
                         let result = work.execute(connection)?;
                         (result.changed, result.notification, Vec::new())
                     }
@@ -1055,6 +1083,16 @@ impl Statement for SessionLifecycle {
         false
     }
 }
+
+pub(super) fn worker_archive_conflict(error: &StoreError) -> bool {
+    matches!(
+        RetirementFailure::leaf(error),
+        StoreError::SessionBusy
+            | StoreError::SessionRevisionConflict { .. }
+            | StoreError::RevisionConflict { .. }
+    )
+}
+
 fn session_rejected(reason: Rejection) -> NativeMutation<SessionChanged> {
     NativeMutation::Returned(SessionChanged::Rejected { reason })
 }

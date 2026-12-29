@@ -1148,7 +1148,7 @@ impl Owner {
                 })
             )
         {
-            self.claim_completion_on_session_read(&session_id, &caller.session_id, run)
+            self.claim_completion_on_session_read(&session_id, caller, run)
                 .await
                 .map_err(humanize_agent_error)?;
         }

@@ -232,6 +232,7 @@ function RoomGuestScene() {
           <View style={{ flex: 1, minWidth: 0 }}>
             <RoomTimeline
               guest={{
+                activity: 'idle',
                 sessionId: guestSessionId,
                 membershipId: 'guest-1',
                 title: 'Guest Room',

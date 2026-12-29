@@ -133,6 +133,9 @@
     "native_omitted_with_search": "{search_tool} 도구를 사용해 작업, 이름 또는 설명으로 검색하고 새 리비전을 받으세요."
   },
   "tool_title": {
+    "group_work": "작업 묶기",
+    "update_task": "작업 업데이트",
+    "propose_task": "작업 제안",
     "find_tools": "도구 찾기 · {query}",
     "run_script": "스크립트 실행",
     "stop_script": "스크립트 중지",

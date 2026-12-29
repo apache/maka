@@ -287,8 +287,8 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
     let hold_baka_started = Arc::new(AtomicUsize::new(0));
     let release_baka = CancellationToken::new();
     let (h, r) = (hold_baka_started.clone(), release_baka.clone());
-    let script = Arc::new(Script::default());
-    let mock = mock_ai(script, move |_, request, n| {
+    let (script, handling, finish) = Script::new();
+    let mock = mock_ai(script, move |script, request, n| {
         let (h, r) = (h.clone(), r.clone());
         let text = strip_user_message_id_header(last_baka_user(&request)).to_owned();
         async move {
@@ -302,6 +302,9 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
                         "tools": ["SessionSend"]
                     }),
                 );
+            }
+            if text.contains(r#""kind":"baka_worker""#) {
+                script.pause().await;
             }
             if text == "hold-baka" && !r.is_cancelled() {
                 h.fetch_add(1, Ordering::SeqCst);
@@ -385,6 +388,10 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
 
     let q = fx.query("queue", json!({ "sessionId": baka })).await;
     let entries = q["entries"].as_array().expect("queue entries");
+    let work = fx.query("bakaWorkItems", json!({})).await;
+    assert_eq!(work["items"][0]["bucket"], "in_progress");
+    assert_eq!(work["items"][0]["members"][0]["working"], false);
+    assert_eq!(work["items"][0]["members"][0]["archived"], false);
     let worker_entry = entries
         .iter()
         .find(|e| e["origin"]["kind"] == "baka_worker")
@@ -469,7 +476,32 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
 
     release_baka.cancel();
     fx.wait_done(&baka, &hold_sent).await;
+    tokio::time::timeout(Duration::from_secs(15), handling)
+        .await
+        .expect("Baka started processing the report")
+        .unwrap();
+    fx.owner.run_baka_wake_pass().await.unwrap();
+    let processing = fx.query("bakaWorkItems", json!({})).await;
+    assert_eq!(processing["items"][0]["bucket"], "in_progress");
+    assert_eq!(processing["items"][0]["members"][0]["archived"], false);
+    finish.send(()).unwrap();
+    wait_for_condition("worker settled after Baka handled its report", || async {
+        fx.query("bakaWorkItems", json!({})).await["items"][0]["bucket"] == "done"
+    })
+    .await;
+    let observed = fx.query("observe", json!({"sessionId":worker})).await;
+    assert_eq!(observed["session"]["archived"], true);
+    assert_eq!(observed["session"]["hasUnread"], false);
+    let list = fx
+        .query(
+            "list",
+            json!({"filter":"active_or_unread","position":{"kind":"start"}}),
+        )
+        .await;
+    let sessions = list["sessions"].as_array().unwrap();
+    assert!(sessions.iter().all(|row| row["id"] != worker));
     fx.wait_idle(&baka).await;
+    fx.shutdown().await;
 }
 
 async fn last_session_send_result(fx: &Boundary, session: &str) -> Value {

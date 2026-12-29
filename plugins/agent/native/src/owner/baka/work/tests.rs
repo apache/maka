@@ -58,7 +58,12 @@ fn remote_cursor_size_only_grows_by_the_turn_digits() {
     );
 }
 
-async fn pending_direct_work(fx: &Boundary, manager: &str) -> WorkMemberRef {
+async fn pending_remote_work(
+    fx: &Boundary,
+    manager: &str,
+    mode: WorkMode,
+    adopted: bool,
+) -> WorkMemberRef {
     let member = WorkMemberRef {
         root_id: "a".repeat(64),
         session_id: format!("{}{}", fx.owner.prefix, Uuid::new_v4().simple()),
@@ -74,7 +79,7 @@ async fn pending_direct_work(fx: &Boundary, manager: &str) -> WorkMemberRef {
                     root_id: member.root_id.clone(),
                     session_id: member.session_id.clone(),
                     title: "Review".into(),
-                    adopted: true,
+                    adopted,
                     archived: false,
                     working: false,
                     waiting: false,
@@ -89,7 +94,9 @@ async fn pending_direct_work(fx: &Boundary, manager: &str) -> WorkMemberRef {
                 interaction: None,
             },
         }),
-        ..Watch::adopted(WorkMode::Direct, None)
+        mode,
+        adopted,
+        ..Default::default()
     };
     let mut pending = PendingRemote::default();
     let mut batch = input("plan");
@@ -110,6 +117,90 @@ async fn pending_direct_work(fx: &Boundary, manager: &str) -> WorkMemberRef {
         .unwrap();
     writer.write(write).await.unwrap();
     member
+}
+
+#[tokio::test]
+async fn rejected_remote_archive_stays_in_progress_and_retries_until_handoff() {
+    use futures_util::future::BoxFuture;
+    use maka_agent_state::cross_root::NextOutgoingPerRoot;
+    use maka_capabilities::call::Attachments;
+    use maka_host_runtime::application::{RootCallError, RootRouter};
+
+    struct BusyWorker;
+    impl RootRouter for BusyWorker {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            request: Value,
+            _: Attachments,
+            _: Option<Uuid>,
+        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
+            assert_eq!(request["operation"]["action"]["binding"]["kind"], "archive");
+            Box::pin(async { Err(RootCallError::Rejected("busy".into())) })
+        }
+    }
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let member = pending_remote_work(&fx, manager, WorkMode::Delegated, false).await;
+    let worker = member.qualified_id();
+    let (rev, mut watch) = fx.owner.work_watch(&member).await.unwrap();
+    let run = watch.remote.as_ref().unwrap().snapshot.run.unwrap();
+    watch.notified = Some(run);
+    fx.owner
+        .settle_worker(manager, &worker, rev, watch, run, true)
+        .await
+        .unwrap();
+    let writer = fx.owner.store.data_writer().unwrap();
+    let due = async || {
+        writer
+            .query(NextOutgoingPerRoot {
+                owner: fx.owner.run_owner(),
+                now: i64::MAX,
+                exclude_roots: vec![],
+                limit: 1,
+            })
+            .await
+            .unwrap()
+            .ready
+    };
+    let dispatch = async |entry| {
+        fx.owner
+            .dispatch_outbox_entry(&BusyWorker, writer.clone(), entry, &fx.owner.stop)
+            .await
+            .unwrap();
+    };
+    let entry = due().await.pop().unwrap();
+    let id = entry.op_id.clone();
+    dispatch(entry).await;
+    let item = fx
+        .owner
+        .baka_work_items()
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(item.bucket, WorkBucket::InProgress);
+    assert!(!item.members[0].archived);
+    let retry = due()
+        .await
+        .pop()
+        .expect("rejection must not retire the archive");
+    assert_eq!(retry.op_id, id);
+    assert!(retry.next_attempt > 0);
+    fx.mutate(
+        "changeBakaWorkItem",
+        json!({"kind":"set_mode","mode":"direct","id":worker}),
+    )
+    .await;
+    dispatch(retry).await;
+    assert!(due().await.is_empty());
+    fx.shutdown().await;
 }
 
 #[tokio::test]
@@ -146,7 +237,7 @@ async fn remote_direct_handoff_preserves_pending_result_and_only_wakes_for_the_n
 
     let queue = fx.owner.durable.queue();
     let before = queue.revision(manager.into()).await.unwrap();
-    let member = pending_direct_work(&fx, manager).await;
+    let member = pending_remote_work(&fx, manager, WorkMode::Direct, true).await;
     let id = member.qualified_id();
     fx.mutate(
         "changeBakaWorkItem",
@@ -199,7 +290,7 @@ async fn remote_facts_deliver_once_including_on_detach() {
     let fx = Boundary::open(mock, true).await;
     let opened = fx.mutate("openBaka", json!({})).await;
     let manager = opened["sessionId"].as_str().unwrap();
-    let member = pending_direct_work(&fx, manager).await;
+    let member = pending_remote_work(&fx, manager, WorkMode::Direct, true).await;
     let writer = fx.owner.store.data_writer().unwrap();
     let deliver = async || {
         let (text, write) = fx.owner.work_facts_delta(manager).await.unwrap().unwrap();
