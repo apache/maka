@@ -305,7 +305,9 @@ impl Protocol<'_> {
             .observe(io, self.output.as_ref(), &self.bridge)
             .await
             .map_err(unconfirmed)?;
-        if matches!(outcome, Outcome::Completed { .. }) {
+        if matches!(outcome, Outcome::Completed { .. })
+            || (matches!(outcome, Outcome::Cancelled { .. }) && self.bridge.finish.is_cancelled())
+        {
             self.journal.confirm_deferred_delivery_if_read().await?;
             if let Some(update) = instruction_update {
                 self.journal.confirm_instructions(update).await?;
@@ -757,6 +759,7 @@ struct Turn {
     clock: Option<crate::model_time::ModelTime>,
     last_turn_usage: Option<TurnUsage>,
     host_calls: std::collections::BTreeSet<String>,
+    acked_host_calls: std::collections::BTreeSet<String>,
 }
 
 impl Turn {
@@ -778,7 +781,12 @@ impl Turn {
             session,
             prompt_id,
             host_calls: Default::default(),
+            acked_host_calls: Default::default(),
         }
+    }
+
+    fn host_calls_acked(&self) -> bool {
+        self.acked_host_calls.len() == self.host_calls.len()
     }
 
     async fn emit_setup_title(
@@ -853,7 +861,38 @@ impl Turn {
                     .await
                     .map_err(|_| Error::CleanupUnconfirmed)??
             } else {
-                match io.next().await {
+                let finish_ready = async {
+                    if !self.host_calls_acked() {
+                        std::future::pending::<()>().await;
+                    }
+                    let completed = bridge.wait_idle_after_finish().await;
+                    if completed > 0 && self.acked_host_calls.len() >= completed {
+                        return;
+                    }
+                    std::future::pending::<()>().await
+                };
+                let retired = io.retired.clone();
+                let failed = io.failed.clone();
+                let next = tokio::select! {
+                    biased;
+                    () = retired.cancelled() => return Err(Error::ObservationRetired),
+                    () = failed.cancelled() => return Err(Error::Unknown),
+                    () = finish_ready => {
+                        bridge.finish_acked.cancel();
+                        if io.has_observation() {
+                            tokio::select! {
+                                biased;
+                                () = io.retired.cancelled() => return Err(Error::ObservationRetired),
+                                () = io.stop.cancelled() => Err(Error::Cancelled),
+                            }
+                        } else {
+                            io.stop.cancel();
+                            Err(Error::Cancelled)
+                        }
+                    }
+                    event = io.next() => event,
+                };
+                match next {
                     Err(Error::Cancelled) if io.stop.is_cancelled() => {
                         bridge.close_admission();
                         io.cancellation = CancellationToken::new();
@@ -963,14 +1002,12 @@ impl Turn {
                 Some("tool_call" | "tool_call_update")
             ) {
                 let id = string(update, "/toolCallId")?;
+                let terminal = matches!(
+                    update["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                );
                 if let Some(clock) = &mut self.clock {
-                    clock.observe_tool(
-                        id,
-                        matches!(
-                            update["status"].as_str(),
-                            Some("completed" | "failed" | "cancelled")
-                        ),
-                    );
+                    clock.observe_tool(id, terminal);
                 }
                 // The Host bridge already emits the canonical Maka tool card.
                 if update["name"]
@@ -980,6 +1017,9 @@ impl Turn {
                     self.host_calls.insert(id.into());
                 }
                 if self.host_calls.contains(id) {
+                    if terminal {
+                        self.acked_host_calls.insert(id.into());
+                    }
                     self.projection.close_message(output).await?;
                     return Ok(None);
                 }
@@ -3039,6 +3079,403 @@ mod tests {
             })
             .collect();
         assert_eq!(context_usages, vec![(120, Some("fresh-model"))]);
+        harness.endpoint.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_cancels_only_after_host_tool_ack_without_repeating_name() {
+        use tokio::io::BufReader;
+        let harness = PrepareHarness::new(None).await;
+        harness.bridge.admit().unwrap();
+
+        let (peer_read, host_write) = tokio::io::duplex(64 * 1024);
+        let (host_read, mut peer_write) = tokio::io::duplex(64 * 1024);
+        let bridge = harness.bridge.clone();
+
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = BufReader::new(peer_read);
+            let mut line = String::new();
+            let mut send = async |frame: Value| {
+                peer_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+            };
+
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let prompt: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(prompt["method"], "session/prompt");
+            let prompt_id = prompt["id"].as_u64().unwrap();
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "sleep-1",
+                        "name": "mcp_maka_sleep",
+                        "title": "Run mcp_maka_sleep",
+                        "status": "in_progress"
+                    }
+                }
+            }))
+            .await;
+
+            bridge.finish.cancel();
+            bridge.set_call_counts_for_test(0, 1);
+
+            line.clear();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), reader.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "must not send session/cancel before terminal tool_call_update ACK"
+            );
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "sleep-1",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await;
+
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("expected immediate session/cancel after terminal host ACK")
+                .unwrap();
+            assert!(n > 0);
+            let cancel: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], "s1");
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": { "stopReason": "cancelled" }
+            }))
+            .await;
+        });
+
+        let mut io = Pipe::duplex(
+            Box::new(host_write),
+            BufReader::new(Box::new(host_read)),
+            CancellationToken::new(),
+            CancellationToken::new(),
+            harness.bridge.failed.clone(),
+        );
+        let prompt_id = io
+            .begin(
+                "session/prompt",
+                json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}),
+            )
+            .await
+            .unwrap();
+        let mut turn = Turn::new("s1".into(), prompt_id, true, true, true);
+        let sink = UsageSink::default();
+        let outcome = turn.observe(&mut io, &sink, &harness.bridge).await.unwrap();
+        assert!(matches!(outcome, Outcome::Cancelled { .. }));
+        assert!(harness.bridge.finish_acked.is_cancelled());
+        drop(io);
+        peer.await.unwrap();
+        harness.endpoint.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_waits_for_parallel_host_calls_and_ignores_stale_pre_finish_ack() {
+        use tokio::io::BufReader;
+        let harness = PrepareHarness::new(None).await;
+        harness.bridge.admit().unwrap();
+
+        let (peer_read, host_write) = tokio::io::duplex(64 * 1024);
+        let (host_read, mut peer_write) = tokio::io::duplex(64 * 1024);
+        let bridge = harness.bridge.clone();
+
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = BufReader::new(peer_read);
+            let mut line = String::new();
+            let mut send = async |frame: Value| {
+                peer_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+            };
+
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let prompt: Value = serde_json::from_str(&line).unwrap();
+            let prompt_id = prompt["id"].as_u64().unwrap();
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "c0",
+                        "name": "mcp_maka_exec",
+                        "status": "in_progress"
+                    }
+                }
+            }))
+            .await;
+            bridge.set_call_counts_for_test(0, 1);
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "c0",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await;
+
+            bridge.finish.cancel();
+            bridge.set_call_counts_for_test(1, 2);
+            line.clear();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), reader.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "stale pre-finish ACK must not trigger cancel while bridge is busy or c2 un-acked"
+            );
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "c1",
+                        "name": "mcp_maka_exec",
+                        "status": "in_progress"
+                    }
+                }
+            }))
+            .await;
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "c2",
+                        "name": "mcp_maka_sleep",
+                        "status": "in_progress"
+                    }
+                }
+            }))
+            .await;
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "c2",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await;
+            line.clear();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), reader.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "must wait while sibling host call c1 is still active"
+            );
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "c1",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await;
+            line.clear();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), reader.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "must wait until bridge becomes idle"
+            );
+
+            bridge.set_call_counts_for_test(0, 3);
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect(
+                    "expected immediate session/cancel once bridge idle and all host calls ACKed",
+                )
+                .unwrap();
+            assert!(n > 0);
+            let cancel: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(cancel["method"], "session/cancel");
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": { "stopReason": "cancelled" }
+            }))
+            .await;
+        });
+
+        let mut io = Pipe::duplex(
+            Box::new(host_write),
+            BufReader::new(Box::new(host_read)),
+            CancellationToken::new(),
+            CancellationToken::new(),
+            harness.bridge.failed.clone(),
+        );
+        let prompt_id = io
+            .begin(
+                "session/prompt",
+                json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}),
+            )
+            .await
+            .unwrap();
+        let mut turn = Turn::new("s1".into(), prompt_id, true, true, true);
+        let sink = UsageSink::default();
+        let outcome = turn.observe(&mut io, &sink, &harness.bridge).await.unwrap();
+        assert!(matches!(outcome, Outcome::Cancelled { .. }));
+        drop(io);
+        peer.await.unwrap();
+        harness.endpoint.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_cancels_when_host_tool_ack_arrives_before_finish_signal() {
+        use tokio::io::BufReader;
+        let harness = PrepareHarness::new(None).await;
+        harness.bridge.admit().unwrap();
+
+        let (peer_read, host_write) = tokio::io::duplex(64 * 1024);
+        let (host_read, mut peer_write) = tokio::io::duplex(64 * 1024);
+        let bridge = harness.bridge.clone();
+
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut reader = BufReader::new(peer_read);
+            let mut line = String::new();
+            let mut send = async |frame: Value| {
+                peer_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+            };
+
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let prompt: Value = serde_json::from_str(&line).unwrap();
+            let prompt_id = prompt["id"].as_u64().unwrap();
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "sleep-remote-1",
+                        "name": "mcp_maka_sleep",
+                        "status": "in_progress"
+                    }
+                }
+            }))
+            .await;
+            bridge.set_call_counts_for_test(0, 1);
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "sleep-remote-1",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await;
+
+            line.clear();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), reader.read_line(&mut line))
+                    .await
+                    .is_err(),
+                "must not cancel before bridge.finish is signalled"
+            );
+
+            bridge.finish.cancel();
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("expected immediate session/cancel once late finish signal arrives")
+                .unwrap();
+            assert!(n > 0);
+            let cancel: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], "s1");
+
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": { "stopReason": "cancelled" }
+            }))
+            .await;
+        });
+
+        let mut io = Pipe::duplex(
+            Box::new(host_write),
+            BufReader::new(Box::new(host_read)),
+            CancellationToken::new(),
+            CancellationToken::new(),
+            harness.bridge.failed.clone(),
+        );
+        let prompt_id = io
+            .begin(
+                "session/prompt",
+                json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}),
+            )
+            .await
+            .unwrap();
+        let mut turn = Turn::new("s1".into(), prompt_id, true, true, true);
+        let sink = UsageSink::default();
+        let outcome = turn.observe(&mut io, &sink, &harness.bridge).await.unwrap();
+        assert!(matches!(outcome, Outcome::Cancelled { .. }));
+        assert!(harness.bridge.finish_acked.is_cancelled());
+        drop(io);
+        peer.await.unwrap();
         harness.endpoint.finish().await.unwrap();
     }
 }
