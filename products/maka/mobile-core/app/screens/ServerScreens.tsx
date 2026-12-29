@@ -148,7 +148,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
           </InsetGroup>
         </If>
         <If when={computers().length}>
-          <InsetGroup header={tr('Paired Computers')}>
+          <InsetGroup header={tr('Computers')}>
             <Each of={computers()} key={(host) => host.rootId}>
               {(host, index) => {
                 const rootId = host().rootId;

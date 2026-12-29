@@ -31,7 +31,14 @@ import {
 import type { InboxItem } from '../app/state/inbox.ts';
 import type { AgentInteractionRecord } from '../app/bridge.ts';
 
-const host = { rootId: 'root', pairingId: 'aa-bb', hostName: 'Mac', peerId: 'peer', endpoints: [] };
+const host = {
+  rootId: 'root',
+  pairingId: 'aa-bb',
+  hostName: 'Mac',
+  peerId: 'peer',
+  paired: true,
+  endpoints: [],
+};
 const replacement = { ...host, pairingId: 'cc-dd' };
 function row(requestId: string, kind: InboxItem['summary']['kind']): InboxItem {
   return {

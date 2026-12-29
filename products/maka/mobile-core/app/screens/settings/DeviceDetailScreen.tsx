@@ -75,15 +75,14 @@ export function DeviceDetailScreen(props: {
   const host = () => hostById(props.rootId);
   const relays = () => host()?.relays ?? [];
   const computerName = () => editedName() ?? host()?.hostName ?? '';
+  const canRename = () => {
+    const current = host();
+    return current !== undefined && !current.ephemeral && !current.mirrored;
+  };
+  const canUnpair = () => host()?.paired && !host()?.ephemeral;
   const hasNameEdit = () => {
     const draft = editedName();
-    const current = host();
-    return (
-      current !== undefined &&
-      !current.ephemeral &&
-      draft !== null &&
-      draft.trim() !== current.hostName.trim()
-    );
+    return canRename() && draft !== null && draft.trim() !== host()!.hostName.trim();
   };
   const back = async () => {
     if (savingName()) return;
@@ -136,12 +135,6 @@ export function DeviceDetailScreen(props: {
       }
     });
 
-  const handleDisconnect = () =>
-    run('connection', async () => {
-      const ephemeral = host()?.ephemeral;
-      if ((await disconnectSavedHost(props.rootId)) && ephemeral) props.onBack();
-    });
-
   const handleRename = () => {
     if (!hasNameEdit()) return;
     return run('rename', async () => {
@@ -149,21 +142,30 @@ export function DeviceDetailScreen(props: {
     });
   };
 
-  const handleRemove = async () => {
-    const name = host()?.hostName ?? props.rootId;
+  const confirmDisconnect = async (kind: 'disconnect' | 'unpair') => {
+    const current = host();
+    const unpair = kind === 'unpair';
+    if (!current || (unpair && !canUnpair())) return;
+    const name = current.hostName;
     const { action } = await AlertDialog.show({
-      title: tr('Remove {name}?', { name }),
-      description: tr(
-        'This iPhone will disconnect from this computer and forget its pairing credentials. You can pair it again anytime.',
-      ),
+      title: unpair ? tr('Unpair {name}?', { name }) : tr('Disconnect from {name}?', { name }),
+      description: unpair
+        ? tr(
+            'This iPhone will disconnect from this computer and forget its pairing credentials. You can pair it again anytime.',
+          )
+        : undefined,
       actions: [
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: 'remove', label: tr('Remove'), role: 'destructive' },
+        { id: kind, label: unpair ? tr('Unpair') : tr('Disconnect'), role: 'destructive' },
       ],
     });
-    if (action !== 'remove') return;
+    if (action !== kind || host()?.peerId !== current.peerId) return;
     await run('connection', async () => {
-      if (await removeSavedHost(props.rootId)) props.onBack();
+      if (unpair) {
+        if (canUnpair() && (await removeSavedHost(current.rootId))) props.onBack();
+      } else if ((await disconnectSavedHost(current.rootId)) && current.ephemeral) {
+        props.onBack();
+      }
     });
   };
 
@@ -226,6 +228,7 @@ export function DeviceDetailScreen(props: {
                 }
                 leading={<StatusDot kind={hostStatusKind(props.rootId)} />}
                 divider={!host()?.ephemeral}
+                dividerInset={16}
               />
               <If when={!host()?.ephemeral}>
                 <GroupRow
@@ -327,7 +330,7 @@ export function DeviceDetailScreen(props: {
               </InsetGroup>
             </If>
             {props.settings}
-            <If when={!host()?.ephemeral && !host()?.mirrored}>
+            <If when={canRename()}>
               <InsetGroup header={tr('Computer name')}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 }}>
                   <Input
@@ -383,7 +386,7 @@ export function DeviceDetailScreen(props: {
                 <GroupRow
                   title={tr('Disconnect')}
                   disabled={busy()}
-                  onPress={() => void handleDisconnect()}
+                  onPress={() => void confirmDisconnect('disconnect')}
                 />
               </InsetGroup>
             </If>
@@ -450,13 +453,13 @@ export function DeviceDetailScreen(props: {
                 </Each>
               </If>
             </InsetGroup>
-            <If when={!host()?.mirrored && !host()?.ephemeral}>
+            <If when={canUnpair()}>
               <InsetGroup>
                 <GroupRow
-                  title={tr('Remove Computer')}
+                  title={tr('Unpair')}
                   tone="destructive"
                   disabled={busy()}
-                  onPress={() => void handleRemove()}
+                  onPress={() => void confirmDisconnect('unpair')}
                 />
               </InsetGroup>
             </If>

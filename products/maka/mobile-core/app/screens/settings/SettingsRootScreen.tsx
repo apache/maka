@@ -142,15 +142,13 @@ export function SettingsRootScreen(props: {
     return hostStatusText(rootId);
   };
 
-  const hostDescription = (host: SavedHostItem) =>
-    [
-      ...hostSourceLabels(host).map((label) => tr(label)),
-      duplicateIds().get(host.rootId),
-      host.platform,
-      hostSubtitle(host.rootId),
-    ]
-      .filter(Boolean)
-      .join(' · ');
+  const hostDescription = (host: SavedHostItem) => {
+    const id = duplicateIds().get(host.rootId);
+    const sources = hostSourceLabels(host).map((label) => tr(label));
+    const status = [host.platform, hostSubtitle(host.rootId)].filter(Boolean).join(' · ');
+    if (!id && sources.length < 2) return [...sources, status].join(' · ');
+    return [id, ...sources].filter(Boolean).join(' · ') + '\n' + status;
+  };
 
   const appearanceMenuItems = (): MenuButtonItem[] => {
     const current = appearancePreference();
@@ -197,7 +195,9 @@ export function SettingsRootScreen(props: {
                   }
                   title={host().hostName}
                   subtitle={hostDescription(host())}
-                  multiline={duplicateIds().has(host().rootId)}
+                  multiline={
+                    duplicateIds().has(host().rootId) || (host().mirrored && host().paired)
+                  }
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider

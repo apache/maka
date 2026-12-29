@@ -25,6 +25,7 @@ const host = {
   rootId: 'computer',
   hostName: 'Mac',
   peerId: 'peer',
+  paired: true,
   pairingId: 'first',
   endpoints: [],
 };
@@ -39,9 +40,12 @@ test('never restore a conversation into a replacement pairing or a temporary hos
   const saved = conversationBookmark(host, 'ma_chat');
   assert.equal(restoreConversation(saved, [host])?.sessionId, 'ma_chat');
   assert.equal(restoreConversation(saved, [{ ...host, pairingId: 'second' }]), undefined);
-  assert.equal(restoreConversation(saved, [{ ...host, ephemeral: true }]), undefined);
+  assert.equal(
+    restoreConversation(saved, [{ ...host, paired: false, ephemeral: true }]),
+    undefined,
+  );
   assert.equal(restoreConversation(saved, []), undefined);
-  assert.equal(conversationBookmark({ ...host, ephemeral: true }, 'ma_chat'), null);
+  assert.equal(conversationBookmark({ ...host, paired: false, ephemeral: true }, 'ma_chat'), null);
 });
 
 test('only a mirrored bookmark waits for its directory and still requires its original binding', () => {
