@@ -320,6 +320,9 @@ import {
   bakaLiveSteps,
   actionLabel,
   currentThinkingSummary,
+  runningAction,
+  liveHistoryTurn,
+  liveStartedAt,
 } from './bakaActivity';
 
 type ActivityEntry =
@@ -556,7 +559,13 @@ function CollapsibleActivity(props: {
     detail: string;
     waiting: boolean;
     runningTools: number;
-    workStatus: ReturnType<typeof currentWorkStatus>;
+    workStatus: ReturnType<typeof currentWorkStatus> | 'Stopping reply…';
+    lightweight?: boolean;
+    startedAt?: number;
+    active?: boolean;
+    action?: string;
+    actionIcon?: 'terminal' | 'puzzle';
+    extraActivity?: readonly ActivityEntry[];
   };
   history?: {
     summary?: ActivitySummary;
@@ -569,6 +578,14 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
+  const clock = signal<number | undefined>(undefined);
+  const ticking = computed(() => props.live?.active && props.live.startedAt != null);
+  effect(() => {
+    if (!ticking()) return;
+    clock.set(Date.now());
+    const timer = setInterval(() => clock.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
   const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
   const toggle = () => {
@@ -591,7 +608,14 @@ function CollapsibleActivity(props: {
   };
   const steps = computed<readonly ActivityEntry[]>(() => {
     const turn = props.history?.bakaTurn;
-    if (!turn) return props.activity;
+    if (!turn) {
+      if (!props.live?.extraActivity) return props.activity;
+      const entries = new Map(props.activity.map((entry) => [entry.key, entry]));
+      for (const entry of props.live.extraActivity) {
+        if (!entries.has(entry.key)) entries.set(entry.key, entry);
+      }
+      return [...entries.values()];
+    }
     if (!expanded()) return [];
     return bakaHistorySteps(
       coalesceHistoryRows([...turn.activity, ...(props.history?.detail?.value ?? [])]),
@@ -607,7 +631,17 @@ function CollapsibleActivity(props: {
       : [],
   );
   const summaryText = () => {
-    if (props.live) return tr(props.live.workStatus);
+    if (props.live) {
+      const status = props.live.workStatus;
+      if (
+        props.live.lightweight &&
+        status !== 'Waiting for your response' &&
+        status !== 'Waiting to retry' &&
+        status !== 'Stopping reply…'
+      )
+        return tr('Working…');
+      return tr(status);
+    }
     if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
     if (!counts?.tools) return tr('Thought process');
@@ -618,23 +652,36 @@ function CollapsibleActivity(props: {
       : tr('Used {count, plural, one {# tool} other {# tools}}', { count: counts.tools });
   };
 
+  const lightweight = () =>
+    platform.os === 'ios' &&
+    !props.history?.bakaTurn &&
+    (props.live?.lightweight || (!props.live && !!props.history));
+  const label = () => {
+    const start = props.live?.startedAt;
+    const now = clock();
+    const elapsed = start != null && now != null ? now - start : 0;
+    return props.live?.lightweight && elapsed >= 1000
+      ? `${summaryText()} · ${formatDuration(elapsed)}`
+      : summaryText();
+  };
+
   return (
     <If when={visible()}>
       <View style={{ marginBottom: 8 }}>
         <View
           role={canExpand() ? 'button' : undefined}
-          accessibilityLabel={summaryText()}
+          accessibilityLabel={label()}
           accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
           onPress={canExpand() ? toggle : undefined}
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
-            paddingHorizontal: 10,
+            paddingHorizontal: lightweight() ? 0 : 10,
             paddingVertical: 5,
             borderRadius: 8,
             borderCurve: 'continuous',
-            backgroundColor: token('inline-card'),
+            backgroundColor: lightweight() ? 'transparent' : token('inline-card'),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
@@ -650,7 +697,7 @@ function CollapsibleActivity(props: {
           >
             <ThinkingMark
               size={20}
-              surface="inline-card"
+              surface={lightweight() ? 'canvas' : 'inline-card'}
               state={() =>
                 props.live?.waiting
                   ? 'waiting'
@@ -663,11 +710,15 @@ function CollapsibleActivity(props: {
               when={!props.live?.waiting}
               else={
                 <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                  {summaryText()}
+                  {label()}
                 </Text>
               }
             >
-              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+              <ShimmerText
+                text={label()}
+                style={type.footnote}
+                surface={lightweight() ? 'canvas' : 'inline-card'}
+              />
             </If>
           </If>
           <If when={canExpand()}>
@@ -675,14 +726,30 @@ function CollapsibleActivity(props: {
           </If>
         </View>
 
+        <If when={!expanded() && props.live?.lightweight && props.live.action}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 26 }}>
+            <Icon
+              name={props.live?.actionIcon ?? 'puzzle'}
+              size={14}
+              color={token('muted-foreground')}
+            />
+            <Text style={{ ...type.footnote, color: token('muted-foreground'), flex: 1 }}>
+              {props.live?.action}
+            </Text>
+          </View>
+        </If>
         <If when={!expanded() && props.live?.detail}>
           <Text
             style={{
               ...type.footnote,
               color: token('muted-foreground'),
-              numberOfLines: 2,
+              numberOfLines:
+                props.live?.lightweight && platform.idiom === 'pad' && windowSize().width >= 600
+                  ? 3
+                  : 2,
               textOverflow: 'ellipsis',
               marginTop: 4,
+              paddingLeft: props.live?.lightweight ? 26 : 0,
             }}
           >
             {props.live?.detail}
@@ -951,6 +1018,7 @@ export function ChatScreen(
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
+  const hostOnline = () => isHostConnected(rootId);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
     () =>
@@ -1212,7 +1280,6 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  const hostOnline = () => isHostConnected(rootId);
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
@@ -1910,11 +1977,19 @@ export function ChatScreen(
     const preview = ctrl.livePreview();
     if (preview.runId !== ctrl.runTarget()?.runId) return [];
     if (isBaka()) return bakaLiveSteps(preview, tr);
-    return preview.activity.map((entry) =>
+    const entries: ActivityEntry[] = preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
-        : { kind: 'tool', key: entry.key, label: tr(actionLabel(entry.tool.name)), isError: false },
+        : {
+            kind: 'tool',
+            key: platform.os === 'ios' ? 'tool:' + entry.tool.toolUseId : entry.key,
+            label: tr(actionLabel(entry.tool.name)),
+            isError: false,
+          },
     );
+    return platform.os === 'ios'
+      ? [...new Map(entries.map((entry) => [entry.key, entry])).values()]
+      : entries;
   });
   const workStatus = computed(() => {
     const run = ctrl.observation()?.run;
@@ -1924,6 +1999,47 @@ export function ChatScreen(
       .some(({ execution }) => execution.runId === run.runId);
     if (ctrl.stoppingTarget()?.phase === 'pending') return 'Stopping reply…' as const;
     return currentWorkStatus(run, ctrl.livePreview(), waiting);
+  });
+
+  const liveTurn = computed(() =>
+    platform.os === 'ios' &&
+    !isBaka() &&
+    workStatus() &&
+    ctrl.runTarget()?.runId === ctrl.observation()?.run?.runId
+      ? liveHistoryTurn(turns(), ctrl.observation()?.run)
+      : undefined,
+  );
+  const liveStart = computed(() => liveStartedAt(historyRows(), ctrl.observation()?.run));
+  const liveProps = computed(() => {
+    const status = workStatus();
+    if (!status) return undefined;
+    const preview = ctrl.livePreview();
+    const run = ctrl.observation()?.run;
+    const ordinaryIos = platform.os === 'ios' && !isBaka();
+    const sameRun = run && run.runId === ctrl.runTarget()?.runId;
+    const action =
+      ordinaryIos && sameRun && preview.runId === run.runId ? runningAction(preview) : undefined;
+    const activeTool = action ? preview.tools.findLast((tool) => tool.running) : undefined;
+    return {
+      compact: isBaka(),
+      workStatus: status,
+      detail: isBaka()
+        ? ''
+        : currentThinkingSummary(status, preview, ctrl.runTarget()?.runId, historyRows()),
+      waiting: status === 'Waiting for your response',
+      runningTools:
+        !ordinaryIos || preview.runId === run?.runId
+          ? preview.tools.filter((tool) => tool.running).length
+          : 0,
+      lightweight: ordinaryIos,
+      startedAt: ordinaryIos && sameRun ? liveStart() : undefined,
+      active: ordinaryIos && props.active() && lifecycle() === 'active',
+      action: action ? tr(action) : undefined,
+      actionIcon:
+        activeTool?.name === 'Shell' || activeTool?.name === 'exec'
+          ? ('terminal' as const)
+          : ('puzzle' as const),
+    };
   });
 
   const availableHeight = signal(windowSize().height);
@@ -2987,6 +3103,11 @@ export function ChatScreen(
             >
               <CollapsibleActivity
                 activity={activity()}
+                live={
+                  liveTurn()?.activityKey === props.turn.activityKey
+                    ? { ...liveProps()!, extraActivity: liveActivity() }
+                    : undefined
+                }
                 history={{
                   summary: historyActivitySummary(props.turn),
                   bakaTurn: isBaka() ? props.turn : undefined,
@@ -5094,27 +5215,8 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={workStatus()}>
-                    {(status) => (
-                      <CollapsibleActivity
-                        activity={liveActivity()}
-                        live={{
-                          compact: isBaka(),
-                          workStatus: status(),
-                          detail: isBaka()
-                            ? ''
-                            : currentThinkingSummary(
-                                status(),
-                                ctrl.livePreview(),
-                                ctrl.runTarget()?.runId,
-                                historyRows(),
-                              ),
-                          waiting: status() === 'Waiting for your response',
-                          runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
-                            .length,
-                        }}
-                      />
-                    )}
+                  <If when={workStatus() && !liveTurn()}>
+                    <CollapsibleActivity activity={liveActivity()} live={liveProps()} />
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>

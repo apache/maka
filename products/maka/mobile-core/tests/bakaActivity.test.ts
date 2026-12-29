@@ -21,11 +21,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LivePreviewSnapshot } from '../app/streaming';
 import type { HistoryRow } from '../app/state/chat';
+import type { DisplayTurn } from '../app/state/historyTurns';
 import {
   bakaHistorySteps,
   currentThinkingSummary,
   currentWorkStatus,
   bakaLiveSteps,
+  runningAction,
+  liveHistoryTurn,
+  liveStartedAt,
 } from '../app/screens/chats/bakaActivity.ts';
 
 const run = { runId: 'r', state: 'running' } as const;
@@ -222,4 +226,51 @@ test('ordinary preview hands off to the current live work thought after history 
     ),
     '',
   );
+});
+
+test('ordinary live activity follows the latest running tool, never its input', () => {
+  assert.equal(runningAction({ ...preview, tools: [tool('Shell'), tool('Read')] }), 'Read file');
+  assert.equal(
+    runningAction({ ...preview, tools: [tool('Shell'), tool('Read', false)] }),
+    'Running a command',
+  );
+  assert.equal(runningAction({ ...preview, tools: [tool('Shell', false)] }), undefined);
+});
+
+test('live activity joins only the last matching live run and uses its unfinished timing', () => {
+  const run = { runId: 'r', turnId: 't' };
+  const row = (
+    runId: string,
+    turnId: string,
+    startedAt: number,
+    kind = 'live',
+    finished: { at: number } | null = null,
+  ) =>
+    ({
+      first: { runId, turnId, position: { kind }, timing: { startedAt, finished } },
+    }) as HistoryRow;
+  const current = row('r', 't', 100);
+  const other = row('previous', 't', 10);
+  assert.equal(liveStartedAt([current, other], run), 100);
+  assert.equal(
+    liveStartedAt([other, row('r', 'other', 20), row('r', 't', 30, 'imported')], run),
+    undefined,
+  );
+  assert.equal(liveStartedAt([current, row('r', 't', 100, 'live', { at: 200 })], run), undefined);
+  const turn = {
+    role: 'assistant',
+    first: current.first,
+    activity: [current],
+    groups: [],
+  } as unknown as DisplayTurn;
+  const previous = {
+    role: 'assistant',
+    first: other.first,
+    activity: [other],
+    groups: [],
+  } as unknown as DisplayTurn;
+  assert.equal(liveHistoryTurn([previous, turn], run), turn);
+  assert.equal(liveHistoryTurn([turn, previous], run), undefined);
+  assert.equal(liveHistoryTurn([turn], { ...run, turnId: 'other' }), undefined);
+  assert.equal(liveHistoryTurn([turn], { ...run, runId: 'other' }), undefined);
 });
