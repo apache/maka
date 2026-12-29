@@ -2601,7 +2601,7 @@ fn enrich_messages(
     )?;
     // Claim only explicit reply_to responses so a reply to message m2 never cross-attributes to m1.
     let mut reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.execution.sessionId')=?5
@@ -2619,7 +2619,7 @@ fn enrich_messages(
     )?;
 
     let mut remote_reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.kind')='remote'
@@ -2770,7 +2770,7 @@ fn enrich_messages(
                         )> = c
                             .prepare_cached(
                                 "SELECT acknowledged,status='cancelled',terminal,
-                                    (SELECT message FROM agent_room_messages WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
+                                    (SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
                                         AND body_json->>'$.author.kind'='guest_agent' AND body_json->>'$.author.membershipId'=?4 ORDER BY sequence LIMIT 1)
                                  FROM agent_room_membership_outbox WHERE membership_id=?4 AND op_id=?5",
                             )?
