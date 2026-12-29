@@ -44,7 +44,14 @@ import { isPreviewableImage, isVideo, memoryIssue } from '../../state/attachment
 import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
 import { PreviewSession } from '../../state/previewSession';
-import { ActionButton, Button, glassSurfaceStyle, Icon, useLiquidGlass } from '../../ui';
+import {
+  ActionButton,
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  Icon,
+  useLiquidGlass,
+} from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 import { ChatSheet } from './ChatSheet';
 import { PreviewImage } from './PreviewImage';
@@ -712,9 +719,7 @@ function PreviewBody(
                 </Text>
               )}
             </If>
-            <Toolbar
-              style={{ ...previewGlass(), alignItems: 'center', paddingHorizontal: 4, gap: 8 }}
-            >
+            <Toolbar style={{ ...previewGlass(), alignItems: 'center', gap: 8 }}>
               {buttons(true)}
             </Toolbar>
           </If>
@@ -799,8 +804,16 @@ function Movie(props: { url: string; name: string }) {
   );
 }
 
+const previewSymbols = {
+  close: 'xmark',
+  trash: 'trash',
+  chatPlus: 'plus.bubble',
+  markup: 'pencil.tip',
+  share: 'square.and.arrow.up',
+};
+
 function PreviewButton(props: {
-  name: 'close' | 'trash' | 'chatPlus' | 'markup' | 'share';
+  name: keyof typeof previewSymbols;
   label: string;
   disabled?: boolean;
   onPress: () => void;
@@ -811,9 +824,12 @@ function PreviewButton(props: {
       disabled={props.disabled}
       accessibilityLabel={props.label}
       onPress={props.onPress}
+      ios={{ largeContentSymbol: previewSymbols[props.name] }}
       activeStyle={
-        standalone && useLiquidGlass()
-          ? undefined
+        useLiquidGlass()
+          ? standalone
+            ? undefined
+            : glassContentPressStyle()
           : { backgroundColor: token('image-viewer-pressed') }
       }
       style={{
@@ -826,7 +842,7 @@ function PreviewButton(props: {
     >
       <Icon
         name={props.name}
-        size={standalone ? 19 : 23}
+        size={standalone ? 19 : 20}
         color={token(
           props.name === 'trash' ? 'image-viewer-destructive' : 'image-viewer-foreground',
         )}
