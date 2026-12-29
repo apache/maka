@@ -23,6 +23,7 @@ import { workbenchLocales } from 'maka/host';
 import {
   SUPPORTED_LOCALES,
   createI18n,
+  negotiateLocale,
   type LocaleCatalogBundle,
   type PartialLocaleMessages,
   type SupportedLocaleTag,
@@ -66,9 +67,17 @@ function createLazyBundle(): LocaleCatalogBundle<MessageKey> {
 
 const catalog = createI18n<MessageKey>(createLazyBundle());
 
+function localeCatalogsLoaded(locale: string): boolean {
+  if (typeof hostLocales?.read !== 'function') return false;
+  const canonical = negotiateLocale(locale);
+  const fallbacks = SUPPORTED_LOCALES.find((entry) => entry.tag === canonical)?.fallbacks ?? [];
+  return [canonical, ...fallbacks].every((tag) => hostLocales.read(tag) !== null);
+}
+
 /** Load a locale chunk and drop any earlier English-only cache for it. */
 export async function reloadWorkbenchLocale(locale: string): Promise<void> {
   if (typeof hostLocales?.load !== 'function') return;
+  if (localeCatalogsLoaded(locale)) return;
   await hostLocales.load(locale);
   catalog.invalidate();
 }

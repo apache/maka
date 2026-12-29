@@ -61,6 +61,7 @@ import {
   motion,
   quietFocusStyle,
   radius,
+  selectedRowStyle,
   stateLayer,
 } from '../workbench/app/ui';
 import { installWebWorkbenchModules } from './src/webCatalog';
@@ -127,7 +128,7 @@ function ConsoleSidebarRow(props: {
         justifyContent: 'flex-start',
         gap: 8,
         backgroundColor: 'transparent',
-        ...(props.selected ? { backgroundColor: stateLayer('selected') } : {}),
+        ...(props.selected ? selectedRowStyle() : {}),
       }}
       hoverStyle={{ backgroundColor: stateLayer(props.selected ? 'selected' : 'quiet') }}
       activeStyle={{ backgroundColor: stateLayer('press') }}

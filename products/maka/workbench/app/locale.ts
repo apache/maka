@@ -74,7 +74,7 @@ export function resolveUiLocale(raw: string): string {
 }
 
 let localeLoader: ((locale: string) => Promise<void>) | null = null;
-let localeApplyGeneration = 0;
+const localeApplyGenerations = new Map<string, number>();
 
 /** Web hosts load locale catalogs on demand; native hosts keep the synchronous path. */
 export function registerWorkbenchLocaleLoader(loader: ((locale: string) => Promise<void>) | null) {
@@ -111,7 +111,6 @@ export function setLocaleAuthorityRoot(rootId: string | null): void {
   const next = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
   if (next === state.authorityRootId) return;
   state.authorityRootId = next;
-  localeApplyGeneration += 1;
 }
 
 export function localeAuthorityRoot(): string | null {
@@ -156,10 +155,11 @@ export function applyLanguagePreference(
     currentLocale.set(target);
     return Promise.resolve();
   }
-  const generation = ++localeApplyGeneration;
+  const generation = (localeApplyGenerations.get(key) ?? 0) + 1;
+  localeApplyGenerations.set(key, generation);
   return localeLoader(target)
     .then(() => {
-      if (generation !== localeApplyGeneration) return;
+      if (localeApplyGenerations.get(key) !== generation) return;
       if (authorityRoot && state.authorityRootId && state.authorityRootId !== authorityRoot) return;
       currentLocale.set(target);
     })
