@@ -241,57 +241,32 @@ impl Owner {
     }
 
     pub(super) async fn settle_worker(
-        self: &Arc<Self>,
+        &self,
         manager: &str,
         worker: &str,
         revision: Option<u64>,
         mut watch: Watch,
-        run: RunId,
-        archive: bool,
+        mark_read: Option<(String, RunId)>,
     ) -> Result<(), String> {
         let mut write = self.work_write()?;
-        if !archive || watch.adopted {
-            watch.report = Report::Idle;
-        } else if let Some(remote) = &watch.remote {
-            let operation = self.archive_remote_worker(
-                &self.work_member(None, worker)?,
-                manager,
-                remote.binding_id,
-                run,
-            )?;
-            watch.report = Report::Archiving(operation.op_id);
-            write.outgoing.push(operation);
-        } else {
-            let progress = self.work_session(worker).await?;
-            if progress.queued || progress.held || progress.record.status.working {
-                return Ok(());
+        watch.report = Report::Idle;
+        if let Some((session, run)) = mark_read {
+            if let Some(remote) = &watch.remote {
+                let operation = self.mark_remote_worker_read(
+                    &self.work_member(None, worker)?,
+                    manager,
+                    remote.binding_id,
+                    run,
+                )?;
+                write.outgoing.push(operation);
+            } else {
+                write.mark_read = Some((session, run));
             }
-            watch.report = Report::Archived;
-            write.put(watch_key(worker), revision, &watch)?;
-            let input = ChangeSession {
-                confirmed_member_ids: Vec::new(),
-                session_id: worker.to_owned(),
-                expected_revision: progress.record.metadata.revision,
-                action: SessionAction::Archive,
-            };
-            return match self.archive_reported_worker(input, run, write).await? {
-                NativeMutation::Returned(
-                    SessionChanged::Changed { .. }
-                    | SessionChanged::RevisionConflict { .. }
-                    | SessionChanged::Rejected {
-                        reason: Rejection::Busy,
-                    },
-                ) => Ok(()),
-                NativeMutation::Returned(rejection) => {
-                    Err(serde_json::to_string(&rejection).map_err(|e| e.to_string())?)
-                }
-                _ => unreachable!(),
-            };
         }
         write.put(watch_key(worker), revision, &watch)?;
         match write.writer.clone().write(write).await {
             Ok(()) => Ok(()),
-            Err(error) if crate::owner::lifecycle::worker_archive_conflict(&error) => Ok(()),
+            Err(error) if is_watch_revision_conflict(&error) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -400,10 +375,7 @@ impl Owner {
             *pending |= watch.mode == WorkMode::Delegated
                 && !member.archived
                 && match finished {
-                    Some(run) => {
-                        watch.notified != Some(run)
-                            || matches!(watch.report, Report::Pending | Report::Archiving(_))
-                    }
+                    Some(run) => watch.notified != Some(run) || watch.report == Report::Pending,
                     None => !watch.adopted,
                 };
             group.push(member);
@@ -448,6 +420,16 @@ impl Owner {
     }
 }
 
+fn is_watch_revision_conflict(error: &RootError) -> bool {
+    match error {
+        RootError::Shared(cause) | RootError::StatementRejected { cause, .. } => {
+            is_watch_revision_conflict(cause)
+        }
+        RootError::RevisionConflict { .. } => true,
+        _ => false,
+    }
+}
+
 pub(in crate::owner) struct WorkWrite {
     baka: Arc<Baka>,
     writer: DataWriter,
@@ -457,6 +439,7 @@ pub(in crate::owner) struct WorkWrite {
     choices_index: Option<(String, u64)>,
     manager: Option<String>,
     adopt_local: Option<String>,
+    mark_read: Option<(String, RunId)>,
     owner: maka_agent_facts::durable::RunOwner,
 }
 
@@ -522,15 +505,28 @@ impl Statement for WorkWrite {
             .storage
             .prepare_statement(self.mutations.clone(), &self.writer)?
             .execute(db)?;
+        let mut changed = result.changed || self.inbox.is_some();
+        let mut notification = result.notification.with_topic(CommitTopic::BakaWatches);
+        if let Some((worker, run)) = &self.mark_read
+            && maka_agent_state::session_catalog::mark_worker_run_read_in_tx(db, worker, *run)?
+        {
+            changed = true;
+            notification =
+                notification.combine(Notification::METADATA.with_sessions([worker.clone()]));
+        }
         Ok(Prepared {
             value: (),
-            changed: result.changed || self.inbox.is_some(),
-            notification: result.notification.with_topic(CommitTopic::BakaWatches),
+            changed,
+            notification,
         })
     }
     fn committed(_: ()) {}
     fn isolated_rejection(error: &RootError) -> bool {
-        WorkTarget::is_rejection(error) || matches!(error.underlying(), RootError::SessionNotFound)
+        WorkTarget::is_rejection(error)
+            || matches!(
+                error.underlying(),
+                RootError::SessionNotFound | RootError::RevisionConflict { .. }
+            )
     }
 }
 
@@ -571,6 +567,7 @@ impl Owner {
             choices_index: None,
             manager: None,
             adopt_local: None,
+            mark_read: None,
             owner: self.run_owner(),
         }
     }

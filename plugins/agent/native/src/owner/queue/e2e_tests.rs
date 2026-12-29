@@ -490,7 +490,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
     })
     .await;
     let observed = fx.query("observe", json!({"sessionId":worker})).await;
-    assert_eq!(observed["session"]["archived"], true);
+    assert_eq!(observed["session"]["archived"], false);
     assert_eq!(observed["session"]["hasUnread"], false);
     let list = fx
         .query(

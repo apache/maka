@@ -713,11 +713,6 @@ export type AgentDeliverRootOperationInput_Action =
       binding: AgentDeliverRootOperationInput_WorkBinding;
     }
   | {
-      kind: 'check_work_archive';
-      workerSessionId: string;
-      archiveId: string;
-    }
-  | {
       kind: 'work_update';
       update: AgentDeliverRootOperationInput_WorkUpdate;
     }
@@ -822,7 +817,7 @@ export type AgentDeliverRootOperationInput_WorkBinding =
       bindingId: string;
     }
   | {
-      kind: 'archive';
+      kind: 'mark_read';
       bindingId: string;
       run: AgentDeliverRootOperationInput_RunId;
     };
