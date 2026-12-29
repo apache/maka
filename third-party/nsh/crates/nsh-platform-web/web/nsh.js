@@ -18735,7 +18735,7 @@ class Player {
       this.releaseBar(p.scroll);
       return;
     }
-    if (cancelled && p.scrolls?.length) this.touchScroll(p, this.point(e, p.layer));
+    if (cancelled && p.scrolls?.length) this.touchScroll(p);
     // A release is where the pointer lifted; a cancel has no position of its own.
     if (!cancelled) [p.x, p.y] = this.point(e, p.layer);
     p.pressure = 0;
@@ -18796,14 +18796,24 @@ class Player {
 
   /** The browser took a touch to scroll (`pointercancel`): the drag of
    * the scroll view along the way it moved, until the fingers lift. */
-  touchScroll(p, [x, y]) {
-    const horizontal = Math.abs(x - p.startX) > Math.abs(y - p.startY);
+  touchScroll(p) {
+    const dx = p.startX - p.x;
+    const dy = p.startY - p.y;
+    const horizontal = Math.abs(dx) > Math.abs(dy);
     const el = p.scrolls.find((v) => !!v._horizontal === horizontal) ?? p.scrolls[0];
     if (el._touchDrag) return;
     el._touchDrag = true;
     el._momentum = false;
     (this.touchDrags ??= new Set()).add(el);
     this.scrollEvent(el, "onScrollDragStart");
+    if (!!el._horizontal === horizontal && el._events.has("onScrollIntent")) {
+      const delta = horizontal ? (el._mirrored ? -dx : dx) : dy;
+      const at = horizontal ? this.offsetX(el) : el.scrollTop;
+      const max = horizontal ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
+      if ((delta < 0 && at <= 0) || (delta > 0 && at >= max)) {
+        this.event(el._id, "onScrollIntent", { intent: "scroll", delta });
+      }
+    }
     if (!this.touchEndListener) {
       this.touchEndListener = (e) => {
         if (e.touches.length) return;

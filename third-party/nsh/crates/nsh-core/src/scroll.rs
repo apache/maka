@@ -2155,7 +2155,7 @@ fn drag(host: &impl ScrollHost, dx: f32, dy: f32, since_begin: bool) {
     let Phase::Drag { start, moved } = phase(host) else {
         return;
     };
-    let Some((pos, moved)) = host.scroll(|s, size| {
+    let Some((pos, moved, intent)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(-dx, -dy)
@@ -2168,6 +2168,7 @@ fn drag(host: &impl ScrollHost, dx: f32, dy: f32, since_begin: bool) {
         };
         // Accumulated, not added to the offset: the rubber band applies to
         // where the pointer went, not to where the content was.
+        let previous = (start + moved).along(s.horizontal);
         let moved = if since_begin { d } else { moved + d };
         let raw = start + moved;
         let bounces = s.behavior.bounces;
@@ -2175,11 +2176,20 @@ fn drag(host: &impl ScrollHost, dx: f32, dy: f32, since_begin: bool) {
             drag_position(raw.x, min.x, max.x.max(min.x), size.width.0, bounces),
             drag_position(raw.y, min.y, max.y.max(min.y), size.height.0, bounces),
         );
-        (pos, moved)
+        let next = raw.along(s.horizontal);
+        let lower = min.along(s.horizontal);
+        let upper = max.along(s.horizontal).max(lower);
+        let intent = if (previous >= lower && next < lower) || (previous <= upper && next > upper) {
+            next - previous
+        } else {
+            0.0
+        };
+        (pos, moved, intent)
     }) else {
         return;
     };
     set_phase(host, Phase::Drag { start, moved });
+    scroll_intent(host, intent);
     moved_to(host, pos);
 }
 
@@ -4256,6 +4266,25 @@ mod tests {
             host.state.borrow().live.phase,
             Phase::Animate { .. }
         ));
+    }
+
+    #[test]
+    fn touch_drag_reports_only_the_step_crossing_each_edge() {
+        for sign in [1.0, -1.0] {
+            let mut state = scroll_state((300.0, 1500.0), false);
+            state.y = Points(if sign > 0.0 { 0.0 } else { 1000.0 });
+            let host = TestHost::new(state);
+            drag_begin(&host);
+            drag_move(&host, pt(0.0, sign * 16.0));
+            drag_move(&host, pt(0.0, sign * 32.0));
+            drag_to(&host, pt(0.0, -sign * 8.0));
+            drag_to(&host, pt(0.0, sign * 16.0));
+            drag_to(&host, pt(0.0, sign * 32.0));
+            assert_eq!(
+                *host.intents.borrow(),
+                [-16.0 * sign as f64, -24.0 * sign as f64]
+            );
+        }
     }
 
     #[test]
