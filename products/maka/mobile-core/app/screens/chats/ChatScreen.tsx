@@ -980,6 +980,7 @@ export function ChatScreen(
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
+  const hostOnline = () => isHostConnected(rootId);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
     () =>
@@ -1241,7 +1242,6 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  const hostOnline = () => isHostConnected(rootId);
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
