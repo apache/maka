@@ -122,6 +122,8 @@ import {
 } from './sidebarMultiComputer';
 import type { ScopedSessionRef } from './scopedRoots';
 import { pathBasename, splitPathSegments } from './pathUtils';
+import { sessionTitleFull, sessionTitleSummary } from './sessionTitle';
+import { sessionTitleLabels } from './sessionTitleUi';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
@@ -3577,17 +3579,34 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           select={selectMenuAction}
                         />
                       );
+                      const rowTitle = () =>
+                        sessionTitleSummary(session()?.title ?? '', sessionTitleLabels());
+                      const rowFullTitle = () =>
+                        sessionTitleFull(session()?.title ?? '', sessionTitleLabels());
                       // Title of the conversation that created this one, including when the
                       // immediate parent is an unpinned intermediate session outside the current page.
                       const creatorTitle = () => {
                         const current = localSession();
                         if (!current?.parentSessionId || nestedRows().has(key())) return '';
                         const listed = sessionsById().get(current.parentSessionId);
-                        if (listed) return listed.title || tr('Untitled conversation');
+                        if (listed) return sessionTitleSummary(listed.title, sessionTitleLabels());
                         if (current.parentTitle !== undefined) {
-                          return current.parentTitle || tr('Untitled conversation');
+                          return sessionTitleSummary(
+                            current.parentTitle ?? '',
+                            sessionTitleLabels(),
+                          );
                         }
                         return '';
+                      };
+                      const rowTooltip = () => {
+                        const title = rowFullTitle();
+                        if (isMirrored()) return `${title} · ${tr('Offline mirror · Read only')}`;
+                        if (managed())
+                          return `${title} · ${tr('Managed by {name}', { name: bakaName() })}`;
+                        const parentLabel = creatorTitle();
+                        return parentLabel
+                          ? `${title} · ${tr('From {title}', { title: parentLabel })}`
+                          : title;
                       };
                       const activityKnown = () =>
                         isRemote() ? !isMirrored() : !props.connectionLost() && !browser.error();
@@ -3712,7 +3731,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               {...sessionDrop.draggableProps(
                                 () => entry()!,
                                 () => ({
-                                  label: session()?.title || tr('Untitled conversation'),
+                                  label: rowTitle(),
                                   icon: 'conversation',
                                   disabled:
                                     !entry() ||
@@ -3728,11 +3747,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   const base =
                                     isRemote() && entry()?.root
                                       ? tr('{title} on {computer}', {
-                                          title: session()?.title || tr('Untitled conversation'),
+                                          title: rowTitle(),
                                           computer: entry()!.root!.name,
                                         })
                                       : tr('Open conversation {title}', {
-                                          title: session()?.title || tr('Untitled conversation'),
+                                          title: rowTitle(),
                                         });
                                   const activeLane = lane();
                                   if (activeLane === 'waiting')
@@ -3749,15 +3768,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 tooltip={
                                   platform.idiom === 'terminal'
                                     ? undefined
-                                    : textTooltip(() => {
-                                        if (isMirrored()) return tr('Offline mirror · Read only');
-                                        if (managed())
-                                          return tr('Managed by {name}', { name: bakaName() });
-                                        const parentLabel = creatorTitle();
-                                        return parentLabel
-                                          ? tr('From {title}', { title: parentLabel })
-                                          : undefined;
-                                      })
+                                    : textTooltip(() => rowTooltip())
                                 }
                                 onMouseEnter={() => {
                                   if (!isRemote()) schedulePrefetch(key());
@@ -3844,7 +3855,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       { numberOfLines: 1 },
                                     ]}
                                   >
-                                    {session()?.title || tr('Untitled conversation')}
+                                    {rowTitle()}
                                   </Text>
                                   <If when={bubbleWaiting()}>
                                     <Text
@@ -4057,7 +4068,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 trigger={
                                   <Button
                                     accessibilityLabel={tr('Actions for {title}', {
-                                      title: session()?.title || tr('Untitled conversation'),
+                                      title: rowTitle(),
                                     })}
                                     disabled={!session()}
                                     style={[

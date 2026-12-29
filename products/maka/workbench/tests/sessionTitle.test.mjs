@@ -1,0 +1,73 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { sessionTitleFull, sessionTitleSummary } from '../app/sessionTitle.ts';
+
+const labels = {
+  untitled: 'Untitled conversation',
+  command: 'Command',
+  context: 'Context',
+  instructions: 'Instructions',
+  skills: 'Skills',
+  systemPrompt: 'System prompt',
+};
+
+test('session title summaries strip prompt-template suffixes and markup', () => {
+  assert.equal(
+    sessionTitleSummary(
+      '继续处理交接任务 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。】',
+      labels,
+    ),
+    '继续处理交接任务',
+  );
+  assert.equal(
+    sessionTitleSummary('## Fix the parser\n\nwith tests', labels),
+    'Fix the parser with tests',
+  );
+  assert.equal(
+    sessionTitleSummary('  <app-context>  # Context  </app-context> ', labels),
+    'Context',
+  );
+  assert.equal(sessionTitleSummary('\u200b  ', labels), 'Untitled conversation');
+});
+
+test('session title summaries recognize system wrappers and bound long titles', () => {
+  assert.equal(sessionTitleSummary('<skills_instructions> ## Skills ...', labels), 'Skills');
+  assert.equal(sessionTitleSummary('<environment_context> repo', labels), 'Context');
+  assert.equal(
+    sessionTitleSummary(
+      '<command-name>/clear</command-name> <command-message>clear</command-message>',
+      labels,
+    ),
+    '/clear',
+  );
+  assert.equal(
+    sessionTitleSummary(
+      'You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate.',
+      labels,
+    ),
+    'System prompt',
+  );
+  const long = sessionTitleSummary('a'.repeat(90), labels);
+  assert.equal(Array.from(long).length, 80);
+  assert.equal(long.endsWith('…'), true);
+  assert.equal(sessionTitleFull('  a   b 【temporary instruction】 ', labels), 'a b');
+});
