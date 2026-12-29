@@ -57,6 +57,25 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
     sessionTitleSummary('  <app-context>  # Context  </app-context> ', labels),
     'Context',
   );
+  assert.equal(
+    sessionTitleSummary('【temporary instruction only】', labels),
+    'Untitled conversation',
+  );
+  assert.equal(sessionTitleSummary('【first】【second】', labels), 'Untitled conversation');
+  assert.equal(
+    sessionTitleSummary(
+      'Fix <command-name>/clear</command-name> parsing in transcript import',
+      labels,
+    ),
+    'Fix /clear parsing in transcript import',
+  );
+  assert.equal(sessionTitleSummary('Fix <Button> crash', labels), 'Fix <Button> crash');
+  assert.equal(sessionTitleSummary('Check if a <b then c > d', labels), 'Check if a <b then c > d');
+  assert.equal(
+    sessionTitleSummary('می\u200cخواهم این باگ را رفع کنم', labels),
+    'می‌خواهم این باگ را رفع کنم',
+  );
+  assert.equal(sessionTitleSummary('👨\u200d💻 Fix bug', labels), '👨‍💻 Fix bug');
   assert.equal(sessionTitleSummary('\u200b  ', labels), 'Untitled conversation');
 });
 

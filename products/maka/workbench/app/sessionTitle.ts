@@ -26,8 +26,10 @@ export type SessionTitleLabels = {
   systemPrompt: string;
 };
 
-const ZERO_WIDTH = /[\u200b-\u200d\u2060-\u2064\ufeff]/g;
+const ZERO_WIDTH = /[\u200b\u2060-\u2064\ufeff]/g;
 const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u206f]/g;
+const PROMPT_WRAPPER_TAGS =
+  /<\/?(?:command-name|command-message|command-args|skills_instructions|environment_context|app-context|user_instructions|user_shell_command|turn_aborted|collaboration_mode|goal_context)\b[^>]*>/gi;
 const SUMMARY_LIMIT = 80;
 
 function normalizeRaw(raw: string): string {
@@ -43,7 +45,7 @@ function stripPromptSuffix(text: string): string {
   let value = text;
   for (;;) {
     const next = value.replace(/\s*【[^【】]*】\s*$/u, '').trim();
-    if (!next || next === value) break;
+    if (next === value) break;
     value = next;
   }
   // Stored titles are cut to a fixed budget, so an appended bracketed
@@ -68,7 +70,7 @@ function stripPromptSuffix(text: string): string {
 
 function stripMarkup(text: string): string {
   return text
-    .replace(/<\/?[A-Za-z][^>]*>/g, ' ')
+    .replace(PROMPT_WRAPPER_TAGS, ' ')
     .replace(/(^|\s)#{1,6}\s+/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
@@ -83,7 +85,7 @@ function truncateSummary(text: string): string {
 export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): string {
   const normalized = normalizeRaw(raw);
   if (!normalized) return labels.untitled;
-  const command = /<command-name>\s*([^<]*?)\s*<\/command-name>/i.exec(normalized);
+  const command = /^<command-name>\s*([^<]*?)\s*<\/command-name>/i.exec(normalized);
   const partialCommand = /^<command-name>\s*([^<]*)$/i.exec(normalized);
   if (command || partialCommand)
     return truncateSummary((command?.[1] ?? partialCommand?.[1] ?? '').trim() || labels.command);
