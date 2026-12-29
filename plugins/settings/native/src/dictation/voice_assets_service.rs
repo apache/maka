@@ -59,14 +59,45 @@ enum ActiveAssetOp {
     Removing,
 }
 
-/// RAII guard for an active install operation: synchronously cancels the download,
-/// aborts any cancellation bridge task, and releases active operation reservations
-/// even when the caller drops the install future early.
-struct ActiveInstallGuard {
+/// RAII reservation holding `active_ops` entries until an install (including any
+/// in-flight blocking quantization and abort cleanup) has completely finished.
+struct ActiveOpReservation {
     active_ops: Arc<Mutex<HashMap<String, ActiveAssetOp>>>,
     ids: Vec<String>,
+}
+
+impl Drop for ActiveOpReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in &self.ids {
+            guard.remove(id);
+        }
+    }
+}
+
+/// RAII guard for an active install operation: synchronously cancels the download
+/// and aborts any cancellation bridge task when the caller drops the install future,
+/// while allowing `active_ops` reservation ownership to be transferred into a
+/// `spawn_blocking` quantization task until publish or abort cleanup finishes.
+struct ActiveInstallGuard {
+    reservation: Option<ActiveOpReservation>,
     download_cancel: CancellationToken,
     bridge_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl ActiveInstallGuard {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn take_reservation(&mut self) -> Option<ActiveOpReservation> {
+        self.reservation.take()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn restore_reservation(&mut self, reservation: Option<ActiveOpReservation>) {
+        self.reservation = reservation;
+    }
 }
 
 impl Drop for ActiveInstallGuard {
@@ -75,13 +106,7 @@ impl Drop for ActiveInstallGuard {
         if let Some(handle) = self.bridge_abort.take() {
             handle.abort();
         }
-        let mut guard = self
-            .active_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for id in &self.ids {
-            guard.remove(id);
-        }
+        drop(self.reservation.take());
     }
 }
 
@@ -580,8 +605,10 @@ impl VoiceAssetsCoordinator {
         // Guard synchronously cancels `download_cancel`, aborts the external cancel bridge,
         // and releases reservations even if the caller drops this future mid-flight.
         let mut cleanup = ActiveInstallGuard {
-            active_ops: self.active_ops.clone(),
-            ids: asset_ids.clone(),
+            reservation: Some(ActiveOpReservation {
+                active_ops: self.active_ops.clone(),
+                ids: asset_ids.clone(),
+            }),
             download_cancel: download_cancel.clone(),
             bridge_abort: None,
         };
@@ -683,7 +710,12 @@ impl VoiceAssetsCoordinator {
                         let active_quant = self.active_ops.clone();
                         let asset_id_quant = id.clone();
                         let mgr_for_quant = manager.clone();
+                        // Transfer the active_ops reservation into spawn_blocking so dropping
+                        // the outer install() future immediately triggers quant_cancel while
+                        // keeping active_ops reserved until abort cleanup finishes.
+                        let quant_reservation = cleanup.take_reservation();
                         let quant_res = tokio::task::spawn_blocking(move || {
+                            let hold_reservation = quant_reservation;
                             let cleanup_on_abort = || {
                                 let _ = std::fs::remove_file(&src_path);
                                 let _ = cleanup_stale_qwen3_gguf_temps(&gguf_path);
@@ -711,28 +743,17 @@ impl VoiceAssetsCoordinator {
                                     *downloaded_bytes = base.saturating_add(frac);
                                 }
                             };
-                            let step_res = (|| -> Result<(), VoiceError> {
+                            // Validates temp GGUF header and writes .sha256 sidecar BEFORE
+                            // atomically renaming the final GGUF into place.
+                            let step_res =
                                 super::qwen3_asr::metal_model::quantize_safetensors_to_q8_gguf(
                                     &src_path,
                                     &gguf_path,
+                                    Some(&gguf_sha_path),
                                     Some(&source_sha),
                                     &quant_cancel,
                                     Some(&progress),
-                                )?;
-                                super::qwen3_asr::validate_qwen3_q8_gguf_header(
-                                    &gguf_path,
-                                    Some(&source_sha),
-                                )
-                                .map_err(VoiceError::Backend)?;
-                                super::qwen3_asr::write_derived_gguf_sha256_sidecar(
-                                    &gguf_path,
-                                    &gguf_sha_path,
-                                )?;
-                                if quant_cancel.is_cancelled() {
-                                    return Err(VoiceError::SessionCancelled);
-                                }
-                                Ok(())
-                            })();
+                                );
                             match step_res {
                                 Ok(()) => {
                                     // Remove the raw ~1.88 GB safetensors intermediate now that the
@@ -740,15 +761,17 @@ impl VoiceAssetsCoordinator {
                                     if let Err(err) = std::fs::remove_file(&src_path)
                                         && err.kind() != std::io::ErrorKind::NotFound
                                     {
+                                        drop(hold_reservation);
                                         return Err(VoiceError::Backend(format!(
                                             "Failed removing intermediate safetensors '{}': {err}",
                                             src_path.display()
                                         )));
                                     }
-                                    Ok::<(), VoiceError>(())
+                                    Ok::<Option<ActiveOpReservation>, VoiceError>(hold_reservation)
                                 }
                                 Err(err) => {
                                     cleanup_on_abort();
+                                    drop(hold_reservation);
                                     Err(err)
                                 }
                             }
@@ -759,7 +782,9 @@ impl VoiceAssetsCoordinator {
                         });
 
                         match quant_res {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(returned_reservation)) => {
+                                cleanup.restore_reservation(returned_reservation);
+                            }
                             Ok(Err(VoiceError::SessionCancelled)) => {
                                 outcome = Ok(VoiceAssetActionResult {
                                     asset_id: target_id.trim().to_owned(),
@@ -2047,5 +2072,212 @@ mod tests {
         assert_eq!(recovered.status, "installed");
         assert!(!cancel_raw_st.exists());
         assert!(cancel_gguf.exists());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn missing_gguf_sha256_sidecar_fails_closed_and_recovers_on_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &st_payload,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = AssetPlatform::current();
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+
+        let mut payloads = HashMap::new();
+        payloads.insert(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(),
+            st_payload.clone(),
+        );
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            catalog.clone(),
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+
+        let installed = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status, "installed");
+
+        let raw_st_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH);
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        let gguf_sha_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH);
+
+        // Simulate missing .sha256 sidecar alongside a leaked raw safetensors file.
+        fs::remove_file(&gguf_sha_path).unwrap();
+        fs::write(&raw_st_path, &st_payload).unwrap();
+
+        // VoiceAssetManager::verify() and status(..., true) must both fail closed.
+        let manager = coordinator
+            .build_manager(maka_network::Policy::default())
+            .unwrap();
+        let verify_res = manager.verify(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID).unwrap();
+        assert!(
+            !verify_res.valid,
+            "verify() must fail closed when .sha256 sidecar is missing"
+        );
+        let status = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let item = status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(item.state, VoiceAssetInstallState::Corrupted);
+        assert!(!item.verified);
+
+        // Retry install() must NOT hit already_ok: it must republish GGUF + sidecar and delete raw safetensors.
+        let retried = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.status, "installed");
+        assert!(gguf_path.exists());
+        assert!(gguf_sha_path.exists());
+        assert!(
+            !raw_st_path.exists(),
+            "retry install must clean up leaked raw model.safetensors"
+        );
+        assert!(
+            manager
+                .verify(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+                .unwrap()
+                .valid
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn dropped_quantizing_install_holds_active_ops_until_cleanup_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut multi_header = serde_json::Map::new();
+        let mut multi_data = Vec::new();
+        for idx in 0..256usize {
+            let start = multi_data.len();
+            multi_data.extend(std::iter::repeat_n(0u8, 64 * 64 * 4));
+            let end = multi_data.len();
+            let name = if idx == 0 {
+                "thinker.model.embed_tokens.weight".to_owned()
+            } else {
+                format!("thinker.model.layers.{idx}.weight")
+            };
+            multi_header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": [64, 64],
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(multi_header)).unwrap();
+        let mut multi_st = Vec::new();
+        multi_st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        multi_st.extend_from_slice(&header_bytes);
+        multi_st.extend_from_slice(&multi_data);
+
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &multi_st,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = AssetPlatform::current();
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let mut payloads = HashMap::new();
+        payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), multi_st);
+        let coordinator = Arc::new(VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        ));
+        let raw_st_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH);
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+
+        // Start Install A and drop its future as soon as raw model.safetensors appears
+        // (i.e. while spawn_blocking quantization is actively running).
+        let coord_a = coordinator.clone();
+        let handle_a = tokio::spawn(async move {
+            coord_a
+                .install(
+                    QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                    maka_network::Policy::default(),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !raw_st_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        handle_a.abort();
+        let _ = handle_a.await;
+
+        // Immediately retry Install B until Install A's blocking cleanup releases active_ops.
+        // Any attempt during A's cleanup must be cleanly rejected with "already downloading"
+        // (never racing on shared files), and once A finishes cleanup, B succeeds cleanly.
+        let retry_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match coordinator
+                .install(
+                    QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                    maka_network::Policy::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                Ok(res) => {
+                    assert_eq!(res.status, "installed");
+                    break;
+                }
+                Err(err) if err.contains("already downloading") => {
+                    assert!(
+                        tokio::time::Instant::now() < retry_deadline,
+                        "active_ops reservation leaked after aborted quantization"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("unexpected Install B error during/after A abort: {err}"),
+            }
+        }
+        assert!(!raw_st_path.exists());
+        assert!(gguf_path.exists());
+        let final_status = coordinator
+            .status_for_model(Some(QWEN3_ASR_0_6B_Q8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        let item = final_status
+            .assets
+            .iter()
+            .find(|a| a.id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap();
+        assert_eq!(item.state, VoiceAssetInstallState::Installed);
+        assert!(item.verified);
     }
 }

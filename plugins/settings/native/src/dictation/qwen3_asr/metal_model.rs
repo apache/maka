@@ -168,6 +168,7 @@ fn parse_safetensors_dtype(name: &str) -> Result<DType, VoiceError> {
 pub(crate) fn quantize_safetensors_to_q8_gguf(
     src_safetensors: &Path,
     out_gguf: &Path,
+    out_sha256: Option<&Path>,
     source_sha256: Option<&str>,
     cancel: &CancellationToken,
     on_progress: Option<&dyn Fn(usize, usize)>,
@@ -346,6 +347,20 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
             .map_err(|err| VoiceError::Backend(format!("Failed syncing Q8_0 GGUF cache: {err}")))?;
     }
 
+    // Validate the completed temporary GGUF and durably publish its .sha256 sidecar
+    // BEFORE atomically renaming the final GGUF so the rename is a single atomic commit point.
+    super::validate_qwen3_q8_gguf_header(&tmp_path, source_sha256).map_err(VoiceError::Backend)?;
+    if cancel.is_cancelled() {
+        return Err(VoiceError::SessionCancelled);
+    }
+
+    let mut sha_guard = if let Some(sha_path) = out_sha256 {
+        super::write_derived_gguf_sha256_sidecar(&tmp_path, sha_path)?;
+        Some(TempFileGuard::new(sha_path.to_path_buf()))
+    } else {
+        None
+    };
+
     if cancel.is_cancelled() {
         return Err(VoiceError::SessionCancelled);
     }
@@ -357,6 +372,9 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         ))
     })?;
     guard.disarm();
+    if let Some(ref mut sg) = sha_guard {
+        sg.disarm();
+    }
     Ok(())
 }
 
@@ -611,7 +629,6 @@ fn build_windowed_mask(
 #[derive(Default)]
 pub(crate) struct EncoderCache {
     completed_windows: Vec<Tensor>,
-    committed_chunks: usize,
 }
 
 impl EncoderCache {
@@ -775,7 +792,6 @@ impl AudioEncoder {
                 .map_err(|err| map_candle_err("encode completed window", err))?;
             cache.completed_windows.push(win_out);
         }
-        cache.committed_chunks = num_complete_windows * chunks_per_window;
 
         let partial_start_chunk = num_complete_windows * chunks_per_window;
         let partial_num_chunks = num_chunks.saturating_sub(partial_start_chunk);
@@ -1614,7 +1630,7 @@ where
             let committed = run_step(state, final_max, true)?;
             state.commit_active_window_text(&committed);
             appended_tail = false;
-        } else if state.buffer.len() >= chunk_size {
+        } else if !state.buffer.is_empty() {
             let max_new = state.options.max_new_tokens_streaming;
             let _ = run_step(state, max_new, false)?;
             appended_tail = false;
@@ -1770,11 +1786,9 @@ impl Qwen3MetalModel {
 
     fn build_prompt_ids(
         &self,
-        num_audio_tokens: usize,
         forced_language: Option<&str>,
         prefix_ids: Option<&[u32]>,
     ) -> Result<(Vec<u32>, Vec<u32>), VoiceError> {
-        let _ = num_audio_tokens;
         build_prompt_ids_with_tokenizer(
             &self.config.thinker_config,
             &self.tokenizer,
@@ -1795,8 +1809,7 @@ impl Qwen3MetalModel {
             return Err(VoiceError::SessionCancelled);
         }
         let num_audio_tokens = audio_embeds.dims()[0];
-        let (before_ids, after_ids) =
-            self.build_prompt_ids(num_audio_tokens, forced_language, prefix_ids)?;
+        let (before_ids, after_ids) = self.build_prompt_ids(forced_language, prefix_ids)?;
         let seq_len = before_ids.len() + num_audio_tokens + after_ids.len();
         self.ensure_rope_capacity(seq_len + max_new_tokens + 2)?;
 
@@ -2221,14 +2234,20 @@ languag e
             assert_eq!(total, 2, "lm_head must be skipped from quantization count");
             progress_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         };
+        let sha_path = dir.path().join("qwen3-asr-0.6b-q8_0.gguf.sha256");
         quantize_safetensors_to_q8_gguf(
             &st_path,
             &gguf_path,
+            Some(&sha_path),
             Some("deadbeef"),
             &CancellationToken::new(),
             Some(&cb),
         )
         .unwrap();
+        assert!(
+            sha_path.exists(),
+            "sidecar must be written before atomic GGUF rename"
+        );
 
         assert_eq!(progress_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(is_valid_q8_gguf(&gguf_path, Some("deadbeef")));
@@ -2275,9 +2294,11 @@ languag e
                 cancel_on_last.cancel();
             }
         };
+        let sha_path = dir.path().join("qwen3-asr-0.6b-q8_0.gguf.sha256");
         let res = quantize_safetensors_to_q8_gguf(
             &st_path,
             &gguf_path,
+            Some(&sha_path),
             Some("deadbeef"),
             &cancel,
             Some(&cb),
@@ -2289,6 +2310,10 @@ languag e
         assert!(
             !gguf_path.exists(),
             "GGUF must never be published when cancelled before atomic rename"
+        );
+        assert!(
+            !sha_path.exists(),
+            "sidecar must never remain when cancelled before atomic GGUF rename"
         );
         let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
             .unwrap()

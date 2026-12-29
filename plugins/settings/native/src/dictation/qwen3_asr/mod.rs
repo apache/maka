@@ -273,7 +273,6 @@ pub struct Qwen3AsrAssetPaths {
     pub config_path: PathBuf,
     pub vocab_path: PathBuf,
     pub merges_path: PathBuf,
-    pub safetensors_path: Option<PathBuf>,
     pub q8_gguf_path: PathBuf,
     pub source_weights_sha256: Option<String>,
 }
@@ -348,8 +347,9 @@ pub(crate) fn write_derived_gguf_sha256_sidecar(
     Ok(hex)
 }
 
-/// Remove stale temporary quantization files (e.g. `.qwen3-asr-0.6b-q8_0.gguf.tmp.*`)
-/// adjacent to `gguf_path`, returning total bytes reclaimed.
+/// Remove stale temporary quantization files (e.g. `.qwen3-asr-0.6b-q8_0.gguf.tmp.*`
+/// and `.qwen3-asr-0.6b-q8_0.gguf.sha256.tmp.*`) adjacent to `gguf_path`, returning
+/// total bytes reclaimed.
 pub fn cleanup_stale_qwen3_gguf_temps(gguf_path: &Path) -> u64 {
     let Some(parent) = gguf_path.parent() else {
         return 0;
@@ -358,7 +358,8 @@ pub fn cleanup_stale_qwen3_gguf_temps(gguf_path: &Path) -> u64 {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("qwen3-asr-0.6b-q8_0.gguf");
-    let prefix = format!(".{file_name}.tmp.");
+    let gguf_prefix = format!(".{file_name}.tmp.");
+    let sha_prefix = format!(".{file_name}.sha256.tmp.");
     let Ok(entries) = fs::read_dir(parent) else {
         return 0;
     };
@@ -368,7 +369,7 @@ pub fn cleanup_stale_qwen3_gguf_temps(gguf_path: &Path) -> u64 {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) {
+        if !name_str.starts_with(&gguf_prefix) && !name_str.starts_with(&sha_prefix) {
             continue;
         }
         let path = entry.path();
@@ -686,7 +687,6 @@ pub fn resolve_qwen3_asset_paths(
         config_path,
         vocab_path,
         merges_path,
-        safetensors_path: None,
         q8_gguf_path,
         source_weights_sha256: Some(QWEN3_ASR_0_6B_WEIGHTS_SHA256.to_owned()),
     })
@@ -1034,8 +1034,9 @@ impl Qwen3AsrWorker {
                     std::mem::take(&mut *guard)
                 };
                 for session_id in ids {
-                    active_sessions.remove(&session_id);
-                    if let Some(backend) = cached.as_mut() {
+                    if active_sessions.remove(&session_id)
+                        && let Some(backend) = cached.as_mut()
+                    {
                         backend.close_session(session_id);
                     }
                 }
@@ -1136,15 +1137,23 @@ impl Qwen3AsrWorker {
                         cancel,
                         reply,
                     } => {
-                        active_sessions.remove(&session_id);
                         if cancel.is_cancelled() {
-                            if let Some(backend) = cached.as_mut() {
+                            if active_sessions.remove(&session_id)
+                                && let Some(backend) = cached.as_mut()
+                            {
                                 backend.close_session(session_id);
                             }
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
                             let res = ensure_loaded(&mut cached, &mut loader, &cancel)
                                 .and_then(|backend| backend.finish_session(session_id, &cancel));
+                            let was_active = active_sessions.remove(&session_id);
+                            if res.is_err()
+                                && was_active
+                                && let Some(backend) = cached.as_mut()
+                            {
+                                backend.close_session(session_id);
+                            }
                             let _ = reply.send(res);
                         }
                     }
@@ -1362,6 +1371,11 @@ impl VoiceEngine for Qwen3AsrEngine {
             let cancel = CancellationToken::new();
             let (reply_tx, reply_rx) = oneshot::channel();
             let enable_second_pass = config.enable_second_pass;
+            // Hold a RAII SessionLease before awaiting OpenSession so dropping this future
+            // at any point — including after the worker completes `reply.send(Ok(()))` and
+            // before the next poll — always enqueues an idempotent close and frees
+            // `active_sessions`.
+            let lease = SessionLease::new(worker.clone(), session_id);
             worker
                 .send_command(
                     WorkerCommand::OpenSession {
@@ -1378,6 +1392,7 @@ impl VoiceEngine for Qwen3AsrEngine {
             Ok(Box::new(Qwen3AsrSession {
                 worker,
                 session_id,
+                lease,
                 lifecycle,
                 cancel,
                 enable_second_pass,
@@ -1386,15 +1401,50 @@ impl VoiceEngine for Qwen3AsrEngine {
                 utterance_start_samples: 0,
                 total_samples: 0,
                 latest_partial: None,
-                closed_on_worker: false,
             }) as Box<dyn VoiceSession>)
         })
+    }
+}
+
+/// RAII lease guaranteeing a worker session ID is closed on drop even when
+/// `start_session()` is cancelled between `reply.send(Ok(()))` and the caller's next poll.
+struct SessionLease {
+    worker: Qwen3AsrWorker,
+    session_id: u64,
+    closed: bool,
+}
+
+impl SessionLease {
+    fn new(worker: Qwen3AsrWorker, session_id: u64) -> Self {
+        Self {
+            worker,
+            session_id,
+            closed: false,
+        }
+    }
+
+    fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    fn close_now(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.worker.enqueue_close(self.session_id);
+        }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        self.close_now();
     }
 }
 
 struct Qwen3AsrSession {
     worker: Qwen3AsrWorker,
     session_id: u64,
+    lease: SessionLease,
     lifecycle: VoiceSessionStateMachine,
     cancel: CancellationToken,
     enable_second_pass: bool,
@@ -1403,7 +1453,6 @@ struct Qwen3AsrSession {
     utterance_start_samples: usize,
     total_samples: usize,
     latest_partial: Option<TranscriptEvent>,
-    closed_on_worker: bool,
 }
 
 impl Qwen3AsrSession {
@@ -1417,10 +1466,7 @@ impl Qwen3AsrSession {
     }
 
     fn close_worker_session(&mut self) {
-        if !self.closed_on_worker {
-            self.closed_on_worker = true;
-            self.worker.enqueue_close(self.session_id);
-        }
+        self.lease.close_now();
     }
 }
 
@@ -1541,7 +1587,7 @@ impl VoiceSession for Qwen3AsrSession {
                 .await;
             match tail_res {
                 Ok(tail) => {
-                    self.closed_on_worker = true;
+                    self.lease.mark_closed();
                     let text = self.compose_text(&tail);
                     self.committed_segments.clear();
                     self.has_unflushed_audio = false;
@@ -2141,6 +2187,106 @@ languag e
     }
 
     #[tokio::test]
+    async fn dropped_start_session_after_worker_reply_ok_still_frees_active_sessions() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Waker};
+
+        struct PostReplyBackend {
+            opened_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            drops: Arc<AtomicUsize>,
+            closed: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Drop for PostReplyBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for PostReplyBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {
+                if let Some(tx) = self.opened_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+            fn close_session(&mut self, id: u64) {
+                self.closed.lock().unwrap().push(id);
+            }
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+        let opened_slot = Arc::new(Mutex::new(Some(opened_tx)));
+
+        let d = drops.clone();
+        let c = closed.clone();
+        let o = opened_slot.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader_and_idle_timeout(
+            move |_cancel| {
+                Ok(PostReplyBackend {
+                    opened_tx: o.clone(),
+                    drops: d.clone(),
+                    closed: c.clone(),
+                })
+            },
+            Some(Duration::from_millis(60)),
+        );
+        let engine = Qwen3AsrEngine::with_worker(worker);
+
+        {
+            let mut start_fut = engine.start_session(VoiceSessionConfig::default());
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Poll once so OpenSession is queued on worker.tx and future suspends on reply_rx.
+            assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Wait until the worker executes open_session AND completes reply.send(Ok(())).
+            opened_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Drop start_fut WITHOUT polling again: SessionLease::drop must enqueue close.
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while drops.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "SessionLease must free active_sessions when start_session() is dropped after reply.send(Ok(()))"
+        );
+        assert_eq!(closed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn unload_succeeds_even_when_bounded_command_channel_is_full() {
         use std::sync::atomic::AtomicUsize;
 
@@ -2334,7 +2480,6 @@ languag e
             config_path: model_dir.join("config.json"),
             vocab_path: model_dir.join("vocab.json"),
             merges_path: model_dir.join("merges.txt"),
-            safetensors_path: None,
             q8_gguf_path: gguf_path.clone(),
             source_weights_sha256: None,
         };

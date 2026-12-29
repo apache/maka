@@ -1817,7 +1817,7 @@ impl VoiceAssetManager {
                 hash_file_streaming(&gguf_path, meta.len().saturating_add(1))?;
             let sidecar_ok = match self.read_derived_gguf_sidecar_sha256(&canonical_root)? {
                 Some(expected) => expected.len() == 64 && expected == sha256,
-                None => true,
+                None => false,
             };
             return Ok(AssetVerification {
                 asset_id: spec.id.clone(),
@@ -1902,11 +1902,22 @@ impl VoiceAssetManager {
                     verified: false,
                 });
             }
+            let Some(expected_sha256) = self.read_derived_gguf_sidecar_sha256(&canonical_root)?
+            else {
+                return Ok(AssetInstallStatus::Corrupted {
+                    path: gguf_path,
+                    reason: "Derived Q8_0 GGUF checksum sidecar is missing".into(),
+                });
+            };
+            if expected_sha256.len() != 64 {
+                return Ok(AssetInstallStatus::Corrupted {
+                    path: gguf_path,
+                    reason: "Derived Q8_0 GGUF checksum sidecar is invalid".into(),
+                });
+            }
             let (size_bytes, actual_sha256) =
                 hash_file_streaming(&gguf_path, meta.len().saturating_add(1))?;
-            if let Some(expected_sha256) = self.read_derived_gguf_sidecar_sha256(&canonical_root)?
-                && (expected_sha256.len() != 64 || expected_sha256 != actual_sha256)
-            {
+            if expected_sha256 != actual_sha256 {
                 return Ok(AssetInstallStatus::Corrupted {
                     path: gguf_path,
                     reason: format!(
@@ -2128,16 +2139,15 @@ impl VoiceAssetManager {
             if let Some(parent) = gguf_path.parent()
                 && let Ok(entries) = fs::read_dir(parent)
             {
-                let tmp_prefix = format!(
-                    ".{}.tmp.",
-                    gguf_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("qwen3-asr-0.6b-q8_0.gguf")
-                );
+                let gguf_file_name = gguf_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("qwen3-asr-0.6b-q8_0.gguf");
+                let gguf_tmp_prefix = format!(".{gguf_file_name}.tmp.");
+                let sha_tmp_prefix = format!(".{gguf_file_name}.sha256.tmp.");
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str()
-                        && name.starts_with(&tmp_prefix)
+                        && (name.starts_with(&gguf_tmp_prefix) || name.starts_with(&sha_tmp_prefix))
                         && let Ok(meta) = fs::symlink_metadata(entry.path())
                         && !meta.file_type().is_symlink()
                         && meta.is_file()
@@ -4041,7 +4051,9 @@ mod tests {
         fs::create_dir_all(parent).unwrap();
         fs::write(&gguf_path, vec![0u8; 4096]).unwrap();
         let stale_tmp = parent.join(".qwen3-asr-0.6b-q8_0.gguf.tmp.deadbeef");
+        let stale_sha_tmp = parent.join(".qwen3-asr-0.6b-q8_0.gguf.sha256.tmp.cafebabe");
         fs::write(&stale_tmp, vec![1u8; 512]).unwrap();
+        fs::write(&stale_sha_tmp, vec![2u8; 64]).unwrap();
 
         let catalog = VoiceAssetCatalog::builtin();
         let manager = VoiceAssetManager::with_http(
@@ -4051,7 +4063,12 @@ mod tests {
         let _ = catalog;
         let usage = manager.disk_usage().unwrap();
         assert_eq!(usage.installed_bytes, 4096);
-        assert_eq!(usage.staging_bytes, 512);
-        assert_eq!(usage.total_bytes, 4608);
+        assert_eq!(usage.staging_bytes, 576);
+        assert_eq!(usage.total_bytes, 4672);
+
+        let reclaimed = crate::dictation::qwen3_asr::cleanup_stale_qwen3_gguf_temps(&gguf_path);
+        assert_eq!(reclaimed, 576);
+        assert!(!stale_tmp.exists());
+        assert!(!stale_sha_tmp.exists());
     }
 }
