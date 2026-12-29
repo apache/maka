@@ -368,36 +368,44 @@ fn build_task_section(
             surfaced.push((task, inv, err, recent));
         }
     }
-    surfaced.sort_by(|(a, ai, ae, ar), (b, bi, be, br)| {
-        let rank = |t: &ScheduledSummary, i: bool, e: bool, r: bool| -> u8 {
-            if e {
-                0
-            } else if i || t.pending_fire.is_some() {
-                1
-            } else if r {
-                2
-            } else {
-                3
-            }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum SecondaryKey {
+        Recent(std::cmp::Reverse<i64>),
+        Next { missing: bool, at: Option<i64> },
+    }
+    fn task_sort_key(
+        t: &ScheduledSummary,
+        i: bool,
+        e: bool,
+        r: bool,
+    ) -> (u8, SecondaryKey, std::cmp::Reverse<i64>, &str) {
+        let rank: u8 = if e {
+            0
+        } else if i || t.pending_fire.is_some() {
+            1
+        } else if r {
+            2
+        } else {
+            3
         };
-        rank(a, *ai, *ae, *ar)
-            .cmp(&rank(b, *bi, *be, *br))
-            .then_with(|| {
-                if (*ae && *be) || (*ar && *br) {
-                    b.last_fire_at
-                        .unwrap_or(b.updated_at)
-                        .cmp(&a.last_fire_at.unwrap_or(a.updated_at))
-                } else {
-                    match (a.next_fire_at, b.next_fire_at) {
-                        (Some(na), Some(nb)) => na.cmp(&nb),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    }
-                }
-            })
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.id.cmp(&b.id))
+        let secondary = match rank {
+            0 | 2 => {
+                SecondaryKey::Recent(std::cmp::Reverse(t.last_fire_at.unwrap_or(t.updated_at)))
+            }
+            _ => SecondaryKey::Next {
+                missing: t.next_fire_at.is_none(),
+                at: t.next_fire_at,
+            },
+        };
+        (
+            rank,
+            secondary,
+            std::cmp::Reverse(t.updated_at),
+            t.id.as_str(),
+        )
+    }
+    surfaced.sort_by(|(a, ai, ae, ar), (b, bi, be, br)| {
+        task_sort_key(a, *ai, *ae, *ar).cmp(&task_sort_key(b, *bi, *be, *br))
     });
     counts.total = surfaced.len();
     let items: Vec<TaskSnapshotItem> = surfaced
@@ -815,6 +823,11 @@ impl Owner {
         let (mut schedules, mut discovery_tasks, mut active_discovery) =
             (Vec::new(), Vec::new(), None);
         if self.settings.scheduled_tasks {
+            let _gate = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err("cancelled".into()),
+                gate = self.scheduler.gate.lock() => gate,
+            };
             let catalog = self
                 .scheduler
                 .load()
@@ -1350,13 +1363,23 @@ mod tests {
         let mock = mock_ai(script, move |_, request, _| {
             let c = c.clone();
             async move {
+                let system_prompt = request.system_text.as_deref().unwrap_or_default();
                 let payload = serde_json::to_string(&request).unwrap_or_default();
                 match c.fetch_add(1, Ordering::SeqCst) {
                     0 => {
                         assert!(
-                            payload.contains(NAME)
-                                && payload.contains("DismissChoice")
-                                && !payload.contains("/wn")
+                            maka_agent_facts::language::Language::all().iter().any(|&lang| {
+                                system_prompt.contains(
+                                    maka_agent_facts::i18n::baka::prompt_runtime_snapshot(lang),
+                                )
+                            }),
+                            "live Baka system prompt missing runtime snapshot guidance: {system_prompt}"
+                        );
+                        assert!(
+                            system_prompt.contains(NAME)
+                                && system_prompt.contains("DismissChoice")
+                                && !system_prompt.contains("/wn"),
+                            "unexpected Baka system prompt: {system_prompt}"
                         );
                         tool_call("snap-1".into(), NAME, json!({}))
                     }
@@ -1364,7 +1387,13 @@ mod tests {
                         assert!(payload.contains("schemaVersion") && payload.contains("workItems"));
                         tool_call("sleep-1".into(), super::super::baka::SLEEP, json!({}))
                     }
-                    2 => tool_call("worker-snap".into(), NAME, json!({})),
+                    2 => {
+                        assert!(
+                            !system_prompt.contains(NAME),
+                            "ordinary worker system prompt must not mention {NAME}: {system_prompt}"
+                        );
+                        tool_call("worker-snap".into(), NAME, json!({}))
+                    }
                     _ => {
                         assert!(!payload.contains("capturedAtMs"));
                         reply("denied")
@@ -1421,6 +1450,125 @@ mod tests {
                 .unwrap_or_default()
                 .contains("\"leaked\":false"),
             "{script_check}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[test]
+    fn task_section_sort_satisfies_strict_total_order_for_mixed_rank_one_tasks() {
+        let now_ms = 1_700_000_000_000i64;
+        let make =
+            |id: &str, recent: bool, next_fire_at: i64, last_fire_at: i64| ScheduledSummary {
+                id: id.into(),
+                revision: 1,
+                title: id.into(),
+                session_id: "b1".into(),
+                session_title: None,
+                home_room_title: None,
+                home_room_session_id: None,
+                workspace_path: "/tmp".into(),
+                schedule: ScheduleSummary::Cron {
+                    expression: "0 * * * *".into(),
+                },
+                timezone: "UTC".into(),
+                starts_new_session: false,
+                script: false,
+                approved: true,
+                status: ScheduleStatus::Active,
+                background_followup: false,
+                next_fire_at: Some(next_fire_at),
+                last_fire_at: Some(last_fire_at),
+                last_outcome: recent.then_some(ScheduleOutcome::Ok),
+                fire_count: 1,
+                created_at: now_ms - 10_000,
+                updated_at: now_ms - 1_000,
+                pending_fire: Some("fire-1".into()),
+                last_error: None,
+            };
+        let a = make("A", false, now_ms + 200, now_ms - 5_000);
+        let b = make("B", true, now_ms + 100, now_ms - 500);
+        let c = make("C", true, now_ms + 300, now_ms - 100);
+        for perm in [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ] {
+            let input: Vec<ScheduledSummary> = perm.into_iter().cloned().collect();
+            let (_, items) = build_task_section(input, now_ms, MAX_SCHEDULES, None);
+            let ids: Vec<&str> = items.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, vec!["B", "A", "C"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_snapshot_holds_gate_across_concurrent_delete_and_respects_cancellation() {
+        let (script, _, _) = Script::new();
+        let mock = mock_ai(script, |_, _, _| async {
+            tool_call("sleep".into(), super::super::baka::SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, None).await;
+        let baka_id = open_baka(&fx).await;
+
+        let observed = fx.query("observe", json!({"sessionId": baka_id})).await;
+        let s = &observed["session"];
+        let target = json!({"sessionId": s["id"], "workspace": s["workspace"], "permissions": s["permissions"], "boundaryRevision": s["boundaryRevision"], "binding": s["binding"]});
+        let model = json!({"connectionId": fx.backend()["connectionId"], "modelId": fx.backend()["modelId"]});
+        let future_ms = i64::try_from(now()).unwrap() + 3_600_000;
+        let created = fx.mutate("schedule", json!({"kind": "create", "input": {"timezone": "UTC", "misfire": "latest", "task": {"title": "Gate test task", "intentBody": "Check", "maxFires": null, "expiresAt": null, "schedule": {"kind": "once", "runAt": future_ms}, "effect": {"kind": "session", "target": target, "model": model, "thinkingLevel": null}}}})).await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let rev = created["revision"].as_u64().unwrap();
+
+        // While scheduler.gate is held, a cancellation while waiting on the gate exits promptly
+        // and an active snapshot waits cleanly rather than reading torn scheduler state.
+        let held_gate = fx.owner.scheduler.gate.lock().await;
+        let cancelling = CancellationToken::new();
+        let cancel_trigger = cancelling.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            cancel_trigger.cancel();
+        });
+        assert_eq!(
+            fx.owner
+                .collect_runtime_snapshot(&baka_id, &cancelling)
+                .await
+                .unwrap_err(),
+            "cancelled"
+        );
+        let owner = fx.owner.clone();
+        let baka_clone = baka_id.clone();
+        let pending = tokio::spawn(async move {
+            owner
+                .collect_runtime_snapshot(&baka_clone, &CancellationToken::new())
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !pending.is_finished(),
+            "snapshot must wait for scheduler.gate before reading scheduler storage"
+        );
+        drop(held_gate);
+        let snap = pending.await.unwrap().unwrap();
+        assert_eq!(snap.schedules.len(), 1);
+        assert_eq!(snap.schedules[0].id, task_id);
+
+        // Concurrent schedule delete + snapshot must both succeed with no torn-read error.
+        let token = CancellationToken::new();
+        let (delete_res, snap_res) = tokio::join!(
+            fx.mutate(
+                "schedule",
+                json!({"kind": "delete", "taskId": task_id, "revision": rev}),
+            ),
+            fx.owner.collect_runtime_snapshot(&baka_id, &token),
+        );
+        assert_eq!(delete_res["kind"], "committed", "{delete_res}");
+        assert!(
+            snap_res.is_ok(),
+            "concurrent delete broke snapshot: {snap_res:?}"
         );
         fx.shutdown().await;
     }
