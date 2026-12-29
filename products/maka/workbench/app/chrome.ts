@@ -151,9 +151,12 @@ export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right 
   }
   return { marginLeft: atStart ? toggle - left : 0 };
 }
+export const COMPACT_HEADER_BUTTON_SIZE = 28;
+export const COMPACT_HEADER_BUTTON_RADIUS = 8;
+export const COMPACT_HEADER_DIVIDER_GAP = 6;
 export const compactPanelInsets = (docked: boolean) => ({
-  paddingStart: 4 * 28 + 8,
-  paddingEnd: docked ? 4 : 32,
+  paddingStart: 4 + 4 * COMPACT_HEADER_BUTTON_SIZE + COMPACT_HEADER_DIVIDER_GAP * 2 + 1,
+  paddingEnd: docked ? 4 : 4 + COMPACT_HEADER_BUTTON_SIZE + 4,
 });
 
 /** Makes a header move the window, as the system's title bar does. */

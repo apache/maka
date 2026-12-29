@@ -815,8 +815,15 @@ export function createResources(
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
-  const openImage = (image: ImagePreview) =>
-    showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openImage = (image: ImagePreview) => {
+    const title = image.title?.trim();
+    showImage(
+      image.source.read.sessionId,
+      image.uri,
+      image.restoreFocus,
+      title ? { title } : undefined,
+    );
+  };
   const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
     if (!admits(attachment.sessionId)) return;
     openFile(
