@@ -18,7 +18,18 @@
  */
 
 import { Buffer } from 'buffer';
-import { cleanup, effect, Image, Picker, platform, reduceMotion, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  context,
+  effect,
+  Image,
+  Picker,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import type { AgentRoomMember } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Input } from './host';
 
@@ -31,6 +42,9 @@ import { immutableAsset } from './immutableAsset';
 import { tr } from './locale';
 import { guestMember, roomAvatarColor, roomAvatarInitial } from './roomMessage';
 import { fontWeights, motion } from './ui';
+
+/** Finds the roster place a conversation belongs to, so all checks of a plan look alike. */
+export const RoomSeats = context<(id: string) => string>((id) => id);
 
 export const MAX_ROOM_AVATAR_BYTES = 5 * 1024 * 1024;
 const RESOLVED_URI_CACHE_LIMIT = 256;
@@ -101,6 +115,7 @@ export function RoomAvatar(props: {
   borderColor?: string;
 }) {
   const host = useOptionalHost();
+  const seat = RoomSeats();
   const id = () => (typeof props.id === 'function' ? props.id() : props.id);
   const name = () => (typeof props.name === 'function' ? props.name() : props.name);
   const avatarId = () => (typeof props.avatarId === 'function' ? props.avatarId() : props.avatarId);
@@ -187,7 +202,7 @@ export function RoomAvatar(props: {
         height: props.size,
         borderRadius: radius,
         overflow: 'hidden',
-        backgroundColor: roomAvatarColor(id()),
+        backgroundColor: roomAvatarColor(seat(id())),
         borderWidth: props.borderWidth ?? 0,
         borderColor: props.borderColor ?? 'transparent',
         alignItems: 'center',

@@ -161,7 +161,7 @@ import {
   BakaNavigationProvider,
   isTouchIdiom,
 } from './ui';
-import { createHost, HostProvider, uiHost, type Output } from './host';
+import { createHost, HostProvider, searchRoomAgents, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
@@ -2582,16 +2582,8 @@ function App(
     rootId,
     roots,
     mentionWindow: rootCatalog.mentionWindow,
-    async searchAgents(rootId, query) {
-      const page = await rootClient(rootId).query('agent', 'list', {
-        kind: 'agent',
-        filter: 'all',
-        scope: { kind: 'all' },
-        position: { kind: 'start' },
-        titleQuery: query,
-      });
-      return page.sessions;
-    },
+    searchAgents: (rootId, query) =>
+      searchRoomAgents((input) => rootClient(rootId).query('agent', 'list', input), query),
     async sessionMetadata(rootId, sessionIds) {
       if (sessionIds.length === 0) return [];
       const sessions = [];

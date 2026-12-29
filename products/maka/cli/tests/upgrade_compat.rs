@@ -8421,6 +8421,13 @@ fn revert_room_agent_migration(db: &Connection) {
         "DROP INDEX agent_active_call;
          ALTER TABLE agent_runs DROP COLUMN realtime;
          ALTER TABLE agent_runs DROP COLUMN utterance_count;
+         DROP INDEX agent_room_members_plan;
+         ALTER TABLE agent_room_members DROP COLUMN plan_id;
+         ALTER TABLE agent_catalog_sessions DROP COLUMN unread_count;
+         DROP TRIGGER agent_room_muted_update;
+         ALTER TABLE agent_rooms DROP COLUMN muted;
+         UPDATE session_control SET configuration=json_remove(configuration, '$.scheduleId')
+             WHERE configuration ->> '$.scheduleId' IS NOT NULL;
          DROP TRIGGER agent_room_default_responder_update;
          DROP TRIGGER agent_room_member_delete_default_responder;
          DROP TRIGGER agent_room_remote_member_delete_default_responder;
@@ -8430,11 +8437,10 @@ fn revert_room_agent_migration(db: &Connection) {
          DROP TRIGGER agent_room_membership_delete_default_responder;
          DROP TRIGGER agent_room_actor_delete_default_responder;
          ALTER TABLE agent_rooms DROP COLUMN default_responder;
-         DELETE FROM _sqlx_migrations WHERE version IN (123,124,127);
          DROP INDEX agent_session_home_room;
          DROP INDEX agent_joined_room_actors_session;
          ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
-         DELETE FROM _sqlx_migrations WHERE version=119;",
+         DELETE FROM _sqlx_migrations WHERE version IN (119,123,124,125,126,127,128);",
     )
     .unwrap();
 }

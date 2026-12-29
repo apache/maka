@@ -342,6 +342,7 @@
   "Keep my edit": "編集内容を保持",
   "Language": "言語",
   "Last request": "前回のリクエスト",
+  "Last check {time}": "前回チェック {time}",
   "Last synced": "前回の同期",
   "Last synced · Read-only": "最終同期時点 · 読み取り専用",
   "Later messages": "次のメッセージ",

@@ -164,3 +164,7 @@ export function mergeMountedCatalogHead<T extends CatalogRowFields>(
   for (const [id, row] of nextEntries) mounted.set(id, row);
   return true;
 }
+
+/** A computer on an earlier version rejects `excludeScheduled`. */
+export const rejectsExcludeScheduled = (reason: unknown): boolean =>
+  /excludeScheduled|agent_input_invalid/.test(String(reason));

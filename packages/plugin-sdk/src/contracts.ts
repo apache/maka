@@ -22556,6 +22556,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -22576,6 +22588,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentHistoryChunk: {
                 type: 'object',
@@ -35552,6 +35579,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -35572,6 +35611,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentHistoryChunk: {
                 type: 'object',
@@ -57017,6 +57071,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -57037,6 +57103,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentRoomMessage: {
                 type: 'object',
@@ -71163,6 +71244,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -71183,6 +71276,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentSessionTranscript: {
                 oneOf: [

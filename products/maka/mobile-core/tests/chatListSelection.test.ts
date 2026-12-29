@@ -37,7 +37,7 @@ import {
 } from '../app/screens/chats/chatListSelection.ts';
 
 import {
-  agentLookupInput,
+  lookupInput,
   chatTabMembership,
   catalogInput,
   catalogWatchGate,
@@ -127,8 +127,8 @@ test('search and Pending can surface a room agent without duplicating an already
   assert.equal(catalogInput('all').rootsOnly, true);
   assert.equal(catalogInput('active_or_unread').rootsOnly, true);
   assert.equal(catalogInput('needs_you').rootsOnly, false);
-  assert.equal(agentLookupInput('Agent').rootsOnly, false);
-  assert.equal(agentLookupInput('Agent').titleQuery, 'Agent');
+  assert.equal(lookupInput('agent', 'Agent').rootsOnly, false);
+  assert.equal(lookupInput('agent', 'Agent').titleQuery, 'Agent');
   const matches = includeRoomAgents(roots, [row('a', 'agent', { activity: 'waiting' }), waiting]);
   assert.deepEqual(matches, [room, promoted, waiting]);
   assert.deepEqual(roots, [room, promoted]);

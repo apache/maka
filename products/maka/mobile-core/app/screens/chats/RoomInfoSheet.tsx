@@ -25,12 +25,14 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   roomMemberId,
+  roomSeatId,
   roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
-import { tr } from '../../locale';
+import { currentLocale, tr } from '../../locale';
+import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import type { createConversationController } from '../../state/chat';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { archivableGuestAgent } from '../../state/roomInvite';
@@ -509,7 +511,7 @@ export function RoomInfoSheet(props: {
                     </MenuButton>
                   }
                 />
-                <Each of={activeMembers()} key={roomMemberId}>
+                <Each of={activeMembers()} key={roomSeatId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
                     const canRemove = () => removable(member());
@@ -545,7 +547,7 @@ export function RoomInfoSheet(props: {
                         accessible={false}
                         leading={
                           <RoomAvatar
-                            id={roomMemberId(member())}
+                            id={roomSeatId(member())}
                             name={label()}
                             rootId={rootId}
                             sessionId={session().id}
@@ -560,6 +562,13 @@ export function RoomInfoSheet(props: {
                         }
                         subtitle={[
                           activity(member()),
+                          member().plan
+                            ? tr('Last check {time}', {
+                                time: formatMessageTime(member().plan!.checkedAt, Date.now(), {
+                                  locale: currentLocale(),
+                                }),
+                              })
+                            : null,
                           (member().sharedRooms?.length ?? 0) > 0
                             ? tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
                                 count: member().sharedRooms!.length,
@@ -1095,7 +1104,7 @@ export function JoinedRoomInfoSheet(props: {
         <If when={state()}>
           {() => (
             <InsetGroup elevated header={tr('Room members')}>
-              <Each of={activeMembers()} key={roomMemberId}>
+              <Each of={activeMembers()} key={roomSeatId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
                   const displayTitle = () =>
@@ -1123,7 +1132,7 @@ export function JoinedRoomInfoSheet(props: {
                       accessible={!canEditOwn()}
                       leading={
                         <RoomAvatar
-                          id={roomMemberId(member())}
+                          id={roomSeatId(member())}
                           name={displayTitle()}
                           rootId={rootId}
                           sessionId={sessionId}

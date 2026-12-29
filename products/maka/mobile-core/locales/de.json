@@ -342,6 +342,7 @@
   "Keep my edit": "Meine Bearbeitung behalten",
   "Language": "Sprache",
   "Last request": "Letzte Anfrage",
+  "Last check {time}": "Letzte Prüfung {time}",
   "Last synced": "Zuletzt synchronisiert",
   "Last synced · Read-only": "Stand der letzten Synchronisierung · Nur lesen",
   "Later messages": "Neuere Nachrichten",

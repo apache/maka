@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use maka_agent_facts::durable::RunOwner;
+use maka_agent_facts::durable::{RunOwner, UnixMillis};
 use maka_agent_state::{MIGRATIONS, room::RoomStore};
 use maka_event_log::{
     ROOT_MIGRATIONS, RootStore,
@@ -693,6 +693,149 @@ async fn upgrade_v124_records_the_schedule_that_opened_each_check()
         assert_eq!(recorded.as_deref(), schedule, "{id}");
     }
     assert!(revision(&c)? > before);
+    root.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn checks_of_one_plan_share_a_room_seat_before_and_after_the_upgrade()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS.iter().chain(MIGRATIONS).copied().collect();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 128)],
+    )
+    .await?;
+    let run_owner: RunOwner = serde_json::from_value(json!({
+        "deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]
+    }))?;
+    let check = |n: u32| format!("maka_{n:032x}");
+    for n in 1..=7 {
+        let configuration = json!({"title": "Patrol", "scheduleId": "task-1"});
+        old.create_session(&check(n), &check(n), &configuration, n.into())
+            .await?;
+    }
+    for id in ["room", "worker"] {
+        old.create_session(id, id, &json!({"title": id}), 1).await?;
+    }
+    old.set_session_archived::<serde_json::Value>(&check(4), true, 20)
+        .await?;
+    old.shutdown().await?;
+    drop(old);
+    {
+        let c = Connection::open(&db)?;
+        let owner = serde_json::to_string(&run_owner)?;
+        c.execute(
+            "INSERT INTO agent_rooms(owner,session,default_responder) VALUES(?,'room',?)",
+            params![owner, check(1)],
+        )?;
+        let layout = maka_room_runtime::RoomLayout::chat();
+        c.execute(
+            "INSERT INTO agent_room_spaces(owner,room,primary_space_id,spaces,service_bindings) VALUES(?,'room',?,?,?)",
+            params![
+                owner,
+                layout.primary.as_str(),
+                serde_json::to_string(&layout.spaces)?,
+                serde_json::to_string(&layout.bindings)?
+            ],
+        )?;
+        for (id, at, name) in [
+            (check(1), 11, None),
+            (check(2), 12, Some("Patrol crew")),
+            (check(3), 13, None),
+            (check(4), 13, None),
+            ("worker".to_owned(), 14, None),
+        ] {
+            c.execute(
+                "INSERT INTO agent_room_members(owner,session,member_session,added_at,display_name) VALUES(?,'room',?,?,?)",
+                params![owner, id, at, name],
+            )?;
+        }
+    }
+
+    let root = RootStore::open(owner, &migrations).await?;
+    let data = root.data_writer()?;
+    let rooms = RoomStore::new(data.clone(), run_owner);
+    let roster = async || -> Result<Vec<_>, maka_event_log::StoreError> {
+        Ok(rooms
+            .state("room")
+            .await?
+            .members
+            .into_iter()
+            .map(|m| {
+                (
+                    m.session_id,
+                    m.title,
+                    m.added_at,
+                    m.plan.map(|p| p.checked_at),
+                )
+            })
+            .collect())
+    };
+    let other = ("worker".to_owned(), "worker".to_owned(), Some(14), None);
+    let seat = |n: u32, name: &str| (check(n), name.to_owned(), Some(11), Some(u64::from(n)));
+    assert_eq!(roster().await?, [seat(3, "Patrol crew"), other.clone()]);
+
+    let responder = || rooms.active_default_responder("room");
+    assert_eq!(responder().await?, Some(check(3)));
+
+    let add = |n: u32| rooms.add_members_statement("room".into(), vec![check(n)], UnixMillis(20));
+    let list_revision = || {
+        Connection::open(&db)?.query_row("SELECT revision FROM agent_catalog_revision", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let before = list_revision()?;
+    data.write(add(6)).await?;
+    assert_ne!(list_revision()?, before);
+    assert_eq!(roster().await?, [seat(6, "Patrol crew"), other.clone()]);
+    assert_eq!(responder().await?, Some(check(6)));
+    data.write(add(5)).await?;
+    assert_eq!(roster().await?, [seat(6, "Patrol crew"), other.clone()]);
+
+    // An open check takes the seat of a later one that is archived, and gives it to no archived one.
+    root.set_session_archived::<serde_json::Value>(&check(6), true, 30)
+        .await?;
+    data.write(add(5)).await?;
+    assert_eq!(roster().await?, [seat(5, "Patrol crew"), other.clone()]);
+    data.write(add(6)).await?;
+    assert_eq!(roster().await?, [seat(5, "Patrol crew"), other.clone()]);
+
+    // A window that still shows an earlier check reaches the plan.
+    data.write(rooms.set_default_responder_statement("room".into(), None))
+        .await?;
+    data.write(rooms.set_default_responder_statement("room".into(), Some(check(1))))
+        .await?;
+    assert_eq!(responder().await?, Some(check(5)));
+    assert_eq!(
+        rooms
+            .seats("room", vec![check(1), "worker".into(), check(2)])
+            .await?,
+        [check(5), "worker".to_owned()]
+    );
+
+    // So does an open check when the one that holds the seat is removed.
+    let held = root.get_session::<Value>(&check(5)).await?.unwrap();
+    root.remove_session_family(&check(5), held.revision).await?;
+    data.write(add(2)).await?;
+    assert_eq!(roster().await?, [seat(2, "Patrol crew"), other.clone()]);
+
+    data.write(rooms.rename_member_statement("room".into(), None, check(3), "Night watch".into()))
+        .await?;
+    assert_eq!(roster().await?, [seat(2, "Night watch"), other.clone()]);
+    data.write(rooms.remove_members_statement("room".into(), vec![check(3)]))
+        .await?;
+    assert_eq!(roster().await?, [other]);
     root.shutdown().await?;
     Ok(())
 }

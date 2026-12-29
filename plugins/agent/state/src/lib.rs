@@ -775,6 +775,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "realtime calls",
         include_str!("../migrations/0127_realtime_calls.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        128,
+        "give a scheduled plan one seat in a Room",
+        include_str!("../migrations/0128_room_plan_members.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

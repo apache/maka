@@ -342,6 +342,7 @@
   "Keep my edit": "保留我的编辑",
   "Language": "语言",
   "Last request": "上次请求",
+  "Last check {time}": "上次检查 {time}",
   "Last synced": "上次同步",
   "Last synced · Read-only": "上次同步 · 只读",
   "Later messages": "后续消息",
