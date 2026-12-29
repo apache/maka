@@ -240,6 +240,7 @@ function RoomGuestScene() {
                 roomId: 'room-guest',
                 mode: 'chat_only',
                 name: 'Guest',
+                activity: 'idle',
               }}
               guestLocalSessionId={() => 'local_guest_session'}
               sessionId={guestSessionId}
