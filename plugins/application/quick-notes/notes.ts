@@ -17,16 +17,15 @@
  * under the License.
  */
 
+import { splitFrontmatter } from '../../shared/noteFrontmatter.ts';
+
 export const MAX_PREVIEW_CACHE_ENTRIES = 24;
 export const MAX_NOTE_TITLE_LENGTH = 160;
 
 export function stripFrontmatterForCopy(markdown: string): string {
   const normalized = markdown.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return normalized;
-  const end = normalized.indexOf('\n---\n', 4);
-  if (end >= 0) return normalized.slice(end + 5).replace(/^\n+/, '');
-  if (normalized.endsWith('\n---')) return '';
-  return normalized;
+  const { frontmatter, body } = splitFrontmatter(normalized);
+  return frontmatter ? body.replace(/^\n+/, '') : normalized;
 }
 
 export function stripFrontmatter(markdown: string): string {
