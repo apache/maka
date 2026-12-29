@@ -3553,6 +3553,17 @@ function App(
           pendingSideQuotes: () => (isLocal() ? pendingSideQuotes() : []),
         }),
   };
+  const withNavigationVisibility = (base: ConversationShell): ConversationShell =>
+    Object.defineProperty(
+      Object.create(
+        Object.getPrototypeOf(base),
+        Object.getOwnPropertyDescriptors(base),
+      ) as ConversationShell,
+      'visible',
+      { value: () => !settingsOpened(), enumerable: true, configurable: true },
+    );
+  const localSidebarShell = withNavigationVisibility(localNavShell);
+  const webSidebarShell = withNavigationVisibility(shell);
   const previewShell = (id: string): ConversationShell => {
     if (isLocalRoot(id)) return localNavShell;
     if (id === rootId()) return shell;
@@ -3589,7 +3600,7 @@ function App(
     <HostProvider value={appHost}>
       <WorkspaceBrowser
         docked={conversationSidebarDocked}
-        visible={shell.visible}
+        visible={() => !settingsOpened()}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3730,7 +3741,7 @@ function App(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell: localNavShell,
+                        shell: localSidebarShell,
                         fleet,
                         get pinSidebar() {
                           return peek() && canDockSidebar() ? shell.showSidebar : undefined;
@@ -3751,7 +3762,7 @@ function App(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell,
+                          shell: webSidebarShell,
                           fleet,
                           get pinSidebar() {
                             return peek() && canDockSidebar() ? shell.showSidebar : undefined;

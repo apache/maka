@@ -395,6 +395,7 @@ export function BakaSidebarAvatar(props: {
         }
       >
         <Canvas
+          testID="baka-sidebar-avatar-canvas"
           accessibilityElementsHidden
           style={{
             position: 'absolute',
