@@ -53,6 +53,7 @@ import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
 import {
+  gitFilePatches,
   parseGitDiffHeaderPaths,
   unquoteGitName,
   unquoteGitPath,
@@ -142,12 +143,10 @@ type PatchSection = {
 function parseMultiFilePatch(patch: string): PatchSection[] {
   if (!patch.trim()) return [];
   const sections: PatchSection[] = [];
-  const chunks = patch.split(/(?=^diff --git )/m);
   let oldAt = 0;
   let newAt = 0;
 
-  for (const chunk of chunks) {
-    if (!chunk.startsWith('diff --git ')) continue;
+  for (const chunk of gitFilePatches(patch)) {
     const lines = chunk.split('\n');
     const headerPaths = parseGitDiffHeaderPaths(lines[0] ?? '');
     let oldPath: string | null = headerPaths?.oldPath ?? null;
