@@ -24,6 +24,17 @@ import {
   type BakaHead,
   type ChoiceResult,
 } from './bakaChoices';
+import {
+  activeBakaWorkError,
+  applyBakaWorkError,
+  applyBakaWorkSnapshot,
+  indexManagedWorkItems,
+  workMemberKey,
+  type BakaWorkChangeInput,
+  type BakaWorkHostState,
+  type BakaWorkItemsSnapshot,
+  type BakaWorkSessionMatch,
+} from './bakaWorkItems';
 import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
@@ -99,6 +110,87 @@ type SessionWindow =
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 const bakasByHost = signal<Record<string, BakaHead>>({});
+const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
+const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
+
+export function rememberHostBakaSession(rootId: string, sessionId: string | null | undefined) {
+  if (!sessionId) return;
+  if (untracked(knownBakaSessionsByHost)[rootId]?.has(sessionId)) return;
+  knownBakaSessionsByHost.update((prev) => {
+    const next = new Set(prev[rootId]);
+    next.add(sessionId);
+    return { ...prev, [rootId]: next };
+  });
+}
+
+function recordBakaWorkSnapshot(
+  rootId: string,
+  generation: number,
+  snapshot: BakaWorkItemsSnapshot,
+  source: 'query' | 'watch',
+) {
+  rememberHostBakaSession(rootId, snapshot.sessionId);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkSnapshot(prev[rootId], generation, snapshot, source),
+  }));
+}
+
+function recordBakaWorkError(
+  rootId: string,
+  generation: number,
+  cause: unknown,
+  source: 'query' | 'watch',
+) {
+  const message = errorMessage(cause);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkError(prev[rootId], generation, message, source),
+  }));
+}
+
+export function hostBakaWorkItems(rootId: string): BakaWorkItemsSnapshot | undefined {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return undefined;
+  return entry.snapshot;
+}
+
+export function hostBakaWorkError(rootId: string): string | null {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return null;
+  return activeBakaWorkError(entry);
+}
+
+export function retryHostBakaWorkItems(rootId: string) {
+  const host = hostById(rootId);
+  if (!host) return;
+  void refreshHostSessions(rootId, host.hostName, 'retry');
+}
+
+const managedWorkBySession = computed(() => {
+  const entries = bakaWorkItemsByHost();
+  const snapshots: { managerRootId: string; items: BakaWorkItemsSnapshot['items'] }[] = [];
+  for (const [managerRootId, entry] of Object.entries(entries)) {
+    if (!entry.snapshot || entry.generation !== activeHostInfo(managerRootId)?.generation) continue;
+    snapshots.push({ managerRootId, items: entry.snapshot.items });
+  }
+  return indexManagedWorkItems(snapshots, (rootId) => hasAgentEndpoint(activeHostInfo(rootId)));
+});
+
+export function hostBakaWorkItemForSession(
+  rootId: string,
+  sessionId: string,
+): BakaWorkSessionMatch | undefined {
+  return managedWorkBySession().get(workMemberKey(rootId, sessionId));
+}
+
+export async function changeHostBakaWorkItem(
+  rootId: string,
+  input: BakaWorkChangeInput,
+  generation = activeHostInfo(rootId)?.generation,
+): Promise<{ id: string }> {
+  return hostMutate<{ id: string }>('agent', 'changeBakaWorkItem', input, { rootId, generation });
+}
 
 export function bakaChoices(rootId: string, sessionId: string) {
   return activeChoices(bakasByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
@@ -154,6 +246,12 @@ export async function settleBakaChoice(
 
 export function isHostBakaSession(rootId: string, sessionId: string): boolean {
   return bakasByHost()[rootId]?.sessionId === sessionId;
+}
+
+export function isKnownHostBakaSession(rootId: string, sessionId: string): boolean {
+  return (
+    isHostBakaSession(rootId, sessionId) || !!knownBakaSessionsByHost()[rootId]?.has(sessionId)
+  );
 }
 
 // A missing live head is unknown; a live head without an active session needs an explicit open.
@@ -237,6 +335,7 @@ async function requestHostBaka(
   );
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
+  rememberHostBakaSession(rootId, result.sessionId);
   const observed = await hostQuery<{ session: AgentSession }>(
     'agent',
     'observe',
@@ -282,6 +381,7 @@ export async function restartHostBaka(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
+  rememberHostBakaSession(rootId, sessionId);
   const sub = activeSubscriptions.get(rootId);
   // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
   const opening = Promise.resolve().then(async () => {
@@ -308,8 +408,10 @@ interface SessionSubscription {
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
   stopBaka: HostWatch;
+  stopBakaWork: HostWatch;
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
+  bakaWorkRequest?: object;
   restartingBaka?: Promise<ScopedSession>;
   roomsRequest?: { computer: RoomComputer };
 }
@@ -852,11 +954,13 @@ export async function refreshHostSessions(
   const retry = reason === 'retry';
   if (retry) {
     sub.stopCatalog?.retry();
+    sub.stopBakaWork.retry();
     void refreshJoinedRooms(rootId);
   }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.bakaRequest = request;
+  sub.bakaWorkRequest = request;
   const current = () =>
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
@@ -910,14 +1014,31 @@ export async function refreshHostSessions(
       }),
     hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
-        if (current() && sub.bakaRequest === request)
+        if (current() && sub.bakaRequest === request) {
+          rememberHostBakaSession(rootId, outbox.sessionId);
+          rememberHostBakaSession(rootId, outbox.activeSessionId);
           bakasByHost.update((prev) => ({
             ...prev,
             [rootId]: bakaHead(prev[rootId], outbox, sub.connectionGeneration),
           }));
+        }
       })
       .catch((cause) => {
         if (current()) console.warn('Baka outbox unavailable', cause);
+      }),
+    hostQuery<BakaWorkItemsSnapshot>('agent', 'bakaWorkItems', {}, rootId)
+      .then((snapshot) => {
+        if (current() && sub.bakaWorkRequest === request) {
+          recordBakaWorkSnapshot(rootId, sub.connectionGeneration, snapshot, 'query');
+        }
+      })
+      .catch((cause) => {
+        if (current()) {
+          if (sub.bakaWorkRequest === request) {
+            recordBakaWorkError(rootId, sub.connectionGeneration, cause, 'query');
+          }
+          console.warn('Baka work items unavailable', cause);
+        }
       }),
   ]);
 }
@@ -1507,6 +1628,7 @@ export function startSessionsStore() {
     for (const sub of activeSubscriptions.values()) {
       sub.stopCatalog?.setAvailable(available);
       sub.stopBaka.setAvailable(available);
+      sub.stopBakaWork.setAvailable(available);
     }
   });
 
@@ -1520,6 +1642,7 @@ export function startSessionsStore() {
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
       sub.stopBaka();
+      sub.stopBakaWork();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -1535,6 +1658,8 @@ export function startSessionsStore() {
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(bakasByHost, saved);
+    pruneForgottenHosts(bakaWorkItemsByHost, saved);
+    pruneForgottenHosts(knownBakaSessionsByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
       host,
@@ -1558,12 +1683,29 @@ export function startSessionsStore() {
           { limit: 0 },
           (outbox) => {
             sub.bakaRequest = undefined;
+            rememberHostBakaSession(rootId, outbox.sessionId);
+            rememberHostBakaSession(rootId, outbox.activeSessionId);
             bakasByHost.update((prev) => ({
               ...prev,
               [rootId]: bakaHead(prev[rootId], outbox, generation),
             }));
           },
           (cause) => console.warn('Could not watch Baka outbox', cause),
+        ),
+        stopBakaWork: watchHost<BakaWorkItemsSnapshot>(
+          rootId,
+          generation,
+          'bakaWork:' + rootId + ':' + ++subSeq,
+          'watchBakaWorkItems',
+          {},
+          (snapshot) => {
+            sub.bakaWorkRequest = undefined;
+            recordBakaWorkSnapshot(rootId, generation, snapshot, 'watch');
+          },
+          (cause) => {
+            recordBakaWorkError(rootId, generation, cause, 'watch');
+            console.warn('Could not watch Baka work items', cause);
+          },
         ),
       };
       activeSubscriptions.set(rootId, sub);

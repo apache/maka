@@ -195,6 +195,10 @@ export type {
   InteractionRecord as AgentInteractionRecord,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 export type {
+  AgentBakaWorkItemsOutput_AgentWorkBucket as AgentWorkBucket,
+  AgentBakaWorkItemsOutput_AgentWorkItem as AgentWorkItem,
+  AgentBakaWorkItemsOutput_AgentWorkMember as AgentWorkMember,
+  AgentBakaWorkItemsOutput_AgentWorkMode as AgentWorkMode,
   AgentGitWorkspaceDiffOutput_GitWorkspaceDiff as AgentGitWorkspaceDiff,
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/generated/methods';

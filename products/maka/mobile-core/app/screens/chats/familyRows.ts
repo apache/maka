@@ -21,14 +21,6 @@ import type { AgentSession } from '../../bridge';
 
 type Session = Pick<AgentSession, 'id' | 'title' | 'activity'>;
 
-export function activeTaskRows(children: readonly AgentSession[], parentId: string) {
-  return familyRows(
-    children,
-    parentId,
-    (child) => !child.archived && child.parentSessionId === parentId && child.activity !== 'idle',
-  );
-}
-
 export function familyRows<T extends Session>(
   sessions: readonly T[],
   currentId: string,
