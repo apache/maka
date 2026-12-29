@@ -743,6 +743,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
     )
     .with_configure(maka_event_log::content::register_sql_functions)
     .with_data(migrate_v121::migrate),
+    maka_event_log::migration::Migration::sql(
+        122,
+        "index agent_queue_items interrupted_run handoffs",
+        include_str!("../migrations/0122_agent_queue_items_interrupted_run.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {
