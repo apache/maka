@@ -89,6 +89,37 @@ fn create(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
+/// Wake when the Host has replenished a pipe instance. Sleeping for the
+/// entire backoff in every caller synchronizes bursts: a single listener
+/// accepts one client per retry wave while the others exhaust their budget.
+async fn wait_for_instance(path: &Path, delay: Duration) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    // Keep blocking waits off the I/O driver and cap their concurrency,
+    // including detached waits left behind by cancelled clients.
+    static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let permit = WAITERS
+        .acquire()
+        .await
+        .expect("static semaphore stays open");
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let ms = delay.as_millis().max(1) as u32;
+    let wait = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // SAFETY: validate_path rejected interior NULs; name is terminated
+        // and owned by this closure. Zero would use the server default.
+        unsafe { WaitNamedPipeW(name.as_ptr(), ms) }
+    })
+    .await;
+    if wait.is_err() {
+        // A cancelled blocking task must not turn retries into a spin loop.
+        tokio::time::sleep(delay).await;
+    }
+    // Readiness is advisory. The next open resolves timeout, retirement,
+    // and a different client claiming the instance before we can open it.
+}
+
 /// Retry transient `ERROR_PIPE_BUSY` while a live listener replaces its
 /// accepted instance, failing with `ConnectionRefused` once the deadline
 /// elapses (for example when a retiring Host dropped its listener while
@@ -113,14 +144,20 @@ async fn connect_with_timeout(path: &Path, busy_timeout: Duration) -> Result<Loc
             }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if remaining.is_zero()
+                    || tokio::time::timeout_at(
+                        deadline,
+                        wait_for_instance(path, backoff.min(remaining)),
+                    )
+                    .await
+                    .is_err()
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
                         "local pipe is busy and no listener became available",
                     )
                     .into());
                 }
-                tokio::time::sleep(backoff.min(remaining)).await;
                 backoff = (backoff * 2).min(PIPE_BUSY_MAX_BACKOFF);
             }
             Err(error) => return Err(error.into()),
@@ -199,6 +236,49 @@ mod tests {
         let accepted = accept_task.await.unwrap();
         assert_eq!(accepted.len(), count);
         assert_eq!(connected.len(), count);
+    }
+
+    #[tokio::test]
+    async fn clients_recover_after_a_busy_listener_without_crossing_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let pipe = test_pipe_path("recovery");
+            let mut listener = LocalListener::bind(&pipe).unwrap();
+            let first = connect(&pipe).await.unwrap();
+            let mut cancelled = Box::pin(connect(&pipe));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut cancelled)
+                    .await
+                    .is_err()
+            );
+            drop(cancelled);
+
+            let mut tasks = Vec::new();
+            for id in 0..64_u32 {
+                let path = pipe.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut client = connect(&path).await.unwrap();
+                    client.write_u32(id).await.unwrap();
+                    assert_eq!(client.read_u32().await.unwrap(), id);
+                    client.write_u8(1).await.unwrap();
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _first_server = listener.accept().await.unwrap();
+            drop(first);
+            for _ in 0..tasks.len() {
+                let mut server = listener.accept().await.unwrap();
+                let id = server.read_u32().await.unwrap();
+                server.write_u32(id).await.unwrap();
+                assert_eq!(server.read_u8().await.unwrap(), 1);
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("every client should receive its own response");
     }
 
     #[tokio::test]
