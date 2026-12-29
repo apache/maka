@@ -2110,6 +2110,14 @@ mod tests {
             run
         }
 
+        async fn complete_run(&self, session: &str, at: i64) -> RunId {
+            // RunScheduling can dispatch a real driver between admission and RunTerminated.
+            let _runs = self.owner.runs.state().await;
+            let run = self.admit_run(session, at).await;
+            self.finish_run(run, Terminal::Completed, at + 1).await;
+            run
+        }
+
         async fn finish_run(&self, run: RunId, terminal: Terminal, at: i64) {
             let claim = self.owner.durable.claim(run).await.expect("claim run");
             let view = self.owner.durable.frontier(run).await.expect("frontier");
@@ -2253,8 +2261,7 @@ mod tests {
 
         fx.create_worker_from(&baka_id, &other_parent, "Other", None)
             .await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
 
         fx.create_worker_from(&baka_id, &w_archived, "Archived", Some(&baka_id))
             .await;
@@ -2293,13 +2300,9 @@ mod tests {
             },
         );
         let _active_run = fx.admit_run(&w_active, 200).await;
-        let completed_run = fx.admit_run(&w_completed, 201).await;
-        fx.finish_run(completed_run, Terminal::Completed, 202).await;
-        let notified_run = fx.admit_run(&w_notified, 203).await;
-        fx.finish_run(notified_run, Terminal::Completed, 204).await;
-        let completion_run = fx.admit_run(&w_completion, 205).await;
-        fx.finish_run(completion_run, Terminal::Completed, 206)
-            .await;
+        let completed_run = fx.complete_run(&w_completed, 201).await;
+        let notified_run = fx.complete_run(&w_notified, 203).await;
+        let completion_run = fx.complete_run(&w_completion, 205).await;
 
         fx.store
             .register_message_completion(
@@ -2522,8 +2525,7 @@ mod tests {
         let w_event = fx.session_id("w_event");
         let w_busy = fx.session_id("w_busy");
 
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        let baka_run = fx.complete_run(&baka_id, 100).await;
 
         for (id, title) in [
             (&w_idle, "Idle"),
@@ -2537,8 +2539,7 @@ mod tests {
                 .await;
         }
 
-        let idle_run = fx.admit_run(&w_idle, 110).await;
-        fx.finish_run(idle_run, Terminal::Completed, 111).await;
+        let idle_run = fx.complete_run(&w_idle, 110).await;
         fx.watch_worker(&w_idle, Some(idle_run)).await;
         fx.watch_worker(&w_event, None).await;
 
@@ -2582,8 +2583,7 @@ mod tests {
 
         // Terminal worker waiting on MessageCompletions must listen on CommitTopic::MessageCompletions
         // without arming POLL, then wake immediately when the completion settles.
-        let idle_comp_run = fx.admit_run(&w_idle_comp, 121).await;
-        fx.finish_run(idle_comp_run, Terminal::Completed, 122).await;
+        let idle_comp_run = fx.complete_run(&w_idle_comp, 121).await;
         fx.watch_worker(&w_idle_comp, Some(idle_comp_run)).await;
         let comp_shield =
             futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
@@ -2708,8 +2708,8 @@ mod tests {
             .await
             .expect("register pending completion");
         fx.watch_worker(&w_comp_wait, None).await;
-        fx.owner.runs.lock().await.preparing.remove(&w_comp_wait);
         fx.finish_run(comp_wait_run, Terminal::Completed, 124).await;
+        fx.owner.runs.lock().await.preparing.remove(&w_comp_wait);
         // Let the RunFinished pass observe awaiting_completions=true and park without POLL.
         tokio::time::sleep(Duration::from_millis(500)).await;
         fx.store
@@ -2775,29 +2775,8 @@ mod tests {
                 .expect("has_watch idle_comp after wake")
         );
 
-        // Admit and terminate w_event (emitting CommitTopic::RunFinished) while shielding the
-        // synthetic run from Owner::schedule() before termination; start_baka_wake must wake immediately (< POLL).
-        let event_shield =
-            futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
-                maka_plugin_core::operation::OperationCleanup,
-            >())
-                as futures_util::future::BoxFuture<
-                    'static,
-                    maka_plugin_core::operation::OperationCleanup,
-                >);
-        fx.owner.runs.lock().await.preparing.insert(
-            w_event.clone(),
-            crate::owner::PreparingRun {
-                run: RunId::new(),
-                client_mcp: None,
-                cancellation: CancellationToken::new(),
-                completion: event_shield,
-            },
-        );
-        let event_run = fx.admit_run(&w_event, 129).await;
-        fx.owner.runs.lock().await.preparing.remove(&w_event);
         let wake_start = std::time::Instant::now();
-        fx.finish_run(event_run, Terminal::Completed, 130).await;
+        let event_run = fx.complete_run(&w_event, 129).await;
         let event_identity = RequestId(
             hex::encode(Sha256::digest(
                 format!("baka-worker/{w_event}/{event_run}").as_bytes(),
@@ -2914,19 +2893,21 @@ mod tests {
                 .await;
             fx.watch_worker(worker, None).await;
         }
-        let finished = fx.admit_run(&completed, 200).await;
-        fx.finish_run(finished, Terminal::Completed, 201).await;
+        let finished = fx.complete_run(&completed, 200).await;
         let pending = fx.admit_run(&detached, 202).await;
         fx.establish_question(&detached, pending, "detached_question")
             .await;
         let blocked = fx.admit_run(&direct, 203).await;
         fx.establish_question(&direct, blocked, "direct_question")
             .await;
-        let restored_run = fx.admit_run(&restored, 204).await;
-        fx.finish_run(restored_run, Terminal::Completed, 205).await;
+        let restored_run = fx.complete_run(&restored, 204).await;
 
-        let failure = fx.admit_run(&failed, 206).await;
-        fx.finish_run(failure, Terminal::Failed, 207).await;
+        let failure = {
+            let _runs = fx.owner.runs.state().await;
+            let run = fx.admit_run(&failed, 206).await;
+            fx.finish_run(run, Terminal::Failed, 207).await;
+            run
+        };
         let candidates = fx.owner.baka_wake_candidates().await.unwrap().unwrap();
         let change = "changeBakaWorkItem";
         for worker in [&completed, &failed, &direct, &restored] {
@@ -3165,8 +3146,7 @@ mod tests {
         let mut fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
 
         let pending = fx.session_id("w_pending");
         let answered = fx.session_id("w_answered");
@@ -3296,8 +3276,7 @@ mod tests {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_parallel");
         fx.create_worker_from(&baka_id, &worker, "Parallel", Some(&baka_id))
             .await;
@@ -3483,15 +3462,17 @@ mod tests {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_unrelated");
         fx.create_worker_from(&baka_id, &worker, "Earlier", Some(&baka_id))
             .await;
-        let earlier = fx
-            .admit_queued_message(&worker, "req_earlier", "msg_earlier", 200)
-            .await;
-        fx.finish_run(earlier, Terminal::Completed, 201).await;
+        {
+            let _runs = fx.owner.runs.state().await;
+            let earlier = fx
+                .admit_queued_message(&worker, "req_earlier", "msg_earlier", 200)
+                .await;
+            fx.finish_run(earlier, Terminal::Completed, 201).await;
+        }
         fx.store
             .register_message_completion(
                 &fx.owner.prefix,
@@ -3611,8 +3592,7 @@ mod tests {
     async fn start_baka_wake_reports_pending_interaction_before_run_finishes() {
         let fx = WakeFixture::open().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_interaction_event");
         fx.create_worker_from(&baka_id, &worker, "Waiting", Some(&baka_id))
             .await;
