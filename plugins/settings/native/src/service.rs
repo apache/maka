@@ -396,8 +396,7 @@ impl Handler for Settings {
                         _ = cancel.cancelled() => Err("Dictation cancelled".into()),
                     }
                 }
-                "voiceAssetsStatus" | "voiceAssetInstall" | "voiceAssetCancel"
-                | "voiceAssetRemove" => {
+                "voiceAssetsStatus" | "voiceAssetInstall" | "voiceAssetRemove" => {
                     dispatch_voice_asset_rpc(
                         method.as_str(),
                         context.operation().is_some(),
@@ -888,12 +887,6 @@ async fn dispatch_voice_asset_rpc(
             }
             super::connections::voice_asset_install(store, voice_assets, input, cancellation).await
         }
-        "voiceAssetCancel" => {
-            if !has_operation {
-                return Err("settings_mutation_required".into());
-            }
-            super::connections::voice_asset_cancel(voice_assets, input).await
-        }
         "voiceAssetRemove" => {
             if !has_operation {
                 return Err("settings_mutation_required".into());
@@ -946,7 +939,11 @@ mod tests {
             methods.get("voiceAssetsStatus").unwrap().mode,
             MethodMode::Query
         );
-        for name in ["voiceAssetInstall", "voiceAssetCancel", "voiceAssetRemove"] {
+        assert!(
+            !methods.contains_key("voiceAssetCancel"),
+            "redundant voiceAssetCancel RPC should not be declared"
+        );
+        for name in ["voiceAssetInstall", "voiceAssetRemove"] {
             assert_eq!(
                 methods.get(name).unwrap().mode,
                 MethodMode::Mutation,
@@ -972,7 +969,7 @@ mod tests {
             Arc::new(LocalFileAssetSource::new(mirror.path())),
         );
 
-        for method in ["voiceAssetInstall", "voiceAssetCancel", "voiceAssetRemove"] {
+        for method in ["voiceAssetInstall", "voiceAssetRemove"] {
             let err = dispatch_voice_asset_rpc(
                 method,
                 false,
@@ -988,5 +985,39 @@ mod tests {
                 "{method} without operation must fail with settings_mutation_required"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn voice_asset_install_propagates_network_store_failure_instead_of_bypassing_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = maka_event_log::root::RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let owner = Arc::new(
+            maka_event_log::root::RootOwner::create(&dir.path().join("root"), &namespaces).unwrap(),
+        );
+        let store = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+
+        let mirror = tempfile::tempdir().unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            dir.path().join("voice-assets"),
+            VoiceAssetCatalog::builtin(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+        let err = dispatch_voice_asset_rpc(
+            "voiceAssetInstall",
+            true,
+            &store,
+            &coordinator,
+            serde_json::json!({ "assetId": "silero-vad-v5" }),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "settings_store_unavailable");
     }
 }

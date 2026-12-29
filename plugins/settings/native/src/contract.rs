@@ -128,12 +128,25 @@ pub enum VoiceRuntimeSourceKind {
     Missing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsVoiceRuntimeState")]
+pub enum VoiceRuntimeState {
+    Missing,
+    Configured,
+    Loaded,
+    Invalid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsVoiceRuntimeStatus")]
 pub struct VoiceRuntimeStatus {
+    pub state: VoiceRuntimeState,
     pub ready: bool,
+    pub loaded: bool,
     pub source: VoiceRuntimeSourceKind,
+    pub managed_asset_id: Option<String>,
     pub detail: Option<String>,
 }
 
@@ -777,10 +790,6 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "voiceAssetInstall".into(),
-                    method::<VoiceAssetActionInput, VoiceAssetActionResult>(MethodMode::Mutation),
-                ),
-                (
-                    "voiceAssetCancel".into(),
                     method::<VoiceAssetActionInput, VoiceAssetActionResult>(MethodMode::Mutation),
                 ),
                 (

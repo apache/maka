@@ -47,6 +47,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -99,6 +100,57 @@ pub const WHISPER_BASE_INT8_ASSET_IDS: &[&str] = &[
 ];
 
 pub const ONNX_RUNTIME_ASSET_ID: &str = "onnxruntime";
+pub const ONNX_RUNTIME_VERSION: &str = "1.22.0";
+pub const ONNX_RUNTIME_LICENSE: &str = "MIT";
+
+/// Official Microsoft ONNX Runtime v1.22.0 archives and extracted libraries (MIT license).
+pub const ORT_MACOS_ARM64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-osx-arm64-1.22.0.tgz";
+pub const ORT_MACOS_ARM64_ARCHIVE_BYTES: u64 = 25_943_843;
+pub const ORT_MACOS_ARM64_ARCHIVE_SHA256: &str =
+    "cab6dcbd77e7ec775390e7b73a8939d45fec3379b017c7cb74f5b204c1a1cc07";
+pub const ORT_MACOS_ARM64_ENTRY: &str =
+    "onnxruntime-osx-arm64-1.22.0/lib/libonnxruntime.1.22.0.dylib";
+pub const ORT_MACOS_ARM64_LIB_BYTES: u64 = 33_481_272;
+pub const ORT_MACOS_ARM64_LIB_SHA256: &str =
+    "2b885992d3d6fa4130d39ec84a80d7504ff52750027c547bb22c86165f19406a";
+
+pub const ORT_MACOS_X64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-osx-x86_64-1.22.0.tgz";
+pub const ORT_MACOS_X64_ARCHIVE_BYTES: u64 = 27_889_590;
+pub const ORT_MACOS_X64_ARCHIVE_SHA256: &str =
+    "e4ec94a7696de74fb1b12846569aa94e499958af6ffa186022cfde16c9d617f0";
+pub const ORT_MACOS_X64_ENTRY: &str =
+    "onnxruntime-osx-x86_64-1.22.0/lib/libonnxruntime.1.22.0.dylib";
+pub const ORT_MACOS_X64_LIB_BYTES: u64 = 37_411_816;
+pub const ORT_MACOS_X64_LIB_SHA256: &str =
+    "283e595e61cf65df7a6b1d59a1616cbd35c8b6399dd90d799d99b71a3ff83160";
+
+pub const ORT_LINUX_X64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz";
+pub const ORT_LINUX_X64_ARCHIVE_BYTES: u64 = 7_798_730;
+pub const ORT_LINUX_X64_ARCHIVE_SHA256: &str =
+    "8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3";
+pub const ORT_LINUX_X64_ENTRY: &str = "onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0";
+pub const ORT_LINUX_X64_LIB_BYTES: u64 = 21_042_416;
+pub const ORT_LINUX_X64_LIB_SHA256: &str =
+    "3da6146e14e7b8aaec625dde11d6114c7457c87a5f93d744897da8781e35c673";
+
+pub const ORT_LINUX_ARM64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-aarch64-1.22.0.tgz";
+pub const ORT_LINUX_ARM64_ARCHIVE_BYTES: u64 = 6_849_865;
+pub const ORT_LINUX_ARM64_ARCHIVE_SHA256: &str =
+    "bb76395092d150b52c7092dc6b8f2fe4d80f0f3bf0416d2f269193e347e24702";
+pub const ORT_LINUX_ARM64_ENTRY: &str =
+    "onnxruntime-linux-aarch64-1.22.0/lib/libonnxruntime.so.1.22.0";
+pub const ORT_LINUX_ARM64_LIB_BYTES: u64 = 17_643_256;
+pub const ORT_LINUX_ARM64_LIB_SHA256: &str =
+    "0afd69a0ae38c5099fd0e8604dda398ac43dee67cd9c6394b5142b19e82528de";
+
+pub const ORT_WINDOWS_X64_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip";
+pub const ORT_WINDOWS_X64_ARCHIVE_BYTES: u64 = 72_368_545;
+pub const ORT_WINDOWS_X64_ARCHIVE_SHA256: &str =
+    "174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da";
+pub const ORT_WINDOWS_X64_ENTRY: &str = "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll";
+pub const ORT_WINDOWS_X64_LIB_BYTES: u64 = 12_418_080;
+pub const ORT_WINDOWS_X64_LIB_SHA256: &str =
+    "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559";
 
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
@@ -250,6 +302,27 @@ pub fn default_voice_assets_dir() -> Option<PathBuf> {
     }
 }
 
+/// Archive container format for assets extracted from official upstream releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFormat {
+    TarGz,
+    Zip,
+}
+
+/// Pinned single-file extraction descriptor for compressed release archives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveExtractSpec {
+    pub format: ArchiveFormat,
+    /// Exact POSIX entry path inside the archive to extract.
+    pub entry_path: String,
+    /// Lowercase 64-char hex SHA-256 digest of the downloaded archive bytes.
+    pub archive_sha256: String,
+    /// Exact expected byte length of the downloaded archive.
+    pub archive_expected_bytes: u64,
+}
+
 /// Declarative manifest entry for an on-demand voice model or runtime.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -264,12 +337,15 @@ pub struct VoiceAssetSpec {
     pub relative_path: String,
     /// Download URL (must be public `https://` by default; loopback `http://` only when explicitly permitted).
     pub download_url: String,
-    /// Lowercase 64-char hex SHA-256 digest of the expected file bytes.
+    /// Lowercase 64-char hex SHA-256 digest of the installed file bytes.
     pub sha256: String,
-    /// Exact expected byte length of the asset file.
+    /// Exact expected byte length of the installed asset file.
     pub expected_bytes: u64,
     /// Optional platform constraint (`None` means platform-independent weights).
     pub platform: Option<AssetPlatform>,
+    /// Optional archive extraction step (when the download URL is a `.tgz` or `.zip` release).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_extract: Option<ArchiveExtractSpec>,
 }
 
 impl VoiceAssetSpec {
@@ -315,7 +391,35 @@ impl VoiceAssetSpec {
             )));
         }
         validate_download_url(&self.download_url, allow_loopback_http)?;
+        if let Some(archive) = &self.archive_extract {
+            validate_relative_asset_path(&archive.entry_path)?;
+            validate_sha256_hex(&archive.archive_sha256)?;
+            if archive.archive_expected_bytes == 0
+                || archive.archive_expected_bytes > MAX_VOICE_ASSET_BYTES
+            {
+                return Err(AssetError::InvalidSpec(format!(
+                    "archive_expected_bytes must be between 1 and {MAX_VOICE_ASSET_BYTES}"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Exact byte length expected from the download transport (archive size when compressed,
+    /// otherwise the installed asset size).
+    pub fn download_expected_bytes(&self) -> u64 {
+        self.archive_extract
+            .as_ref()
+            .map(|archive| archive.archive_expected_bytes)
+            .unwrap_or(self.expected_bytes)
+    }
+
+    /// Exact SHA-256 digest expected from the download transport.
+    pub fn download_sha256(&self) -> &str {
+        self.archive_extract
+            .as_ref()
+            .map(|archive| archive.archive_sha256.as_str())
+            .unwrap_or(self.sha256.as_str())
     }
 
     /// Built-in pinned MIT Silero VAD v5.1.2 asset descriptor.
@@ -331,6 +435,7 @@ impl VoiceAssetSpec {
             sha256: SILERO_VAD_V5_SHA256.into(),
             expected_bytes: SILERO_VAD_V5_BYTES,
             platform: None,
+            archive_extract: None,
         }
     }
 
@@ -347,6 +452,7 @@ impl VoiceAssetSpec {
             sha256: WHISPER_BASE_INT8_ENCODER_SHA256.into(),
             expected_bytes: WHISPER_BASE_INT8_ENCODER_BYTES,
             platform: None,
+            archive_extract: None,
         }
     }
 
@@ -363,6 +469,7 @@ impl VoiceAssetSpec {
             sha256: WHISPER_BASE_INT8_DECODER_SHA256.into(),
             expected_bytes: WHISPER_BASE_INT8_DECODER_BYTES,
             platform: None,
+            archive_extract: None,
         }
     }
 
@@ -379,7 +486,88 @@ impl VoiceAssetSpec {
             sha256: WHISPER_BASE_INT8_TOKENS_SHA256.into(),
             expected_bytes: WHISPER_BASE_INT8_TOKENS_BYTES,
             platform: None,
+            archive_extract: None,
         }
+    }
+
+    /// Built-in pinned official MIT Microsoft ONNX Runtime v1.22.0 descriptor for `platform`.
+    pub fn onnx_runtime(platform: AssetPlatform) -> Self {
+        let (url, format, entry, archive_bytes, archive_sha, lib_bytes, lib_sha, rel_name) =
+            match platform {
+                AssetPlatform::MacosArm64 => (
+                    ORT_MACOS_ARM64_URL,
+                    ArchiveFormat::TarGz,
+                    ORT_MACOS_ARM64_ENTRY,
+                    ORT_MACOS_ARM64_ARCHIVE_BYTES,
+                    ORT_MACOS_ARM64_ARCHIVE_SHA256,
+                    ORT_MACOS_ARM64_LIB_BYTES,
+                    ORT_MACOS_ARM64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/libonnxruntime.1.22.0.dylib",
+                ),
+                AssetPlatform::MacosX64 => (
+                    ORT_MACOS_X64_URL,
+                    ArchiveFormat::TarGz,
+                    ORT_MACOS_X64_ENTRY,
+                    ORT_MACOS_X64_ARCHIVE_BYTES,
+                    ORT_MACOS_X64_ARCHIVE_SHA256,
+                    ORT_MACOS_X64_LIB_BYTES,
+                    ORT_MACOS_X64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/libonnxruntime.1.22.0.dylib",
+                ),
+                AssetPlatform::LinuxX64 => (
+                    ORT_LINUX_X64_URL,
+                    ArchiveFormat::TarGz,
+                    ORT_LINUX_X64_ENTRY,
+                    ORT_LINUX_X64_ARCHIVE_BYTES,
+                    ORT_LINUX_X64_ARCHIVE_SHA256,
+                    ORT_LINUX_X64_LIB_BYTES,
+                    ORT_LINUX_X64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/libonnxruntime.so.1.22.0",
+                ),
+                AssetPlatform::LinuxArm64 => (
+                    ORT_LINUX_ARM64_URL,
+                    ArchiveFormat::TarGz,
+                    ORT_LINUX_ARM64_ENTRY,
+                    ORT_LINUX_ARM64_ARCHIVE_BYTES,
+                    ORT_LINUX_ARM64_ARCHIVE_SHA256,
+                    ORT_LINUX_ARM64_LIB_BYTES,
+                    ORT_LINUX_ARM64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/libonnxruntime.so.1.22.0",
+                ),
+                AssetPlatform::WindowsX64 => (
+                    ORT_WINDOWS_X64_URL,
+                    ArchiveFormat::Zip,
+                    ORT_WINDOWS_X64_ENTRY,
+                    ORT_WINDOWS_X64_ARCHIVE_BYTES,
+                    ORT_WINDOWS_X64_ARCHIVE_SHA256,
+                    ORT_WINDOWS_X64_LIB_BYTES,
+                    ORT_WINDOWS_X64_LIB_SHA256,
+                    "runtime/onnxruntime-1.22.0/onnxruntime.dll",
+                ),
+            };
+        Self {
+            id: ONNX_RUNTIME_ASSET_ID.into(),
+            kind: VoiceAssetKind::OnnxRuntime,
+            display_name: "ONNX Runtime".into(),
+            version: ONNX_RUNTIME_VERSION.into(),
+            license: ONNX_RUNTIME_LICENSE.into(),
+            relative_path: rel_name.into(),
+            download_url: url.into(),
+            sha256: lib_sha.into(),
+            expected_bytes: lib_bytes,
+            platform: Some(platform),
+            archive_extract: Some(ArchiveExtractSpec {
+                format,
+                entry_path: entry.into(),
+                archive_sha256: archive_sha.into(),
+                archive_expected_bytes: archive_bytes,
+            }),
+        }
+    }
+
+    /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
+    pub fn onnx_runtime_current_platform() -> Option<Self> {
+        AssetPlatform::current().map(Self::onnx_runtime)
     }
 }
 
@@ -483,8 +671,8 @@ impl VoiceAssetCatalog {
         Self::default()
     }
 
-    /// Construct the default built-in catalog containing pinned MIT Silero VAD v5
-    /// and MIT OpenAI Whisper Base INT8 ONNX assets.
+    /// Construct the default built-in catalog containing pinned MIT Silero VAD v5,
+    /// MIT OpenAI Whisper Base INT8 ONNX weights, and the platform MIT ONNX Runtime library.
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
         for spec in [
@@ -496,6 +684,11 @@ impl VoiceAssetCatalog {
             catalog
                 .register(spec)
                 .expect("built-in voice asset spec must be valid");
+        }
+        if let Some(ort_spec) = VoiceAssetSpec::onnx_runtime_current_platform() {
+            catalog
+                .register(ort_spec)
+                .expect("built-in ONNX Runtime asset spec must be valid");
         }
         catalog
     }
@@ -646,18 +839,81 @@ pub struct VoiceAssetsDiskUsage {
     pub assets: Vec<InstalledAssetUsage>,
 }
 
+/// Owned OS handle + staging temp guard + in-flight reservation.
+///
+/// Field drop order is intentional: close `file`, then `temp_guard` removes
+/// the staging file, and only afterwards does `in_flight_guard` release the
+/// reservation in `VoiceAssetManager::in_flight`.
+struct StagingResources {
+    file: File,
+    temp_guard: StagingTempGuard,
+    in_flight_guard: InFlightGuard,
+}
+
+/// Owned staging temp guard paired with its in-flight reservation after the file handle closes.
+///
+/// Field drop order ensures `temp_guard` unlinks the staging file BEFORE `in_flight_guard`
+/// releases the reservation. Dropping while armed inside a Tokio runtime offloads cleanup to
+/// `spawn_blocking` while keeping the reservation alive until deletion completes.
+struct StagingLease {
+    inner: Option<(StagingTempGuard, InFlightGuard)>,
+}
+
+impl StagingLease {
+    fn new(temp_guard: StagingTempGuard, in_flight_guard: InFlightGuard) -> Self {
+        Self {
+            inner: Some((temp_guard, in_flight_guard)),
+        }
+    }
+
+    fn into_parts(mut self) -> (StagingTempGuard, InFlightGuard) {
+        self.inner
+            .take()
+            .expect("StagingLease parts can only be taken once")
+    }
+
+    /// Deterministically remove the uncommitted staging file on the blocking pool
+    /// and release the in-flight reservation only after cleanup completes.
+    async fn discard_async(mut self) {
+        if let Some(parts) = self.inner.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let (temp_guard, in_flight_guard) = parts;
+                drop(temp_guard);
+                drop(in_flight_guard);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        let Some((temp_guard, in_flight_guard)) = self.inner.take() else {
+            return;
+        };
+        if !temp_guard.armed {
+            drop(in_flight_guard);
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                drop(temp_guard);
+                drop(in_flight_guard);
+            });
+        } else {
+            drop(temp_guard);
+            drop(in_flight_guard);
+        }
+    }
+}
+
 /// Streaming sink passed to `AssetSource` implementations.
 ///
 /// Writes bytes into the staging tempfile while incrementally hashing SHA-256,
 /// enforcing the byte ceiling, and reporting progress.
 pub struct StagingWriter {
     asset_id: String,
-    // Field drop order is intentional: close `file`, then `temp_guard` removes
-    // the staging file, and only afterwards does `in_flight_guard` release the
-    // reservation in `VoiceAssetManager::in_flight`.
-    file: File,
-    temp_guard: StagingTempGuard,
-    in_flight_guard: InFlightGuard,
+    resources: Option<StagingResources>,
     hasher: Sha256,
     written_bytes: u64,
     max_bytes: u64,
@@ -676,9 +932,11 @@ impl StagingWriter {
     ) -> Self {
         Self {
             asset_id,
-            file,
-            temp_guard,
-            in_flight_guard,
+            resources: Some(StagingResources {
+                file,
+                temp_guard,
+                in_flight_guard,
+            }),
             hasher: Sha256::new(),
             written_bytes: 0,
             max_bytes: expected_bytes,
@@ -699,7 +957,11 @@ impl StagingWriter {
                 observed_bytes: next_bytes,
             });
         }
-        self.file
+        let resources = self.resources.as_mut().ok_or_else(|| {
+            AssetError::Io("Staging writer already finalized or discarded".into())
+        })?;
+        resources
+            .file
             .write_all(chunk)
             .map_err(|err| AssetError::Io(format!("Failed writing staging file: {err}")))?;
         self.hasher.update(chunk);
@@ -710,6 +972,17 @@ impl StagingWriter {
 
     pub fn written_bytes(&self) -> u64 {
         self.written_bytes
+    }
+
+    /// Close and unlink the staging file on the blocking pool before releasing the
+    /// in-flight reservation so async executor threads never perform synchronous `unlink`.
+    pub async fn discard_async(mut self) {
+        if let Some(resources) = self.resources.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(resources);
+            })
+            .await;
+        }
     }
 
     fn emit_progress(&self, phase: DownloadPhase) {
@@ -723,19 +996,46 @@ impl StagingWriter {
         }
     }
 
-    fn finish(self) -> Result<(u64, String, StagingTempGuard, InFlightGuard), AssetError> {
+    fn finish(mut self) -> Result<(u64, String, StagingLease), AssetError> {
         self.emit_progress(DownloadPhase::Verifying);
-        self.file
-            .sync_all()
-            .map_err(|err| AssetError::Io(format!("Failed syncing staging file: {err}")))?;
-        drop(self.file);
-        let digest = hex::encode(self.hasher.finalize());
+        let resources = self.resources.take().ok_or_else(|| {
+            AssetError::Io("Staging writer already finalized or discarded".into())
+        })?;
+        let StagingResources {
+            file,
+            temp_guard,
+            in_flight_guard,
+        } = resources;
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            drop(temp_guard);
+            drop(in_flight_guard);
+            return Err(AssetError::Io(format!(
+                "Failed syncing staging file: {err}"
+            )));
+        }
+        drop(file);
+        let digest = hex::encode(self.hasher.finalize_reset());
         Ok((
             self.written_bytes,
             digest,
-            self.temp_guard,
-            self.in_flight_guard,
+            StagingLease::new(temp_guard, in_flight_guard),
         ))
+    }
+}
+
+impl Drop for StagingWriter {
+    fn drop(&mut self) {
+        let Some(resources) = self.resources.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                drop(resources);
+            });
+        } else {
+            drop(resources);
+        }
     }
 }
 
@@ -852,26 +1152,38 @@ impl AssetSource for HttpAssetSource {
             let url = validate_download_url(&spec.download_url, self.allow_loopback_http)?;
             let client = self.build_client(&url)?;
 
+            let download_limit = spec.download_expected_bytes();
             let mut response = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(AssetError::Cancelled),
-                res = client.get(url).send() => res.map_err(|err| {
-                    AssetError::DownloadFailed(format!("Voice asset HTTP request failed: {err}"))
-                })?,
+                _ = cancel.cancelled() => {
+                    writer.discard_async().await;
+                    return Err(AssetError::Cancelled);
+                }
+                res = client.get(url).send() => match res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        writer.discard_async().await;
+                        return Err(AssetError::DownloadFailed(format!(
+                            "Voice asset HTTP request failed: {err}"
+                        )));
+                    }
+                },
             };
 
             if !response.status().is_success() {
+                let code = response.status().as_u16();
+                writer.discard_async().await;
                 return Err(AssetError::DownloadFailed(format!(
-                    "Voice asset server returned HTTP {}",
-                    response.status().as_u16()
+                    "Voice asset server returned HTTP {code}"
                 )));
             }
 
             if let Some(content_len) = response.content_length()
-                && content_len > spec.expected_bytes
+                && content_len > download_limit
             {
+                writer.discard_async().await;
                 return Err(AssetError::SizeLimitExceeded {
-                    limit_bytes: spec.expected_bytes,
+                    limit_bytes: download_limit,
                     observed_bytes: content_len,
                 });
             }
@@ -879,10 +1191,19 @@ impl AssetSource for HttpAssetSource {
             loop {
                 let next_chunk = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AssetError::Cancelled),
-                    chunk = response.chunk() => chunk.map_err(|err| {
-                        AssetError::DownloadFailed(format!("Voice asset stream error: {err}"))
-                    })?,
+                    _ = cancel.cancelled() => {
+                        writer.discard_async().await;
+                        return Err(AssetError::Cancelled);
+                    }
+                    chunk = response.chunk() => match chunk {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            writer.discard_async().await;
+                            return Err(AssetError::DownloadFailed(format!(
+                                "Voice asset stream error: {err}"
+                            )));
+                        }
+                    },
                 };
                 let Some(bytes) = next_chunk else {
                     break;
@@ -1025,7 +1346,13 @@ impl VoiceAssetManager {
         Self::new(
             root_dir,
             VoiceAssetCatalog::builtin(),
-            Arc::new(HttpAssetSource::new(network_policy).with_allowed_redirect_hosts([".hf.co"])),
+            Arc::new(
+                HttpAssetSource::new(network_policy).with_allowed_redirect_hosts([
+                    ".hf.co",
+                    "release-assets.githubusercontent.com",
+                    "objects.githubusercontent.com",
+                ]),
+            ),
         )
     }
 
@@ -1090,12 +1417,14 @@ impl VoiceAssetManager {
         // the way past atomic rename so aborting the outer future can never release the
         // reservation before publication or cleanup finishes.
         let temp_name = format!("{}-{}.part", spec.id, Uuid::new_v4());
-        let in_flight_guard = self.acquire_in_flight(&spec.id, Some(temp_name.clone()))?;
+        let (in_flight_guard, cleanup_signal) =
+            self.acquire_in_flight(&spec.id, Some(temp_name.clone()))?;
 
         let root_dir = self.root_dir.clone();
         let spec_id_for_stage = spec.id.clone();
         let rel_path_for_stage = spec.relative_path.clone();
-        let expected_bytes = spec.expected_bytes;
+        let download_expected_bytes = spec.download_expected_bytes();
+        let download_expected_sha256 = spec.download_sha256().to_owned();
         let progress_for_stage = on_progress.clone();
         let cancel_for_stage = cancel.clone();
 
@@ -1126,7 +1455,7 @@ impl VoiceAssetManager {
                 temp_file,
                 temp_guard,
                 in_flight_guard,
-                expected_bytes,
+                download_expected_bytes,
                 progress_for_stage,
             );
             Ok::<_, AssetError>((canonical_root, writer))
@@ -1134,79 +1463,130 @@ impl VoiceAssetManager {
         .await
         .map_err(|_| AssetError::Io("Staging setup task panicked".into()))??;
 
-        let writer = self.source.fetch(&spec, writer, cancel.clone()).await?;
+        let writer = match self.source.fetch(&spec, writer, cancel.clone()).await {
+            Ok(writer) => writer,
+            Err(err) => {
+                // Ensure any off-executor blocking staging cleanup & reservation release
+                // triggered by dropping `writer` finishes before `install()` returns.
+                cleanup_signal.wait().await;
+                return Err(err);
+            }
+        };
 
-        let (actual_bytes, actual_sha256, temp_guard, in_flight_guard) =
+        let (actual_bytes, actual_sha256, lease) =
             tokio::task::spawn_blocking(move || writer.finish())
                 .await
                 .map_err(|_| AssetError::Io("Staging finalize task panicked".into()))??;
 
         // Honor cancellation triggered during the Verifying callback or sync_all() before publishing.
         if cancel.is_cancelled() {
-            drop(temp_guard);
-            drop(in_flight_guard);
+            lease.discard_async().await;
             return Err(AssetError::Cancelled);
         }
 
-        if actual_bytes != spec.expected_bytes {
-            drop(temp_guard);
-            drop(in_flight_guard);
+        if actual_bytes != download_expected_bytes {
+            lease.discard_async().await;
             return Err(AssetError::SizeMismatch {
-                expected_bytes: spec.expected_bytes,
+                expected_bytes: download_expected_bytes,
                 actual_bytes,
             });
         }
-        if actual_sha256 != spec.sha256 {
-            drop(temp_guard);
-            drop(in_flight_guard);
+        if actual_sha256 != download_expected_sha256 {
+            lease.discard_async().await;
             return Err(AssetError::ChecksumMismatch {
-                expected: spec.sha256.clone(),
+                expected: download_expected_sha256,
                 actual: actual_sha256,
             });
         }
 
-        let rel_path_for_commit = spec.relative_path.clone();
+        let spec_for_commit = spec.clone();
         let cancel_for_commit = cancel.clone();
         #[cfg(test)]
         let before_publish_hook = self.before_commit_publish_hook.clone();
-        let final_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, AssetError> {
-            // Keep the reservation alive inside this blocking closure until after rename
-            // (or after temp_guard deletes the staging file on error/cancellation).
-            // Declare temp_guard after _reservation so LIFO drop order always deletes
-            // any uncommitted staging file BEFORE releasing the in_flight reservation.
-            let _reservation = in_flight_guard;
-            let mut temp_guard = temp_guard;
-            if cancel_for_commit.is_cancelled() {
-                return Err(AssetError::Cancelled);
-            }
-            // Re-verify target directory chain and prepare destination parent directory.
-            let final_path =
-                ensure_descendant_without_symlinks(&canonical_root, &rel_path_for_commit, false)?;
-            if let Some(parent) = final_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    AssetError::Io(format!("Failed creating asset parent directory: {err}"))
-                })?;
-            }
-            #[cfg(test)]
-            if let Some(hook) = before_publish_hook {
-                hook();
-            }
-            // Re-check cancellation after directory work, immediately before publication.
-            if cancel_for_commit.is_cancelled() {
-                return Err(AssetError::Cancelled);
-            }
-            atomic_replace_file(temp_guard.path(), &final_path)?;
-            temp_guard.disarm();
-            Ok(final_path)
-        })
-        .await
-        .map_err(|_| AssetError::Io("Staging commit task panicked".into()))??;
+        let (final_path, installed_bytes, installed_sha256) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64, String), AssetError> {
+                // Keep the reservation alive inside this blocking closure until after rename
+                // (or after staging temp files are unlinked on error/cancellation).
+                // Declare temp guards after _reservation so LIFO drop order always deletes
+                // any uncommitted staging file BEFORE releasing the in_flight reservation.
+                let (temp_guard, _reservation) = lease.into_parts();
+                if cancel_for_commit.is_cancelled() {
+                    return Err(AssetError::Cancelled);
+                }
+                // Re-verify target directory chain and prepare destination parent directory.
+                let final_path = ensure_descendant_without_symlinks(
+                    &canonical_root,
+                    &spec_for_commit.relative_path,
+                    false,
+                )?;
+                if let Some(parent) = final_path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        AssetError::Io(format!("Failed creating asset parent directory: {err}"))
+                    })?;
+                }
+
+                let (mut publish_guard, final_size, final_sha) = if let Some(archive) =
+                    &spec_for_commit.archive_extract
+                {
+                    let staging_dir = canonical_root.join(STAGING_DIR_NAME);
+                    let extracted_path = staging_dir.join(format!(
+                        "{}-{}.extracted",
+                        spec_for_commit.id,
+                        Uuid::new_v4()
+                    ));
+                    let extracted_guard = StagingTempGuard::new(extracted_path.clone());
+                    let (extracted_bytes, extracted_sha) = extract_archive_entry_to_staging(
+                        temp_guard.path(),
+                        &extracted_path,
+                        archive,
+                        spec_for_commit.expected_bytes,
+                        &cancel_for_commit,
+                    )?;
+                    if extracted_bytes != spec_for_commit.expected_bytes {
+                        return Err(AssetError::SizeMismatch {
+                            expected_bytes: spec_for_commit.expected_bytes,
+                            actual_bytes: extracted_bytes,
+                        });
+                    }
+                    if extracted_sha != spec_for_commit.sha256 {
+                        return Err(AssetError::ChecksumMismatch {
+                            expected: spec_for_commit.sha256.clone(),
+                            actual: extracted_sha,
+                        });
+                    }
+                    #[cfg(unix)]
+                    if spec_for_commit.kind == VoiceAssetKind::OnnxRuntime {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            fs::set_permissions(&extracted_path, fs::Permissions::from_mode(0o755));
+                    }
+                    // Unlink the archive temp file inside this blocking task before publish.
+                    drop(temp_guard);
+                    (extracted_guard, extracted_bytes, extracted_sha)
+                } else {
+                    (temp_guard, actual_bytes, actual_sha256)
+                };
+
+                #[cfg(test)]
+                if let Some(hook) = before_publish_hook {
+                    hook();
+                }
+                // Re-check cancellation after directory/extraction work, immediately before publication.
+                if cancel_for_commit.is_cancelled() {
+                    return Err(AssetError::Cancelled);
+                }
+                atomic_replace_file(publish_guard.path(), &final_path)?;
+                publish_guard.disarm();
+                Ok((final_path, final_size, final_sha))
+            })
+            .await
+            .map_err(|_| AssetError::Io("Staging commit task panicked".into()))??;
 
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
                 asset_id: spec.id.clone(),
-                downloaded_bytes: actual_bytes,
-                total_bytes: spec.expected_bytes,
+                downloaded_bytes: download_expected_bytes,
+                total_bytes: download_expected_bytes,
                 phase: DownloadPhase::Completed,
             });
         }
@@ -1214,8 +1594,8 @@ impl VoiceAssetManager {
         Ok(InstalledAsset {
             asset_id: spec.id,
             path: final_path,
-            size_bytes: actual_bytes,
-            sha256: actual_sha256,
+            size_bytes: installed_bytes,
+            sha256: installed_sha256,
         })
     }
 
@@ -1442,7 +1822,7 @@ impl VoiceAssetManager {
         &self,
         asset_id: &str,
         staging_file_name: Option<String>,
-    ) -> Result<InFlightGuard, AssetError> {
+    ) -> Result<(InFlightGuard, CleanupSignal), AssetError> {
         let mut guard = self
             .in_flight
             .lock()
@@ -1451,16 +1831,50 @@ impl VoiceAssetManager {
             return Err(AssetError::AlreadyInProgress(asset_id.to_owned()));
         }
         guard.insert(asset_id.to_owned(), staging_file_name);
-        Ok(InFlightGuard {
-            asset_id: asset_id.to_owned(),
-            in_flight: Arc::clone(&self.in_flight),
-        })
+        let signal = CleanupSignal::new();
+        Ok((
+            InFlightGuard {
+                asset_id: asset_id.to_owned(),
+                in_flight: Arc::clone(&self.in_flight),
+                released: signal.clone(),
+            },
+            signal,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct CleanupSignal {
+    done: Arc<(AtomicBool, tokio::sync::Notify)>,
+}
+
+impl CleanupSignal {
+    fn new() -> Self {
+        Self {
+            done: Arc::new((AtomicBool::new(false), tokio::sync::Notify::new())),
+        }
+    }
+
+    fn mark_done(&self) {
+        self.done.0.store(true, Ordering::Release);
+        self.done.1.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.done.1.notified();
+            if self.done.0.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
 struct InFlightGuard {
     asset_id: String,
     in_flight: Arc<Mutex<HashMap<String, Option<String>>>>,
+    released: CleanupSignal,
 }
 
 impl Drop for InFlightGuard {
@@ -1470,6 +1884,8 @@ impl Drop for InFlightGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(&self.asset_id);
+        drop(guard);
+        self.released.mark_done();
     }
 }
 
@@ -1498,6 +1914,106 @@ impl Drop for StagingTempGuard {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+fn extract_archive_entry_to_staging(
+    archive_path: &Path,
+    output_path: &Path,
+    archive: &ArchiveExtractSpec,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<(u64, String), AssetError> {
+    let target = archive.entry_path.trim_start_matches("./");
+    match archive.format {
+        ArchiveFormat::TarGz => {
+            let archive_file = open_regular_file_nofollow(archive_path)?;
+            let gz = flate2::read::GzDecoder::new(archive_file);
+            let mut tar = tar::Archive::new(gz);
+            let entries = tar.entries().map_err(|err| {
+                AssetError::Io(format!("Failed reading tar.gz voice asset archive: {err}"))
+            })?;
+            for entry in entries {
+                if cancel.is_cancelled() {
+                    return Err(AssetError::Cancelled);
+                }
+                let mut entry = entry.map_err(|err| {
+                    AssetError::Io(format!("Failed reading tar entry in voice asset: {err}"))
+                })?;
+                let raw_path = entry
+                    .path()
+                    .map_err(|err| AssetError::Io(format!("Invalid tar entry path: {err}")))?;
+                let normalized = raw_path.to_string_lossy().replace('\\', "/");
+                let normalized = normalized.trim_start_matches("./");
+                if normalized != target {
+                    continue;
+                }
+                if !entry.header().entry_type().is_file() {
+                    return Err(AssetError::UnsafePath(format!(
+                        "Archive entry '{target}' is not a regular file"
+                    )));
+                }
+                return copy_reader_to_staging(&mut entry, output_path, max_bytes, cancel);
+            }
+            Err(AssetError::Io(format!(
+                "Archive entry '{target}' not found in tar.gz voice asset"
+            )))
+        }
+        ArchiveFormat::Zip => {
+            let archive_file = open_regular_file_nofollow(archive_path)?;
+            let mut zip = zip::ZipArchive::new(archive_file).map_err(|err| {
+                AssetError::Io(format!("Failed opening zip voice asset archive: {err}"))
+            })?;
+            let mut entry = zip.by_name(target).map_err(|err| {
+                AssetError::Io(format!(
+                    "Archive entry '{target}' not found in zip voice asset: {err}"
+                ))
+            })?;
+            if entry.is_dir() || entry.is_symlink() {
+                return Err(AssetError::UnsafePath(format!(
+                    "Archive entry '{target}' is not a regular file"
+                )));
+            }
+            copy_reader_to_staging(&mut entry, output_path, max_bytes, cancel)
+        }
+    }
+}
+
+fn copy_reader_to_staging<R: Read>(
+    reader: &mut R,
+    output_path: &Path,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<(u64, String), AssetError> {
+    let mut out = create_staging_file_exclusive(output_path)?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; STREAM_READ_BUFFER_BYTES];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AssetError::Cancelled);
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| AssetError::Io(format!("Failed reading archived voice asset: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        let next = total.saturating_add(n as u64);
+        if next > max_bytes {
+            return Err(AssetError::SizeLimitExceeded {
+                limit_bytes: max_bytes,
+                observed_bytes: next,
+            });
+        }
+        out.write_all(&buf[..n]).map_err(|err| {
+            AssetError::Io(format!("Failed writing extracted voice asset: {err}"))
+        })?;
+        hasher.update(&buf[..n]);
+        total = next;
+    }
+    out.sync_all()
+        .map_err(|err| AssetError::Io(format!("Failed syncing extracted voice asset: {err}")))?;
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 /// Validate a voice asset identifier against injection and traversal characters.
@@ -1935,6 +2451,7 @@ mod tests {
             sha256: sha256_hex(payload),
             expected_bytes: payload.len() as u64,
             platform: None,
+            archive_extract: None,
         }
     }
 
@@ -2570,8 +3087,184 @@ mod tests {
         handle.abort();
         let _ = handle.await;
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if manager.disk_usage().unwrap().staging_bytes == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "off-executor blocking staging cleanup did not finish in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
         assert_eq!(manager.installed_path("drop-test").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn archive_extraction_supports_tgz_and_zip_and_rejects_mismatched_digests() {
+        // Confirm all 5 platform ONNX Runtime v1.22.0 specs validate cleanly under ASF Category A.
+        for platform in [
+            AssetPlatform::MacosArm64,
+            AssetPlatform::MacosX64,
+            AssetPlatform::LinuxX64,
+            AssetPlatform::LinuxArm64,
+            AssetPlatform::WindowsX64,
+        ] {
+            let spec = VoiceAssetSpec::onnx_runtime(platform);
+            assert_eq!(spec.id, ONNX_RUNTIME_ASSET_ID);
+            assert_eq!(spec.license, "MIT");
+            assert!(spec.archive_extract.is_some());
+            spec.validate()
+                .expect("built-in ONNX Runtime v1.22.0 spec must be valid");
+        }
+
+        // GitHub Release CDN redirects are allowed for https://github.com specs; spoofed hosts denied.
+        let gh_origin = UrlOrigin::from_url(&Url::parse(ORT_MACOS_ARM64_URL).unwrap());
+        let allowed_cdn = vec![
+            ".hf.co".to_owned(),
+            "release-assets.githubusercontent.com".to_owned(),
+            "objects.githubusercontent.com".to_owned(),
+        ];
+        assert!(
+            validate_redirect_target(
+                &gh_origin,
+                "https",
+                &Url::parse(
+                    "https://release-assets.githubusercontent.com/github-production-release-asset/foo"
+                )
+                .unwrap(),
+                false,
+                &allowed_cdn,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_redirect_target(
+                &gh_origin,
+                "https",
+                &Url::parse("https://release-assets.githubusercontent.com.evil.com/foo").unwrap(),
+                false,
+                &allowed_cdn,
+            )
+            .is_err()
+        );
+
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+        let lib_bytes = b"synthetic-extracted-onnxruntime-library-bytes".repeat(16);
+        let lib_sha = sha256_hex(&lib_bytes);
+
+        // 1. Build a real .tgz archive containing the target entry.
+        let tgz_entry = "onnxruntime-test/lib/libonnxruntime.dylib";
+        let mut gz_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar_builder = tar::Builder::new(&mut gz_encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(lib_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar_builder
+                .append_data(&mut header, tgz_entry, &lib_bytes[..])
+                .unwrap();
+            tar_builder.finish().unwrap();
+        }
+        let tgz_bytes = gz_encoder.finish().unwrap();
+        let tgz_rel = "runtime/test-ort.dylib";
+        fs::create_dir_all(mirror.path().join("runtime")).unwrap();
+        fs::write(mirror.path().join(tgz_rel), &tgz_bytes).unwrap();
+
+        // 2. Build a real .zip archive containing the target entry.
+        let zip_entry = "onnxruntime-win/lib/onnxruntime.dll";
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip_writer = zip::ZipWriter::new(&mut zip_buf);
+            zip_writer
+                .start_file(zip_entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip_writer.write_all(&lib_bytes).unwrap();
+            zip_writer.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let zip_rel = "runtime/test-ort.dll";
+        fs::write(mirror.path().join(zip_rel), &zip_bytes).unwrap();
+
+        let tgz_spec = VoiceAssetSpec {
+            id: "test-ort-tgz".into(),
+            kind: VoiceAssetKind::OnnxRuntime,
+            display_name: "Test ORT TGZ".into(),
+            version: "1.22.0".into(),
+            license: "MIT".into(),
+            relative_path: tgz_rel.into(),
+            download_url: "https://example.invalid/ort.tgz".into(),
+            sha256: lib_sha.clone(),
+            expected_bytes: lib_bytes.len() as u64,
+            platform: None,
+            archive_extract: Some(ArchiveExtractSpec {
+                format: ArchiveFormat::TarGz,
+                entry_path: tgz_entry.into(),
+                archive_sha256: sha256_hex(&tgz_bytes),
+                archive_expected_bytes: tgz_bytes.len() as u64,
+            }),
+        };
+        let zip_spec = VoiceAssetSpec {
+            id: "test-ort-zip".into(),
+            kind: VoiceAssetKind::OnnxRuntime,
+            display_name: "Test ORT ZIP".into(),
+            version: "1.22.0".into(),
+            license: "MIT".into(),
+            relative_path: zip_rel.into(),
+            download_url: "https://example.invalid/ort.zip".into(),
+            sha256: lib_sha.clone(),
+            expected_bytes: lib_bytes.len() as u64,
+            platform: None,
+            archive_extract: Some(ArchiveExtractSpec {
+                format: ArchiveFormat::Zip,
+                entry_path: zip_entry.into(),
+                archive_sha256: sha256_hex(&zip_bytes),
+                archive_expected_bytes: zip_bytes.len() as u64,
+            }),
+        };
+        let bad_lib_sha_spec = VoiceAssetSpec {
+            id: "test-ort-bad-sha".into(),
+            sha256: "0".repeat(64),
+            ..tgz_spec.clone()
+        };
+
+        let catalog =
+            VoiceAssetCatalog::from_specs([tgz_spec, zip_spec, bad_lib_sha_spec]).unwrap();
+        let manager = VoiceAssetManager::new(
+            root.path(),
+            catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+
+        let installed_tgz = manager
+            .install("test-ort-tgz", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(installed_tgz.size_bytes, lib_bytes.len() as u64);
+        assert_eq!(installed_tgz.sha256, lib_sha);
+        assert_eq!(fs::read(&installed_tgz.path).unwrap(), lib_bytes);
+        assert!(manager.verify("test-ort-tgz").unwrap().valid);
+
+        let installed_zip = manager
+            .install("test-ort-zip", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(installed_zip.size_bytes, lib_bytes.len() as u64);
+        assert_eq!(installed_zip.sha256, lib_sha);
+        assert_eq!(fs::read(&installed_zip.path).unwrap(), lib_bytes);
+        assert!(manager.verify("test-ort-zip").unwrap().valid);
+
+        let err = manager
+            .install("test-ort-bad-sha", CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AssetError::ChecksumMismatch { .. }));
+        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
     }
 
     #[tokio::test]

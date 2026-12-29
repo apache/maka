@@ -8456,6 +8456,7 @@ name = "maka-settings-native"
 version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "hex",
  "libc",
@@ -8482,11 +8483,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
  "uuid",
+ "zip",
 ]
 
 [[package]]

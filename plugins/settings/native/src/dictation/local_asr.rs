@@ -200,8 +200,10 @@ pub fn inspect_local_asr_readiness(
 
     let ort_inspection = inspect_ort_runtime(assets);
     let (ort_ready, ort_detail) = match ort_inspection {
-        OrtRuntimeSource::Asset(_) | OrtRuntimeSource::EnvOverride(_) => (true, None),
-        OrtRuntimeSource::Missing(reason) => (false, Some(reason)),
+        OrtRuntimeSource::Asset { .. } | OrtRuntimeSource::EnvOverride { .. } => (true, None),
+        OrtRuntimeSource::Invalid { detail, .. } | OrtRuntimeSource::Missing(detail) => {
+            (false, Some(detail))
+        }
     };
 
     let Some(manager) = assets else {
@@ -1509,36 +1511,35 @@ impl<B: WhisperInferenceBackend> WhisperTranscriber<B> {
             .and_then(normalize_whisper_language_hint)
             .and_then(|code| config.language_tokens.get(&code).copied());
 
-        let (mut logits, mut offset) = if let Some(lang_token) = requested_lang_token {
-            let prompt = [
-                config.sot,
-                lang_token,
-                config.transcribe,
-                config.no_timestamps,
-            ];
-            let logits = self
-                .backend
-                .decode_step(&prompt, 0, &mut self_cache, &cross_cache)?;
-            (logits, prompt.len() as i64)
+        let lang_token = if let Some(lang_token) = requested_lang_token {
+            lang_token
         } else {
-            // Auto-detect language from the SOT token logits, then feed [lang, transcribe, no_timestamps].
+            // Auto-detect language from SOT logits on a fresh cache, then run the full
+            // 4-token prompt from offset=0 (sherpa-onnx Whisper decoder exports expect
+            // either offset=0 for multi-token prompts or single-token steps for offset>0).
+            let mut detect_cache = WhisperSelfCache::zeros(&config)?;
             let sot_logits =
                 self.backend
-                    .decode_step(&[config.sot], 0, &mut self_cache, &cross_cache)?;
-            let lang_token = select_best_language_token(&sot_logits, &config);
-            let rest = [lang_token, config.transcribe, config.no_timestamps];
-            let logits = self
-                .backend
-                .decode_step(&rest, 1, &mut self_cache, &cross_cache)?;
-            (logits, 1 + rest.len() as i64)
+                    .decode_step(&[config.sot], 0, &mut detect_cache, &cross_cache)?;
+            select_best_language_token(&sot_logits, &config)
         };
+        let prompt = [
+            config.sot,
+            lang_token,
+            config.transcribe,
+            config.no_timestamps,
+        ];
+        let mut logits = self
+            .backend
+            .decode_step(&prompt, 0, &mut self_cache, &cross_cache)?;
+        let initial_offset = prompt.len() as i64;
 
         let mut generated = Vec::new();
         let max_steps = self
             .max_tokens_per_chunk
-            .min(config.n_text_ctx.saturating_sub(offset as usize + 1));
+            .min(config.n_text_ctx.saturating_sub(prompt.len() + 1));
 
-        for _ in 0..max_steps {
+        for offset in (initial_offset..).take(max_steps) {
             if cancel.is_cancelled() {
                 return Err(VoiceError::SessionCancelled);
             }
@@ -1556,7 +1557,6 @@ impl<B: WhisperInferenceBackend> WhisperTranscriber<B> {
             logits =
                 self.backend
                     .decode_step(&[next_token], offset, &mut self_cache, &cross_cache)?;
-            offset += 1;
         }
 
         Ok(self.tokens.decode_tokens(&generated, config.eot))
@@ -2131,7 +2131,8 @@ mod tests {
         let mut transcriber = WhisperTranscriber::with_backend(backend, table.clone());
         let cancel = CancellationToken::new();
 
-        // Auto-detect path: first step is [sot] at offset 0, second is [zh, transcribe, no_timestamps] at offset 1
+        // Auto-detect path: first step is [sot] at offset 0 on a fresh cache,
+        // then full 4-token prompt [sot, zh, transcribe, no_timestamps] at offset 0.
         let text = transcriber
             .transcribe_pcm16(&vec![100i16; 3200], None, &cancel)
             .expect("auto-detect transcription");
@@ -2142,11 +2143,12 @@ mod tests {
             calls[1],
             (
                 vec![
+                    WHISPER_DEFAULT_SOT,
                     50_260,
                     WHISPER_DEFAULT_TRANSCRIBE,
                     WHISPER_DEFAULT_NO_TIMESTAMPS
                 ],
-                1
+                0
             )
         );
         drop(calls);

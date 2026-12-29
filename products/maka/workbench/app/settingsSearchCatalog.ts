@@ -180,7 +180,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'dictation-local-assets',
       'Local voice assets',
-      '本地模型 语音资产 下载 磁盘空间 whisper silero vad onnx',
+      '本地模型 语音资产 下载 磁盘空间 whisper onnx runtime',
     ],
   ],
   screenshot: [

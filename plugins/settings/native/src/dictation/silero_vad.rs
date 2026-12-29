@@ -426,11 +426,176 @@ pub fn resolve_silero_asset_paths(assets: &VoiceAssetManager) -> Result<SileroAs
     })
 }
 
+/// Resolved source of the ONNX Runtime shared library, used by diagnostics and Settings UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OrtRuntimeSource {
-    Asset(PathBuf),
-    EnvOverride(PathBuf),
+    Asset {
+        path: PathBuf,
+        loaded: bool,
+    },
+    EnvOverride {
+        path: PathBuf,
+        loaded: bool,
+    },
+    Invalid {
+        source: &'static str,
+        detail: String,
+    },
     Missing(String),
+}
+
+/// Returns true iff `ensure_ort_initialized` has already loaded the runtime at `path`.
+pub(crate) fn is_ort_runtime_loaded_for(path: &Path) -> bool {
+    let guard = ORT_ENV_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(loaded) = guard.as_ref() else {
+        return false;
+    };
+    if loaded.dylib_path == path {
+        return true;
+    }
+    matches!(
+        (
+            std::fs::canonicalize(&loaded.dylib_path),
+            std::fs::canonicalize(path)
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Pure-Rust binary header check ensuring a candidate ONNX Runtime library matches
+/// the current host OS and CPU architecture before attempting dynamic load.
+pub(crate) fn verify_shared_library_for_host(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        format!(
+            "Cannot open ONNX Runtime library '{}': {err}",
+            path.display()
+        )
+    })?;
+    let mut header = vec![0u8; 4096];
+    let n = file.read(&mut header).map_err(|err| {
+        format!(
+            "Cannot read ONNX Runtime library '{}': {err}",
+            path.display()
+        )
+    })?;
+    header.truncate(n);
+    verify_shared_library_header_for_target(&header, std::env::consts::OS, std::env::consts::ARCH)
+        .map_err(|reason| {
+            format!(
+                "ONNX Runtime library '{}' is incompatible: {reason}",
+                path.display()
+            )
+        })
+}
+
+pub(crate) fn verify_shared_library_header_for_target(
+    bytes: &[u8],
+    target_os: &str,
+    target_arch: &str,
+) -> Result<(), String> {
+    match target_os {
+        "macos" => {
+            if bytes.len() < 8 {
+                return Err("file is too small to be a Mach-O dynamic library".into());
+            }
+            let expected_cpu: u32 = match target_arch {
+                "aarch64" => 0x0100_000C, // CPU_TYPE_ARM64
+                "x86_64" => 0x0100_0007,  // CPU_TYPE_X86_64
+                other => return Err(format!("unsupported macOS architecture '{other}'")),
+            };
+            let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+            if magic_le == 0xFEED_FACF {
+                let cputype = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                if cputype == expected_cpu {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Mach-O architecture mismatch (expected {target_arch}, got cputype 0x{cputype:08x})"
+                ));
+            }
+            if magic_be == 0xCAFE_BABE || magic_be == 0xCAFE_BABF {
+                let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                let entry_size = if magic_be == 0xCAFE_BABF { 32 } else { 20 };
+                let count = nfat.min(16);
+                for idx in 0..count {
+                    let offset = 8 + idx * entry_size;
+                    if offset + 4 > bytes.len() {
+                        break;
+                    }
+                    let cputype = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                    if cputype == expected_cpu {
+                        return Ok(());
+                    }
+                }
+                return Err(format!(
+                    "Universal Mach-O library does not contain a {target_arch} slice"
+                ));
+            }
+            Err("not a valid 64-bit Mach-O library".into())
+        }
+        "linux" => {
+            if bytes.len() < 20 || &bytes[0..4] != b"\x7FELF" {
+                return Err("not a valid ELF shared library".into());
+            }
+            if bytes[4] != 2 || bytes[5] != 1 {
+                return Err("ELF library must be 64-bit little-endian".into());
+            }
+            let e_type = u16::from_le_bytes(bytes[16..18].try_into().unwrap());
+            if e_type != 3 {
+                return Err(format!("ELF file is not a shared object (e_type={e_type})"));
+            }
+            let e_machine = u16::from_le_bytes(bytes[18..20].try_into().unwrap());
+            let expected_machine: u16 = match target_arch {
+                "x86_64" => 62,   // EM_X86_64
+                "aarch64" => 183, // EM_AARCH64
+                other => return Err(format!("unsupported Linux architecture '{other}'")),
+            };
+            if e_machine != expected_machine {
+                return Err(format!(
+                    "ELF architecture mismatch (expected {target_arch}, got e_machine={e_machine})"
+                ));
+            }
+            Ok(())
+        }
+        "windows" => {
+            if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+                return Err("not a valid PE DLL".into());
+            }
+            let pe_offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+            if pe_offset
+                .checked_add(24)
+                .is_none_or(|end| end > bytes.len())
+            {
+                return Err("PE header offset out of bounds".into());
+            }
+            if &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+                return Err("missing PE signature".into());
+            }
+            let machine =
+                u16::from_le_bytes(bytes[pe_offset + 4..pe_offset + 6].try_into().unwrap());
+            let expected_machine: u16 = match target_arch {
+                "x86_64" => 0x8664,  // IMAGE_FILE_MACHINE_AMD64
+                "aarch64" => 0xAA64, // IMAGE_FILE_MACHINE_ARM64
+                other => return Err(format!("unsupported Windows architecture '{other}'")),
+            };
+            if machine != expected_machine {
+                return Err(format!(
+                    "PE architecture mismatch (expected {target_arch}, got machine=0x{machine:04x})"
+                ));
+            }
+            let characteristics =
+                u16::from_le_bytes(bytes[pe_offset + 22..pe_offset + 24].try_into().unwrap());
+            if characteristics & 0x2000 == 0 {
+                return Err("PE binary is not a DLL".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRuntimeSource {
@@ -442,23 +607,43 @@ pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRunt
                 path,
                 verified: true,
                 ..
-            }) => return OrtRuntimeSource::Asset(path),
+            }) => match verify_shared_library_for_host(&path) {
+                Ok(()) => {
+                    let loaded = is_ort_runtime_loaded_for(&path);
+                    return OrtRuntimeSource::Asset { path, loaded };
+                }
+                Err(reason) => {
+                    return OrtRuntimeSource::Invalid {
+                        source: "asset",
+                        detail: reason,
+                    };
+                }
+            },
             Ok(AssetInstallStatus::Corrupted { reason, .. }) => {
-                return OrtRuntimeSource::Missing(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
-                ));
+                return OrtRuntimeSource::Invalid {
+                    source: "asset",
+                    detail: format!(
+                        "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
+                    ),
+                };
             }
             Ok(AssetInstallStatus::Installed {
                 verified: false, ..
             }) => {
-                return OrtRuntimeSource::Missing(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
-                ));
+                return OrtRuntimeSource::Invalid {
+                    source: "asset",
+                    detail: format!(
+                        "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
+                    ),
+                };
             }
             Err(err) => {
-                return OrtRuntimeSource::Missing(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' status check failed: {err}"
-                ));
+                return OrtRuntimeSource::Invalid {
+                    source: "asset",
+                    detail: format!(
+                        "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' status check failed: {err}"
+                    ),
+                };
             }
             Ok(AssetInstallStatus::NotInstalled) => {}
         }
@@ -468,9 +653,28 @@ pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRunt
         && !env_path.is_empty()
     {
         let candidate = PathBuf::from(env_path);
-        if candidate.is_file() {
-            return OrtRuntimeSource::EnvOverride(candidate);
+        if !candidate.is_file() {
+            return OrtRuntimeSource::Invalid {
+                source: "env_override",
+                detail: format!(
+                    "ORT_DYLIB_PATH does not point to an existing file: {}",
+                    candidate.display()
+                ),
+            };
         }
+        return match verify_shared_library_for_host(&candidate) {
+            Ok(()) => {
+                let loaded = is_ort_runtime_loaded_for(&candidate);
+                OrtRuntimeSource::EnvOverride {
+                    path: candidate,
+                    loaded,
+                }
+            }
+            Err(reason) => OrtRuntimeSource::Invalid {
+                source: "env_override",
+                detail: reason,
+            },
+        };
     }
 
     OrtRuntimeSource::Missing(format!(
@@ -479,48 +683,12 @@ pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRunt
 }
 
 pub(crate) fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String> {
-    if assets.catalog().get(ONNX_RUNTIME_ASSET_ID).is_some() {
-        match assets.status(ONNX_RUNTIME_ASSET_ID, true) {
-            Ok(AssetInstallStatus::Installed {
-                path,
-                verified: true,
-                ..
-            }) => return Ok(path),
-            Ok(AssetInstallStatus::Corrupted { reason, .. }) => {
-                return Err(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
-                ));
-            }
-            Ok(AssetInstallStatus::Installed {
-                verified: false, ..
-            }) => {
-                return Err(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
-                ));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' status check failed: {err}"
-                ));
-            }
-            Ok(AssetInstallStatus::NotInstalled) => {}
+    match inspect_ort_runtime(Some(assets)) {
+        OrtRuntimeSource::Asset { path, .. } | OrtRuntimeSource::EnvOverride { path, .. } => {
+            Ok(path)
         }
+        OrtRuntimeSource::Invalid { detail, .. } | OrtRuntimeSource::Missing(detail) => Err(detail),
     }
-
-    // Trusted local/test override only: production installs load the SHA-256-verified
-    // `onnxruntime` asset managed by `VoiceAssetManager` above.
-    if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH")
-        && !env_path.is_empty()
-    {
-        let candidate = PathBuf::from(env_path);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-
-    Err(format!(
-        "ONNX Runtime shared library ('{ONNX_RUNTIME_ASSET_ID}' asset or ORT_DYLIB_PATH) is not installed"
-    ))
 }
 
 /// Select the best available `VadDetector` according to `policy`, transparently
@@ -812,7 +980,7 @@ mod tests {
         let mirror = TempDir::new().unwrap();
 
         let model_bytes = b"synthetic-silero-model-bytes".repeat(16);
-        let dylib_bytes = b"synthetic-ort-dylib-bytes".repeat(16);
+        let dylib_bytes = fake_valid_host_shared_library_bytes();
         let model_rel = "vad/silero-vad-v5/silero_vad.onnx";
         let dylib_rel = "runtime/libonnxruntime.dylib";
 
@@ -833,18 +1001,20 @@ mod tests {
                 sha256: hex::encode(Sha256::digest(&model_bytes)),
                 expected_bytes: model_bytes.len() as u64,
                 platform: None,
+                archive_extract: None,
             },
             VoiceAssetSpec {
                 id: ONNX_RUNTIME_ASSET_ID.into(),
                 kind: VoiceAssetKind::OnnxRuntime,
                 display_name: "ONNX Runtime".into(),
-                version: "1.20.0".into(),
+                version: "1.22.0".into(),
                 license: "MIT".into(),
                 relative_path: dylib_rel.into(),
                 download_url: "https://example.invalid/libonnxruntime.dylib".into(),
                 sha256: hex::encode(Sha256::digest(&dylib_bytes)),
                 expected_bytes: dylib_bytes.len() as u64,
                 platform: None,
+                archive_extract: None,
             },
         ])
         .unwrap();
@@ -1038,5 +1208,96 @@ mod tests {
         assert_eq!(err2.code(), "voice_backend_error");
         // Verify ORT_ENV_STATE remained unpoisoned / unset after failed dlopen.
         assert!(ORT_ENV_STATE.lock().unwrap().is_none());
+    }
+
+    fn fake_valid_host_shared_library_bytes() -> Vec<u8> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut bytes = vec![0u8; 64];
+            bytes[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+            #[cfg(target_arch = "aarch64")]
+            let cpu: u32 = 0x0100_000C;
+            #[cfg(target_arch = "x86_64")]
+            let cpu: u32 = 0x0100_0007;
+            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+            bytes
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut bytes = vec![0u8; 64];
+            bytes[0..4].copy_from_slice(b"\x7FELF");
+            bytes[4] = 2; // 64-bit
+            bytes[5] = 1; // little-endian
+            bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            #[cfg(target_arch = "x86_64")]
+            let machine: u16 = 62;
+            #[cfg(target_arch = "aarch64")]
+            let machine: u16 = 183;
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut bytes = vec![0u8; 128];
+            bytes[0..2].copy_from_slice(b"MZ");
+            bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+            bytes[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+            bytes
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            vec![0u8; 64]
+        }
+    }
+
+    #[test]
+    fn shared_library_header_verification_accepts_matching_and_rejects_wrong_arch() {
+        // Mach-O arm64 vs x86_64
+        let mut macho_arm64 = vec![0u8; 32];
+        macho_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        macho_arm64[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        assert!(verify_shared_library_header_for_target(&macho_arm64, "macos", "aarch64").is_ok());
+        assert!(verify_shared_library_header_for_target(&macho_arm64, "macos", "x86_64").is_err());
+
+        // Universal Fat Mach-O with arm64 + x86_64 slices
+        let mut fat = vec![0u8; 64];
+        fat[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        fat[28..32].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+        assert!(verify_shared_library_header_for_target(&fat, "macos", "aarch64").is_ok());
+        assert!(verify_shared_library_header_for_target(&fat, "macos", "x86_64").is_ok());
+
+        // ELF x86_64 vs aarch64
+        let mut elf_x64 = vec![0u8; 32];
+        elf_x64[0..4].copy_from_slice(b"\x7FELF");
+        elf_x64[4] = 2;
+        elf_x64[5] = 1;
+        elf_x64[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf_x64[18..20].copy_from_slice(&62u16.to_le_bytes());
+        assert!(verify_shared_library_header_for_target(&elf_x64, "linux", "x86_64").is_ok());
+        assert!(verify_shared_library_header_for_target(&elf_x64, "linux", "aarch64").is_err());
+        assert!(verify_shared_library_header_for_target(&elf_x64, "macos", "aarch64").is_err());
+
+        // PE x86_64 DLL vs non-DLL
+        let mut pe_dll = vec![0u8; 128];
+        pe_dll[0..2].copy_from_slice(b"MZ");
+        pe_dll[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe_dll[64..68].copy_from_slice(b"PE\0\0");
+        pe_dll[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe_dll[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+        assert!(verify_shared_library_header_for_target(&pe_dll, "windows", "x86_64").is_ok());
+        assert!(verify_shared_library_header_for_target(&pe_dll, "windows", "aarch64").is_err());
+        pe_dll[86..88].copy_from_slice(&0x0000u16.to_le_bytes());
+        assert!(verify_shared_library_header_for_target(&pe_dll, "windows", "x86_64").is_err());
+
+        // Garbage / text file rejected everywhere
+        assert!(verify_shared_library_header_for_target(b"not a lib", "macos", "aarch64").is_err());
+        assert!(verify_shared_library_header_for_target(b"not a lib", "linux", "x86_64").is_err());
+        assert!(
+            verify_shared_library_header_for_target(b"not a lib", "windows", "x86_64").is_err()
+        );
     }
 }

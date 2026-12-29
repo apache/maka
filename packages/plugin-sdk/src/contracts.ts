@@ -101446,45 +101446,6 @@ export const contracts: {
           },
           resources: {},
         },
-        voiceAssetCancel: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsVoiceAssetActionInput',
-            type: 'object',
-            properties: {
-              assetId: {
-                type: 'string',
-              },
-            },
-            additionalProperties: false,
-            required: ['assetId'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsVoiceAssetActionResult',
-            type: 'object',
-            properties: {
-              assetId: {
-                type: 'string',
-              },
-              status: {
-                type: 'string',
-              },
-              freedBytes: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              message: {
-                type: ['string', 'null'],
-              },
-            },
-            additionalProperties: false,
-            required: ['assetId', 'status', 'freedBytes', 'message'],
-          },
-          resources: {},
-        },
         voiceAssetInstall: {
           mode: 'mutation',
           input: {
@@ -101627,18 +101588,31 @@ export const contracts: {
               SettingsVoiceRuntimeStatus: {
                 type: 'object',
                 properties: {
+                  state: {
+                    $ref: '#/$defs/SettingsVoiceRuntimeState',
+                  },
                   ready: {
+                    type: 'boolean',
+                  },
+                  loaded: {
                     type: 'boolean',
                   },
                   source: {
                     $ref: '#/$defs/SettingsVoiceRuntimeSourceKind',
+                  },
+                  managedAssetId: {
+                    type: ['string', 'null'],
                   },
                   detail: {
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
-                required: ['ready', 'source', 'detail'],
+                required: ['state', 'ready', 'loaded', 'source', 'managedAssetId', 'detail'],
+              },
+              SettingsVoiceRuntimeState: {
+                type: 'string',
+                enum: ['missing', 'configured', 'loaded', 'invalid'],
               },
               SettingsVoiceRuntimeSourceKind: {
                 type: 'string',

@@ -4847,6 +4847,11 @@ export type SettingsUsageOutput_OperationCleanup =
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
 export type SettingsUsageSummaryOutput_UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
+export type SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeState =
+  | 'missing'
+  | 'configured'
+  | 'loaded'
+  | 'invalid';
 export type SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind =
   | 'asset'
   | 'env_override'
@@ -8813,18 +8818,6 @@ export interface ServiceMethods {
         through: SettingsUsageSummaryOutput_UsageFence;
         summary: SettingsUsageSummaryOutput_SettingsUsageTotals;
         nextCursor: SettingsUsageSummaryOutput_UsageGroupCursor | null;
-      };
-    };
-    voiceAssetCancel: {
-      mode: 'mutation';
-      input: {
-        assetId: string;
-      };
-      output: {
-        assetId: string;
-        status: string;
-        freedBytes: number;
-        message: string | null;
       };
     };
     voiceAssetInstall: {
@@ -13641,8 +13634,11 @@ export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   key: string | null;
 }
 export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus {
+  state: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeState;
   ready: boolean;
+  loaded: boolean;
   source: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind;
+  managedAssetId: string | null;
   detail: string | null;
 }
 export interface SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus {

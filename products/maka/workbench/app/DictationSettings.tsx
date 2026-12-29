@@ -36,13 +36,15 @@ import {
   isLoopbackDestination,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
+  ONNX_RUNTIME_ASSET_ID,
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
   resolveExpectedTextRevision,
   savedTextDraft,
+  summarizeVoiceAssetGroup,
   type DictationChoice,
+  type SummarizedAssetGroup,
   type VoiceAssetActionResult,
-  type VoiceAssetItemSummary,
 } from './dictationSettingsCore';
 import { settingsValue } from './settingsOperations';
 import { InlineCallout } from './Feedback';
@@ -63,7 +65,6 @@ import {
   SettingsSwitch,
 } from './SettingsPage';
 
-const SILERO_VAD_ASSET_ID = 'silero-vad-v5';
 const WHISPER_BUNDLE_IDS = [
   'whisper-base-int8-encoder',
   'whisper-base-int8-decoder',
@@ -78,75 +79,6 @@ function formatBytes(bytes: number): string {
   const mb = kb / 1024;
   if (mb < 1024) return mb.toFixed(1) + ' MB';
   return (mb / 1024).toFixed(2) + ' GB';
-}
-
-type AssetDisplayState = 'not_installed' | 'downloading' | 'installed' | 'corrupted';
-
-interface SummarizedAssetGroup {
-  state: AssetDisplayState;
-  verified: boolean;
-  installedBytes: number;
-  downloadedBytes: number;
-  expectedBytes: number;
-  percent: number;
-}
-
-function summarizeAssetGroup(items: VoiceAssetItemSummary[]): SummarizedAssetGroup {
-  if (items.length === 0) {
-    return {
-      state: 'not_installed',
-      verified: false,
-      installedBytes: 0,
-      downloadedBytes: 0,
-      expectedBytes: 0,
-      percent: 0,
-    };
-  }
-  const expectedBytes = items.reduce((sum, item) => sum + (item.expectedBytes || 0), 0);
-  const installedBytes = items.reduce((sum, item) => sum + (item.installedBytes || 0), 0);
-  const downloadedBytes = items.reduce((sum, item) => sum + (item.downloadedBytes || 0), 0);
-  const percent =
-    expectedBytes > 0
-      ? Math.min(100, Math.max(0, Math.round((downloadedBytes / expectedBytes) * 100)))
-      : 0;
-  if (items.some((item) => item.state === 'downloading')) {
-    return {
-      state: 'downloading',
-      verified: false,
-      installedBytes,
-      downloadedBytes,
-      expectedBytes,
-      percent,
-    };
-  }
-  if (items.some((item) => item.state === 'corrupted')) {
-    return {
-      state: 'corrupted',
-      verified: false,
-      installedBytes,
-      downloadedBytes,
-      expectedBytes,
-      percent,
-    };
-  }
-  if (items.every((item) => item.state === 'installed')) {
-    return {
-      state: 'installed',
-      verified: items.every((item) => item.verified),
-      installedBytes,
-      downloadedBytes,
-      expectedBytes,
-      percent: 100,
-    };
-  }
-  return {
-    state: 'not_installed',
-    verified: false,
-    installedBytes,
-    downloadedBytes,
-    expectedBytes,
-    percent,
-  };
 }
 
 export function createDictationDraft() {
@@ -409,12 +341,12 @@ export function DictationSettings(props: {
     const items = (voiceAssets()?.assets ?? []).filter((item) =>
       (WHISPER_BUNDLE_IDS as readonly string[]).includes(item.id),
     );
-    return summarizeAssetGroup(items);
+    return summarizeVoiceAssetGroup(items);
   };
 
-  const sileroGroup = (): SummarizedAssetGroup => {
-    const items = (voiceAssets()?.assets ?? []).filter((item) => item.id === SILERO_VAD_ASSET_ID);
-    return summarizeAssetGroup(items);
+  const ortGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) => item.id === ONNX_RUNTIME_ASSET_ID);
+    return summarizeVoiceAssetGroup(items);
   };
 
   const formatAssetStatus = (group: SummarizedAssetGroup): string => {
@@ -425,20 +357,51 @@ export function DictationSettings(props: {
         return group.verified
           ? tr('Verified · {size}', { size: formatBytes(group.installedBytes) })
           : tr('Installed · {size}', { size: formatBytes(group.installedBytes) });
+      case 'partial':
+        return tr('Partially installed · {size}', { size: formatBytes(group.installedBytes) });
       case 'corrupted':
-        return tr('Corrupted');
+        return group.installedBytes > 0
+          ? tr('Corrupted') + ' · ' + formatBytes(group.installedBytes)
+          : tr('Corrupted');
       default:
         return tr('Not installed');
     }
   };
 
   const ortRuntimeDescription = (): string => {
+    const group = ortGroup();
+    if (
+      group.state === 'downloading' ||
+      assetsController.installingId() === ONNX_RUNTIME_ASSET_ID
+    ) {
+      return tr('Downloading · {percent}%', { percent: group.percent });
+    }
     const rt = voiceAssets()?.ortRuntime;
     if (!rt) return tr('Not installed');
-    if (rt.ready) {
-      return rt.source === 'env_override'
-        ? tr('Ready') + ' · ' + tr('Loaded from ORT_DYLIB_PATH')
-        : tr('Ready') + ' · ' + tr('Managed runtime asset ready');
+    if (rt.state === 'loaded') {
+      if (rt.source === 'env_override') {
+        return tr('Loaded') + ' · ' + tr('Loaded from ORT_DYLIB_PATH');
+      }
+      return (
+        tr('Loaded') +
+        ' · ' +
+        tr('Managed runtime') +
+        (group.installedBytes > 0 ? ' · ' + formatBytes(group.installedBytes) : '')
+      );
+    }
+    if (rt.state === 'configured') {
+      if (rt.source === 'env_override') {
+        return tr('Configured') + ' · ' + tr('Configured via ORT_DYLIB_PATH (not yet loaded)');
+      }
+      return (
+        tr('Configured') +
+        ' · ' +
+        tr('Managed runtime') +
+        (group.installedBytes > 0 ? ' · ' + formatBytes(group.installedBytes) : '')
+      );
+    }
+    if (rt.state === 'invalid') {
+      return rt.detail ? tr('Invalid') + ' · ' + rt.detail : tr('Invalid');
     }
     return (
       tr('Not installed') +
@@ -704,7 +667,7 @@ export function DictationSettings(props: {
               <SettingsSection
                 title={tr('Local voice assets')}
                 description={tr(
-                  'On-device speech models and voice activity detection are downloaded on demand and stored locally.',
+                  'On-device speech models and the ONNX Runtime library are downloaded on demand and stored locally.',
                 )}
               >
                 <If when={!!assetsController.displayError()}>
@@ -730,18 +693,44 @@ export function DictationSettings(props: {
                         <If
                           when={whisperGroup().state === 'installed'}
                           else={
-                            <SettingsButton
-                              label={
-                                whisperGroup().state === 'corrupted'
-                                  ? tr('Reinstall')
-                                  : tr('Install')
-                              }
-                              tone="primary"
-                              disabled={assetsController.mutating()}
-                              onPress={() =>
-                                void assetsController.install(DEFAULT_LOCAL_VOICE_MODEL_ID)
-                              }
-                            />
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 8,
+                              }}
+                            >
+                              <If
+                                when={
+                                  whisperGroup().state === 'partial' ||
+                                  whisperGroup().installedBytes > 0
+                                }
+                              >
+                                <SettingsButton
+                                  label={tr('Remove')}
+                                  tone="danger"
+                                  disabled={assetsController.mutating()}
+                                  loading={
+                                    assetsController.removingId() === DEFAULT_LOCAL_VOICE_MODEL_ID
+                                  }
+                                  onPress={() =>
+                                    void assetsController.remove(DEFAULT_LOCAL_VOICE_MODEL_ID)
+                                  }
+                                />
+                              </If>
+                              <SettingsButton
+                                label={
+                                  whisperGroup().state === 'corrupted'
+                                    ? tr('Reinstall')
+                                    : tr('Install')
+                                }
+                                tone="primary"
+                                disabled={assetsController.mutating()}
+                                onPress={() =>
+                                  void assetsController.install(DEFAULT_LOCAL_VOICE_MODEL_ID)
+                                }
+                              />
+                            </View>
                           }
                         >
                           <SettingsButton
@@ -767,54 +756,81 @@ export function DictationSettings(props: {
                 />
 
                 <SettingsRow
-                  label={tr('Silero VAD v5 (MIT)')}
-                  description={
-                    tr('Neural speech endpoint detection (~2.2 MB).') +
-                    ' · ' +
-                    formatAssetStatus(sileroGroup())
-                  }
+                  label={tr('ONNX Runtime')}
+                  description={ortRuntimeDescription()}
                   trailing={
                     <If
                       when={
-                        sileroGroup().state === 'downloading' ||
-                        assetsController.installingId() === SILERO_VAD_ASSET_ID
+                        ortGroup().state === 'downloading' ||
+                        assetsController.installingId() === ONNX_RUNTIME_ASSET_ID
                       }
                       else={
                         <If
-                          when={sileroGroup().state === 'installed'}
+                          when={ortGroup().state === 'installed'}
                           else={
-                            <SettingsButton
-                              label={
-                                sileroGroup().state === 'corrupted'
-                                  ? tr('Reinstall')
-                                  : tr('Install')
+                            <If
+                              when={
+                                Boolean(voiceAssets()?.ortRuntime.managedAssetId) &&
+                                !(
+                                  voiceAssets()?.ortRuntime.source === 'env_override' &&
+                                  voiceAssets()?.ortRuntime.ready
+                                )
                               }
-                              disabled={assetsController.mutating()}
-                              onPress={() => void assetsController.install(SILERO_VAD_ASSET_ID)}
-                            />
+                            >
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                }}
+                              >
+                                <If when={ortGroup().installedBytes > 0}>
+                                  <SettingsButton
+                                    label={tr('Remove')}
+                                    tone="danger"
+                                    disabled={assetsController.mutating()}
+                                    loading={
+                                      assetsController.removingId() === ONNX_RUNTIME_ASSET_ID
+                                    }
+                                    onPress={() =>
+                                      void assetsController.remove(ONNX_RUNTIME_ASSET_ID)
+                                    }
+                                  />
+                                </If>
+                                <SettingsButton
+                                  label={
+                                    ortGroup().state === 'corrupted'
+                                      ? tr('Reinstall')
+                                      : tr('Install')
+                                  }
+                                  disabled={assetsController.mutating()}
+                                  onPress={() =>
+                                    void assetsController.install(ONNX_RUNTIME_ASSET_ID)
+                                  }
+                                />
+                              </View>
+                            </If>
                           }
                         >
                           <SettingsButton
                             label={tr('Remove')}
                             tone="danger"
                             disabled={assetsController.mutating()}
-                            loading={assetsController.removingId() === SILERO_VAD_ASSET_ID}
-                            onPress={() => void assetsController.remove(SILERO_VAD_ASSET_ID)}
+                            loading={assetsController.removingId() === ONNX_RUNTIME_ASSET_ID}
+                            onPress={() => void assetsController.remove(ONNX_RUNTIME_ASSET_ID)}
                           />
                         </If>
                       }
                     >
                       <SettingsButton
                         label={tr('Cancel')}
-                        disabled={assetsController.cancellingId() === SILERO_VAD_ASSET_ID}
-                        loading={assetsController.cancellingId() === SILERO_VAD_ASSET_ID}
-                        onPress={() => void assetsController.cancel(SILERO_VAD_ASSET_ID)}
+                        disabled={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
+                        loading={assetsController.cancellingId() === ONNX_RUNTIME_ASSET_ID}
+                        onPress={() => void assetsController.cancel(ONNX_RUNTIME_ASSET_ID)}
                       />
                     </If>
                   }
                 />
-
-                <SettingsRow label={tr('ONNX Runtime')} description={ortRuntimeDescription()} />
 
                 <SettingsRow
                   label={tr('Disk usage')}

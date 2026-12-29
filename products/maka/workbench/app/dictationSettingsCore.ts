@@ -918,7 +918,104 @@ export function proprietaryProtocolLabelKey(
   }
 }
 
+export const ONNX_RUNTIME_ASSET_ID = 'onnxruntime';
+
+export type AssetDisplayState =
+  | 'not_installed'
+  | 'partial'
+  | 'downloading'
+  | 'installed'
+  | 'corrupted';
+
+export interface SummarizedAssetGroup {
+  state: AssetDisplayState;
+  verified: boolean;
+  installedBytes: number;
+  downloadedBytes: number;
+  expectedBytes: number;
+  percent: number;
+}
+
+export function summarizeVoiceAssetGroup(items: VoiceAssetItemSummary[]): SummarizedAssetGroup {
+  if (items.length === 0) {
+    return {
+      state: 'not_installed',
+      verified: false,
+      installedBytes: 0,
+      downloadedBytes: 0,
+      expectedBytes: 0,
+      percent: 0,
+    };
+  }
+  const expectedBytes = items.reduce((sum, item) => sum + (item.expectedBytes || 0), 0);
+  const installedBytes = items.reduce((sum, item) => sum + (item.installedBytes || 0), 0);
+  const downloadedBytes = items.reduce((sum, item) => sum + (item.downloadedBytes || 0), 0);
+  const percent =
+    expectedBytes > 0
+      ? Math.min(100, Math.max(0, Math.round((downloadedBytes / expectedBytes) * 100)))
+      : 0;
+  if (items.some((item) => item.state === 'downloading')) {
+    return {
+      state: 'downloading',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.some((item) => item.state === 'corrupted')) {
+    return {
+      state: 'corrupted',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.every((item) => item.state === 'installed')) {
+    return {
+      state: 'installed',
+      verified: items.every((item) => item.verified),
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent: 100,
+    };
+  }
+  if (installedBytes > 0 || items.some((item) => item.state === 'installed')) {
+    return {
+      state: 'partial',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  return {
+    state: 'not_installed',
+    verified: false,
+    installedBytes,
+    downloadedBytes,
+    expectedBytes,
+    percent,
+  };
+}
+
 export type VoiceAssetActionResult = Output<'settings', 'voiceAssetInstall'>;
+
+export type VoiceAssetOriginalMutationEvent =
+  | { kind: 'progress'; value: unknown }
+  | { kind: 'not_dispatched' }
+  | { kind: 'finished'; reply: unknown; cleanupError: string | null };
+
+export type VoiceAssetOriginalMutation = {
+  readonly operationId: string;
+  next(): Promise<unknown>;
+  cancel(): void;
+};
 
 export type VoiceAssetsHost = {
   query(
@@ -926,9 +1023,15 @@ export type VoiceAssetsHost = {
     method: 'voiceAssetsStatus',
     input: { verify: boolean },
   ): Promise<unknown>;
+  beginSetting(
+    endpoint: 'settings',
+    method: 'voiceAssetInstall',
+    input: { assetId: string },
+    secret?: string | null,
+  ): Promise<VoiceAssetOriginalMutation>;
   settingsMutation(
     endpoint: 'settings',
-    method: 'voiceAssetInstall' | 'voiceAssetCancel' | 'voiceAssetRemove',
+    method: 'voiceAssetRemove',
     input: { assetId: string },
   ): Promise<unknown>;
 };
@@ -945,6 +1048,11 @@ export type VoiceAssetsControllerDeps = {
  * Isolated controller for on-device voice asset status, install, cancel, and remove.
  *
  * Guarantees:
+ * - Uses `host.beginSetting('settings', 'voiceAssetInstall', ...)` so mid-download
+ *   cancellation cancels the original reserved Settings call directly and consumes its
+ *   final receipt (never colliding with the single-owner Settings journal reservation).
+ * - Checks both `install` and `remove` receipts via `extractMutationValue` (`settingsValue`)
+ *   so resolved promises carrying failed operation receipts always surface errors.
  * - Separate `loadError` vs `mutationError` so a succeeding status refresh never
  *   swallows an operation error; `mutationError` clears only on a new user action.
  * - Independent `installingId`, `removingId`, and `cancellingId` states so clicking
@@ -968,22 +1076,22 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   let requestSeq = 0;
   let inFlightRefresh: Promise<VoiceAssetsStatus | null> | null = null;
   let inFlightVerify = false;
+  let activeInstallMutation: VoiceAssetOriginalMutation | null = null;
+  let cancelRequestedFor: string | null = null;
 
   const parseActionResult = (raw: unknown): VoiceAssetActionResult | null => {
+    const reply =
+      raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
     if (extractMutationValue) {
-      const reply =
-        raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
       return extractMutationValue(reply);
     }
-    const candidate =
-      raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
     if (
-      candidate &&
-      typeof candidate === 'object' &&
-      'status' in candidate &&
-      typeof (candidate as { status: unknown }).status === 'string'
+      reply &&
+      typeof reply === 'object' &&
+      'status' in reply &&
+      typeof (reply as { status: unknown }).status === 'string'
     ) {
-      return candidate as VoiceAssetActionResult;
+      return reply as VoiceAssetActionResult;
     }
     return null;
   };
@@ -1039,19 +1147,50 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     if (!alive || installingId() !== null || removingId() !== null) return;
     mutationError.set('');
     installingId.set(assetId);
+    cancelRequestedFor = null;
     onDownloadingChange?.(true);
     let installedOk = false;
     try {
-      const reply = await host.settingsMutation('settings', 'voiceAssetInstall', { assetId });
-      const parsed = parseActionResult(reply);
-      installedOk = parsed?.status === 'installed';
+      const mutation = await host.beginSetting('settings', 'voiceAssetInstall', { assetId }, null);
+      activeInstallMutation = mutation;
+      if (!alive || cancelRequestedFor === assetId) {
+        mutation.cancel();
+      }
+      for (;;) {
+        const event = (await mutation.next()) as VoiceAssetOriginalMutationEvent | null;
+        if (!event || typeof event !== 'object' || !('kind' in event)) {
+          throw new Error('The download did not finish cleanly.');
+        }
+        if (event.kind === 'not_dispatched') {
+          break;
+        }
+        if (event.kind === 'progress') {
+          continue;
+        }
+        if (event.kind !== 'finished') {
+          throw new Error('The download did not finish cleanly.');
+        }
+        const parsed = parseActionResult(event.reply);
+        if (event.cleanupError) {
+          throw new Error(event.cleanupError);
+        }
+        if (parsed?.status === 'installed') {
+          installedOk = true;
+        } else if (parsed?.status === 'failed') {
+          throw new Error(parsed.message || 'Voice asset installation failed.');
+        }
+        break;
+      }
     } catch (reason) {
       if (alive) {
         mutationError.set(reason instanceof Error ? reason.message : String(reason));
       }
     } finally {
+      activeInstallMutation = null;
+      cancelRequestedFor = null;
       if (alive) {
         installingId.set(null);
+        cancellingId.set(null);
         await refresh({ verify: installedOk, force: true });
         await onAfterMutation?.();
       }
@@ -1059,21 +1198,10 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   };
 
   const cancel = async (assetId: string): Promise<void> => {
-    if (!alive || cancellingId() !== null) return;
-    mutationError.set('');
+    if (!alive || installingId() !== assetId || cancellingId() !== null) return;
     cancellingId.set(assetId);
-    try {
-      await host.settingsMutation('settings', 'voiceAssetCancel', { assetId });
-    } catch (reason) {
-      if (alive) {
-        mutationError.set(reason instanceof Error ? reason.message : String(reason));
-      }
-    } finally {
-      if (alive) {
-        cancellingId.set(null);
-        await refresh({ verify: false, force: true });
-      }
-    }
+    cancelRequestedFor = assetId;
+    activeInstallMutation?.cancel();
   };
 
   const remove = async (assetId: string): Promise<void> => {
@@ -1081,7 +1209,11 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     mutationError.set('');
     removingId.set(assetId);
     try {
-      await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
+      const reply = await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
+      const parsed = parseActionResult(reply);
+      if (parsed?.status === 'failed') {
+        throw new Error(parsed.message || 'Failed to remove voice asset.');
+      }
     } catch (reason) {
       if (alive) {
         mutationError.set(reason instanceof Error ? reason.message : String(reason));
@@ -1100,6 +1232,9 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   const clearMutationError = () => mutationError.set('');
   const dispose = () => {
     alive = false;
+    activeInstallMutation?.cancel();
+    activeInstallMutation = null;
+    cancelRequestedFor = null;
     inFlightRefresh = null;
     onDownloadingChange?.(false);
   };

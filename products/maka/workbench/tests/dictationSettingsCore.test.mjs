@@ -30,6 +30,7 @@ import {
   protocolSupportsModelAndHints,
   createDictationPreferences,
   createVoiceAssetsController,
+  summarizeVoiceAssetGroup,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
@@ -1314,10 +1315,8 @@ test('resolveRecordingTarget handles local_native mode fail-closed and never fal
   assert.equal(committed[1].target.connectionId, 'conn-openai');
 });
 
-test('createVoiceAssetsController preserves mutation errors across refresh, isolates cancel state, gates verify=true on installed, and deduplicates/orders polls', async () => {
+test('createVoiceAssetsController uses beginSetting for install/cancel, checks remove receipts, preserves mutation errors, and deduplicates polls', async () => {
   const verifyCalls = [];
-  let pendingInstallResolve = null;
-  let pendingInstallReject = null;
   let pendingQuery1Resolve = null;
   let pendingQuery2Resolve = null;
   let queryCount = 0;
@@ -1327,7 +1326,14 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
     totalDiskBytes,
     installedBytes: totalDiskBytes,
     stagingBytes: 0,
-    ortRuntime: { ready: true, source: 'env_override', detail: null },
+    ortRuntime: {
+      state: 'configured',
+      ready: true,
+      loaded: false,
+      source: 'asset',
+      managedAssetId: 'onnxruntime',
+      detail: null,
+    },
     localAsr: {
       modelId: 'whisper-base-int8',
       ready: state === 'installed',
@@ -1338,14 +1344,14 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
     },
     assets: [
       {
-        id: 'silero-vad-v5',
-        kind: 'vad_model',
-        displayName: 'Silero VAD v5',
-        version: '5.1.2',
+        id: 'onnxruntime',
+        kind: 'onnx_runtime',
+        displayName: 'ONNX Runtime',
+        version: '1.22.0',
         license: 'MIT',
-        expectedBytes: 2327524,
-        installedBytes: state === 'installed' ? 2327524 : 0,
-        downloadedBytes: state === 'installed' ? 2327524 : 0,
+        expectedBytes: 33481272,
+        installedBytes: state === 'installed' ? 33481272 : 0,
+        downloadedBytes: state === 'installed' ? 33481272 : 0,
         state,
         verified: state === 'installed',
         error: null,
@@ -1353,16 +1359,17 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
     ],
   });
 
-  // 1. Mutation error is NOT swallowed when post-mutation refresh succeeds, and verify is false on failure
+  // 1. Mutation error from beginSetting is NOT swallowed when post-mutation refresh succeeds, and verify is false on failure
   const ctrl1 = createVoiceAssetsController({
     host: {
       query: async (_ep, _m, input) => {
         verifyCalls.push(input.verify);
         return makeStatus(0, 'not_installed');
       },
-      settingsMutation: async () => {
+      beginSetting: async () => {
         throw new Error('checksum mismatch on upstream');
       },
+      settingsMutation: async () => ({}),
     },
     signal: makeSignal,
   });
@@ -1377,70 +1384,108 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
   ctrl1.clearMutationError();
   assert.equal(ctrl1.displayError(), '');
 
-  // 2. Cancel isolates cancellingId without clearing installingId prematurely, and cancelled install uses verify: false
+  // 2. Cancel cancels the original beginSetting mutation directly (no second settingsMutation),
+  //    keeps installingId + cancellingId locked until final receipt settles, and uses verify: false
   const verifyCalls2 = [];
+  let cancelInvocations = 0;
+  let mutationCalls2 = 0;
+  let resolveNextEvent = null;
   const ctrl2 = createVoiceAssetsController({
     host: {
       query: async (_ep, _m, input) => {
         verifyCalls2.push(input.verify);
         return makeStatus(0, 'downloading');
       },
-      settingsMutation: async (_ep, method) => {
-        if (method === 'voiceAssetInstall') {
-          return new Promise((resolve, reject) => {
-            pendingInstallResolve = resolve;
-            pendingInstallReject = reject;
-          });
-        }
+      beginSetting: async (_ep, method) => {
+        assert.equal(method, 'voiceAssetInstall');
         return {
-          reply: {
-            assetId: 'whisper-base-int8',
-            status: 'cancelling',
-            freedBytes: 0,
-            message: null,
+          operationId: 'op-install-1',
+          cancel() {
+            cancelInvocations += 1;
+          },
+          next() {
+            return new Promise((resolve) => {
+              resolveNextEvent = resolve;
+            });
           },
         };
+      },
+      settingsMutation: async () => {
+        mutationCalls2 += 1;
+        return {};
       },
     },
     signal: makeSignal,
   });
 
   const installPromise = ctrl2.install('whisper-base-int8');
+  await Promise.resolve();
   assert.equal(ctrl2.installingId(), 'whisper-base-int8');
   assert.equal(ctrl2.mutating(), true);
 
   await ctrl2.cancel('whisper-base-int8');
-  assert.equal(ctrl2.cancellingId(), null);
-  // Install is still settling — installingId must STILL be set so other buttons stay locked!
+  assert.equal(cancelInvocations, 1, 'cancel must cancel the original beginSetting call');
+  assert.equal(mutationCalls2, 0, 'cancel must not invoke a second settingsMutation');
+  assert.equal(ctrl2.cancellingId(), 'whisper-base-int8');
   assert.equal(ctrl2.installingId(), 'whisper-base-int8');
   assert.equal(ctrl2.mutating(), true);
 
-  pendingInstallResolve({
+  resolveNextEvent({
+    kind: 'finished',
     reply: { assetId: 'whisper-base-int8', status: 'cancelled', freedBytes: 0, message: null },
+    cleanupError: null,
   });
   await installPromise;
   assert.equal(ctrl2.installingId(), null);
+  assert.equal(ctrl2.cancellingId(), null);
   assert.equal(ctrl2.mutating(), false);
-  // Neither cancel nor cancelled install should trigger expensive verify: true
-  assert.deepEqual(verifyCalls2, [false, false]);
-  void pendingInstallReject;
+  // Cancelled install must NOT trigger expensive verify: true
+  assert.deepEqual(verifyCalls2, [false]);
 
-  // 3. Successful install (status === 'installed') triggers verify: true
+  // 3. Successful beginSetting install (progress -> finished installed) triggers verify: true
   const verifyCalls3 = [];
   const ctrl3 = createVoiceAssetsController({
     host: {
       query: async (_ep, _m, input) => {
         verifyCalls3.push(input.verify);
-        return makeStatus(2327524, 'installed');
+        return makeStatus(33481272, 'installed');
+      },
+      beginSetting: async () => {
+        const events = [
+          { kind: 'progress', value: { downloadedBytes: 1024 } },
+          {
+            kind: 'finished',
+            reply: { assetId: 'onnxruntime', status: 'installed', freedBytes: 0, message: null },
+            cleanupError: null,
+          },
+        ];
+        return {
+          operationId: 'op-install-2',
+          cancel() {},
+          async next() {
+            return events.shift() ?? null;
+          },
+        };
       },
       settingsMutation: async () => ({
-        reply: { assetId: 'silero-vad-v5', status: 'installed', freedBytes: 0, message: null },
+        reply: { kind: 'failed', message: 'disk busy' },
       }),
     },
     signal: makeSignal,
+    extractMutationValue: (reply) => {
+      if (reply && typeof reply === 'object' && reply.kind === 'failed') {
+        throw new Error(reply.message);
+      }
+      return reply;
+    },
   });
-  await ctrl3.install('silero-vad-v5');
+  await ctrl3.install('onnxruntime');
   assert.deepEqual(verifyCalls3, [true]);
+
+  // 3b. Resolved remove() promise carrying a failed OperationReply must surface via settingsValue
+  await ctrl3.remove('onnxruntime');
+  assert.equal(ctrl3.mutationError(), 'disk busy');
+  assert.equal(ctrl3.displayError(), 'disk busy');
 
   // 4. Overlapping poll refresh deduplicates inFlight and newer forced refresh ignores stale earlier response
   const ctrl4 = createVoiceAssetsController({
@@ -1452,6 +1497,9 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
           if (idx === 1) pendingQuery1Resolve = resolve;
           else pendingQuery2Resolve = resolve;
         });
+      },
+      beginSetting: async () => {
+        throw new Error('unused');
       },
       settingsMutation: async () => ({}),
     },
@@ -1474,4 +1522,51 @@ test('createVoiceAssetsController preserves mutation errors across refresh, isol
   pendingQuery1Resolve(makeStatus(111, 'not_installed'));
   await p1a;
   assert.equal(ctrl4.status().totalDiskBytes, 999);
+});
+
+test('summarizeVoiceAssetGroup reports partial bundles with retained size so users can clean up', () => {
+  const partial = summarizeVoiceAssetGroup([
+    {
+      id: 'whisper-base-int8-encoder',
+      kind: 'asr_model',
+      displayName: 'Whisper Base INT8 Encoder',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 29120534,
+      installedBytes: 29120534,
+      downloadedBytes: 29120534,
+      state: 'installed',
+      verified: true,
+      error: null,
+    },
+    {
+      id: 'whisper-base-int8-decoder',
+      kind: 'asr_model',
+      displayName: 'Whisper Base INT8 Decoder',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 130672026,
+      installedBytes: 130672026,
+      downloadedBytes: 130672026,
+      state: 'installed',
+      verified: true,
+      error: null,
+    },
+    {
+      id: 'whisper-base-int8-tokens',
+      kind: 'asr_model',
+      displayName: 'Whisper Base Tokens',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 816730,
+      installedBytes: 0,
+      downloadedBytes: 0,
+      state: 'not_installed',
+      verified: false,
+      error: null,
+    },
+  ]);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 159792560);
+  assert.equal(partial.verified, false);
 });

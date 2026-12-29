@@ -22,18 +22,20 @@
 
 use super::TranscriptionError;
 use super::assets::{
-    AssetError, AssetInstallStatus, AssetSource, DownloadProgress, SharedInFlightMap,
-    VoiceAssetCatalog, VoiceAssetKind, VoiceAssetManager, WHISPER_BASE_INT8_ASSET_IDS,
-    WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir, new_shared_in_flight,
+    AssetError, AssetInstallStatus, AssetSource, DownloadProgress, ONNX_RUNTIME_ASSET_ID,
+    SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetManager,
+    WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir,
+    new_shared_in_flight,
 };
 use super::local_asr::{LocalWhisperEngine, inspect_local_asr_readiness};
 use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime};
 use super::streaming::VoiceError;
 use crate::contract::{
     DictationLocalNativeStatus, VoiceAssetActionResult, VoiceAssetInstallState,
-    VoiceAssetItemSummary, VoiceAssetsStatus, VoiceRuntimeSourceKind, VoiceRuntimeStatus,
+    VoiceAssetItemSummary, VoiceAssetsStatus, VoiceRuntimeSourceKind, VoiceRuntimeState,
+    VoiceRuntimeStatus,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -41,9 +43,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 enum ActiveAssetOp {
     Downloading {
+        #[cfg(test)]
         cancel: CancellationToken,
         downloaded_bytes: u64,
         total_bytes: u64,
+        completed: bool,
     },
     Removing,
 }
@@ -228,9 +232,13 @@ impl VoiceAssetsCoordinator {
                     ActiveAssetOp::Downloading {
                         downloaded_bytes,
                         total_bytes,
+                        completed: false,
                         ..
                     } => Some((k.clone(), (*downloaded_bytes, *total_bytes))),
-                    ActiveAssetOp::Removing => None,
+                    ActiveAssetOp::Downloading {
+                        completed: true, ..
+                    }
+                    | ActiveAssetOp::Removing => None,
                 })
                 .collect()
         };
@@ -241,20 +249,52 @@ impl VoiceAssetsCoordinator {
             .map(|path| path.display().to_string());
 
         tokio::task::spawn_blocking(move || {
+            let managed_asset_id = catalog
+                .get(ONNX_RUNTIME_ASSET_ID)
+                .map(|_| ONNX_RUNTIME_ASSET_ID.to_owned());
             let ort_runtime = match inspect_ort_runtime(manager.as_ref()) {
-                OrtRuntimeSource::Asset(_) => VoiceRuntimeStatus {
+                OrtRuntimeSource::Asset { loaded, .. } => VoiceRuntimeStatus {
+                    state: if loaded {
+                        VoiceRuntimeState::Loaded
+                    } else {
+                        VoiceRuntimeState::Configured
+                    },
                     ready: true,
+                    loaded,
                     source: VoiceRuntimeSourceKind::Asset,
+                    managed_asset_id,
                     detail: None,
                 },
-                OrtRuntimeSource::EnvOverride(_) => VoiceRuntimeStatus {
+                OrtRuntimeSource::EnvOverride { loaded, .. } => VoiceRuntimeStatus {
+                    state: if loaded {
+                        VoiceRuntimeState::Loaded
+                    } else {
+                        VoiceRuntimeState::Configured
+                    },
                     ready: true,
+                    loaded,
                     source: VoiceRuntimeSourceKind::EnvOverride,
+                    managed_asset_id,
                     detail: None,
+                },
+                OrtRuntimeSource::Invalid { source, detail } => VoiceRuntimeStatus {
+                    state: VoiceRuntimeState::Invalid,
+                    ready: false,
+                    loaded: false,
+                    source: if source == "asset" {
+                        VoiceRuntimeSourceKind::Asset
+                    } else {
+                        VoiceRuntimeSourceKind::EnvOverride
+                    },
+                    managed_asset_id,
+                    detail: Some(detail),
                 },
                 OrtRuntimeSource::Missing(reason) => VoiceRuntimeStatus {
+                    state: VoiceRuntimeState::Missing,
                     ready: false,
+                    loaded: false,
                     source: VoiceRuntimeSourceKind::Missing,
+                    managed_asset_id,
                     detail: Some(reason),
                 },
             };
@@ -291,7 +331,11 @@ impl VoiceAssetsCoordinator {
                         display_name: spec.display_name.clone(),
                         version: spec.version.clone(),
                         license: spec.license.clone(),
-                        expected_bytes: total_bytes.max(spec.expected_bytes),
+                        expected_bytes: if total_bytes > 0 {
+                            total_bytes
+                        } else {
+                            spec.download_expected_bytes()
+                        },
                         installed_bytes: 0,
                         downloaded_bytes,
                         state: VoiceAssetInstallState::Downloading,
@@ -315,8 +359,16 @@ impl VoiceAssetsCoordinator {
                         verified,
                         None,
                     ),
-                    Some(Ok(AssetInstallStatus::Corrupted { reason, .. })) => {
-                        (VoiceAssetInstallState::Corrupted, 0, false, Some(reason))
+                    Some(Ok(AssetInstallStatus::Corrupted { path, reason })) => {
+                        let on_disk = std::fs::symlink_metadata(&path)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        (
+                            VoiceAssetInstallState::Corrupted,
+                            on_disk,
+                            false,
+                            Some(reason),
+                        )
                     }
                     Some(Ok(AssetInstallStatus::NotInstalled)) | None => {
                         (VoiceAssetInstallState::NotInstalled, 0, false, None)
@@ -391,14 +443,16 @@ impl VoiceAssetsCoordinator {
                 let expected = self
                     .catalog
                     .get(id)
-                    .map(|spec| spec.expected_bytes)
+                    .map(|spec| spec.download_expected_bytes())
                     .unwrap_or(0);
                 active.insert(
                     id.clone(),
                     ActiveAssetOp::Downloading {
+                        #[cfg(test)]
                         cancel: download_cancel.clone(),
                         downloaded_bytes: 0,
                         total_bytes: expected,
+                        completed: false,
                     },
                 );
             }
@@ -459,10 +513,15 @@ impl VoiceAssetsCoordinator {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(ActiveAssetOp::Downloading {
-                        downloaded_bytes, ..
+                        downloaded_bytes,
+                        total_bytes,
+                        completed,
+                        ..
                     }) = guard.get_mut(id)
                     {
-                        *downloaded_bytes = spec.expected_bytes;
+                        *total_bytes = spec.download_expected_bytes();
+                        *downloaded_bytes = spec.download_expected_bytes();
+                        *completed = true;
                     }
                 }
                 continue;
@@ -490,6 +549,13 @@ impl VoiceAssetsCoordinator {
             {
                 Ok(_) => {
                     installed_any = true;
+                    let mut guard = self
+                        .active_ops
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(ActiveAssetOp::Downloading { completed, .. }) = guard.get_mut(id) {
+                        *completed = true;
+                    }
                 }
                 Err(AssetError::Cancelled) => {
                     outcome = Ok(VoiceAssetActionResult {
@@ -512,35 +578,6 @@ impl VoiceAssetsCoordinator {
             self.invalidate_engine_cache();
         }
         outcome
-    }
-
-    /// Cancel an active download for a single asset or bundle.
-    pub fn cancel(&self, target_id: &str) -> Result<VoiceAssetActionResult, String> {
-        let asset_ids = self.expand_target_ids(target_id)?;
-        let mut cancelled_any = false;
-        let guard = self
-            .active_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut seen = HashSet::new();
-        for id in &asset_ids {
-            if seen.insert(id.as_str())
-                && let Some(ActiveAssetOp::Downloading { cancel, .. }) = guard.get(id)
-            {
-                cancel.cancel();
-                cancelled_any = true;
-            }
-        }
-        Ok(VoiceAssetActionResult {
-            asset_id: target_id.trim().to_owned(),
-            status: if cancelled_any {
-                "cancelling".into()
-            } else {
-                "idle".into()
-            },
-            freed_bytes: 0,
-            message: None,
-        })
     }
 
     /// Remove a single installed asset or bundle and return reclaimed disk space.
@@ -721,6 +758,7 @@ mod tests {
             sha256: sha,
             expected_bytes: bytes.len() as u64,
             platform: None,
+            archive_extract: None,
         }
     }
 
@@ -886,7 +924,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_cancel_idle_and_unknown_asset_behave_cleanly() {
+    async fn coordinator_rejects_unknown_asset_and_reports_managed_ort_metadata() {
         let root = tempfile::tempdir().unwrap();
         let mirror = tempfile::tempdir().unwrap();
         let coordinator = VoiceAssetsCoordinator::with_root_and_source(
@@ -895,11 +933,22 @@ mod tests {
             Arc::new(LocalFileAssetSource::new(mirror.path())),
         );
 
-        let idle = coordinator.cancel(WHISPER_BASE_INT8_MODEL_ID).unwrap();
-        assert_eq!(idle.status, "idle");
-
-        let err = coordinator.cancel("nonexistent-asset").unwrap_err();
+        let err = coordinator
+            .install(
+                "nonexistent-asset",
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
         assert!(err.contains("Unknown voice asset"));
+
+        let status = coordinator.status(false).await.unwrap();
+        assert_eq!(
+            status.ort_runtime.managed_asset_id.as_deref(),
+            Some(ONNX_RUNTIME_ASSET_ID)
+        );
+        assert!(!status.ort_runtime.loaded);
     }
 
     #[tokio::test]
@@ -915,14 +964,16 @@ mod tests {
             source.clone(),
         ));
 
-        // 1. Mid-bundle cancel while downloading decoder (encoder already installed)
+        // 1. Mid-bundle cancel while downloading decoder via the original request CancellationToken
+        let install_cancel = CancellationToken::new();
         let coord_clone = coordinator.clone();
+        let cancel_clone = install_cancel.clone();
         let handle = tokio::spawn(async move {
             coord_clone
                 .install(
                     WHISPER_BASE_INT8_MODEL_ID,
                     maka_network::Policy::default(),
-                    CancellationToken::new(),
+                    cancel_clone,
                 )
                 .await
         });
@@ -945,8 +996,7 @@ mod tests {
                 .is_err()
         );
 
-        let cancel_res = coordinator.cancel(WHISPER_BASE_INT8_MODEL_ID).unwrap();
-        assert_eq!(cancel_res.status, "cancelling");
+        install_cancel.cancel();
         let install_res = handle.await.unwrap().unwrap();
         assert_eq!(install_res.status, "cancelled");
         assert_eq!(
@@ -1159,17 +1209,26 @@ mod tests {
             coordinator.active_ops.lock().unwrap().is_empty(),
             "active_ops reservation must be released immediately on drop"
         );
-        // Staging directory must have no leftover staging files after drop
+        // Off-executor blocking staging cleanup must remove the .part file cleanly
         let staging_dir = root.path().join(STAGING_DIR_NAME);
-        if staging_dir.exists() {
-            let leftovers: Vec<_> = fs::read_dir(&staging_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let leftovers: Vec<_> = if staging_dir.exists() {
+                fs::read_dir(&staging_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if leftovers.is_empty() {
+                break;
+            }
             assert!(
-                leftovers.is_empty(),
-                "no staging files should remain after dropped install"
+                std::time::Instant::now() < deadline,
+                "off-executor staging cleanup did not remove leftover files: {leftovers:?}"
             );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 }

@@ -139,27 +139,22 @@ pub(crate) async fn voice_asset_install(
 ) -> Result<Value, String> {
     let req: VoiceAssetActionInput =
         serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    let network_policy = match store.network_configuration().await {
-        Ok(network) => {
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .await
-                .unwrap_or_default()
-        }
-        Err(_) => maka_network::Policy::default(),
-    };
+    let network = store
+        .network_configuration()
+        .await
+        .map_err(|_| "settings_store_unavailable".to_string())?;
+    let network_policy =
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
+            .map_err(|error| match error {
+                maka_network::Error::ProxyDiscovery(_) => {
+                    "System proxy discovery failed".to_string()
+                }
+                _ => "Invalid network configuration".to_string(),
+            })?;
     let result = voice_assets
         .install(&req.asset_id, network_policy, cancellation)
         .await?;
-    encode(result)
-}
-
-pub(crate) async fn voice_asset_cancel(
-    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
-    input: Value,
-) -> Result<Value, String> {
-    let req: VoiceAssetActionInput =
-        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    let result = voice_assets.cancel(&req.asset_id)?;
     encode(result)
 }
 
