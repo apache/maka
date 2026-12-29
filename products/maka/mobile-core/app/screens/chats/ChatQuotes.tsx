@@ -24,6 +24,8 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  platform,
+  windowSize,
   reduceMotion,
   Image,
   List,
@@ -55,7 +57,12 @@ import {
   type AttachmentPreview,
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
-import { collectReplyImages, replyMarkdownInput, type GalleryTile } from './replyGallery';
+import {
+  collectReplyImages,
+  fitReplyImage,
+  replyMarkdownInput,
+  type GalleryTile,
+} from './replyGallery';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -98,21 +105,24 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { source: ReplyImageSource; name: string; context: TextViewImageContext },
+  props: ReplyImages & { source: ReplyImageSource; name: string; context?: TextViewImageContext },
 ) {
   const loaded = props.inlineImage(() => props.source);
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
-  const linked = () => props.context.link != null;
+  const linked = () => props.context?.link != null;
   // Inline attachments are measured without a paragraph width constraint.
   const thumbnail = () =>
-    props.context.flow === 'inline'
+    props.context?.flow === 'inline'
       ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
       : undefined;
-  const frame = () => ({
-    width: thumbnail() ?? size()?.width,
-    height: thumbnail(),
-    maxWidth: '100%' as const,
+  const block = platform.os === 'ios' && props.context?.flow !== 'inline';
+  const available = signal(0);
+  const frame = computed(() => {
+    const image = size();
+    if (!block || !image)
+      return { width: thumbnail() ?? image?.width, height: thumbnail(), maxWidth: '100%' as const };
+    return fitReplyImage(image, available(), windowSize().height * 0.45);
   });
   const displayed = signal<string>();
   const imageDrag = chatDrag(() => {
@@ -120,18 +130,16 @@ function ReplyImage(
     if (url && url === loaded()?.url && !linked()) return { image: url };
   });
   const failed = signal<string | undefined>(undefined);
-  const zoomSource = () =>
-    loaded()?.url && loaded()?.url !== failed() && !linked()
-      ? 'reply-image-' + instance
-      : undefined;
+  const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const zoomSource = () => (imageUrl() && !linked() ? 'reply-image-' + instance : undefined);
   const open = () =>
     props.onPreviewImage({
       zoomSource: zoomSource(),
       location: { kind: 'remote', source: props.source },
     });
   const file = () => {
-    const url = loaded()?.url;
-    if (!url || failed() === url) return;
+    const url = imageUrl();
+    if (!url) return;
     const source = props.source;
     if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
     const actions = props.imageActions?.(source.id, url);
@@ -139,7 +147,7 @@ function ReplyImage(
   };
   const content = () => (
     <If
-      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      when={imageUrl()}
       else={
         <Text
           style={{
@@ -164,10 +172,12 @@ function ReplyImage(
             failed.set(url());
           }}
           style={{
-            width: '100%',
+            width: block ? frame().width : '100%',
             maxWidth: '100%',
-            height: thumbnail(),
-            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            height: frame().height,
+            aspectRatio:
+              !block && !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            borderRadius: block ? 12 : 0,
             objectFit: 'contain',
             pointerEvents: 'none',
           }}
@@ -178,17 +188,55 @@ function ReplyImage(
   return (
     <View
       ref={imageDrag}
+      onLayout={block ? ({ bounds }) => available.set(bounds.size.width) : undefined}
       style={{
+        width: block ? '100%' : undefined,
         maxWidth: '100%',
         alignItems: 'flex-start',
         pointerEvents: linked() ? 'none' : undefined,
       }}
     >
-      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+      <If
+        when={!linked()}
+        else={
+          <View style={frame()}>
+            {content()}
+            <If
+              when={
+                block &&
+                imageUrl() &&
+                (frame().width ?? 0) >= spacing.rowMinHeight &&
+                (frame().height ?? 0) >= spacing.rowMinHeight
+              }
+            >
+              <View
+                style={{
+                  position: 'absolute',
+                  bottom: 6,
+                  right: 6,
+                  backgroundColor: token('image-viewer-glass'),
+                  width: 26,
+                  height: 26,
+                  borderRadius: 13,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="link" color={token('image-viewer-foreground')} size={14} />
+              </View>
+            </If>
+          </View>
+        }
+      >
         <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
           <Button
             accessibilityLabel={tr('Preview {name}', { name: props.name })}
-            style={{ ...frame(), minHeight: spacing.rowMinHeight, alignItems: 'flex-start' }}
+            style={{
+              ...frame(),
+              minHeight: spacing.rowMinHeight,
+              minWidth: block ? Math.min(available(), spacing.rowMinHeight) : undefined,
+              alignItems: 'flex-start',
+            }}
             onPress={open}
           >
             {content()}
@@ -244,6 +292,7 @@ function GalleryThumbnail(props: {
   open: () => void;
   onShareFile?: (path: string) => void;
 }) {
+  const label = () => props.tile.label || tr('Original image');
   const address = computed(() => (props.visible ? props.tile.source : undefined));
   const loaded = props.media.inlineImage(address);
   const file = () => {
@@ -259,9 +308,9 @@ function GalleryThumbnail(props: {
     if (actions) return { url, ...actions };
   };
   return (
-    <AttachmentMenu name={props.tile.label} image={loaded()?.url} file={file()} open={props.open}>
+    <AttachmentMenu name={label()} image={loaded()?.url} file={file()} open={props.open}>
       <Button
-        accessibilityLabel={tr('Preview {name}', { name: props.tile.label })}
+        accessibilityLabel={tr('Preview {name}', { name: label() })}
         onPress={props.open}
         style={{ width: 104, gap: 5 }}
       >
@@ -296,7 +345,7 @@ function GalleryThumbnail(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {props.tile.label}
+          {label()}
         </Text>
       </Button>
     </AttachmentMenu>
@@ -323,7 +372,11 @@ export function ReplyMarkdown(
     /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
   const gallery = computed(() =>
     candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options), resolve)
+      ? collectReplyImages(
+          TextView.parse(props.body, props.options),
+          resolve,
+          platform.os === 'ios',
+        )
       : undefined,
   );
   const open = (source: ReplyImageSource, zoomSource?: string) =>
@@ -354,7 +407,33 @@ export function ReplyMarkdown(
       }
       renderCustom={(node) => {
         const group = gallery()?.groups[Number(node.attributes?.group)];
-        if (node.name !== 'reply-gallery' || !group) return null;
+        if (!group || (node.name !== 'reply-gallery' && node.name !== 'reply-photos')) return null;
+        if (node.name === 'reply-photos' && group.length <= 4) {
+          return (
+            <View
+              style={{
+                display: 'grid',
+                gridTemplateColumns:
+                  group.length === 3 ? 'repeat(3, minmax(0, 1fr))' : 'repeat(2, minmax(0, 1fr))',
+                gap: 4,
+                width: '100%',
+                maxWidth: group.length === 4 ? 260 : 392,
+              }}
+            >
+              <Each of={group} key={(_, i) => i}>
+                {(tile) => (
+                  <ReplyImage
+                    source={tile().source}
+                    name={tile().label || tr('Original image')}
+                    inlineImage={props.media!.inlineImage}
+                    imageActions={props.media!.imageActions}
+                    onPreviewImage={(request) => open(tile().source, request.zoomSource)}
+                  />
+                )}
+              </Each>
+            </View>
+          );
+        }
         const visible = signal(new Set<number>());
         return (
           <List
