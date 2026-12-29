@@ -547,7 +547,7 @@ mod helper_tests {
                     output_hint: "from ref",
                 });
                 generatedImage({
-                    image_url: "data:image/png;base64,AA==",
+                    image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
                     output_hint: "from url",
                 });
                 "#
@@ -565,5 +565,68 @@ mod helper_tests {
         assert!(matches!(&outputs[1], CellOutput::Text { text } if text == "from ref"));
         assert!(matches!(outputs[2], CellOutput::Media { .. }));
         assert!(matches!(&outputs[3], CellOutput::Text { text } if text == "from url"));
+    }
+
+    #[tokio::test]
+    async fn js_image_helper_rejects_empty_and_truncated_jpeg_as_recoverable_errors() {
+        let executor = CodeExecutor::new(CellLimits::default()).unwrap();
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let caught = executor
+            .execute_with_context(
+                r#"
+                const errors = [];
+                for (const sample of [
+                    "data:image/jpeg;base64,",
+                    "data:image/jpeg;base64,/9j/4AAQ",
+                    { type: "image", mimeType: "image/jpeg", data: "" },
+                    { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ" },
+                ]) {
+                    try {
+                        image(sample);
+                        throw new Error("expected failure");
+                    } catch (err) {
+                        errors.push(String(err.message));
+                    }
+                }
+                text(JSON.stringify(errors));
+                "#
+                .into(),
+                Arc::new(EmptyTools),
+                CancellationToken::new(),
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(caught, CellResult::Success { .. }), "{caught:?}");
+        let outputs = context.take_output();
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            CellOutput::Text { text } => {
+                let errors: Vec<String> = serde_json::from_str(text).unwrap();
+                assert_eq!(errors.len(), 4);
+                assert!(errors.iter().all(|msg| !msg.contains("expected failure")));
+            }
+            other => panic!("expected only summary text output, got {other:?}"),
+        }
+
+        let uncaught_ctx = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let uncaught = executor
+            .execute_with_context(
+                r#"image("data:image/jpeg;base64,/9j/4AAQ");"#.into(),
+                Arc::new(EmptyTools),
+                CancellationToken::new(),
+                uncaught_ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                uncaught,
+                CellResult::Failure { ref error, .. }
+                    if error.kind == maka_code_runtime::CellDiagnosticKind::ExecutionError
+            ),
+            "{uncaught:?}"
+        );
+        assert!(uncaught_ctx.take_output().is_empty());
     }
 }

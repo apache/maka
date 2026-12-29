@@ -77,7 +77,7 @@ pub(crate) async fn evaluate(
         let nextTimer = 0;
         const media = (type, value, detail) => {{
             if (typeof value === "string") {{
-                const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={{0,2}})$/.exec(value);
+                const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={{0,2}})$/.exec(value);
                 if (!match || !match[1].startsWith(type + "/")) throw new ErrorClass("expected a base64 data URL");
                 value = {{type, mimeType:match[1],data:match[2]}};
             }}
@@ -111,7 +111,7 @@ pub(crate) async fn evaluate(
                 }}
                 const target = value?.video_url ?? value;
                 if (typeof target === "string") {{
-                    const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={{0,2}})$/.exec(target);
+                    const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={{0,2}})$/.exec(target);
                     if (!match || !match[1].startsWith("video/"))
                         throw new ErrorClass("expected a base64 video data URL");
                     check(emit({{kind:"media",content:{{type:"resource",uri:"maka://inline-video",mimeType:match[1],blob:match[2]}}}}));

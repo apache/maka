@@ -508,6 +508,11 @@ fn file_data(data: FileData, media_type: String, detail: Option<ImageDetail>) ->
         provider_options: detail.map(|detail| json!({"openai":{"imageDetail":detail}})),
     }
 }
+fn omitted_cell_media_notice(kind: &str, mime_type: Option<&str>, reason: &str) -> ContentPart {
+    ContentPart::text(maka_agent_facts::tool_output::omitted_cell_media_notice(
+        kind, mime_type, reason,
+    ))
+}
 fn project_media(
     media: ContentBlock,
     detail: Option<ImageDetail>,
@@ -519,33 +524,39 @@ fn project_media(
     match media {
         ContentBlock::Text { text } => content.push(ContentPart::text(text)),
         ContentBlock::Image { data, mime_type } => {
-            if !mime_type.starts_with("image/") {
-                return Err(invalid("Cell image has a non-image MIME"));
+            match maka_agent_facts::tool_output::validate_image_base64(&data, &mime_type) {
+                Ok((normalized_mime, _)) => {
+                    content.push(if modalities.image {
+                        file(data, normalized_mime, detail)
+                    } else {
+                        ContentPart::text(crate::history::images::no_vision(language))
+                    });
+                }
+                Err(reason) => {
+                    content.push(omitted_cell_media_notice("image", Some(&mime_type), reason));
+                }
             }
-            validate_base64(&data)?;
-            content.push(if modalities.image {
-                file(data, mime_type, detail)
-            } else {
-                ContentPart::text(crate::history::images::no_vision(language))
-            });
         }
         ContentBlock::Audio { data, mime_type } => {
-            if !maka_agent_facts::tool_output::audio::valid_mime(&mime_type) {
-                return Err(invalid("Cell audio has an invalid MIME"));
+            match maka_agent_facts::tool_output::validate_audio_base64(&data, &mime_type) {
+                Ok((normalized_mime, _)) => {
+                    content.push(if modalities.audio {
+                        file(data, normalized_mime, None)
+                    } else {
+                        ContentPart::text(crate::history::images::unsupported_media_notice(
+                            language,
+                            &normalized_mime,
+                            None,
+                            None,
+                            None,
+                            media_projection.video_view_available,
+                        ))
+                    });
+                }
+                Err(reason) => {
+                    content.push(omitted_cell_media_notice("audio", Some(&mime_type), reason));
+                }
             }
-            validate_base64(&data)?;
-            content.push(if modalities.audio {
-                file(data, mime_type, None)
-            } else {
-                ContentPart::text(crate::history::images::unsupported_media_notice(
-                    language,
-                    &mime_type,
-                    None,
-                    None,
-                    None,
-                    media_projection.video_view_available,
-                ))
-            });
         }
         ContentBlock::Resource {
             uri,
@@ -560,20 +571,49 @@ fn project_media(
                 content.push(ContentPart::text(text));
             }
             if let Some(blob) = blob {
-                validate_base64(&blob)?;
                 match mime_type {
-                    Some(mime) if !modalities.allows_mime(&mime) => content.push(
-                        ContentPart::text(crate::history::images::unsupported_media_notice(
-                            language,
-                            &mime,
-                            None,
-                            None,
-                            Some(&uri),
-                            media_projection.video_view_available,
-                        )),
-                    ),
-                    Some(mime) => content.push(file(blob, mime, detail)),
-                    None => content.push(ContentPart::text(json!({"blob":blob}).to_string())),
+                    Some(mime) => {
+                        let normalized = maka_agent_facts::attachment::normalize_media_mime(&mime);
+                        let validated = if normalized.starts_with("image/") {
+                            maka_agent_facts::tool_output::validate_image_base64(&blob, &normalized)
+                                .map(|(mime, _)| mime)
+                        } else if normalized.starts_with("audio/") {
+                            maka_agent_facts::tool_output::validate_audio_base64(&blob, &normalized)
+                                .map(|(mime, _)| mime)
+                        } else if normalized.starts_with("video/") {
+                            maka_agent_facts::tool_output::validate_video_base64(&blob, &normalized)
+                                .map(|(mime, _)| mime)
+                        } else {
+                            maka_agent_facts::tool_output::decode_strict_base64(&blob)
+                                .map(|_| mime.clone())
+                        };
+                        match validated {
+                            Ok(mime) if !modalities.allows_mime(&mime) => {
+                                content.push(ContentPart::text(
+                                    crate::history::images::unsupported_media_notice(
+                                        language,
+                                        &mime,
+                                        None,
+                                        None,
+                                        Some(&uri),
+                                        media_projection.video_view_available,
+                                    ),
+                                ))
+                            }
+                            Ok(mime) => content.push(file(blob, mime, detail)),
+                            Err(reason) => content.push(omitted_cell_media_notice(
+                                "resource",
+                                Some(&mime),
+                                reason,
+                            )),
+                        }
+                    }
+                    None => match maka_agent_facts::tool_output::decode_strict_base64(&blob) {
+                        Ok(_) => content.push(ContentPart::text(json!({"blob":blob}).to_string())),
+                        Err(reason) => {
+                            content.push(omitted_cell_media_notice("resource", None, reason));
+                        }
+                    },
                 }
             }
         }
@@ -586,16 +626,6 @@ fn project_media(
     }
     Ok(())
 }
-fn validate_base64(data: &str) -> Result<(), RunError> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|error| invalid(error.to_string()))?;
-    if bytes.is_empty() {
-        return Err(invalid("Cell media is empty"));
-    }
-    Ok(())
-}
 fn invalid(message: impl Into<String>) -> RunError {
     RunError::InvalidInput(message.into())
 }
@@ -604,5 +634,181 @@ fn check(cancellation: &CancellationToken) -> Result<(), RunError> {
         Err(RunError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::configuration::InputModalities;
+
+    const VALID_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn project_media_degrades_empty_and_corrupt_media_while_preserving_valid_parts() {
+        let projection = crate::preparation::MediaProjection::new(
+            InputModalities {
+                image: true,
+                audio: true,
+                video: true,
+                pdf: true,
+            },
+            false,
+        );
+        let mut content = Vec::new();
+        project_media(
+            ContentBlock::Text {
+                text: "before".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("text succeeds");
+        project_media(
+            ContentBlock::Image {
+                data: String::new(),
+                mime_type: "image/jpeg".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("empty jpeg degrades instead of killing run");
+        project_media(
+            ContentBlock::Image {
+                data: "/9j/4AAQ".into(),
+                mime_type: "image/jpeg".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("truncated jpeg degrades instead of killing run");
+        project_media(
+            ContentBlock::Audio {
+                data: String::new(),
+                mime_type: "audio/wav".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("empty audio degrades instead of killing run");
+        project_media(
+            ContentBlock::Resource {
+                uri: "maka://inline-video".into(),
+                mime_type: Some("video/mp4".into()),
+                text: None,
+                blob: Some(String::new()),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("empty video resource degrades instead of killing run");
+        project_media(
+            ContentBlock::Image {
+                data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".into(),
+                mime_type: "image/png".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("24-byte truncated png degrades instead of killing run");
+        project_media(
+            ContentBlock::Image {
+                data: "AAAAGGZ0eXBhdmlmAAAAAGF2aWZtaWYxAAAAMG1ldGEAAAAAAAAAJOppcnAAAAAcaXBjbxAAABRpc3BlAAAAAAAAAAEAAAAB".into(),
+                mime_type: "image/avif".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("non-preparable avif degrades instead of killing run");
+        project_media(
+            ContentBlock::Audio {
+                data: VALID_PNG_B64.into(),
+                mime_type: "audio/wav".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("png bytes disguised as audio/wav degrade instead of killing run");
+        project_media(
+            ContentBlock::Resource {
+                uri: "maka://inline-image".into(),
+                mime_type: Some("image/png; charset=binary".into()),
+                text: None,
+                blob: Some(VALID_PNG_B64.into()),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("parameterized valid png resource succeeds");
+        project_media(
+            ContentBlock::Image {
+                data: VALID_PNG_B64.into(),
+                mime_type: "image/png".into(),
+            },
+            None,
+            Language::EN,
+            projection,
+            &mut content,
+        )
+        .expect("valid png succeeds");
+
+        assert!(matches!(
+            &content[0],
+            ContentPart::Text { text, .. } if text == "before"
+        ));
+        assert!(matches!(
+            &content[1],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell image")
+        ));
+        assert!(matches!(
+            &content[2],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell image")
+        ));
+        assert!(matches!(
+            &content[3],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell audio")
+        ));
+        assert!(matches!(
+            &content[5],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell resource")
+        ));
+        assert!(matches!(
+            &content[6],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell image")
+        ));
+        assert!(matches!(
+            &content[7],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell image")
+        ));
+        assert!(matches!(
+            &content[8],
+            ContentPart::Text { text, .. } if text.contains("Omitted invalid cell audio")
+        ));
+        assert!(matches!(
+            &content[10],
+            ContentPart::File { media_type, .. } if media_type == "image/png"
+        ));
+        assert!(matches!(
+            content.last(),
+            Some(ContentPart::File { media_type, .. }) if media_type == "image/png"
+        ));
     }
 }
