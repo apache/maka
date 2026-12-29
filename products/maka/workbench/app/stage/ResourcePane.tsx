@@ -54,7 +54,7 @@ import { Icon } from '../Icon';
 import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
-import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
+import { createImageCanvas, type OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
 import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
@@ -79,13 +79,15 @@ import {
   quietHoverStyle,
   radius,
   shortcut,
+  singleLineText,
   stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
-import { CompactStageHeader } from './CompactStageHeader';
+import { CompactStageHeader, type StageTabDisplay } from './CompactStageHeader';
+import { buildImageTabLabels } from './imagePreviewCore';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
@@ -295,14 +297,28 @@ export function ResourcePane(props: {
     }
   };
 
-  const tabDisplayTitle = (tab: ReturnType<typeof tabs>[number]): string => {
+  const imageTabLabels = computed(() => buildImageTabLabels(tabs(), tr('Original image')));
+
+  const tabDisplayParts = (tab: ReturnType<typeof tabs>[number]): StageTabDisplay => {
+    if (tab.kind === 'image') {
+      const label = imageTabLabels().get(tab.instance);
+      const base = label?.base ?? (tab.image.title?.trim() || tr('Original image'));
+      return { text: base, badge: label?.badge ?? null, full: label?.full ?? base };
+    }
     if (tab.kind === 'stage') {
       const meta = tab.meta();
-      return meta.title + (meta.dirty ? ' •' : '');
+      const text = meta.title + (meta.dirty ? ' •' : '');
+      return { text, badge: null, full: text };
     }
-    if (tab.kind === 'pr' || tab.kind === 'image' || tab.kind === 'media') return tab.title;
-    if (tab.kind === 'diff') return basenameLabel(tab.model.target.title);
-    return basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
+    if (tab.kind === 'pr' || tab.kind === 'media') {
+      return { text: tab.title, badge: null, full: tab.title };
+    }
+    if (tab.kind === 'diff') {
+      const text = basenameLabel(tab.model.target.title);
+      return { text, badge: null, full: text };
+    }
+    const text = basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
+    return { text, badge: null, full: text };
   };
 
   const tabIcon = (tab: ReturnType<typeof tabs>[number]): Parameters<typeof Icon>[0]['name'] => {
@@ -669,12 +685,13 @@ export function ResourcePane(props: {
                 <Each of={tabs()} key={(tab) => tab.instance}>
                   {(tab, idx) => {
                     const selected = () => resources.active() === tab().instance;
-                    const shortTitle = () => tabDisplayTitle(tab());
+                    const parts = () => tabDisplayParts(tab());
+                    const tabLabel = () => (tab().kind === 'image' ? parts().full : tab().title);
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
                     const draggable = () => tabs().length > 1 || fileDrop(tab()) !== null;
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
-                      label: shortTitle(),
+                      label: parts().full,
                       icon: tabIcon(tab()),
                       disabled: !draggable(),
                     }));
@@ -711,9 +728,9 @@ export function ResourcePane(props: {
                               instance: tab().instance,
                             })}
                             accessibilityLabel={tr('Preview {name}', {
-                              name: tab().title,
+                              name: tabLabel(),
                             })}
-                            tooltip={textTooltip(() => tab().title, 'bottom')}
+                            tooltip={textTooltip(tabLabel, 'bottom')}
                             style={{
                               minHeight: platform.idiom === 'terminal' ? 26 : 24,
                               height: platform.idiom === 'terminal' ? 26 : 24,
@@ -750,11 +767,23 @@ export function ResourcePane(props: {
                                   flexShrink: 1,
                                   minWidth: 0,
                                 },
-                                { numberOfLines: 1 },
+                                singleLineText,
                               ]}
                             >
-                              {shortTitle()}
+                              {parts().text}
                             </Text>
+                            <If when={Boolean(parts().badge)}>
+                              <Text
+                                style={{
+                                  ...captionTextStyle,
+                                  fontFamily: 'monospace',
+                                  color: C.muted,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {parts().badge!}
+                              </Text>
+                            </If>
                           </Tab>
                         </View>
                         <Button
@@ -763,9 +792,9 @@ export function ResourcePane(props: {
                             instance: tab().instance,
                           })}
                           accessibilityLabel={tr('Close {name}', {
-                            name: tab().title,
+                            name: tabLabel(),
                           })}
-                          tooltip={closeTabTooltip(() => tab().title, selected)}
+                          tooltip={closeTabTooltip(tabLabel, selected)}
                           style={{
                             width: 22,
                             height: 22,
@@ -975,7 +1004,7 @@ export function ResourcePane(props: {
             docked={props.docked}
             attachFirstControl={attachFirstControl}
             sectionMeta={sectionMeta}
-            tabDisplayTitle={tabDisplayTitle}
+            tabDisplayParts={tabDisplayParts}
             tabIcon={tabIcon}
           />
         </If>
@@ -1283,7 +1312,17 @@ export function ResourcePane(props: {
             );
           return (
             <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-              <OriginalImage image={current.image} openImageViewer={openImageViewer} />
+              <OriginalImage
+                image={current.image}
+                displayTitle={() => tabDisplayParts(current).full}
+                active={() =>
+                  visible() &&
+                  !resources.blocked() &&
+                  resources.imageViewer() === null &&
+                  resources.overlays().length === 0
+                }
+                openImageViewer={openImageViewer}
+              />
             </View>
           );
         }}
@@ -1314,24 +1353,195 @@ export function ResourcePane(props: {
   );
 }
 
+function OriginalImageCanvas(props: {
+  uri: string;
+  displayTitle(): string;
+  active(): boolean;
+  onError(message: string): void;
+  openImageViewer: OpenImageViewer;
+}) {
+  const resolvedUri = signal<string | null>(null);
+  let mounted = true;
+  let fullscreenButton: ViewRef | undefined;
+  cleanup(() => {
+    mounted = false;
+  });
+  const canvas = createImageCanvas(() => ({ uri: props.uri, title: props.displayTitle() }), {
+    inline: true,
+    loaded(_value, resolved) {
+      if (!mounted) return;
+      if (resolved) resolvedUri.set(resolved);
+    },
+    failed(message) {
+      if (mounted) props.onError(message);
+    },
+  });
+  effect(() => {
+    if (!props.active() || !canvas.size() || hasOpenModalSurface()) return;
+    const uri = props.uri;
+    const unbind = keymap.bind(
+      {
+        plus: () => canvas.control({ uri, kind: 'in' }),
+        'shift+plus': () => canvas.control({ uri, kind: 'in' }),
+        minus: () => canvas.control({ uri, kind: 'out' }),
+        '0': () => canvas.control({ uri, kind: 'fit' }),
+        '1': () => canvas.control({ uri, kind: 'actual' }),
+      },
+      { when: 'notEditing', repeat: true },
+    );
+    cleanup(unbind);
+  });
+  const openFullscreen = () => {
+    const dimensions = canvas.size();
+    if (!mounted || !dimensions) return;
+    const original = fullscreenButton;
+    props.openImageViewer(
+      {
+        uri: resolvedUri() ?? props.uri,
+        width: dimensions.width,
+        height: dimensions.height,
+        title: props.displayTitle(),
+      },
+      () => {
+        if (!mounted || !original || fullscreenButton !== original) return false;
+        original.focus();
+        return true;
+      },
+    );
+  };
+  const controlButtonStyle = () => ({
+    width: 28,
+    height: 28,
+    borderRadius: radius(8),
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+    flexShrink: 0,
+  });
+  return (
+    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
+      <canvas.Canvas />
+      <View
+        testID="image-preview-footer"
+        style={{
+          height: 32,
+          flexShrink: 0,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+        }}
+      >
+        <Text
+          testID="image-preview-dimensions"
+          style={[
+            {
+              ...captionTextStyle,
+              fontFamily: 'monospace',
+              flex: 1,
+              minWidth: 0,
+              color: C.muted,
+            },
+            singleLineText,
+          ]}
+        >
+          {canvas.size() ? `${canvas.size()!.width} × ${canvas.size()!.height}` : ''}
+        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+          <Button
+            pressScale="icon"
+            accessibilityLabel={tr('Zoom image out')}
+            tooltip={textTooltip(() => shortcut(tr('Zoom image out'), 'minus'))}
+            disabled={!canvas.size()}
+            onPress={() => canvas.control({ uri: props.uri, kind: 'out' })}
+            style={controlButtonStyle()}
+          >
+            <Icon name="minus" size={14} color={C.secondary} />
+          </Button>
+          <Button
+            testID="image-preview-zoom-toggle"
+            accessibilityLabel={
+              canvas.nextToggleKind() === 'actual'
+                ? tr('Show image at actual size')
+                : tr('Fit image to window')
+            }
+            tooltip={textTooltip(() =>
+              canvas.nextToggleKind() === 'actual'
+                ? shortcut(tr('Show image at actual size'), '1')
+                : shortcut(tr('Fit image to window'), '0'),
+            )}
+            disabled={!canvas.size()}
+            onPress={canvas.toggleZoom}
+            style={{
+              height: 28,
+              minWidth: 48,
+              paddingHorizontal: 6,
+              borderRadius: radius(8),
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Text
+              style={{
+                ...captionTextStyle,
+                fontFamily: 'monospace',
+                color: C.secondary,
+              }}
+            >
+              {canvas.size() ? `${canvas.zoomPercent()}%` : ''}
+            </Text>
+          </Button>
+          <Button
+            pressScale="icon"
+            accessibilityLabel={tr('Zoom image in')}
+            tooltip={textTooltip(() => shortcut(tr('Zoom image in'), 'plus'))}
+            disabled={!canvas.size()}
+            onPress={() => canvas.control({ uri: props.uri, kind: 'in' })}
+            style={controlButtonStyle()}
+          >
+            <Icon name="plus" size={14} color={C.secondary} />
+          </Button>
+          <View
+            style={{
+              width: 1,
+              height: 14,
+              backgroundColor: C.lineSoft,
+              marginHorizontal: 2,
+              flexShrink: 0,
+            }}
+          />
+          <Button
+            ref={(node) => {
+              fullscreenButton = node;
+            }}
+            pressScale="icon"
+            accessibilityLabel={tr('Open image full screen')}
+            tooltip={textTooltip(() => tr('Open full screen'))}
+            disabled={!canvas.size()}
+            onPress={openFullscreen}
+            style={controlButtonStyle()}
+          >
+            <Icon name="expand" size={14} color={C.secondary} />
+          </Button>
+        </View>
+      </View>
+    </View>
+  );
+}
+
 function OriginalImage(props: {
   image: Pick<ImagePreview, 'uri'> & {
     title?: string;
     externalUrl?: string;
     hostname?: string;
   };
+  displayTitle(): string;
+  active(): boolean;
   openImageViewer: OpenImageViewer;
 }) {
   const host = useHost();
   const error = signal('');
   const attempt = signal(0);
-  const size = signal<{ width: number; height: number } | null>(null);
-  const resolvedUri = signal<string | null>(null);
-  let mounted = true;
-  cleanup(() => {
-    mounted = false;
-  });
-  const displayTitle = () => props.image.title || tr('Original image');
+  const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
   const openExternal = () => {
     const url = props.image.externalUrl;
     if (!url) return;
@@ -1345,45 +1555,47 @@ function OriginalImage(props: {
   };
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
-              { numberOfLines: 1 },
-            ]}
-          >
-            {props.image.title || tr('Image preview')}
-          </Text>
-          <If when={Boolean(props.image.hostname)}>
+      <If when={showSourceHeader()}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
-              tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
-              style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+              style={[
+                { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+                { numberOfLines: 1 },
+              ]}
             >
-              {props.image.hostname!}
+              {props.displayTitle()}
             </Text>
+            <If when={Boolean(props.image.hostname)}>
+              <Text
+                tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
+                style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+              >
+                {props.image.hostname!}
+              </Text>
+            </If>
+          </View>
+          <If when={Boolean(props.image.externalUrl)}>
+            <Button
+              accessibilityLabel={tr('Open in browser')}
+              tooltip={textTooltip(() => tr('Open in browser'))}
+              onPress={inputAction(openExternal, null)}
+              style={{
+                ...controlStyle(),
+                minHeight: 28,
+                paddingHorizontal: 8,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+              }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="arrow" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
+            </Button>
           </If>
         </View>
-        <If when={Boolean(props.image.externalUrl)}>
-          <Button
-            accessibilityLabel={tr('Open in browser')}
-            tooltip={textTooltip(() => tr('Open in browser'))}
-            onPress={inputAction(openExternal, null)}
-            style={{
-              ...controlStyle(),
-              minHeight: 28,
-              paddingHorizontal: 8,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="arrow" size={13} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
-          </Button>
-        </If>
-      </View>
+      </If>
       <If
         when={!error()}
         else={
@@ -1393,8 +1605,6 @@ function OriginalImage(props: {
             title={error()}
             retry={() => {
               error.set('');
-              size.set(null);
-              resolvedUri.set(null);
               attempt.set(attempt() + 1);
             }}
             secondaryAction={
@@ -1407,36 +1617,15 @@ function OriginalImage(props: {
       >
         <Each of={[attempt()]} key={(n) => n}>
           {() => (
-            <PreviewImageCanvas
+            <OriginalImageCanvas
               uri={props.image.uri}
-              title={displayTitle()}
-              onLoad={(value, resolved) => {
-                if (!mounted) return;
-                size.set(value);
-                if (resolved) resolvedUri.set(resolved);
-              }}
-              onError={(message) => {
-                if (mounted) error.set(message);
-              }}
+              displayTitle={props.displayTitle}
+              active={props.active}
+              onError={(message) => error.set(message)}
+              openImageViewer={props.openImageViewer}
             />
           )}
         </Each>
-        <If when={size()}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-              {size()!.width} × {size()!.height} · {displayTitle()}
-            </Text>
-            <ImageViewerButton
-              open={props.openImageViewer}
-              image={{
-                uri: resolvedUri() ?? props.image.uri,
-                width: size()!.width,
-                height: size()!.height,
-                title: displayTitle(),
-              }}
-            />
-          </View>
-        </If>
       </If>
     </View>
   );

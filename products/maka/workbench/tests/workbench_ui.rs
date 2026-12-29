@@ -28,6 +28,8 @@ mod baka_root_quick_terminal;
 mod baka_workbench;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
+#[path = "workbench_ui/compact_stage_image_preview.rs"]
+mod compact_stage_image_preview;
 #[path = "workbench_ui/composer_paste.rs"]
 mod composer_paste;
 #[path = "workbench_ui/composer_selection.rs"]

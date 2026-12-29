@@ -49,6 +49,7 @@ export type ImagePreview = {
   uri: string;
   width: number;
   height: number;
+  title?: string;
   restoreFocus?(): boolean;
 };
 
@@ -62,6 +63,7 @@ export function ImageThumbnail(props: {
   /** A thumbnail small enough for a one-line row; failures show in its tooltip. */
   mini?: boolean;
   box?: { width: number; height: number };
+  title?: string;
   label?: string;
   tooltip?: string;
   preview(image: ImagePreview): void;
@@ -109,6 +111,7 @@ export function ImageThumbnail(props: {
         source,
         uri,
         ...size()!,
+        ...(props.title ? { title: props.title } : {}),
         restoreFocus: () => {
           if (!alive || !size() || !originalButton || button !== originalButton) return false;
           originalButton.focus();

@@ -17,9 +17,26 @@
  * under the License.
  */
 
-import { inputAction, keymap, platform, Scroll, signal, Text, View, type ViewRef } from 'nsh';
+import {
+  effect,
+  inputAction,
+  keymap,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { Menu, MenuItem, Popover } from 'nsh/base';
-import { compactPanelInsets, inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import {
+  COMPACT_HEADER_BUTTON_RADIUS,
+  COMPACT_HEADER_BUTTON_SIZE,
+  compactPanelInsets,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
+  windowDrag,
+} from '../chrome';
 import { Icon, type IconName } from '../Icon';
 import { tr } from '../locale';
 import { cannotStartTerminal, shellLabel } from '../Terminals';
@@ -30,23 +47,31 @@ import {
   captionTextStyle,
   dropdownMotionProps,
   floatingStyle,
-  IconButton,
+  lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  quietFocusStyle,
   radius,
+  selectedRowStyle,
   singleLineText,
   textTooltip,
 } from '../ui';
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
+
+export type StageTabDisplay = {
+  text: string;
+  badge: string | null;
+  full: string;
+};
 
 export function CompactStageHeader(props: {
   resources: Resources;
   docked: boolean;
   attachFirstControl(node: ViewRef): void;
   sectionMeta(section: StageSectionTab): { icon: IconName; label: string };
-  tabDisplayTitle(tab: ResourceTab): string;
+  tabDisplayParts(tab: ResourceTab): StageTabDisplay;
   tabIcon(tab: ResourceTab): IconName;
 }) {
   const resources = props.resources;
@@ -58,20 +83,38 @@ export function CompactStageHeader(props: {
     const title = shellLabel(model, ref, true).label;
     return model.shellTabs().length > 1 ? `${title} ${index + 1}` : title;
   };
-  const title = () => {
+  const titleParts = (): StageTabDisplay => {
     const active = resources.active();
     if (typeof active === 'number') {
       const tab = resources.activeTab();
-      return tab ? props.tabDisplayTitle(tab) : '';
+      return tab ? props.tabDisplayParts(tab) : { text: '', badge: null, full: '' };
     }
     const current = shell();
-    return current
+    const label = current
       ? shellTitle(current.activeRef, model.shellTabs().indexOf(current))
       : props.sectionMeta(active).label;
+    return { text: label, badge: null, full: label };
   };
+  const itemCount = () => {
+    let total = resources.tabs().length;
+    for (const section of resources.openSections()) {
+      total +=
+        section === 'terminals' && model.shellTabs().length > 0 ? model.shellTabs().length : 1;
+    }
+    return total;
+  };
+  let previousCount = itemCount();
+  effect(() => {
+    const count = itemCount();
+    const droppedToEmpty = previousCount > 0 && count === 0;
+    previousCount = count;
+    if (droppedToEmpty && open()) open.set(false);
+  });
 
   function Position(props: {
     title: string;
+    badge?: string | null;
+    fullTitle?: string;
     icon: IconName;
     selected: boolean;
     disabled?: boolean;
@@ -80,43 +123,107 @@ export function CompactStageHeader(props: {
     select(): void;
     close(): void;
   }) {
+    const accessibleTitle = () => props.fullTitle ?? props.title;
     return (
-      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          minHeight: 32,
+          paddingEnd: 4,
+          borderRadius: radius(8),
+          ...(props.selected ? selectedRowStyle() : {}),
+        }}
+        hoverStyle={props.selected ? undefined : menuRowHoverStyle()}
+      >
         <Button
-          accessibilityLabel={props.title}
-          tooltip={textTooltip(() => props.tooltip ?? props.title)}
+          surface="bare"
+          accessibilityLabel={accessibleTitle()}
+          tooltip={textTooltip(() => props.tooltip ?? accessibleTitle())}
           selected={props.selected}
           disabled={props.disabled}
           onPress={() => {
             open.set(false);
             props.select();
           }}
-          style={{ ...menuRowStyle(), flex: 1, minWidth: 0 }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 32,
+            paddingStart: 8,
+            paddingEnd: 4,
+            paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
+            borderRadius: radius(8),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            gap: 8,
+          }}
+          focusVisibleStyle={quietFocusStyle()}
         >
-          <Icon
-            name={props.selected ? 'check' : props.icon}
-            size={14}
-            color={props.selected ? C.accentText : C.secondary}
-          />
+          <View
+            style={{
+              width: 16,
+              height: 16,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Icon name={props.icon} size={14} color={props.selected ? C.text : C.secondary} />
+          </View>
           <Text
             style={[{ ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 }, singleLineText]}
           >
             {props.title}
           </Text>
+          <If when={Boolean(props.badge)}>
+            <Text
+              style={{
+                ...menuDetailTextStyle,
+                fontFamily: 'monospace',
+                color: C.muted,
+                flexShrink: 0,
+              }}
+            >
+              {props.badge!}
+            </Text>
+          </If>
           <If when={props.quickTerminal}>
             <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{keymap.label('ctrl+`')}</Text>
           </If>
+          <If when={props.selected}>
+            <View
+              testID="compact-stage-selected-check"
+              style={{
+                width: 16,
+                height: 16,
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="check" size={14} color={C.accentText} />
+            </View>
+          </If>
         </Button>
-        <IconButton
-          compact
-          icon="close"
-          label={tr('Close {name}', { name: props.title })}
+        <Button
+          pressScale="icon"
+          accessibilityLabel={tr('Close {name}', { name: accessibleTitle() })}
+          tooltip={textTooltip(() => tr('Close {name}', { name: accessibleTitle() }))}
           disabled={props.disabled}
-          onPress={() => {
-            open.set(false);
-            props.close();
+          onPress={props.close}
+          style={{
+            width: 24,
+            height: 24,
+            borderRadius: radius(6),
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
           }}
-        />
+        >
+          <Icon name="close" size={12} color={C.muted} />
+        </Button>
       </View>
     );
   }
@@ -144,38 +251,43 @@ export function CompactStageHeader(props: {
 
   return (
     <View
+      testID="compact-stage-header"
       desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
       style={{
         height: PANEL_HEADER_HEIGHT,
         flexShrink: 0,
+        borderBottomWidth: lineWidth(),
+        borderBottomColor: C.lineSoft,
         ...compactPanelInsets(props.docked),
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 2,
+        gap: 4,
       }}
     >
       <Popover
         open={open()}
         onOpenChange={(event) => open.set(event.open)}
-        align="end"
+        align="start"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'end')}
-        style={{ flex: 1, minWidth: 0 }}
+        {...dropdownMotionProps('bottom', 'start')}
+        style={{ flexShrink: 1, minWidth: 0, maxWidth: 200 }}
         popupStyle={{ ...floatingStyle(), width: 264 }}
         trigger={
           <Button
             ref={props.attachFirstControl}
-            accessibilityLabel={title()}
-            tooltip={textTooltip(title, 'bottom')}
+            testID="compact-stage-switcher"
+            accessibilityLabel={titleParts().full}
+            tooltip={textTooltip(() => titleParts().full, 'bottom')}
             style={{
-              height: 26,
+              height: COMPACT_HEADER_BUTTON_SIZE,
               minWidth: 0,
+              maxWidth: '100%',
               flexDirection: 'row',
               alignItems: 'center',
-              paddingHorizontal: 5,
-              borderRadius: radius(7),
-              gap: 3,
+              paddingHorizontal: 6,
+              borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+              gap: 4,
             }}
           >
             <Text
@@ -189,83 +301,126 @@ export function CompactStageHeader(props: {
                 singleLineText,
               ]}
             >
-              {title()}
+              {titleParts().text}
             </Text>
+            <If when={Boolean(titleParts().badge)}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontFamily: 'monospace',
+                  color: C.muted,
+                  flexShrink: 0,
+                }}
+              >
+                {titleParts().badge!}
+              </Text>
+            </If>
             <Icon name="down" size={13} color={C.secondary} />
           </Button>
         }
       >
-        <Scroll style={{ maxHeight: 360 }}>
-          <Each of={resources.openSections()} key={(section) => section}>
-            {(section) => (
-              <If
-                when={section() === 'terminals' && model.shellTabs().length > 0}
-                else={
-                  <Position
-                    title={props.sectionMeta(section()).label}
-                    icon={props.sectionMeta(section()).icon}
-                    selected={resources.active() === section()}
-                    quickTerminal={section() === 'terminals' && resources.humanOnlyTerminal()}
-                    select={inputAction(resources.inventory, {
-                      sessionId,
-                      kind: section(),
-                    })}
-                    close={inputAction(resources.closeSection, {
-                      sessionId,
-                      section: section(),
-                    })}
-                  />
-                }
-              >
-                <Each of={model.shellTabs()} key={(tab) => tab.id}>
-                  {(tab, index) => (
+        <View testID="compact-stage-switcher-popup">
+          <If when={itemCount() > 0}>
+            <Scroll style={{ maxHeight: 360 }}>
+              <Each of={resources.openSections()} key={(section) => section}>
+                {(section) => (
+                  <If
+                    when={section() === 'terminals' && model.shellTabs().length > 0}
+                    else={
+                      <Position
+                        title={props.sectionMeta(section()).label}
+                        icon={props.sectionMeta(section()).icon}
+                        selected={resources.active() === section()}
+                        quickTerminal={section() === 'terminals' && resources.humanOnlyTerminal()}
+                        select={inputAction(resources.inventory, {
+                          sessionId,
+                          kind: section(),
+                        })}
+                        close={inputAction(resources.closeSection, {
+                          sessionId,
+                          section: section(),
+                        })}
+                      />
+                    }
+                  >
+                    <Each of={model.shellTabs()} key={(tab) => tab.id}>
+                      {(tab, index) => (
+                        <Position
+                          title={shellTitle(tab().activeRef, index())}
+                          tooltip={shellLabel(model, tab().activeRef).tooltip}
+                          icon="terminal"
+                          selected={shell()?.id === tab().id}
+                          disabled={model.closingAll() || model.closing().has(tab().activeRef)}
+                          quickTerminal={
+                            resources.humanOnlyTerminal() && model.activeTab()?.id === tab().id
+                          }
+                          select={() => {
+                            model.selectTab(tab().id);
+                            if (resources.active() !== 'terminals')
+                              resources.inventory({ sessionId, kind: 'terminals' });
+                          }}
+                          close={() => model.requestCloseTab(tab().id)}
+                        />
+                      )}
+                    </Each>
+                  </If>
+                )}
+              </Each>
+              <Each of={resources.tabs()} key={(tab) => tab.instance}>
+                {(tab) => {
+                  const parts = () => props.tabDisplayParts(tab());
+                  return (
                     <Position
-                      title={shellTitle(tab().activeRef, index())}
-                      tooltip={shellLabel(model, tab().activeRef).tooltip}
-                      icon="terminal"
-                      selected={shell()?.id === tab().id}
-                      disabled={model.closingAll() || model.closing().has(tab().activeRef)}
-                      quickTerminal={
-                        resources.humanOnlyTerminal() && model.activeTab()?.id === tab().id
-                      }
-                      select={() => {
-                        model.selectTab(tab().id);
-                        if (resources.active() !== 'terminals')
-                          resources.inventory({ sessionId, kind: 'terminals' });
-                      }}
-                      close={() => model.requestCloseTab(tab().id)}
+                      title={parts().text}
+                      badge={parts().badge}
+                      fullTitle={parts().full}
+                      icon={props.tabIcon(tab())}
+                      tooltip={tab().kind === 'image' ? parts().full : tab().title}
+                      selected={resources.active() === tab().instance}
+                      select={inputAction(resources.select, {
+                        sessionId: tab().sessionId,
+                        instance: tab().instance,
+                      })}
+                      close={inputAction(resources.closeTab, {
+                        sessionId: tab().sessionId,
+                        instance: tab().instance,
+                      })}
                     />
-                  )}
-                </Each>
-              </If>
-            )}
-          </Each>
-          <Each of={resources.tabs()} key={(tab) => tab.instance}>
-            {(tab) => (
-              <Position
-                title={props.tabDisplayTitle(tab())}
-                icon={props.tabIcon(tab())}
-                tooltip={tab().title}
-                selected={resources.active() === tab().instance}
-                select={inputAction(resources.select, {
-                  sessionId: tab().sessionId,
-                  instance: tab().instance,
-                })}
-                close={inputAction(resources.closeTab, {
-                  sessionId: tab().sessionId,
-                  instance: tab().instance,
-                })}
-              />
-            )}
-          </Each>
-        </Scroll>
+                  );
+                }}
+              </Each>
+            </Scroll>
+            <View testID="compact-stage-new-tab-separator" style={menuSeparatorStyle()} />
+          </If>
+          <Button
+            accessibilityLabel={tr('New tab…')}
+            onPress={() => {
+              open.set(false);
+              resources.openLaunchpad({ sessionId });
+            }}
+            style={menuRowStyle()}
+            focusVisibleStyle={menuRowHoverStyle()}
+          >
+            <View
+              style={{
+                width: 16,
+                height: 16,
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="plus" size={14} color={C.secondary} />
+            </View>
+            <Text
+              style={[{ ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 }, singleLineText]}
+            >
+              {tr('New tab…')}
+            </Text>
+          </Button>
+        </View>
       </Popover>
-      <IconButton
-        compact
-        icon="plus"
-        label={tr('New tab')}
-        onPress={inputAction(resources.openLaunchpad, { sessionId })}
-      />
+      <View style={{ flex: 1, minWidth: 0 }} />
       <Menu
         align="end"
         offset={4}
@@ -277,11 +432,11 @@ export function CompactStageHeader(props: {
             accessibilityLabel={tr('More')}
             tooltip={textTooltip(() => tr('More'), 'bottom')}
             style={{
-              width: 24,
-              height: 24,
+              width: COMPACT_HEADER_BUTTON_SIZE,
+              height: COMPACT_HEADER_BUTTON_SIZE,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: radius(7),
+              borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
             }}
           >
             <Icon name="more" size={16} color={C.secondary} />

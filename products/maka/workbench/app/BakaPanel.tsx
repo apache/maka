@@ -19,13 +19,20 @@
 import { computed, type JSX, Text, View } from 'nsh';
 import type { BakaDestination, BakaWorkbench } from './bakaWorkbench';
 import { BakaTaskBoard } from './BakaTaskBoard';
-import { compactPanelInsets, PANEL_HEADER_HEIGHT, stageShortcut } from './chrome';
-import { Icon } from './Icon';
-import { tr } from './locale';
-import { CONTROL_RADIUS } from './sideCardLayout';
 import {
+  COMPACT_HEADER_BUTTON_RADIUS,
+  COMPACT_HEADER_BUTTON_SIZE,
+  COMPACT_HEADER_DIVIDER_GAP,
+  compactPanelInsets,
+  PANEL_HEADER_HEIGHT,
+  stageShortcut,
+} from './chrome';
+import { Icon, type IconName } from './Icon';
+import { tr } from './locale';
+import {
+  Button,
   C,
-  IconButton,
+  lineWidth,
   PanelToggle,
   quietActiveStyle,
   quietFocusStyle,
@@ -78,6 +85,32 @@ export function BakaPanel(props: {
   const { panel } = work;
   const page = panel.page;
   const count = computed(() => work.items().filter((item) => item.bucket === 'needs_you').length);
+  function HeaderActionButton(actionProps: {
+    icon: IconName;
+    label: string;
+    disabled?: boolean;
+    onPress(): void;
+  }) {
+    return (
+      <Button
+        pressScale="icon"
+        accessibilityLabel={actionProps.label}
+        tooltip={textTooltip(() => actionProps.label, 'bottom')}
+        disabled={actionProps.disabled}
+        onPress={actionProps.onPress}
+        style={{
+          width: COMPACT_HEADER_BUTTON_SIZE,
+          height: COMPACT_HEADER_BUTTON_SIZE,
+          alignItems: 'center',
+          justifyContent: 'center',
+          borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={actionProps.icon} size={16} color={C.secondary} />
+      </Button>
+    );
+  }
   const header = (action?: JSX.Element) => (
     <View
       style={{
@@ -85,6 +118,8 @@ export function BakaPanel(props: {
         flexShrink: 0,
         flexDirection: 'row',
         alignItems: 'center',
+        borderBottomWidth: lineWidth(),
+        borderBottomColor: C.lineSoft,
         ...compactPanelInsets(props.docked),
         gap: 4,
       }}
@@ -113,7 +148,7 @@ export function BakaPanel(props: {
       </View>
       <If when={page() === 'tasks'}>
         {header(
-          <IconButton
+          <HeaderActionButton
             label={tr('New task')}
             icon="plus"
             disabled={!work.canNewTask()}
@@ -161,11 +196,11 @@ export function BakaPanel(props: {
                   activeStyle={quietActiveStyle()}
                   focusStyle={quietFocusStyle()}
                   style={{
-                    width: 28,
-                    height: 28,
+                    width: COMPACT_HEADER_BUTTON_SIZE,
+                    height: COMPACT_HEADER_BUTTON_SIZE,
                     alignItems: 'center',
                     justifyContent: 'center',
-                    borderRadius: radius(CONTROL_RADIUS),
+                    borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
                     backgroundColor: selected() ? stateLayer('hover') : 'transparent',
                   }}
                 >
@@ -208,10 +243,26 @@ export function BakaPanel(props: {
               );
             }}
           </Each>
+          <View
+            testID="baka-panel-header-divider"
+            style={{
+              width: 1,
+              height: 14,
+              backgroundColor: C.lineSoft,
+              marginHorizontal: COMPACT_HEADER_DIVIDER_GAP,
+              flexShrink: 0,
+            }}
+          />
         </View>
         <If when={!props.docked}>
-          <View style={{ position: 'absolute', top: 2, end: 0 }}>
-            <IconButton label={tr('Close')} icon="close" onPress={panel.close} />
+          <View
+            style={{
+              position: 'absolute',
+              top: (PANEL_HEADER_HEIGHT - COMPACT_HEADER_BUTTON_SIZE) / 2,
+              end: 4,
+            }}
+          >
+            <HeaderActionButton label={tr('Close')} icon="close" onPress={panel.close} />
           </View>
         </If>
       </If>
