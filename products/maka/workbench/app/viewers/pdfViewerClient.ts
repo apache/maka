@@ -457,10 +457,8 @@ function applyFindMatches(record: PageRecord): void {
 
   // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
   // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
-  const domTextLower = leafSpans
-    .map((entry) => entry.raw)
-    .join('')
-    .toLowerCase();
+  const domText = leafSpans.map((entry) => entry.raw).join('');
+  const domTextLower = domText.toLowerCase();
   let effectiveMatches = pageMatches;
   const offsetsAligned = pageMatches.every(
     (m) => m.end <= domTextLower.length && domTextLower.slice(m.start, m.end) === needle,
@@ -480,6 +478,25 @@ function applyFindMatches(record: PageRecord): void {
       idx += needle.length;
     }
     if (!effectiveMatches.length) return;
+  }
+
+  // Unicode lowercasing can expand one character (İ → i + combining dot) into two UTF-16 units.
+  if (domTextLower.length !== domText.length) {
+    let raw = 0;
+    let lower = 0;
+    let index = 0;
+    for (const ch of domText) {
+      const match = effectiveMatches[index];
+      if (!match) break;
+      const next = lower + ch.toLowerCase().length;
+      if (lower <= match.start && match.start < next) match.start = raw;
+      raw += ch.length;
+      if (match.end <= next) {
+        match.end = raw;
+        index += 1;
+      }
+      lower = next;
+    }
   }
 
   let matchCursor = 0;
