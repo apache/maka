@@ -356,7 +356,7 @@ fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
         MessageOrigin::Discovery { .. } | MessageOrigin::DiscoveryReport { .. } => {
             "Application settings cannot be modified during discovery patrols or reports."
         }
-        MessageOrigin::BakaWorker { .. } => {
+        MessageOrigin::WorkFactsDelta {} | MessageOrigin::BakaWorker { .. } => {
             "Application settings cannot be modified from worker wakeups."
         }
         MessageOrigin::Automation { .. } => {
@@ -2994,7 +2994,7 @@ mod tests {
         n: usize,
     ) -> Option<TurnPlan> {
         use crate::owner::baka::{SEND_USER, SLEEP};
-        let user = last_user(&request);
+        let user = crate::owner::settings_test_support::last_baka_user(&request);
         if !request.tools.iter().any(|tool| tool.name == SEND_USER) {
             return reply(if user.contains("unattended-worker-job") {
                 "UNATTENDED_WORKER_DONE"

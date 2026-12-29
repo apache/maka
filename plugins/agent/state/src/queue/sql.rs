@@ -1747,3 +1747,40 @@ pub(super) fn message_entry(
     json.map(|v| serde_json::from_str(&v).map_err(StoreError::from))
         .transpose()
 }
+
+pub(crate) fn delivered_user_preview(
+    c: &Connection,
+    session: &str,
+    after: u64,
+) -> Result<Option<maka_agent_facts::message::WorkUserProgress>, StoreError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT maka_content_bytes(b.payload,b.encoding)
+         FROM agent_queue_events e JOIN agent_facts f ON f.id=e.id
+         JOIN contents b ON b.id=e.body_content_id
+         WHERE e.session=? AND e.revision>? ORDER BY e.revision",
+    )?;
+    let mut rows = stmt.query(params![session, after])?;
+    let mut progress = maka_agent_facts::message::WorkUserProgress::default();
+    while let Some(row) = rows.next()? {
+        let Event::Consumed { cut, .. } = serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?
+        else {
+            continue;
+        };
+        let mut first = true;
+        for id in &cut.requests {
+            let entry =
+                entry(c, session, id)?.ok_or_else(|| invalid("missing delivered request"))?;
+            let message = source(c, &entry.request)?;
+            if message.message.origin.is_some() {
+                continue;
+            }
+            let input = message.unprepared_content;
+            let text = input.display_text.as_ref().unwrap_or(&input.text);
+            if !text.is_empty() {
+                progress.append(text, u64::from(first));
+                first = false;
+            }
+        }
+    }
+    Ok((progress.turns > 0).then_some(progress))
+}

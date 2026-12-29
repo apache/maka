@@ -731,6 +731,7 @@ impl Owner {
         let always_visible: Vec<_> = [
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
+            baka::GROUP_WORK,
             baka::SLEEP,
             image_generation::NAME,
             video_view::NAME,
@@ -1233,6 +1234,15 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<Created>, String> {
+        if input.baka_work_mode.is_some()
+            && (!matches!(
+                scope.identity,
+                maka_capabilities::call::Identity::Remote { .. }
+            ) || self.store.checkpoint_execution().is_some()
+                || matches!(input.kind, SessionKind::Room))
+        {
+            return Err("bakaWorkMode requires a user-created ordinary Agent conversation".into());
+        }
         let operation = operation.clone();
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
@@ -1379,7 +1389,10 @@ impl Owner {
         // SendUser and sleep follow Baka identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
             names.iter().any(|name| {
-                name == baka::SEND_USER || name == baka::DISMISS_CHOICE || name == baka::SLEEP
+                name == baka::SEND_USER
+                    || name == baka::DISMISS_CHOICE
+                    || name == baka::GROUP_WORK
+                    || name == baka::SLEEP
             })
         }) {
             return Ok(creation::PreparedCreation::Rejected(
@@ -1704,6 +1717,7 @@ impl Owner {
             caller_fence,
             worktree_pin,
             purpose,
+            input.baka_work_mode,
             is_room.then(|| {
                 input
                     .layout
@@ -1935,6 +1949,7 @@ impl Owner {
             .filter(|name| {
                 let baka_only = *name == baka::SEND_USER
                     || *name == baka::DISMISS_CHOICE
+                    || *name == baka::GROUP_WORK
                     || *name == baka::SLEEP;
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)

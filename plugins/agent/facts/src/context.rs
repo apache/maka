@@ -222,6 +222,8 @@ pub struct CompactedContext {
     pub summary_origin: Option<SummaryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_projection: Option<crate::memory::MemoryProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_facts_delta: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -237,6 +239,13 @@ pub struct NativeCheckpoint {
     pub continuation: Option<CodexContinuation>,
 }
 impl CompactedContext {
+    pub fn work_facts_text(&self, language: crate::language::Language) -> Option<String> {
+        let delta = self.work_facts_delta.as_deref()?;
+        let mut text = crate::message::MessageOrigin::WorkFactsDelta {}.prompt_header(language);
+        text.push_str(delta);
+        Some(text)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         self.source_capture.validate()?;
         self.checkpoint.validate()?;

@@ -1160,7 +1160,7 @@ impl Engine {
                             _ => unreachable!(),
                         };
                         let material = match self
-                            .compaction_checkpoint(&view, origin, ports.as_ref())
+                            .compaction_checkpoint(&view, origin, ports.as_ref(), true)
                             .await
                         {
                             Ok(Some(material)) => material,

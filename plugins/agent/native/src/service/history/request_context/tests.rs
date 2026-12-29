@@ -168,6 +168,7 @@ impl TestHarness {
             custom_source_messages,
             memory_admission,
             None,
+            None,
         )
         .await
     }
@@ -179,6 +180,7 @@ impl TestHarness {
         custom_source_messages: Option<Vec<RootSourceMessage>>,
         memory_admission: maka_agent_facts::memory::MemoryAdmission,
         tool_selection_blob: Option<ContentBlob>,
+        delta: Option<ContentBlob>,
     ) -> (RunId, Head) {
         let content: MessageInput = text.into();
         let msg_id = format!("msg-{}", self.ts);
@@ -246,6 +248,7 @@ impl TestHarness {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: delta.as_ref().map(|blob| blob.reference().clone()),
             memory_admission,
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),
@@ -264,6 +267,7 @@ impl TestHarness {
         let run = RunId::new();
         self.ts += 10;
         let mut blobs = vec![self.dummy.clone(), input];
+        blobs.extend(delta);
         if let Some(blob) = tool_selection_blob {
             blobs.push(blob);
         }
@@ -3107,6 +3111,7 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     let head = h
@@ -4193,6 +4198,7 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
                 Some(sources),
                 maka_agent_facts::memory::MemoryAdmission::default(),
                 tool_selection_blob,
+                Some(super::super::work_facts_message("report-id")),
             )
             .await;
         let claim = h.store.claim(run).await.unwrap();
@@ -4366,6 +4372,14 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
             panic!("expected reconstructed Messages");
         };
         assert_eq!(fidelity, ui::HistoryRequestContextFidelity::Reconstructed);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[3].role, ui::HistoryRequestContextRole::User);
+        let [ui::HistoryRequestContextPart::Text { text, .. }] = messages[3].parts.as_slice()
+        else {
+            panic!("expected a separate work facts message");
+        };
+        assert!(text.ends_with("{\"kind\":\"work_facts_delta\"}]\nThe report is ready."));
+        assert!(!text.contains("userMessageId"));
         (
             serde_json::to_string(&messages).unwrap(),
             direct_id,

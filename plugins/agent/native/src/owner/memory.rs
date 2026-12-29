@@ -2274,6 +2274,7 @@ mod tests {
             native: None,
             summary_origin: None,
             memory_projection: Some(proj.clone()),
+            work_facts_delta: None,
         };
         let bytes = serde_json::to_vec(&ctx).unwrap();
         let decoded: CompactedContext = serde_json::from_slice(&bytes).unwrap();

@@ -119,6 +119,30 @@ pub(crate) fn last_user(request: &NormalizedRequest) -> &str {
         .map_or("", |message| message.text.as_str())
 }
 
+pub(crate) fn last_baka_user(request: &NormalizedRequest) -> &str {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == NormalizedRole::User
+                && !message
+                    .text
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.ends_with(r#"{"kind":"work_facts_delta"}]"#))
+        })
+        .map_or("", |message| message.text.as_str())
+}
+
+pub(crate) fn assert_choice_receipt(text: &str, choice_id: &str, sequence: u64) {
+    let (_, choices) = text.split_once("\nchoices=").expect("choice receipt");
+    assert_eq!(
+        serde_json::from_str::<Value>(choices).unwrap(),
+        json!([{"choiceId": choice_id, "sequence": sequence}])
+    );
+}
+
 pub(crate) fn strip_user_message_id_header(text: &str) -> &str {
     text.strip_prefix("[userMessageId: ")
         .and_then(|rest| rest.split_once("]\n"))

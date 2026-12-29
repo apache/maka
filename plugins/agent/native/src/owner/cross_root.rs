@@ -17,6 +17,8 @@
  * under the License.
  */
 
+pub(super) mod workers;
+
 use super::{
     attachments::sniff_mime,
     creation,
@@ -27,7 +29,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_api::contract::cross_root::{
     Action, CompletionDestination, CompletionStatus, CrossRootAttachment, DELIVER, DeliveryRequest,
-    ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput,
+    ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput, WorkBinding, WorkSnapshot, WorkUpdate,
 };
 use maka_agent_facts::{
     artifact::{
@@ -175,23 +177,56 @@ impl Owner {
 
     pub(super) async fn create_remote(
         &self,
-        input: SessionCreateInput,
+        mut input: SessionCreateInput,
         target: String,
         request: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
         validate_remote_create(&input)?;
-        self.call_root(Operation {
+        let manager = match scope.identity.agent() {
+            Some(caller)
+                if !matches!(input.kind, Some(SessionKind::Room))
+                    && self.is_baka_session(&caller.session_id).await? =>
+            {
+                Some(&caller.session_id)
+            }
+            _ => None,
+        };
+        if input.work_mode.is_some() && manager.is_none() {
+            return Err("Only Baka can set workMode for a new Agent conversation".into());
+        }
+        let mode = input.work_mode.take().unwrap_or_default();
+        let operation = Operation {
             op_id: request.operation,
             source_root: self.data_source.state_domain.clone(),
-            target_root: target,
+            target_root: target.clone(),
             hop_count: self.outgoing_hop(scope).await?,
             action: Action::Create {
                 input: Box::new(input),
+                manager_session_id: manager.cloned(),
             },
-        })
-        .await
-        .map(NativeMutation::Returned)
+        };
+        if let Some(manager) = manager {
+            self.begin_remote_creation(manager, &target, request.operation, mode)
+                .await?;
+        }
+        let result = self
+            .call_root::<SessionCreateOutput>(request.operation, operation)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(manager) = manager {
+            if let SessionCreateOutput::Created { session } = &result {
+                self.register_remote_creation(
+                    manager,
+                    request.operation,
+                    workers::created_snapshot(session),
+                )
+                .await?;
+            } else {
+                self.cancel_remote_binding(request.operation, None).await?;
+            }
+        }
+        Ok(NativeMutation::Returned(result))
     }
 
     pub(super) fn peer_root_name(&self, root_id: &str) -> Option<String> {
@@ -274,6 +309,20 @@ impl Owner {
                 .load_sourced_cross_root_attachments(&sourced, true)
                 .await?;
             manifests = sourced.into_iter().map(|(_, manifest)| manifest).collect();
+        }
+        if !matches!(input.on_complete, Some(SessionNotifyMode::None))
+            && let Some(caller) = scope.identity.agent()
+            && self
+                .manages_remote_worker(
+                    &caller.session_id,
+                    &WorkMemberRef {
+                        root_id: target.clone(),
+                        session_id: input.session_id.clone(),
+                    },
+                )
+                .await?
+        {
+            input.on_complete = Some(SessionNotifyMode::None);
         }
         let watches_completion = scope.identity.agent().is_some()
             && !matches!(input.on_complete, Some(SessionNotifyMode::None));
@@ -660,27 +709,29 @@ impl Owner {
         Ok(hop)
     }
 
-    async fn call_root<T: DeserializeOwned>(&self, operation: Operation) -> Result<T, String> {
+    async fn call_root<T: DeserializeOwned>(
+        &self,
+        request: Uuid,
+        operation: Operation,
+    ) -> Result<T, RootCallError> {
         let router = self.root_router.as_ref().ok_or_else(|| {
-            format!(
+            RootCallError::Unavailable(format!(
                 "No cross-Root route configured for '{}'",
                 operation.target_root
-            )
+            ))
         })?;
-        let op_id = operation.op_id;
         let root = operation.target_root.clone();
         let value = router
             .call(
                 &root,
                 ENDPOINT,
                 DELIVER,
-                payload(operation)?,
+                payload(operation).map_err(RootCallError::Rejected)?,
                 Attachments::new(),
-                Some(op_id),
+                Some(request),
             )
-            .await
-            .map_err(|e| e.to_string())?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+            .await?;
+        serde_json::from_value(value).map_err(|e| RootCallError::Unavailable(e.to_string()))
     }
 
     pub(crate) async fn read_root_resource(
@@ -847,8 +898,41 @@ impl Owner {
         }
         let hop = operation.hop_count;
         match operation.action {
-            Action::Create { input } => {
+            Action::WorkBinding {
+                manager_session_id,
+                worker_session_id,
+                binding,
+            } => {
+                self.receive_work_binding(inbox, manager_session_id, worker_session_id, binding)
+                    .await
+            }
+            Action::WorkUpdate { update } => {
+                validate_id(&update.manager_session_id)?;
+                validate_id(&update.snapshot.member.session_id)?;
+                if update.snapshot.member.root_id != inbox.source_root
+                    || update.binding_id.is_nil()
+                    || update.version == 0
+                    || !self.owns(&update.manager_session_id)
+                {
+                    return Err("cross_root_invalid_work_update".into());
+                }
+                self.receive_work_update(inbox, *update, transport_operation.operation)
+                    .await
+            }
+            Action::Create {
+                input,
+                manager_session_id,
+            } => {
                 validate_remote_create(&input)?;
+                if input.work_mode.is_some()
+                    || (manager_session_id.is_some()
+                        && matches!(input.kind, Some(SessionKind::Room)))
+                {
+                    return Err("cross_root_invalid_work_creation".into());
+                }
+                if let Some(manager) = &manager_session_id {
+                    validate_id(manager)?;
+                }
                 let material = serde_json::json!({
                     "sourceRevision": input.source_revision,
                     "patchDigest": input.patch_digest,
@@ -861,6 +945,8 @@ impl Owner {
                         Some(creation::Relay {
                             inbox: inbox.clone(),
                             material: material.clone(),
+                            manager_session_id,
+                            owner: self.run_owner(),
                         }),
                     )
                     .await?;
@@ -1132,6 +1218,18 @@ impl Owner {
                             worker_session: worker_session_id.clone(),
                             caller_session: session_id.clone(),
                         };
+                        if self
+                            .manages_remote_worker(
+                                &session_id,
+                                &WorkMemberRef {
+                                    root_id: inbox.source_root.clone(),
+                                    session_id: worker_session_id.clone(),
+                                },
+                            )
+                            .await?
+                        {
+                            return settle(&writer, inbox, &Value::Null, None, Some(original));
+                        }
                         let send = new_send(session_id, text);
                         let origin = MessageOrigin::CrossRoot {
                             root_id: inbox.source_root.clone(),
@@ -1307,6 +1405,7 @@ impl Owner {
         let Some(router) = self.root_router.clone() else {
             return;
         };
+        self.start_work_publication();
         let owner = self.clone();
         self.background(move |stop| async move {
             const MAX_INFLIGHT_ROOTS: usize = 16;
@@ -1511,7 +1610,26 @@ impl Owner {
         stop: &CancellationToken,
     ) -> Result<(String, bool), String> {
         let target_root = entry.target_root;
-        let attachments = self.wake_outbox_attachments(&entry.request).await;
+        let action = entry
+            .request
+            .pointer("/operation/action/kind")
+            .and_then(Value::as_str);
+        let next_update = if action == Some("work_update") {
+            let update = WorkUpdate::deserialize(&entry.request["operation"]["action"]["update"])
+                .map_err(|e| e.to_string())?;
+            Some(workers::update_id(
+                update.binding_id,
+                &target_root,
+                update.version + 1,
+            ))
+        } else {
+            None
+        };
+        let attachments = if action == Some("wake") {
+            self.wake_outbox_attachments(&entry.request).await
+        } else {
+            Attachments::new()
+        };
         let call = tokio::select! {
             biased;
             () = stop.cancelled() => return Ok((target_root, false)),
@@ -1525,11 +1643,18 @@ impl Owner {
             ) => result,
         };
         let dispatch = match call {
-            Ok(value) => Dispatch::Settled(value),
-            Err(RootCallError::Rejected(error)) => {
+            Ok(value) => match next_update {
+                Some(_) if value.get("retry") == Some(&Value::Bool(true)) => Dispatch::RetryAt {
+                    next_attempt: clock()?.saturating_add(2_000),
+                    error: "cross_root_work_update_pending".into(),
+                },
+                Some(next) => Dispatch::WorkDelivered { next },
+                None => Dispatch::Settled(value),
+            },
+            Err(RootCallError::Rejected(error)) if next_update.is_none() => {
                 Dispatch::Settled(serde_json::json!({ "error": error }))
             }
-            Err(RootCallError::Unavailable(error)) => {
+            Err(RootCallError::Unavailable(error) | RootCallError::Rejected(error)) => {
                 let shift = entry.attempts.min(5);
                 let backoff_ms = (2_000_i64 << shift).min(60_000);
                 tracing::debug!(

@@ -710,6 +710,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: dummy_ref.clone(),
@@ -881,6 +882,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     store
@@ -3548,24 +3550,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
     };
 
-    // Turn 1: seed StepPromptPrefix BEFORE appending ephemeral open-choices and effort directive.
     let mut b1 = preparation::PromptBuilder::new(io.clone(), resources.clone(), &cancel)
         .await
         .unwrap();
     b1.append(maka_model::prompt::Message::user("quick ping"))
         .await
         .unwrap();
+    b1.append(maka_model::prompt::Message::user(
+        "<open_choices>\n[{}]\n</open_choices>",
+    ))
+    .await
+    .unwrap();
     let prefix_state = b1
         .snapshot_prefix()
         .await
         .unwrap()
         .expect("prompt prefix snapshot");
 
-    b1.append(maka_model::prompt::Message::user(
-        "[Open user action cards]\n- id=D1",
-    ))
-    .await
-    .unwrap();
     let low_directive = maka_model::reasoning::ephemeral_effort_directive(
         &provider.kind,
         &options,
@@ -3584,14 +3585,14 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
     .unwrap();
     let snap1 = snap1.expect("shared snapshot");
     let wire1 = snap1
-        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 2, &cancel)
+        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 1, &cancel)
         .await
         .unwrap()
         .expect("turn 1 reusable wire");
     assert_eq!(
         wire1.messages(),
-        2,
-        "only system + canonical user message belong in reusable wire prefix"
+        3,
+        "system, original user input and durable choice cards belong in the wire prefix"
     );
     let frozen1 = FrozenWire::capture(&p1.model()).expect("capture turn 1 FrozenWire");
     frozen1
@@ -3658,8 +3659,8 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         .await
         .unwrap()
         .expect("turn 2 reusable wire");
-    assert_eq!(wire2.reused_messages(), 2);
-    assert_eq!(wire2.messages(), 4);
+    assert_eq!(wire2.reused_messages(), 3);
+    assert_eq!(wire2.messages(), 5);
     let frozen2 = FrozenWire::capture(&p2.model()).expect("capture turn 2 FrozenWire");
     frozen2
         .validate(&p2.model())
@@ -3687,16 +3688,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
             items.push(serde_json::from_slice(&buf).expect("valid Responses wire item"));
         }
     }
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 6);
+    assert!(items[2].to_string().contains("<open_choices>"));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.to_string().contains("<open_choices>"))
+            .count(),
+        1
+    );
     assert!(
-        !items[..4].iter().any(|item| {
+        !items[..5].iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("configuration_update")
-                || item.to_string().contains("[Open user action cards]")
         }),
-        "turn 1 ephemeral tail must not leak into turn 2 prefix: {items:?}"
+        "turn 1 effort must not leak into turn 2 prefix: {items:?}"
     );
     assert_eq!(
-        items[4],
+        items[5],
         json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
     );
 

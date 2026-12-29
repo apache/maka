@@ -55,6 +55,73 @@ pub enum ProfileAvatar {
     Rose,
     Amber,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BakaAppearance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub avatar: BakaAvatar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BakaAvatar {
+    Preset {
+        shape: BakaAvatarShape,
+        color: BakaAvatarColor,
+    },
+    Custom {
+        default_asset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_asset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting_asset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_asset: Option<String>,
+    },
+}
+
+impl Default for BakaAvatar {
+    fn default() -> Self {
+        Self::Preset {
+            shape: BakaAvatarShape::Classic,
+            color: BakaAvatarColor::Sky,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BakaAvatarShape {
+    Classic,
+    Cloud,
+    Ghost,
+    Cat,
+    Sprout,
+    Pebble,
+    Flower,
+    Robot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BakaAvatarColor {
+    Sky,
+    Coral,
+    Mint,
+    Amber,
+    Grape,
+    Teal,
+    Berry,
+    Slate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryPolicy {

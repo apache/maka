@@ -336,6 +336,7 @@ impl Owner {
         let always_visible: Vec<_> = [
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
+            baka::GROUP_WORK,
             baka::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,

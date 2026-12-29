@@ -7356,7 +7356,9 @@ dependencies = [
 name = "maka-config"
 version = "0.4.0"
 dependencies = [
+ "base64 0.23.1",
  "hex",
+ "image",
  "libc",
  "maka-agent-facts",
  "maka-capabilities",

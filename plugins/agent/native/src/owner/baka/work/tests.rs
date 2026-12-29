@@ -1,0 +1,250 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use crate::owner::settings_test_support::{Boundary, Script, mock_ai};
+
+fn input(text: &str) -> WorkUserProgress {
+    let mut user = WorkUserProgress::default();
+    user.append(text, 1);
+    user
+}
+
+#[test]
+fn remote_cursor_size_only_grows_by_the_turn_digits() {
+    let mut cursor = Cursor::default();
+    let text = "新".repeat(200);
+    let summary = "答".repeat(200);
+    let mut first_size = 0;
+    for turn in 1..=10_000 {
+        cursor.pending.get_or_insert_default().record(
+            Some(&input(&text)),
+            Some(&Terminal::Completed),
+            Some(&summary),
+        );
+        if turn == 1 {
+            first_size = serde_json::to_vec(&cursor).unwrap().len();
+        }
+    }
+    let bytes = serde_json::to_vec(&cursor).unwrap();
+    assert_eq!(bytes.len(), first_size + 4);
+    let restored: Cursor = serde_json::from_slice(&bytes).unwrap();
+    let mut pending = restored.pending.unwrap();
+    pending.record(Some(&input("final")), None, None);
+    let mut delta = json!({});
+    pending.project(&mut delta);
+    assert_eq!(
+        delta,
+        json!({
+            "turns":10001, "user":format!("{}\nfinal", "新".repeat(154)),
+            "result":"completed", "summary":"答".repeat(160)
+        })
+    );
+}
+
+async fn pending_direct_work(fx: &Boundary, manager: &str) -> WorkMemberRef {
+    let member = WorkMemberRef {
+        root_id: "a".repeat(64),
+        session_id: format!("{}{}", fx.owner.prefix, Uuid::new_v4().simple()),
+    };
+    let run = RunId::new();
+    let watch = Watch {
+        remote: Some(RemoteWork {
+            binding_id: Uuid::new_v4(),
+            manager_session_id: manager.into(),
+            version: 4,
+            snapshot: WorkSnapshot {
+                member: WorkMember {
+                    root_id: member.root_id.clone(),
+                    session_id: member.session_id.clone(),
+                    title: "Review".into(),
+                    adopted: true,
+                    archived: false,
+                    working: false,
+                    waiting: false,
+                    failed: false,
+                    preview: None,
+                    updated_at: now(),
+                },
+                output_sequence: 2,
+                run: Some(run),
+                terminal: Some(Terminal::Completed),
+                summary: Some("fixed".into()),
+                interaction: None,
+            },
+        }),
+        ..Watch::adopted(WorkMode::Direct, None)
+    };
+    let mut pending = PendingRemote::default();
+    let mut batch = input("plan");
+    batch.append("build", 1);
+    pending.record(Some(&batch), None, None);
+    pending.record(None, Some(&Terminal::Failed), Some("stale"));
+    pending.record(Some(&input("repair")), None, None);
+    pending.record(None, Some(&Terminal::Completed), Some("fixed"));
+    let cursor = Cursor {
+        pending: Some(pending),
+        ..Default::default()
+    };
+    let writer = fx.owner.store.data_writer().unwrap();
+    let mut write = fx.owner.work_write().unwrap();
+    fx.owner
+        .stage_watch(&mut write, &member, None, watch, cursor)
+        .await
+        .unwrap();
+    writer.write(write).await.unwrap();
+    member
+}
+
+#[tokio::test]
+async fn remote_direct_handoff_preserves_pending_result_and_only_wakes_for_the_next_run() {
+    use crate::owner::settings_test_support::tool_call;
+
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |script, req, n| async move {
+        script
+            .outputs
+            .lock()
+            .await
+            .push(req.messages.last().unwrap().text.clone());
+        tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+    })
+    .await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx
+        .mutate(
+            "openBaka",
+            json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+        )
+        .await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let ask = async |message: &str| {
+        let sent = fx
+            .send(manager, json!({"message":message,"backend":fx.backend()}))
+            .await;
+        fx.wait_done(manager, &sent).await;
+        fx.wait_idle(manager).await;
+    };
+    ask("start").await;
+
+    let queue = fx.owner.durable.queue();
+    let before = queue.revision(manager.into()).await.unwrap();
+    let member = pending_direct_work(&fx, manager).await;
+    let id = member.qualified_id();
+    fx.mutate(
+        "changeBakaWorkItem",
+        json!({"kind":"set_mode","id":id,"mode":"delegated"}),
+    )
+    .await;
+    fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+    assert_eq!(
+        queue.revision(manager.into()).await.unwrap(),
+        before,
+        "handoff woke Baka for completed Direct work"
+    );
+
+    ask("status").await;
+    assert_eq!(script.count("fixed").await, 1, "{:?}", script.all().await);
+
+    let key = watch_key(&id);
+    let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+    let mut watch = watch.unwrap();
+    let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+    snapshot.run = Some(RunId::new());
+    snapshot.output_sequence += 1;
+    snapshot.summary = Some("next build passed".into());
+    fx.owner
+        .baka
+        .storage
+        .batch(vec![Baka::mutation(key, rev, &watch).unwrap()])
+        .await
+        .unwrap();
+    fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        script.wait_for("next build passed"),
+    )
+    .await
+    .expect("the next Delegated result must wake Baka");
+    fx.wait_idle(manager).await;
+    assert_eq!(
+        script.count("next build passed").await,
+        1,
+        "{:?}",
+        script.all().await
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_facts_deliver_once_including_on_detach() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let member = pending_direct_work(&fx, manager).await;
+    let writer = fx.owner.store.data_writer().unwrap();
+    let deliver = async || {
+        let (text, write) = fx.owner.work_facts_delta(manager).await.unwrap().unwrap();
+        writer.write(write).await.unwrap();
+        assert!(fx.owner.work_facts_delta(manager).await.unwrap().is_none());
+        let data = text
+            .strip_prefix("<work_facts_delta>\n")
+            .unwrap()
+            .strip_suffix("\n</work_facts_delta>")
+            .unwrap();
+        serde_json::from_str::<Value>(data).unwrap()
+    };
+    assert_eq!(
+        deliver().await,
+        json!([{
+            "rootId":member.root_id,"sessionId":member.session_id,"mode":"direct","adopted":true,
+            "turns":3,"user":"plan\nbuild\nrepair","result":"completed","summary":"fixed"
+        }])
+    );
+
+    let key = format!("{CURSORS}{}", member.qualified_id());
+    let (rev, cursor) = fx.owner.baka.read::<Cursor>(&key).await.unwrap();
+    let mut cursor = cursor.unwrap();
+    let pending = cursor.pending.get_or_insert_default();
+    pending.record(
+        Some(&input("retry")),
+        Some(&Terminal::Failed),
+        Some("stale"),
+    );
+    pending.record(None, Some(&Terminal::Cancelled), None);
+    pending.record(Some(&input("stop")), None, None);
+    let mut write = fx.owner.work_write().unwrap();
+    write.put(key, rev, &cursor).unwrap();
+    writer.write(write).await.unwrap();
+    fx.mutate(
+        "changeBakaWorkItem",
+        json!({"kind":"detach","rootId":member.root_id,"sessionId":member.session_id}),
+    )
+    .await;
+    assert_eq!(
+        deliver().await,
+        json!([{
+            "rootId":member.root_id,"sessionId":member.session_id,"detached":true,
+            "turns":2,"user":"retry\nstop","result":"cancelled"
+        }])
+    );
+    fx.shutdown().await;
+}

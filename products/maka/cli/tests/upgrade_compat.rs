@@ -678,6 +678,7 @@ async fn continue_room_invite(
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: blob_ref.clone(),
@@ -7780,13 +7781,19 @@ async fn start_baka_choices_compat_mock(
         })
         .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
             let n = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let latest = request
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == maka_mock_ai::NormalizedRole::User)
-                .map(|m| m.text.as_str())
-                .unwrap_or("");
+            let latest =
+                request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| {
+                        m.role == maka_mock_ai::NormalizedRole::User
+                            && !m.text.lines().next().is_some_and(|line| {
+                                line.ends_with(r#"{"kind":"work_facts_delta"}]"#)
+                            })
+                    })
+                    .map(|m| m.text.as_str())
+                    .unwrap_or("");
             let has_tool_result = request
                 .messages
                 .last()
@@ -8186,7 +8193,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
     //    contains authentic RunSpecs, RunInputs, consumed queue events, RequestSources, and facts.
     let mut seed_host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn seed Host {}: {e}", bin.display()));
-    let (baka_session, prefix, connection_id) = {
+    let (baka_session, prefix, connection_id, worker_session) = {
         let (client, _) = seed_host.ready().await.expect("seed Host ready");
         let catalog = call(
             &client,
@@ -8317,7 +8324,23 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
             let msg_id = sent["messageId"].as_str().expect("seed messageId");
             wait_run_completed(&client, &session, msg_id).await;
         }
-        (session, prefix, connection_id)
+        let worker = call(
+            &client,
+            "agent",
+            "create",
+            json!({
+                "workspace": { "kind": "directory", "path": dirs.workspace },
+                "title": "worker-legacy-1",
+                "labels": []
+            }),
+            Attachments::new(),
+        )
+        .await;
+        let worker_session = worker["session"]["id"]
+            .as_str()
+            .expect("seed worker sessionId")
+            .to_owned();
+        (session, prefix, connection_id, worker_session)
     };
     seed_host.cleanup().await.expect("seed Host cleanup");
     remove_fixture_control(&dirs.root).await;
@@ -8325,7 +8348,6 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
     let former_session = format!("{prefix}former-legacy-baka-1");
     let alt_prefix = "ma_0000000000000000000000000000000000000000000000000000000000000001_";
     let alt_session = format!("{alt_prefix}alt-baka-1");
-    let worker_session = format!("{prefix}worker-legacy-1");
     let worker_run = Uuid::new_v4().to_string();
     let user_sv_json = json!({
         "isBot": true,
@@ -8850,12 +8872,16 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
             updated_policy, 1,
             "expected runtime_policy row to downgrade"
         );
-        conn.execute("DELETE FROM _sqlx_migrations WHERE version = 20", [])
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version IN (20, 21);",
+        )
+        .unwrap();
     }
 
     // 3. First boot on downgraded root: runs 0115 + 0020 in place, serves live Baka RPCs,
     //    reads migrated Run 1/Run 2 history, and executes live Run 3 continuation!
+    let appearance =
+        json!({"displayName":"River","avatar":{"kind":"preset","shape":"sprout","color":"sky"}});
     let mut host1 = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn upgraded Host 1 {}: {e}", bin.display()));
     {
@@ -8864,6 +8890,43 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         let opened = call(&client, "agent", "openBaka", json!({}), Attachments::new()).await;
         assert_eq!(opened["kind"], "opened", "{opened}");
         assert_eq!(opened["sessionId"].as_str(), Some(baka_session.as_str()));
+
+        let worker = call(
+            &client,
+            "agent",
+            "observe",
+            json!({ "sessionId": worker_session }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(worker["session"]["id"], worker_session, "{worker}");
+
+        let work = call(
+            &client,
+            "agent",
+            "bakaWorkItems",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(work["sessionId"], baka_session, "{work}");
+        let items = work["items"].as_array().expect("upgraded work items");
+        assert_eq!(items.len(), 1, "{work}");
+        let item = &items[0];
+        let root = maka_event_log::root::resolve(&dirs.root).expect("upgraded Root");
+        let root_id = root.root_id();
+        assert_eq!(
+            item["id"],
+            format!("maka://root/{root_id}/session/{worker_session}"),
+            "{item}"
+        );
+        assert_eq!(item["mode"], "delegated", "{item}");
+        let members = item["members"].as_array().expect("upgraded work members");
+        assert_eq!(members.len(), 1, "{item}");
+        assert_eq!(members[0]["rootId"], root_id, "{item}");
+        assert_eq!(members[0]["sessionId"], worker_session, "{item}");
+        assert_eq!(members[0]["archived"], false, "{item}");
+        assert_eq!(members[0]["adopted"], false, "{item}");
 
         let outbox = call(
             &client,
@@ -8926,6 +8989,23 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
             json!("24h"),
             "botChoiceAutoExpire must upgrade to bakaChoiceAutoExpire: {prefs}"
         );
+
+        assert_eq!(
+            prefs["bakaAppearance"],
+            json!({"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
+        );
+        let changed = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation":{"kind":"baka_appearance", "bakaAppearance":appearance}
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(changed["kind"], "committed", "{changed}");
 
         // Read history over upgraded Run 1 (bot_worker -> baka_worker, bot/1 -> baka/1) & Run 2,
         // then run live Run 3 continuation to prove validate_cut() + queue matches_run_input() pass!
@@ -9019,6 +9099,16 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         .unwrap_or_else(|e| panic!("spawn upgraded Host 2 {}: {e}", bin.display()));
     {
         let (client, _) = host2.ready().await.expect("upgraded Host 2 ready");
+        let prefs = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(prefs["bakaAppearance"], appearance);
+        assert_eq!(prefs["bakaChoiceAutoExpire"], "24h");
         let opened = call(&client, "agent", "openBaka", json!({}), Attachments::new()).await;
         assert_eq!(opened["sessionId"].as_str(), Some(baka_session.as_str()));
         let outbox = call(

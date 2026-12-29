@@ -3042,6 +3042,22 @@ mod fragment_metadata_tests {
 }
 
 #[cfg(test)]
+fn work_facts_message(id: &str) -> maka_agent_state::ContentBlob {
+    use maka_agent_facts::{
+        input::{DeliveredMessage, MessageInput},
+        message::MessageOrigin,
+    };
+    let content = MessageInput::from("The report is ready.");
+    maka_agent_state::ContentBlob::json(&DeliveredMessage {
+        message_id: id.into(),
+        submitted_content_digest: content.content_digest().unwrap(),
+        origin: Some(MessageOrigin::WorkFactsDelta {}),
+        content,
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
 mod readable_context_tail_tests {
     use super::*;
     use maka_agent_facts::{
@@ -3117,7 +3133,7 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
         ) -> (RunId, Head) {
-            self.admit_inputs(content.into(), origin, None, executor)
+            self.admit_inputs(content.into(), origin, None, executor, None)
                 .await
         }
 
@@ -3127,6 +3143,7 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             steering: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
+            delta: Option<ContentBlob>,
         ) -> (RunId, Head) {
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
@@ -3205,6 +3222,7 @@ mod readable_context_tail_tests {
                 mcp_revision: None,
                 compaction_prompt: None,
                 memory_projection: None,
+                work_facts_delta: delta.as_ref().map(|blob| blob.reference().clone()),
                 memory_admission: Default::default(),
                 automatic_memory_epoch: None,
                 system_prompt: dummy_ref.clone(),
@@ -3219,13 +3237,15 @@ mod readable_context_tail_tests {
             };
             let run = RunId::new();
             self.ts += 10;
+            let mut contents = vec![self.dummy.clone(), input];
+            contents.extend(delta);
             let head = self
                 .store
                 .admit(Admission::with_identity(
                     run,
                     spec,
                     UnixMillis(self.ts),
-                    vec![self.dummy.clone(), input],
+                    contents,
                 ))
                 .await
                 .unwrap()
@@ -3329,6 +3349,95 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn work_facts_survive_failed_and_cancelled_runs_once_after_original_inputs() {
+        use maka_agent_state::{recall::RecallStore, session_history::navigation::SourceFind};
+
+        for (terminal, steering, ordinal) in [
+            (Terminal::Failed, None, 1),
+            (
+                Terminal::Cancelled,
+                Some(MessageOrigin::Automation {
+                    automation_id: "nightly".into(),
+                    title: "Nightly".into(),
+                }),
+                2,
+            ),
+        ] {
+            let mut fx = Fixture::open().await;
+            let (run, head) = fx
+                .admit_inputs(
+                    "Check the report".into(),
+                    None,
+                    steering,
+                    None,
+                    Some(work_facts_message("report-id")),
+                )
+                .await;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.append(
+                &claim,
+                head,
+                vec![Fact::RunTerminated {
+                    terminal,
+                    diagnostic: None,
+                }],
+                vec![],
+            )
+            .await;
+            let cut = fx.history.capture().await.unwrap();
+            let live = SourceTree::live(&fx.history, &cut).await.unwrap();
+            let snapshot = fx.snapshot(cut.clone()).await;
+            let recall = RecallStore::new(
+                fx._root.data_writer().unwrap(),
+                fx.owner.clone(),
+                "inline".into(),
+            )
+            .unwrap();
+            let query = SourceFind {
+                after: None,
+                query: "ready".into(),
+                case_sensitive: true,
+                whole_word: true,
+                include_internal: false,
+            };
+            let stop = CancellationToken::new();
+            let initial = live.find_page(query.clone(), stop.clone()).await.unwrap();
+            assert_eq!(initial.matches.len(), 1);
+            assert_eq!(initial.matches[0].order.item_index, ordinal);
+            recall.rebuild(fx.session.clone()).await.unwrap();
+            for tree in [live, SourceTree::snapshot(&snapshot).await.unwrap()] {
+                let found = tree.find_page(query.clone(), stop.clone()).await.unwrap();
+                assert_eq!(found.matches.len(), 1);
+                let page = tree_window(
+                    &tree,
+                    Some(cut.through_sequence),
+                    P::Start,
+                    None,
+                    None,
+                    true,
+                    V::Chat,
+                    &stop,
+                )
+                .await
+                .unwrap();
+                let wire::Page::Ready { chunks, .. } = &page;
+                assert_eq!(chunks.len(), ordinal as usize + 1);
+                assert_eq!(chunks[0].message_id.as_deref(), Some("msg-10"));
+                assert_eq!(chunks[0].text, "Check the report");
+                assert_eq!(chunks[0].origin, None);
+                let delta = chunks.last().unwrap();
+                assert_eq!(delta.position, found.matches[0].position);
+                assert_eq!(delta.order.item_index, ordinal);
+                assert_eq!(delta.text, "The report is ready.");
+                let sdk = serde_json::to_value(ui::HistoryPage::from(page)).unwrap();
+                let message = &sdk["chunks"][ordinal as usize];
+                assert_eq!(message["messageId"], "report-id");
+                assert_eq!(message["origin"], json!({"kind":"work_facts_delta"}));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn snapshot_chat_preserves_non_room_input_in_folded_groups() {
         let room = MessageOrigin::Room {
             root_id: None,
@@ -3360,7 +3469,7 @@ mod readable_context_tail_tests {
             (space.clone(), worker.clone()),
             (room.clone(), space.clone()),
         ] {
-            fx.admit_inputs("update".into(), Some(first), Some(second), None)
+            fx.admit_inputs("update".into(), Some(first), Some(second), None, None)
                 .await;
         }
         let snap = fx.snapshot(fx.history.capture().await.unwrap()).await;
@@ -5812,6 +5921,7 @@ mod readable_context_tail_tests {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),

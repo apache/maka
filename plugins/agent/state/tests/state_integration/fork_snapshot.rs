@@ -223,6 +223,7 @@ impl Fixture {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: blob.clone(),
@@ -667,6 +668,7 @@ async fn calibration_survives_unmeasured_attempts_only_on_the_same_route_and_che
                 native: None,
                 summary_origin: None,
                 memory_projection: None,
+                work_facts_delta: None,
             })
             .unwrap();
             protocol = json!({"finishReason":"stop","summary":{"kind":"text","summary":{"text":"summary"}}});

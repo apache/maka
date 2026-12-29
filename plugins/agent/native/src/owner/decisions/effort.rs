@@ -93,6 +93,7 @@ fn origin_label(origin: Option<&MessageOrigin>) -> &'static str {
         Some(MessageOrigin::Session { .. }) => "session",
         Some(MessageOrigin::Room { .. }) => "room",
         Some(MessageOrigin::RoomSpace { .. }) => "room_space",
+        Some(MessageOrigin::WorkFactsDelta {}) => "work_facts_delta",
         Some(MessageOrigin::BakaWorker { .. }) => "baka_worker",
         Some(MessageOrigin::SessionCompletion { .. }) => "session_completion",
         Some(MessageOrigin::Automation { .. }) => "automation",

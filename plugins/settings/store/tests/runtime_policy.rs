@@ -728,6 +728,93 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
 }
 
 #[tokio::test]
+async fn baka_appearance_preserves_custom_images_across_reopen_and_rejects_partial_updates() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, Frame, ImageFormat, RgbaImage, codecs::gif::GifEncoder};
+    use serde_json::json;
+    use std::io::Cursor;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let still = |format: ImageFormat, width| {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(width, 1)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        format!(
+            "data:{};base64,{}",
+            format.to_mime_type(),
+            STANDARD.encode(bytes.into_inner())
+        )
+    };
+    let mut gif = Vec::new();
+    GifEncoder::new(&mut gif)
+        .encode_frames(
+            [0, 255].map(|r| Frame::new(RgbaImage::from_pixel(2, 2, image::Rgba([r, 0, 0, 255])))),
+        )
+        .unwrap();
+    let custom = json!({
+        "avatar": {
+            "kind": "custom",
+            "defaultAsset": still(ImageFormat::Png, 1),
+            "workingAsset": format!("data:image/gif;base64,{}", STANDARD.encode(&gif)),
+            "waitingAsset": still(ImageFormat::Jpeg, 1),
+            "errorAsset": still(ImageFormat::WebP, 1)
+        }
+    });
+    let save = |value| store.set_baka_appearance(0, serde_json::from_value(value).unwrap());
+    let mut oversized = gif.clone();
+    oversized.resize(1024 * 1024 + 1, 0);
+    for invalid in [
+        "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+        "data:image/png;base64,%%%".to_owned(),
+        still(ImageFormat::Png, 2049),
+        still(ImageFormat::Png, 1).replace("image/png", "image/jpeg"),
+        format!(
+            "data:image/gif;base64,{}",
+            STANDARD.encode(&gif[..gif.len() - 5])
+        ),
+        format!("data:image/gif;base64,{}", STANDARD.encode(oversized)),
+    ] {
+        let mut draft = custom.clone();
+        draft["avatar"]["errorAsset"] = invalid.into();
+        assert!(matches!(save(draft).await, Err(ConfigError::Invalid(_))));
+    }
+    assert_eq!(
+        save(custom.clone()).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    assert_eq!(
+        store
+            .set_baka_appearance(0, BakaAppearance::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision: 0,
+            actual_revision: 1
+        }
+    );
+    store
+        .set_personalization(
+            1,
+            Personalization {
+                display_name: "Ada".into(),
+                avatar: Some(ProfileAvatar::Blue),
+            },
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let reopened = ConfigurationStore::for_root(owner).await.unwrap();
+    let (snapshot, appearance) = reopened.assistant_preferences().await.unwrap();
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(snapshot.policy.personalization.display_name, "Ada");
+    assert_eq!(serde_json::to_value(appearance).unwrap(), custom);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn baka_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
     use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 

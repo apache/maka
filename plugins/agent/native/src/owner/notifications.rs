@@ -25,10 +25,43 @@ use maka_agent_facts::message::MessageOrigin;
 use maka_agent_state::{
     ContentBlob,
     queue::{
-        MessageResolution, Placement as QueuePlacement, PreparedRequest, QueueCommand, QueueEdit,
-        RequestId,
+        MessageResolution, Placement as QueuePlacement, PreparedEnqueue, PreparedRequest,
+        QueueCommand, QueueEdit, RequestId,
     },
 };
+
+#[derive(Clone)]
+pub(super) struct WakeSource {
+    pub(super) run: RunId,
+    pub(super) worker: String,
+    pub(super) revision: u64,
+    pub(super) mode: WorkMode,
+}
+
+impl WakeSource {
+    pub(super) fn origin(&self) -> MessageOrigin {
+        MessageOrigin::BakaWorker {
+            session_id: self.worker.clone(),
+            run_id: Some(self.run),
+        }
+    }
+}
+
+pub(super) enum NotificationAdmission {
+    Queued(Box<PreparedRequest>),
+    Deferred,
+    Superseded,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BackgroundGuard<'a> {
+    Target(Option<&'a ScheduledTarget>),
+    Watch {
+        worker: &'a str,
+        revision: u64,
+        mode: WorkMode,
+    },
+}
 
 /// Captured policy for background execution.
 #[derive(Clone, Serialize, Deserialize)]
@@ -242,18 +275,6 @@ impl Owner {
         render: impl FnOnce(Language) -> String,
         origin: MessageOrigin,
     ) -> Result<Option<PreparedRequest>, String> {
-        self.prepare_notification_with_effort(source, route, identity, render, origin, None)
-            .await
-    }
-    pub(super) async fn prepare_notification_with_effort(
-        &self,
-        source: &ExecutionIdentity,
-        route: &ReturnRoute,
-        identity: &str,
-        render: impl FnOnce(Language) -> String,
-        origin: MessageOrigin,
-        effort: Option<&decisions::ClassifiedNotificationEffort>,
-    ) -> Result<Option<PreparedRequest>, String> {
         let placement = if matches!(origin, MessageOrigin::SessionCompletion { .. })
             || matches!(&origin, MessageOrigin::Session { execution, .. } if execution == source && identity == super::external_recovery::recovery_request_id(source.run_id))
         {
@@ -277,12 +298,42 @@ impl Owner {
             origin,
             placement,
             None,
+            None,
+            UnixMillis(now() as i64),
+        )
+        .await
+        .map_err(String::from)
+    }
+
+    pub(super) async fn prepare_baka_notification(
+        &self,
+        source: &ExecutionIdentity,
+        route: &ReturnRoute,
+        identity: &str,
+        render: impl FnOnce(Language) -> String,
+        wake: &WakeSource,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
+    ) -> Result<NotificationAdmission, String> {
+        self.prepare_notification_inner(
+            &source.session_id,
+            Some(wake.run),
+            route,
+            identity,
+            render,
+            wake.origin(),
+            QueuePlacement::Followup,
+            BackgroundGuard::Watch {
+                worker: &wake.worker,
+                revision: wake.revision,
+                mode: wake.mode,
+            },
             effort,
             UnixMillis(now() as i64),
         )
         .await
         .map_err(String::from)
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_notification_checked(
         &self,
@@ -297,6 +348,43 @@ impl Owner {
         effort: Option<&decisions::ClassifiedNotificationEffort>,
         at: UnixMillis,
     ) -> Result<Option<PreparedRequest>, send::CaptureError> {
+        match self
+            .prepare_notification_inner(
+                session_id,
+                memory_source,
+                route,
+                identity,
+                render,
+                origin,
+                placement,
+                BackgroundGuard::Target(boundary),
+                effort,
+                at,
+            )
+            .await?
+        {
+            NotificationAdmission::Queued(request) => Ok(Some(*request)),
+            NotificationAdmission::Deferred => Ok(None),
+            NotificationAdmission::Superseded => {
+                unreachable!("target admission has no watch")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_notification_inner(
+        &self,
+        session_id: &str,
+        memory_source: Option<RunId>,
+        route: &ReturnRoute,
+        identity: &str,
+        render: impl FnOnce(Language) -> String,
+        origin: MessageOrigin,
+        placement: QueuePlacement,
+        guard: BackgroundGuard<'_>,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
+        at: UnixMillis,
+    ) -> Result<NotificationAdmission, send::CaptureError> {
         if let Some(original) = self
             .durable
             .queue()
@@ -304,7 +392,7 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(Some(original.request));
+            return Ok(NotificationAdmission::Queued(Box::new(original.request)));
         }
         if self.stop.is_cancelled() {
             return Err("agent_closed".to_owned().into());
@@ -314,7 +402,7 @@ impl Owner {
             || session.configuration.workspace != route.workspace
             || session.configuration.binding != route.binding
         {
-            return Ok(None);
+            return Ok(NotificationAdmission::Deferred);
         }
         let pins = if let Some(run) = memory_source
             && self.is_baka_memory_session(session_id)
@@ -399,11 +487,14 @@ impl Owner {
             Default::default(),
             placement,
             false,
-            boundary,
+            guard,
             at,
         )
         .await
-        .map(Some)
+        .map(|request| match request {
+            Some(request) => NotificationAdmission::Queued(Box::new(request)),
+            None => NotificationAdmission::Superseded,
+        })
         .map_err(Into::into)
     }
 
@@ -456,10 +547,11 @@ impl Owner {
             required_tools,
             QueuePlacement::Followup,
             steer,
-            None,
+            BackgroundGuard::Target(None),
             UnixMillis(now() as i64),
         )
         .await
+        .map(|request| request.expect("unconditional enqueue"))
     }
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_background_checked(
@@ -471,9 +563,9 @@ impl Owner {
         required_tools: BTreeSet<String>,
         mut placement: QueuePlacement,
         steer: bool,
-        boundary: Option<&ScheduledTarget>,
+        guard: BackgroundGuard<'_>,
         at: UnixMillis,
-    ) -> Result<PreparedRequest, String> {
+    ) -> Result<Option<PreparedRequest>, String> {
         let _ordered = self.runs.ordered(session).await;
         let queue = self.durable.queue();
         if let Some(original) = queue
@@ -481,7 +573,7 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(original.request);
+            return Ok(Some(original.request));
         }
         self.validate_background(basis).await?;
         let current = self.session(session).await?;
@@ -489,7 +581,7 @@ impl Owner {
             &current,
             self.scheduler.investigation_profile(&current.id),
         )?;
-        if let Some(boundary) = boundary {
+        if let BackgroundGuard::Target(Some(boundary)) = &guard {
             discovery::check_target(&current, boundary)?;
         }
         let native = self
@@ -544,23 +636,42 @@ impl Owner {
             digest[..16].try_into().expect("SHA-256 prefix"),
         ))
         .map_err(str::to_owned)?;
-        queue
-            .execute(
-                session.to_owned(),
-                QueueCommand {
-                    id,
-                    at,
-                    expected_revision: current.revision,
-                    edit: QueueEdit::Enqueue {
-                        request: Box::new(request.clone()),
-                        placement,
-                    },
-                },
-                contents,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        let command = QueueCommand {
+            id,
+            at,
+            expected_revision: current.revision,
+            edit: QueueEdit::Enqueue {
+                request: Box::new(request.clone()),
+                placement,
+            },
+        };
+        match guard {
+            BackgroundGuard::Watch {
+                worker,
+                revision,
+                mode,
+            } => {
+                let enqueue = PreparedEnqueue {
+                    session: session.to_owned(),
+                    command,
+                    contents,
+                    followup: None,
+                };
+                if !self
+                    .enqueue_baka_wake(worker, revision, mode, enqueue)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+            BackgroundGuard::Target(_) => {
+                queue
+                    .execute(session.to_owned(), command, contents)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.wake_notify.notify_one();
-        Ok(request)
+        Ok(Some(request))
     }
 }

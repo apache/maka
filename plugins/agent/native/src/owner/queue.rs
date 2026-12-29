@@ -1044,11 +1044,35 @@ impl Owner {
                     queued.spec.memory_admission = MemoryAdmission::Excluded;
                 }
             }
+            let work_facts = if self.is_baka_memory_session(session)
+                && matches!(
+                    queued.spec.trigger,
+                    Trigger::Message { .. } | Trigger::Schedule { .. } | Trigger::Goal { .. }
+                )
+                && let Some((text, write)) = self.work_facts_delta(session).await?
+            {
+                let content = MessageInput::from(text);
+                let delta = ContentBlob::json(&DeliveredMessage {
+                    message_id: format!("m_{}", Uuid::new_v4()),
+                    origin: Some(MessageOrigin::WorkFactsDelta {}),
+                    submitted_content_digest: content
+                        .content_digest()
+                        .map_err(|e| e.to_string())?,
+                    content,
+                })
+                .map_err(|e| e.to_string())?;
+                Some((delta, write))
+            } else {
+                None
+            };
             let mut admission = Admission::new(queued.spec, at, contents).with_queue(Consume {
                 session: session.into(),
                 requests: vec![request],
                 expected_revision,
             });
+            if let Some((delta, write)) = work_facts {
+                admission = admission.with_work_facts_delta(delta, write);
+            }
             if let Some(guard) = guard {
                 admission = admission.with_guard(guard);
             }

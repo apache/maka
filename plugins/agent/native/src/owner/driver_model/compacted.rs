@@ -674,6 +674,9 @@ impl DriverModel {
                 .await?;
             }
         }
+        if let Some(text) = body.work_facts_text(language) {
+            messages.append(Message::user(text)).await?;
+        }
         Ok(capture)
     }
 

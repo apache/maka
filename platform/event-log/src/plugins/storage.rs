@@ -84,15 +84,26 @@ impl EventLog {
         namespace: &Namespace,
         query: maka_plugin_core::storage::Scan,
     ) -> Result<maka_plugin_core::storage::Page, StoreError> {
+        let namespace = namespace.clone();
+        self.connection
+            .read(move |connection| {
+                Self::live_plugin_data_in_transaction(connection, &namespace, query)
+            })
+            .await
+    }
+
+    pub fn live_plugin_data_in_transaction(
+        connection: &Connection,
+        namespace: &Namespace,
+        query: maka_plugin_core::storage::Scan,
+    ) -> Result<maka_plugin_core::storage::Page, StoreError> {
         query
             .validate()
             .map_err(|error| invalid(&error.to_string()))?;
-        let namespace = namespace.clone();
-        self.connection.read(move |connection| {
-            // SQLite may seek on either lower bound, so both must advance with the cursor.
-            // Select key/size first: the page budget must bound decoding and
-            // allocation as well as the serialized reply. Keep one overflow key.
-            let rows: Vec<(String, i64, Option<String>, bool)> = connection.prepare_cached("WITH candidates AS (
+        // SQLite may seek on either lower bound, so both must advance with the cursor.
+        // Select key/size first: the page budget must bound decoding and
+        // allocation as well as the serialized reply. Keep one overflow key.
+        let rows: Vec<(String, i64, Option<String>, bool)> = connection.prepare_cached("WITH candidates AS (
                     SELECT key, COALESCE(length(CAST(value_json AS BLOB)), 0) + length(CAST(key AS BLOB)) + 128 AS bytes
                     FROM plugin_data INDEXED BY plugin_data_live_keys
                     WHERE package_id = ?1 AND scope_id = ?2 AND value_json IS NOT NULL
@@ -106,19 +117,31 @@ impl EventLog {
                  FROM bounded JOIN plugin_data AS data
                    ON data.package_id = ?1 AND data.scope_id = ?2 AND data.key = bounded.key
                  ORDER BY data.key")?.query_map(rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), query.after.as_deref().unwrap_or(&query.prefix), query.after.as_deref().unwrap_or(""), MAX_PAGE_BYTES as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
-            let mut entries: Vec<maka_plugin_core::storage::Entry> = Vec::new();
-            let mut next_after = None;
-            for (key, revision, value, fits) in rows {
-                if !key.starts_with(&query.prefix) { break; }
-                if !fits {
-                    next_after = Some(entries.last().ok_or_else(|| invalid("stored plugin value exceeds page budget"))?
-                        .key.clone());
-                    break;
-                }
-                entries.push(maka_plugin_core::storage::Entry { key, record: decode(revision, value)? });
+        let mut entries: Vec<maka_plugin_core::storage::Entry> = Vec::new();
+        let mut next_after = None;
+        for (key, revision, value, fits) in rows {
+            if !key.starts_with(&query.prefix) {
+                break;
             }
-            Ok(maka_plugin_core::storage::Page { entries, next_after })
-        }).await
+            if !fits {
+                next_after = Some(
+                    entries
+                        .last()
+                        .ok_or_else(|| invalid("stored plugin value exceeds page budget"))?
+                        .key
+                        .clone(),
+                );
+                break;
+            }
+            entries.push(maka_plugin_core::storage::Entry {
+                key,
+                record: decode(revision, value)?,
+            });
+        }
+        Ok(maka_plugin_core::storage::Page {
+            entries,
+            next_after,
+        })
     }
     pub async fn plugin_data(
         &self,

@@ -70,6 +70,20 @@ pub use metrics::{
 
 pub const CONTENT_READ_BATCH_SIZE: usize = 64;
 
+pub fn admission_input_count(input: &maka_agent_facts::input::RunInput) -> u64 {
+    use maka_agent_facts::input::RunInput;
+    match input {
+        RunInput::Message {
+            source_messages, ..
+        } => source_messages.len().max(1) as u64,
+        RunInput::Code { .. } => 1,
+        RunInput::Continuation { .. }
+        | RunInput::CheckpointHandoff { .. }
+        | RunInput::ContextCompact { .. }
+        | RunInput::HistorySource { .. } => 0,
+    }
+}
+
 fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>, StoreError> {
     let Fact::ModelClosed {
         attempt: actual,
@@ -770,6 +784,10 @@ impl SessionHistory {
         ))
         .await
     }
+    pub async fn latest_compaction_id(&self) -> Result<Option<FactId>, StoreError> {
+        self.query_hot(ReadLatestCompaction(self.namespace.clone()))
+            .await
+    }
     pub async fn project_base_plan(&self, cut: &HistoryCut) -> Result<ProjectBasePlan, StoreError> {
         self.query_hot(ReadProjectBasePlan(self.namespace.clone(), cut.clone()))
             .await
@@ -1079,6 +1097,13 @@ impl Query for VerifySingleRunTail {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::verify_single_run_tail(c, &self.0, &self.1, self.2, self.3, &self.4)
+    }
+}
+struct ReadLatestCompaction(HistoryNamespace);
+impl Query for ReadLatestCompaction {
+    type Output = Option<FactId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_compaction_id(c, &self.0)
     }
 }
 struct ReadProjectBasePlan(HistoryNamespace, HistoryCut);

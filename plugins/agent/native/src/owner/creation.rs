@@ -66,6 +66,8 @@ impl Purpose {
 pub(super) struct Relay {
     pub inbox: maka_agent_state::cross_root::Inbox,
     pub material: Value,
+    pub manager_session_id: Option<String>,
+    pub owner: maka_agent_facts::durable::RunOwner,
 }
 
 pub(super) enum PreparedCreation {
@@ -112,6 +114,7 @@ impl Owner {
         caller: Option<maka_agent_state::CallerFence>,
         worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
         purpose: Purpose,
+        work_mode: Option<WorkMode>,
         layout: Option<maka_room_runtime::RoomLayout>,
         configuration: F,
     ) -> Result<PreparedCreation, String>
@@ -128,7 +131,7 @@ impl Owner {
                     ReplyFormat::Created
                 },
                 None,
-                self.prepare_baka_watch(scope, id).await?,
+                self.prepare_baka_watch(scope, id, work_mode).await?,
                 None,
             ),
             Purpose::Room {
@@ -354,6 +357,12 @@ where
                 let mut registration = None;
                 let mut extra_value = None;
                 if let Some((index, extra)) = &self.extra {
+                    if index.is_none() {
+                        maka_agent_state::cross_root::WorkRoute::ensure_unbound(
+                            connection,
+                            &creation.value.id,
+                        )?;
+                    }
                     let extra = extra.execute(connection)?;
                     changed |= extra.changed;
                     notification = notification.combine(extra.notification);
@@ -381,6 +390,20 @@ where
                                 diagnostic,
                             },
                         )?;
+                        if let Some(relay) = &self.relay
+                            && let Some(manager) = &relay.manager_session_id
+                        {
+                            cross_root::workers::bind_created(
+                                connection,
+                                &relay.owner,
+                                &relay.inbox,
+                                manager,
+                                &session,
+                            )?;
+                            notification = notification
+                                .with_sessions([cross_root::workers::WORK_ROUTES.to_owned()]);
+                            changed = true;
+                        }
                         match reply_format {
                             ReplyFormat::SessionCreate => {
                                 serde_json::to_value(SessionCreateOutput::Created {
@@ -500,5 +523,130 @@ pub(in crate::owner) fn creation_rejection(error: &StoreError) -> Option<Rejecti
             Some(Rejection::WorkspaceUnavailable)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::owner::settings_test_support::{
+        Boundary, Script, last_user, mock_ai, reply, tool_call,
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn create_direct_adopts_before_the_first_message_without_a_parent() {
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            script.outputs.lock().await.push(last_user(&req).to_owned());
+            tool_call(format!("sleep-{n}"), "sleep", json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let opened = fx.mutate("openBaka", json!({})).await;
+        let baka = opened["sessionId"].as_str().unwrap();
+        let created = fx
+            .mutate(
+                "create",
+                json!({
+                    "title": "Review",
+                    "labels": [],
+                    "workspace": {"kind":"directory","path":fx.ws_path},
+                    "bakaWorkMode": "direct"
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "created", "{created}");
+        let id = created["session"]["id"].as_str().unwrap();
+        assert_eq!(created["session"]["parentSessionId"], Value::Null);
+        let snapshot = fx.query("bakaWorkItems", json!({})).await;
+        let item = &snapshot["items"][0];
+        let root = fx.root.root_id();
+        assert_eq!(item["id"], format!("maka://root/{root}/session/{id}"));
+        assert_eq!(item["members"][0]["rootId"], root);
+        assert_eq!(item["members"][0]["sessionId"], id);
+        assert_eq!(item["mode"], "direct");
+        assert_eq!(item["members"][0]["adopted"], true);
+
+        let sent = fx
+            .send(baka, json!({"message":"status","backend":fx.backend()}))
+            .await;
+        fx.wait_done(baka, &sent).await;
+        assert_eq!(script.count("\"adopted\":true").await, 1);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn baka_session_create_uses_direct_or_defaults_to_delegated() {
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            script.outputs.lock().await.push(last_user(&req).to_owned());
+            match n {
+                0 => tool_call(
+                    "first".into(),
+                    "SessionCreate",
+                    json!({"title":"Review","workMode":"direct"}),
+                ),
+                1 => tool_call("second".into(), "SessionCreate", json!({"title":"Build"})),
+                _ => tool_call(format!("sleep-{n}"), "sleep", json!({})),
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let opened = fx.mutate("openBaka", json!({})).await;
+        let baka = opened["sessionId"].as_str().unwrap();
+        let sent = fx
+            .send(baka, json!({"message":"start","backend":fx.backend()}))
+            .await;
+        fx.wait_done(baka, &sent).await;
+        let snapshot = fx.query("bakaWorkItems", json!({})).await;
+        let items = snapshot["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{snapshot}");
+        for (title, mode) in [("Review", "direct"), ("Build", "delegated")] {
+            let item = items.iter().find(|item| item["title"] == title).unwrap();
+            assert_eq!(item["mode"], mode);
+            assert_eq!(item["members"][0]["adopted"], false);
+            let observed = fx
+                .query(
+                    "observe",
+                    json!({"sessionId":item["members"][0]["sessionId"]}),
+                )
+                .await;
+            assert_eq!(observed["session"]["parentSessionId"], baka);
+        }
+        let sent = fx.send(baka, json!("check progress")).await;
+        fx.wait_done(baka, &sent).await;
+        assert_eq!(script.count("check progress").await, 1);
+        assert_eq!(script.count("<work_facts_delta>").await, 0);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_agent_cannot_set_session_create_work_mode() {
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |_, _, n| async move {
+            match n {
+                0 => tool_call(
+                    "create".into(),
+                    "SessionCreate",
+                    json!({"title":"Review","workMode":"direct"}),
+                ),
+                _ => reply("done"),
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        fx.mutate("openBaka", json!({})).await;
+        let agent = fx
+            .create_session_with_tools("Caller", &["SessionCreate"])
+            .await;
+        let sent = fx.send(&agent, json!("start")).await;
+        fx.wait_done(&agent, &sent).await;
+        assert_eq!(script.count("Only Baka can set workMode").await, 1);
+        assert_eq!(
+            fx.query("bakaWorkItems", json!({})).await["items"],
+            json!([])
+        );
+        fx.shutdown().await;
     }
 }

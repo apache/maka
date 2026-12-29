@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod baka_work;
 mod gateway_config;
 mod mirror;
 
@@ -349,7 +350,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             let operation = Operation {
                 op_id: uuid::Uuid::new_v4(), source_root: source_root.into(), target_root: root_b.clone(),
                 hop_count: 0,
-                action: Action::Create { input: serde_json::from_value(json!({
+                action: Action::Create { manager_session_id: None, input: serde_json::from_value(json!({
                     "title":"Invalid source claim", "kind":"room",
                     "workspace":{"kind":"directory","path":b.workspace},
                 })).unwrap() },
@@ -1159,6 +1160,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             target_root: live_root.clone(),
             hop_count: 0,
             action: Action::Create {
+                manager_session_id: None,
                 input: serde_json::from_value(json!({
                     "kind":"room", "title":"Shared with Retired",
                     "workspace":{"kind":"directory","path":sandbox.workspace},

@@ -17,13 +17,47 @@
  * under the License.
  */
 
-use super::{SendDelivery, SessionCreateInput, SessionSendInput};
+use super::{SendDelivery, SessionCreateInput, SessionSendInput, WorkMember};
 use maka_agent_facts::{
-    durable::ExecutionIdentity,
+    durable::{ExecutionIdentity, RunId, Terminal},
     room::{PublishedEvidence, RoomAuthor},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkSnapshot {
+    pub member: WorkMember,
+    pub output_sequence: u64,
+    pub run: Option<RunId>,
+    pub terminal: Option<Terminal>,
+    pub summary: Option<String>,
+    pub interaction: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkUpdate {
+    pub manager_session_id: String,
+    pub binding_id: uuid::Uuid,
+    pub version: u64,
+    pub snapshot: WorkSnapshot,
+    pub user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WorkBinding {
+    Bind,
+    Unbind { binding_id: uuid::Uuid },
+    Archive { binding_id: uuid::Uuid },
+}
 
 pub const ENDPOINT: &str = "agent";
 pub const READ: &str = "readRootResource";
@@ -74,6 +108,16 @@ pub struct Operation {
 pub enum Action {
     Create {
         input: Box<SessionCreateInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manager_session_id: Option<String>,
+    },
+    WorkBinding {
+        manager_session_id: String,
+        worker_session_id: String,
+        binding: WorkBinding,
+    },
+    WorkUpdate {
+        update: Box<WorkUpdate>,
     },
     Send {
         input: Box<SessionSendInput>,

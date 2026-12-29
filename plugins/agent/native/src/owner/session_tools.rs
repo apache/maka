@@ -669,14 +669,14 @@ impl Owner {
         let reply_preview = match &view.terminal {
             Some(Terminal::Completed) => self
                 .run_result(session_id, latest_id, &Terminal::Completed)
-                .await
+                .await?
                 .reply
                 .and_then(|reply| preview_text(&reply)),
             Some(Terminal::Failed) => {
                 if error.is_none() {
                     error = self
                         .run_result(session_id, latest_id, &Terminal::Failed)
-                        .await
+                        .await?
                         .failure;
                 }
                 None
@@ -1513,6 +1513,13 @@ impl Owner {
         scope: &Scope,
         relay: Option<creation::Relay>,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
+        if input.work_mode.is_some()
+            && (input.fork_from.is_some()
+                || matches!(input.kind, Some(SessionKind::Room))
+                || scope.identity.agent().is_none())
+        {
+            return Err("Only Baka can set workMode for a new Agent conversation".into());
+        }
         if let Some(fork_source) = input.fork_from {
             if input.kind.is_some()
                 || input.workspace.is_some()
@@ -1636,6 +1643,7 @@ impl Owner {
         self.create_for_session_tool(
             Create {
                 layout: None,
+                baka_work_mode: input.work_mode,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,

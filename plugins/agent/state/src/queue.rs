@@ -35,8 +35,9 @@ mod sql;
 mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
-    migrate_memory_admissions, read as read_queue, rebuild as rebuild_session,
-    rebuild_queue_projections, release_steering, stop_completions, stop_queue,
+    delivered_user_preview, migrate_memory_admissions, read as read_queue,
+    rebuild as rebuild_session, rebuild_queue_projections, release_steering, stop_completions,
+    stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
 
@@ -63,13 +64,14 @@ pub struct PreparedRequest {
     pub required_tools: BTreeSet<String>,
 }
 impl PreparedRequest {
-    /// Compare the original queued input and execution contract. Memory and
-    /// the live-guarded Goal token allowance are selected at Run admission.
     pub(crate) fn matches_run_input(&self, mut admitted: RunSpec) -> bool {
         admitted.memory_admission = self.spec.memory_admission;
         admitted
             .memory_projection
             .clone_from(&self.spec.memory_projection);
+        if self.spec.work_facts_delta.is_none() {
+            admitted.work_facts_delta = None;
+        }
         if matches!(self.spec.trigger, Trigger::Goal { .. })
             && self.spec.budget_basis.is_some()
             && admitted.budget_basis.is_some()

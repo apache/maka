@@ -195,6 +195,8 @@ pub struct RunSpec {
     pub compaction_prompt: Option<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_projection: Option<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_facts_delta: Option<ContentRef>,
     /// Historical tool output obtained under ordinary memory permission needs
     /// the same permission at replay even when the Run had no pinned entries.
     #[serde(
@@ -928,6 +930,7 @@ impl RunSpec {
             BackendSpec::Historical {} => {}
         }
         refs.extend(self.memory_projection.iter());
+        refs.extend(self.work_facts_delta.iter());
         refs.extend(self.budget_basis.iter());
         refs.extend(self.compaction_prompt.iter());
         match &self.origin {

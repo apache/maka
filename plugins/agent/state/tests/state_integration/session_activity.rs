@@ -48,13 +48,19 @@ async fn open_store(base: &std::path::Path) -> (RootStore, Store) {
         ownership: base.join("owners"),
         control: base.join("control"),
     };
-    let owner = Arc::new(RootOwner::create(&base.join("root"), &ns).unwrap());
+    let path = base.join("root");
+    let owner = if path.exists() {
+        RootOwner::open_existing(&path, &ns)
+    } else {
+        RootOwner::create(&path, &ns)
+    }
+    .unwrap();
     let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
         .iter()
         .chain(maka_agent_state::MIGRATIONS)
         .copied()
         .collect();
-    let root = RootStore::open(owner, &catalog).await.unwrap();
+    let root = RootStore::open(Arc::new(owner), &catalog).await.unwrap();
     let data = root.data_writer().unwrap();
     let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
     (root, store)
@@ -106,6 +112,7 @@ fn material(owner: &RunOwner, session: &str, trigger: Trigger) -> (RunSpec, Cont
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: reference.clone(),
@@ -180,6 +187,188 @@ async fn enqueue(
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn work_facts_admission_survives_lost_receipt_and_crash() {
+    use maka_event_log::{
+        CommitTopic, StoreError,
+        writeback::{Prepared, Statement},
+    };
+    use maka_plugin_core::{
+        scope::Scope,
+        storage::{Data, Mutation, Namespace},
+    };
+
+    struct CursorWrite<S>(S);
+    impl<S: Statement> Statement for CursorWrite<S> {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+            let result = self.0.execute(c)?;
+            Ok(Prepared {
+                value: (),
+                changed: result.changed,
+                notification: result.notification.with_topic(CommitTopic::BakaWatches),
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(error: &StoreError) -> bool {
+            S::isolated_rejection(error)
+        }
+    }
+
+    const CHILD: &str = "MAKA_WORK_FACTS_ADMISSION_CHILD";
+    const SESSION: &str = "s_baka";
+    const TEXT: &str = "<work_facts_delta>\n[]\n</work_facts_delta>";
+    let ns = Namespace::new("maka.test.work", Scope::Profile).unwrap();
+    if let Some(path) = std::env::var_os(CHILD) {
+        let (root, store) = open_store(std::path::Path::new(&path)).await;
+        root.create_session(SESSION, SESSION, &json!({"title":SESSION}), 1000)
+            .await
+            .unwrap();
+        let owner = serde_json::from_value(
+            json!({"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]}),
+        )
+        .unwrap();
+        let (spec, input) = material(
+            &owner,
+            SESSION,
+            Trigger::Message {
+                message_id: "m_user".into(),
+            },
+        );
+        enqueue(
+            &store,
+            spec.clone(),
+            input,
+            "m_user",
+            (None, Placement::Followup),
+        )
+        .await;
+        let queued = store.queue().read(SESSION.into()).await.unwrap();
+        let content = MessageInput::from(TEXT.to_owned());
+        let delta = ContentBlob::json(&DeliveredMessage {
+            message_id: "m_delta".into(),
+            origin: Some(MessageOrigin::WorkFactsDelta {}),
+            submitted_content_digest: content.content_digest().unwrap(),
+            content,
+        })
+        .unwrap();
+        let cursor = |key: &str, expected_revision| Mutation {
+            key: key.into(),
+            expected_revision,
+            data: Data::Present(json!(42)),
+        };
+        let admit = |spec, contents, revision| {
+            let write = root
+                .prepare_plugin_data_statement(
+                    &ns,
+                    vec![cursor("a", None), cursor("b", revision)],
+                    &root.data_writer().unwrap(),
+                )
+                .unwrap();
+            Admission::new(spec, UnixMillis(1001), contents)
+                .with_queue(Consume {
+                    session: SESSION.into(),
+                    requests: vec![RequestId("m_user".into())],
+                    expected_revision: queued.revision,
+                })
+                .with_work_facts_delta(delta.clone(), CursorWrite(write))
+        };
+        let mut notices = root.subscribe_topic(CommitTopic::BakaWatches);
+        let replacement = ContentBlob::json(&RunInput::Message {
+            content: "replacement".to_owned().into(),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        let mut altered = spec.clone();
+        altered.input = replacement.reference().clone();
+        let error = store
+            .admit(admit(altered, vec![replacement], None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.underlying(), StoreError::InvalidTransition(reason)
+            if reason == "Run admission does not match frozen followup request"),
+            "{error}"
+        );
+
+        let stale = admit(spec.clone(), vec![], None);
+        root.plugin_data_batch(&ns, vec![cursor("b", None)])
+            .await
+            .unwrap();
+        let error = store.admit(stale.clone()).await.unwrap_err();
+        assert!(
+            matches!(error.underlying(), StoreError::RevisionConflict { .. }),
+            "{error}"
+        );
+        assert!(!store.admission_recorded(&stale).await.unwrap());
+        assert_eq!(store.queue().read(SESSION.into()).await.unwrap(), queued);
+        assert!(root.plugin_data(&ns, "a").await.unwrap().is_none());
+        assert!(!notices.has_changed().unwrap());
+
+        let admission = admit(spec, vec![], Some(1));
+        let writer = store.clone();
+        let attempt = admission.clone();
+        drop(tokio::spawn(
+            async move { writer.admit(attempt).await.unwrap() },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), notices.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.admission_recorded(&admission).await.unwrap());
+        let replay = store.admit(admission.clone()).await.unwrap();
+        assert_eq!(replay.facts[0].id, admission.fact_id());
+        assert!(!notices.has_changed().unwrap());
+        std::process::exit(86);
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().to_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_activity::work_facts_admission_survives_lost_receipt_and_crash",
+            ])
+            .env(CHILD, path)
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let (root, store) = open_store(temp.path()).await;
+    let run = store.latest_run(SESSION.into()).await.unwrap().unwrap();
+    let view = store.frontier(run).await.unwrap();
+    assert!(view.steps.is_empty());
+    let reference = view.spec.work_facts_delta.unwrap();
+    let delta: DeliveredMessage =
+        serde_json::from_slice(&store.content(run, reference).await.unwrap()).unwrap();
+    assert_eq!(delta.message_id, "m_delta");
+    assert_eq!(delta.origin, Some(MessageOrigin::WorkFactsDelta {}));
+    assert_eq!(delta.content.text, TEXT);
+    assert!(
+        store
+            .queue()
+            .read(SESSION.into())
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        root.plugin_data(&ns, "a").await.unwrap().unwrap().revision,
+        1
+    );
+    assert_eq!(
+        root.plugin_data(&ns, "b").await.unwrap().unwrap().revision,
+        2
+    );
+    root.close().await.unwrap();
 }
 
 #[tokio::test]

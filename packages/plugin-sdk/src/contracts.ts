@@ -3164,6 +3164,294 @@ export const contracts: {
           },
           resources: {},
         },
+        bakaWorkItems: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItemsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItems',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentWorkItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              AgentWorkItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  bucket: {
+                    $ref: '#/$defs/AgentWorkBucket',
+                  },
+                  statusOverride: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkItemOverride',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  members: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentWorkMember',
+                    },
+                  },
+                  openChoices: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaOpenChoice',
+                    },
+                  },
+                  mutedNeedsYou: {
+                    type: 'boolean',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'title',
+                  'mode',
+                  'bucket',
+                  'members',
+                  'openChoices',
+                  'mutedNeedsYou',
+                  'updatedAt',
+                ],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+              AgentWorkBucket: {
+                type: 'string',
+                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+              },
+              AgentWorkItemOverride: {
+                type: 'string',
+                enum: ['proposed', 'blocked', 'accepted'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              AgentBakaOpenChoice: {
+                description:
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
+                type: 'object',
+                properties: {
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  choices: {
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sequence', 'at', 'choices'],
+              },
+              AgentBakaChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBakaChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
+              },
+              AgentBakaChoiceResolution: {
+                description:
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                  dismissedBy: {
+                    description:
+                      'Present when this card was closed without a user decision (optional reason stored in `note`).',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
+                type: 'string',
+                enum: ['baka', 'user', 'system'],
+              },
+            },
+          },
+          resources: {},
+        },
         catalog: {
           mode: 'subscription',
           input: {
@@ -4165,6 +4453,122 @@ export const contracts: {
                 enum: ['completed', 'failed', 'cancelled'],
               },
             },
+          },
+          resources: {},
+        },
+        changeBakaWorkItem: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkChange',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'adopt',
+                  },
+                  rootId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                    default: 'delegated',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'detach',
+                  },
+                  rootId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'set_mode',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'mode'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'accept',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'mute_needs_you',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'muted'],
+              },
+            ],
+            $defs: {
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkChanged',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['id'],
           },
           resources: {},
         },
@@ -9863,6 +10267,16 @@ export const contracts: {
                 $ref: '#/$defs/AgentSessionKind',
                 default: 'agent',
               },
+              bakaWorkMode: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               layout: {
                 anyOf: [
                   {
@@ -9964,6 +10378,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               RoomLayout: {
                 type: 'object',
@@ -11931,9 +12349,46 @@ export const contracts: {
                       input: {
                         $ref: '#/$defs/AgentSessionCreateInput',
                       },
+                      managerSessionId: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'input'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_binding',
+                      },
+                      managerSessionId: {
+                        type: 'string',
+                      },
+                      workerSessionId: {
+                        type: 'string',
+                      },
+                      binding: {
+                        $ref: '#/$defs/WorkBinding',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'managerSessionId', 'workerSessionId', 'binding'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_update',
+                      },
+                      update: {
+                        $ref: '#/$defs/WorkUpdate',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'update'],
                   },
                   {
                     type: 'object',
@@ -12100,6 +12555,18 @@ export const contracts: {
                     ],
                     default: null,
                   },
+                  workMode: {
+                    description:
+                      'Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkMode',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   labels: {
                     type: 'array',
                     items: {
@@ -12200,6 +12667,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               AgentSessionWorkspaceTarget: {
                 oneOf: [
@@ -12424,6 +12895,198 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['sessionId'],
               },
+              WorkBinding: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bind',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unbind',
+                      },
+                      bindingId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bindingId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'archive',
+                      },
+                      bindingId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bindingId'],
+                  },
+                ],
+              },
+              WorkUpdate: {
+                type: 'object',
+                properties: {
+                  managerSessionId: {
+                    type: 'string',
+                  },
+                  bindingId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  version: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  snapshot: {
+                    $ref: '#/$defs/WorkSnapshot',
+                  },
+                  userPreview: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/WorkUserProgress',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['managerSessionId', 'bindingId', 'version', 'snapshot'],
+              },
+              WorkSnapshot: {
+                type: 'object',
+                properties: {
+                  member: {
+                    $ref: '#/$defs/AgentWorkMember',
+                  },
+                  outputSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  run: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RunId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  terminal: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  summary: {
+                    type: ['string', 'null'],
+                  },
+                  interaction: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['member', 'outputSequence'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
+              WorkUserProgress: {
+                description:
+                  'User turns since the last worker observation. A single publication can\ncover several runs, and a run can consume several user messages.',
+                type: 'object',
+                properties: {
+                  turns: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  preview: {
+                    type: 'string',
+                    maxLength: 160,
+                  },
+                },
+                required: ['turns', 'preview'],
+              },
               AgentSessionSendInput: {
                 type: 'object',
                 properties: {
@@ -12528,10 +13191,6 @@ export const contracts: {
               AgentSessionNotifyMode: {
                 type: 'string',
                 enum: ['notify_caller', 'none'],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               ExecutionIdentity: {
                 type: 'object',
@@ -21630,6 +22289,17 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
@@ -24017,6 +24687,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
@@ -34341,6 +35022,17 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
@@ -35727,6 +36419,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
@@ -43379,6 +44082,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
@@ -61080,6 +61794,18 @@ export const contracts: {
                 ],
                 default: null,
               },
+              workMode: {
+                description:
+                  'Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               labels: {
                 type: 'array',
                 items: {
@@ -61180,6 +61906,10 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
               },
               AgentSessionWorkspaceTarget: {
                 oneOf: [
@@ -71764,6 +72494,17 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
@@ -74358,6 +75099,17 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'work_facts_delta',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
                     description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
@@ -75021,6 +75773,294 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchBakaWorkItems: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItemsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBakaWorkItems',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentWorkItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              AgentWorkItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentWorkMode',
+                  },
+                  bucket: {
+                    $ref: '#/$defs/AgentWorkBucket',
+                  },
+                  statusOverride: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentWorkItemOverride',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  members: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentWorkMember',
+                    },
+                  },
+                  openChoices: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaOpenChoice',
+                    },
+                  },
+                  mutedNeedsYou: {
+                    type: 'boolean',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'title',
+                  'mode',
+                  'bucket',
+                  'members',
+                  'openChoices',
+                  'mutedNeedsYou',
+                  'updatedAt',
+                ],
+              },
+              AgentWorkMode: {
+                type: 'string',
+                enum: ['delegated', 'direct'],
+              },
+              AgentWorkBucket: {
+                type: 'string',
+                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+              },
+              AgentWorkItemOverride: {
+                type: 'string',
+                enum: ['proposed', 'blocked', 'accepted'],
+              },
+              AgentWorkMember: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  adopted: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  waiting: {
+                    type: 'boolean',
+                  },
+                  failed: {
+                    type: 'boolean',
+                  },
+                  preview: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'rootId',
+                  'sessionId',
+                  'title',
+                  'adopted',
+                  'archived',
+                  'working',
+                  'waiting',
+                  'failed',
+                  'updatedAt',
+                ],
+              },
+              AgentBakaOpenChoice: {
+                description:
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
+                type: 'object',
+                properties: {
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  choices: {
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sequence', 'at', 'choices'],
+              },
+              AgentBakaChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBakaChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBakaChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
+              },
+              AgentBakaChoiceResolution: {
+                description:
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                  dismissedBy: {
+                    description:
+                      'Present when this card was closed without a user decision (optional reason stored in `note`).',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
+                type: 'string',
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -89240,6 +90280,9 @@ export const contracts: {
                   },
                 ],
               },
+              bakaAppearance: {
+                $ref: '#/$defs/BakaAppearance',
+              },
               workspaceInstructions: {
                 type: 'boolean',
               },
@@ -89311,6 +90354,7 @@ export const contracts: {
               'revision',
               'displayName',
               'avatar',
+              'bakaAppearance',
               'workspaceInstructions',
               'memory',
               'defaultSandboxMode',
@@ -89412,6 +90456,71 @@ export const contracts: {
               ProfileAvatar: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
+              },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
               },
               MemoryPolicy: {
                 type: 'object',
@@ -98053,6 +99162,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'baka_appearance',
+                      },
+                      bakaAppearance: {
+                        $ref: '#/$defs/BakaAppearance',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'bakaAppearance'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'memory',
                       },
                       value: {
@@ -98284,6 +99407,71 @@ export const contracts: {
               ProfileAvatar: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
+              },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
               },
               MemoryPolicy: {
                 type: 'object',
@@ -101860,6 +103048,9 @@ export const contracts: {
                   },
                 ],
               },
+              bakaAppearance: {
+                $ref: '#/$defs/BakaAppearance',
+              },
               workspaceInstructions: {
                 type: 'boolean',
               },
@@ -101931,6 +103122,7 @@ export const contracts: {
               'revision',
               'displayName',
               'avatar',
+              'bakaAppearance',
               'workspaceInstructions',
               'memory',
               'defaultSandboxMode',
@@ -102032,6 +103224,71 @@ export const contracts: {
               ProfileAvatar: {
                 type: 'string',
                 enum: ['blue', 'green', 'rose', 'amber'],
+              },
+              BakaAppearance: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  avatar: {
+                    $ref: '#/$defs/BakaAvatar',
+                  },
+                },
+                additionalProperties: false,
+                required: ['avatar'],
+              },
+              BakaAvatar: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'preset',
+                      },
+                      shape: {
+                        $ref: '#/$defs/BakaAvatarShape',
+                      },
+                      color: {
+                        $ref: '#/$defs/BakaAvatarColor',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'shape', 'color'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'custom',
+                      },
+                      defaultAsset: {
+                        type: 'string',
+                      },
+                      workingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      waitingAsset: {
+                        type: ['string', 'null'],
+                      },
+                      errorAsset: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'defaultAsset'],
+                  },
+                ],
+              },
+              BakaAvatarShape: {
+                type: 'string',
+                enum: ['classic', 'cloud', 'ghost', 'cat', 'sprout', 'pebble', 'flower', 'robot'],
+              },
+              BakaAvatarColor: {
+                type: 'string',
+                enum: ['sky', 'coral', 'mint', 'amber', 'grape', 'teal', 'berry', 'slate'],
               },
               MemoryPolicy: {
                 type: 'object',

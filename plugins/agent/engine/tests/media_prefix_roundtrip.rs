@@ -173,6 +173,7 @@ fn dummy_run_spec(
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: blob_ref.clone(),

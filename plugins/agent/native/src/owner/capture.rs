@@ -389,6 +389,7 @@ impl Owner {
             automatic_memory_epoch: basis.automatic_memory_epoch,
             memory_admission: basis.memory_admission,
             memory_projection: memory.as_ref().map(|blob| blob.reference().clone()),
+            work_facts_delta: None,
             schema_version: SCHEMA_VERSION,
             owner: self.run_owner(),
             session_id: session_id.into(),

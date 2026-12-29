@@ -117,6 +117,7 @@ impl AutomationTools {
             "ScheduledTask",
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
+            baka::GROUP_WORK,
             "Desktop",
             "Browser",
             "CreateGoal",

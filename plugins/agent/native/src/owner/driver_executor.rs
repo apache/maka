@@ -1030,7 +1030,7 @@ impl DriverExecutor {
                 let settlement = if fresh {
                     let admitted = backend
                         .admit_execution(
-                            frozen.payload.request.clone(),
+                            frozen.payload.request,
                             publications.clone(),
                             inputs,
                             floor,
@@ -1161,6 +1161,17 @@ impl ExternalPorts for DriverExecutor {
             } else {
                 content
             };
+            if let Some(reference) = &view.spec.work_facts_delta {
+                let delta =
+                    serde_json::from_slice(&self.state.content(view.run, reference.clone()).await?)
+                        .map_err(RunError::Json)?;
+                let text = super::driver_model::work_facts_text(&view.spec, delta)?;
+                content
+                    .display_text
+                    .get_or_insert_with(|| content.text.clone());
+                content.text.push_str("\n\n");
+                content.text.push_str(&text);
+            }
             let unresolved = self.access.recent_missing_tool_returns(&self.state).await?;
             if !unresolved.is_empty() {
                 let note = super::external_recovery::context(
