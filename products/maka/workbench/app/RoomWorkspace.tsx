@@ -2738,21 +2738,17 @@ export function RoomTimeline(props: {
   const togglePin = (messageId: string, pinned: boolean) => {
     const target = messages().find((m) => m.id === messageId);
     if (!target || target.deletedAt) return;
-    messages.set(messages().map((m) => (m.id === messageId ? { ...m, pinned } : m)));
     void props.host
       .control('roomManage', {
         sessionId: props.sessionId,
         action: { kind: pinned ? 'pin' : 'unpin', messageId },
       })
-      .then(({ reply }) => roomResult(reply))
-      .then(
-        () => runTimeline(loadState),
-        (reason) => {
-          if (!alive) return;
-          error.set(reasonText(reason));
-          return runTimeline(() => refreshVisibleMetadata());
-        },
-      )
+      .then(({ reply }) => {
+        roomResult(reply);
+        if (!alive) return;
+        messages.set(messages().map((m) => (m === target ? { ...m, pinned } : m)));
+        return runTimeline(loadState);
+      })
       .catch((reason) => {
         if (alive) error.set(reasonText(reason));
       });
