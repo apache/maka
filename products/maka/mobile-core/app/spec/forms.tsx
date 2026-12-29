@@ -18,7 +18,8 @@
  */
 
 import { computed, type JSX, signal, Text, token, View } from 'nsh';
-import { Checkbox, Input, Radio, RadioGroup, Select, Slider, Switch, Toggle } from 'nsh/base';
+import { Checkbox, Input, Radio, RadioGroup, Select, Slider, Toggle } from 'nsh/base';
+import { Switch as NativeSwitch } from 'nsh-system-controls';
 import {
   type SpecComponentRegistry,
   type SpecElementRenderContext as Context,
@@ -131,7 +132,7 @@ function numberInput(ctx: Context) {
     draft.set(null);
     const n = raw?.trim() ? Number(raw) : NaN;
     if (delta !== undefined) f.change(clamp((Number.isFinite(n) ? clamp(n) : current()) + delta));
-    else if (Number.isFinite(n)) f.change(clamp(n));
+    else if (Number.isFinite(n) && clamp(n) !== current()) f.change(clamp(n));
   }
   const stepButton = (up: boolean) => (
     <ActionButton
@@ -246,7 +247,7 @@ function select(ctx: Context, menu = false) {
         itemClass="active:bg-row-pressed disabled:opacity-45"
         renderItem={(item) => (
           <View class="min-h-11 flex-row items-center justify-between gap-2 px-3">
-            <Caption title={item.title} description={items()[item.index].description} />
+            <Caption title={item.title} description={items()[item.index]?.description} />
             <If when={item.value === value()}>
               <Icon name="check" size={18} color={token('primary')} />
             </If>
@@ -398,15 +399,12 @@ export const forms = {
     return (
       <View class="min-h-11 flex-row items-center justify-between gap-3">
         <Caption title={f.label()} description={str(ctx.props().description)} />
-        <Switch
+        <NativeSwitch
           checked={f.value() === true}
           disabled={f.disabled()}
           accessibilityLabel={f.label()}
-          class="shrink-0 disabled:opacity-45"
-          hitSlop={7}
+          style={{ accentColor: token('success'), flexShrink: 0 }}
           onChange={({ checked }) => f.change(checked)}
-          trackClass="w-12 h-8 p-1 rounded-full bg-glass-muted checked:bg-primary transition-colors motion-reduce:transition-none"
-          thumbClass="size-6 rounded-full bg-primary-foreground checked:translate-x-4 transition-transform motion-reduce:transition-none"
         />
       </View>
     );

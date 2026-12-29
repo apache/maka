@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { computed, platform, signal, Text, token, View } from 'nsh';
-import type { TextViewProps } from 'nsh/base';
+import { cleanup, computed, platform, Scroll, signal, Text, token, View } from 'nsh';
+import { Sheet, type TextViewProps } from 'nsh/base';
 import {
   SpecRenderer,
   type SpecComponentRegistry,
@@ -30,6 +30,8 @@ import { ChatMarkdown, Markdown } from '../CodeBlockModal';
 import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from '../ui/ActionButton';
+import { Button } from '../ui/Button';
+import { sheetInsets, SheetHeader } from '../ui/SheetHeader';
 import { charts } from './charts';
 import { forms } from './forms';
 import { data } from './data';
@@ -41,29 +43,47 @@ export const specExtensions =
   platform.os === 'ios' ? [{ name: 'spec', language: 'spec' }] : undefined;
 
 const presentation: SpecPresentation = {
-  confirm: (details, accept, cancel) => (
-    <View
-      style={{
-        gap: 8,
-        padding: 12,
-        backgroundColor: token('inline-card'),
-        borderRadius: spacing.groupRadius,
-      }}
-    >
-      <Text style={{ ...type.headline, color: token('foreground') }}>{details().title}</Text>
-      <Text style={{ ...type.body, color: token('foreground') }}>{details().message}</Text>
-      <ActionButton
-        title={details().confirmLabel ?? tr('Confirm')}
-        variant={details().variant === 'danger' ? 'destructive' : 'primary'}
-        onPress={accept}
-      />
-      <ActionButton
-        title={details().cancelLabel ?? tr('Cancel')}
-        variant="quiet"
-        onPress={cancel}
-      />
-    </View>
-  ),
+  confirm: (details, accept, cancel) => {
+    const layout = sheetInsets();
+    return (
+      <Sheet
+        open
+        accessibilityLabel={details().title}
+        detents={['medium', 'large']}
+        closeOnSwipe
+        onOpenChange={({ open }) => {
+          if (!open) cancel();
+        }}
+        backdropStyle={{ backgroundColor: token('scrim') }}
+        popupStyle={{
+          backgroundColor: token('grouped-bg'),
+          ...layout.extraGutters(),
+          ...layout.keyboardBounds(),
+        }}
+      >
+        <SheetHeader
+          title={details().title}
+          action={details().cancelLabel ?? tr('Cancel')}
+          onPress={cancel}
+        />
+        <Scroll
+          style={{ flexShrink: 1, minHeight: 0 }}
+          contentStyle={{
+            paddingHorizontal: spacing.pageX,
+            paddingBottom: layout.bottomPadding(),
+            gap: 16,
+          }}
+        >
+          <Text style={{ ...type.body, color: token('foreground') }}>{details().message}</Text>
+          <ActionButton
+            title={details().confirmLabel ?? tr('Confirm')}
+            variant={details().variant === 'danger' ? 'destructiveFilled' : 'primary'}
+            onPress={accept}
+          />
+        </Scroll>
+      </Sheet>
+    );
+  },
   problem: (reason, retry) => (
     <View>
       <Text style={{ ...type.footnote, color: token('destructive') }}>{reason}</Text>
@@ -72,13 +92,35 @@ const presentation: SpecPresentation = {
   ),
 };
 
+// Owned by one open chat. Keep edited cards across the footer/history handoff
+// and List recycling, without retaining every parsed interface in a long chat.
+export function createSpecSessions() {
+  const mounted = new Map<string, { session: SpecSession; users: number }>();
+  const edits = new Map<string, SpecSession>();
+  return (id: string) => {
+    const entry = mounted.get(id) ?? { session: edits.get(id) ?? new SpecSession(), users: 0 };
+    edits.delete(id);
+    mounted.set(id, entry);
+    entry.users++;
+    cleanup(() => {
+      if (--entry.users) return;
+      mounted.delete(id);
+      if (!entry.session.hasEdits) return;
+      edits.set(id, entry.session);
+      if (edits.size > 32) edits.delete(edits.keys().next().value!);
+    });
+    return entry.session;
+  };
+}
+
 export function SpecView(props: {
+  session: SpecSession;
   source: string;
   streaming: boolean;
   onLink: (url: string) => void;
   renderImage: TextViewProps['renderImage'];
 }) {
-  const session = new SpecSession();
+  const session = props.session;
   const frame = computed(() => session.ingest(props.source, props.streaming));
   const spec = () => {
     const f = frame();
@@ -162,13 +204,19 @@ export function SpecView(props: {
         when={frame().kind === 'loading'}
         else={
           <View style={{ alignItems: 'flex-end' }}>
-            <ActionButton
-              title={sourceShown() ? tr('Hide spec source') : tr('Show spec source')}
-              variant="quiet"
-              compact
-              minHeight={spacing.rowMinHeight}
+            <Button
+              accessibilityLabel={sourceShown() ? tr('Hide spec source') : tr('Show spec source')}
+              style={{
+                minHeight: spacing.rowMinHeight,
+                minWidth: spacing.rowMinHeight,
+                justifyContent: 'center',
+              }}
               onPress={() => sourceShown.set(!sourceShown())}
-            />
+            >
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {sourceShown() ? tr('Hide spec source') : tr('Show spec source')}
+              </Text>
+            </Button>
           </View>
         }
       >

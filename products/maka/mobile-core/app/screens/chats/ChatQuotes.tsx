@@ -48,8 +48,9 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { ChatMarkdown } from '../../CodeBlockModal';
-import { splitSpecMarkdown } from '../../../../workbench/app/spec/session';
-import { SpecView, specExtensions } from '../../spec/SpecView';
+import { SpecSession, splitSpecMarkdown } from '../../../../workbench/app/spec/session';
+import { type createSpecSessions, SpecView, specExtensions } from '../../spec/SpecView';
+import { historyBodyKey, type LivePreviewSnapshot } from '../../streaming';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
 import {
@@ -308,7 +309,8 @@ function GalleryThumbnail(props: {
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
-    live?: boolean;
+    sessions: ReturnType<typeof createSpecSessions>;
+    part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
@@ -327,11 +329,24 @@ export function ReplyMarkdown(
       !!props.media &&
       /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body),
   );
-  const gallery = computed(() =>
-    candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options, specExtensions), resolve)
-      : undefined,
-  );
+  const parsed = computed(() => {
+    const part = props.part;
+    const historySpec =
+      specExtensions && typeof part === 'string' && /[\x60~]{3,}[ \t]*spec\b/i.test(props.body);
+    const images = candidate() && !props.options?.streaming;
+    if (!images && !historySpec) return;
+    const document = TextView.parse(props.body, props.options, specExtensions);
+    if (historySpec) {
+      // Native custom nodes with identical text compare equal during List recycling.
+      let slot = 0;
+      for (const block of document.blocks) {
+        if (block.type === 'custom' && block.name === 'spec') block.data = part + '/s:' + slot++;
+      }
+    }
+    const gallery = images ? collectReplyImages(document, resolve) : undefined;
+    return { document, gallery };
+  });
+  const gallery = () => parsed()?.gallery;
   const open = (source: ReplyImageSource, zoomSource?: string) =>
     props.media!.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
   const link = (url: string) => {
@@ -351,7 +366,7 @@ export function ReplyMarkdown(
       : null;
   const markdown = (body: () => string, wholeReply: () => boolean) => {
     const markdownInput = computed(() =>
-      replyMarkdownInput(body(), wholeReply() ? gallery() : undefined),
+      replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
     );
     return (
       <ChatMarkdown
@@ -365,10 +380,13 @@ export function ReplyMarkdown(
           if (node.name === 'spec')
             return (
               <SpecView
+                session={
+                  typeof node.data === 'string' ? props.sessions(node.data) : new SpecSession()
+                }
                 source={node.text ?? ''}
                 streaming={!!props.options?.streaming}
                 onLink={link}
-                renderImage={renderImage}
+                renderImage={props.media ? renderImage : undefined}
               />
             );
           const group = gallery()?.groups[Number(node.attributes?.group)];
@@ -405,36 +423,43 @@ export function ReplyMarkdown(
       />
     );
   };
-  if (!props.live || !specExtensions)
+  if (typeof props.part === 'string' || !specExtensions)
     return markdown(
       () => props.body,
       () => true,
     );
 
-  // TextView remounts a custom node when its text changes. Keep live cards keyed
-  // by fence rather than by their growing patch stream.
-  const parts = computed(() => splitSpecMarkdown(props.body));
+  const parts = computed(() => {
+    const live = props.part;
+    if (typeof live === 'string') return [];
+    return live.flatMap(({ key, text }) =>
+      splitSpecMarkdown(text).map((segment) => ({ ...segment, key: key + '/' + segment.key })),
+    );
+  });
   return (
-    <Each of={parts()} key={(part) => part.key}>
-      {(part) => {
-        const current = part();
-        if (current.kind === 'markdown') {
-          return markdown(
-            () => (part() as typeof current).text,
-            () => parts().length === 1,
+    <View style={{ gap: 12 }}>
+      <Each of={parts()} key={(part) => part.key}>
+        {(part) => {
+          const current = part();
+          if (current.kind === 'markdown') {
+            return markdown(
+              () => (part() as typeof current).text,
+              () => parts().length === 1,
+            );
+          }
+          const card = () => part() as typeof current;
+          return (
+            <SpecView
+              session={props.sessions(current.key)}
+              source={card().source}
+              streaming={!!props.options?.streaming && !card().closed}
+              onLink={link}
+              renderImage={props.media ? renderImage : undefined}
+            />
           );
-        }
-        const card = () => part() as typeof current;
-        return (
-          <SpecView
-            source={card().source}
-            streaming={!!props.options?.streaming && !card().closed}
-            onLink={link}
-            renderImage={renderImage}
-          />
-        );
-      }}
-    </Each>
+        }}
+      </Each>
+    </View>
   );
 }
 
@@ -447,6 +472,7 @@ export type ReplyOutline = {
 export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
+  sessions: ReturnType<typeof createSpecSessions>;
   publishOutline?: (outline: ReplyOutline) => () => void;
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
@@ -597,6 +623,8 @@ export function MessageBody(props: {
           when={props.row.first.role === 'user'}
           else={
             <ReplyMarkdown
+              sessions={props.sessions}
+              part={historyBodyKey(props.row.first)}
               codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>

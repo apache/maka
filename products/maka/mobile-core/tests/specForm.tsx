@@ -18,6 +18,7 @@
  */
 
 import { mount, signal, View } from 'nsh';
+import { createSpecSessions } from '../app/spec/SpecView';
 import { ReplyMarkdown } from '../app/screens/chats/ChatQuotes';
 import { installTheme } from '../app/theme/tokens';
 import { ActionButton } from '../app/ui/ActionButton';
@@ -33,6 +34,7 @@ const stream = [
 installTheme();
 mount(() => {
   const stage = signal(0);
+  const sessions = createSpecSessions();
   const body = () =>
     'Review\n\n~~~spec\n' +
     stream.slice(0, stage() === 0 ? -1 : undefined).join('\n') +
@@ -40,17 +42,37 @@ mount(() => {
   const onLink = () => {
     throw new Error('Unexpected link');
   };
+  const live = () => {
+    const first = { key: 'A', text: body() };
+    const next = { key: 'B', text: body() };
+    return stage() === 2 ? [first, next] : stage() === 3 ? [next] : [first];
+  };
   return (
     <View>
+      <ActionButton
+        title={['Append', 'Finish', 'Commit first', 'History', 'Other message', 'Back'][stage()]!}
+        onPress={() => stage.set(stage() === 5 ? 4 : stage() + 1)}
+      />
       <If
-        when={stage() < 3}
-        else={<ReplyMarkdown body={body() + '\n\n~~~spec\ninvalid\n~~~'} onLink={onLink} />}
+        when={stage() < 4}
+        else={
+          <ReplyMarkdown
+            sessions={sessions}
+            part={stage() === 5 ? 'B' : 'A'}
+            body={body() + '\n\n~~~spec\ninvalid\n~~~'}
+            onLink={onLink}
+          />
+        }
       >
-        <ActionButton
-          title={['Append', 'Finish', 'History'][stage()]!}
-          onPress={() => stage.set(stage() + 1)}
+        <ReplyMarkdown
+          sessions={sessions}
+          part={live()}
+          body={live()
+            .map((part) => part.text)
+            .join('\n\n')}
+          options={{ streaming: stage() < 2 }}
+          onLink={onLink}
         />
-        <ReplyMarkdown live body={body()} options={{ streaming: stage() < 2 }} onLink={onLink} />
       </If>
     </View>
   );

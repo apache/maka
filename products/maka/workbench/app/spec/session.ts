@@ -368,6 +368,10 @@ export class SpecSession {
     }
   }
 
+  get hasEdits(): boolean {
+    return this.touchedPaths.size > 0;
+  }
+
   userSet(path: string, value: unknown): void {
     const normalized = normalizePath(path);
     this.touchedPaths.add(normalized);

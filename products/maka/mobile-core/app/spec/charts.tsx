@@ -72,7 +72,12 @@ const theme: ChartTheme = {
     colors.danger,
     token('indigo'),
   ],
-  frameStyle: () => ({ backgroundColor: token('card'), borderRadius: spacing.groupRadius }),
+  frameStyle: () => ({
+    backgroundColor: token('inline-card'),
+    borderRadius: spacing.groupRadius,
+    borderWidth: spacing.hairline,
+    borderColor: token('separator'),
+  }),
   captionTextStyle: type.caption,
   secondaryTextStyle: type.subheadlineMedium,
   captionSize: type.caption.fontSize,

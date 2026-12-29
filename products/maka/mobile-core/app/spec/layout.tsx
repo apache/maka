@@ -48,7 +48,7 @@ function textColor(color: unknown, variant: unknown) {
     case 'success':
       return token('approval-accepted');
     case 'warning':
-      return token('warning');
+      return token('warning-ink');
     case 'danger':
       return token('destructive');
     case 'muted':
@@ -64,7 +64,16 @@ const rule = () => ({ height: spacing.hairline, backgroundColor: token('separato
 const panel = () => ({ backgroundColor: token('inline-card'), borderRadius: spacing.groupRadius });
 export const layout = {
   Card: ({ props: p, renderSlot, children }) => (
-    <View style={{ ...panel(), padding: gap(p().padding, 14), gap: 12, minWidth: 0 }}>
+    <View
+      style={{
+        ...panel(),
+        borderWidth: spacing.hairline,
+        borderColor: token('separator'),
+        padding: gap(p().padding, 14),
+        gap: 12,
+        minWidth: 0,
+      }}
+    >
       <If when={str(p().title)}>
         <Text style={{ ...type.headline, color: token('foreground') }}>{str(p().title)}</Text>
       </If>
@@ -147,9 +156,17 @@ export const layout = {
     </View>
   ),
   Spacer: ({ props: p }) => (
-    <View style={p().flex ? { flex: 1 } : { height: gap(p().size), width: gap(p().size) }} />
+    <View
+      style={
+        p().flex
+          ? { flex: 1 }
+          : { height: Math.min(480, gap(p().size)), width: Math.min(480, gap(p().size)) }
+      }
+    />
   ),
-  Newline: ({ props: p }) => <View style={{ height: 12 * Math.max(1, num(p().count, 1)) }} />,
+  Newline: ({ props: p }) => (
+    <View style={{ height: 12 * Math.min(40, Math.max(1, num(p().count, 1))) }} />
+  ),
   Separator: ({ props: p }) => (
     <View
       style={
@@ -229,7 +246,9 @@ export const layout = {
         of={Array.from({ length: Math.min(8, Math.max(1, num(p().lines, 2))) }, (_, i) => i)}
         key={(i) => String(i)}
       >
-        {() => <View style={{ ...panel(), height: num(p().height, 14) }} />}
+        {() => (
+          <View style={{ ...panel(), height: Math.min(480, Math.max(0, num(p().height, 14))) }} />
+        )}
       </Each>
     </View>
   ),

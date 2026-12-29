@@ -261,6 +261,8 @@ import {
   sentQuoteSource,
   type SentQuote,
 } from './quoteSelection';
+import { createSpecSessions } from '../../spec/SpecView';
+import { historyBodyKey } from '../../streaming';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -888,6 +890,7 @@ export function ChatScreen(
 ) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
+  const specSessions = createSpecSessions();
   const pageKey = 'chat-' + ++nextChatPage;
   const familySource = pageKey + ':family';
   const sidesSource = pageKey + ':sides';
@@ -2696,6 +2699,7 @@ export function ChatScreen(
       style={{ gap: 2 }}
     >
       <MessageBody
+        sessions={specSessions}
         publishOutline={
           props.publishOutline &&
           topReplyKey() === props.row.key &&
@@ -3120,6 +3124,7 @@ export function ChatScreen(
                 }}
               >
                 <MessageBody
+                  sessions={specSessions}
                   onLink={onLink}
                   onShareFile={shareWorkspaceFile}
                   row={row()}
@@ -5127,7 +5132,8 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
-                        live
+                        part={ctrl.livePreview().bodyParts}
+                        sessions={specSessions}
                         body={ctrl.livePreview().body}
                         options={{
                           streaming: isRunning(),
@@ -5266,6 +5272,8 @@ export function ChatScreen(
                             >
                               {(text) => (
                                 <ReplyMarkdown
+                                  sessions={specSessions}
+                                  part={historyBodyKey(turn().first)}
                                   body={text()}
                                   selectable
                                   options={{ preserveLineBreaks: true }}

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, Text, View, type JSX, type TextStyle, type ViewStyle } from 'nsh';
+import { platform, signal, Text, View, type JSX, type TextStyle, type ViewStyle } from 'nsh';
 import {
   Area,
   Bar,
@@ -547,13 +547,25 @@ export function renderPieChart(ctx: SpecElementRenderContext, theme: ChartTheme)
   const total = () => slices().reduce((sum, s) => sum + s.value, 0);
   const title = () => str(p().title);
   const donut = () => Boolean(p().donut);
-  const size = () => defaultChartHeight(p().height, 160);
+  const width = signal<number | null>(null);
+  const stacked = platform.idiom === 'terminal' || platform.idiom === 'phone';
+  const size = () => {
+    const requested = defaultChartHeight(p().height, 160);
+    return platform.idiom === 'phone' && width() !== null
+      ? Math.min(requested, width()!)
+      : requested;
+  };
 
   return (
     <ChartFrame theme={theme} title={title} empty={() => slices().length === 0}>
       <View
+        onLayout={
+          platform.idiom === 'phone' ? ({ bounds }) => width.set(bounds.size.width) : undefined
+        }
         style={{
-          flexDirection: platform.idiom === 'terminal' ? 'column' : 'row',
+          flexDirection: stacked ? 'column' : 'row',
+          width: platform.idiom === 'phone' ? '100%' : undefined,
+          minWidth: platform.idiom === 'phone' ? 0 : undefined,
           alignItems: 'center',
           gap: 16,
         }}
@@ -577,7 +589,14 @@ export function renderPieChart(ctx: SpecElementRenderContext, theme: ChartTheme)
             cornerRadius={3}
           />
         </Plot>
-        <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
+        <View
+          style={{
+            flex: platform.idiom === 'phone' ? undefined : 1,
+            alignSelf: platform.idiom === 'phone' ? 'stretch' : undefined,
+            minWidth: 0,
+            gap: 6,
+          }}
+        >
           <Each of={slices()} key={(s) => s.label}>
             {(s) => {
               const pct = () =>

@@ -69,20 +69,33 @@ const record = (v: unknown): v is Record<string, unknown> =>
 
 function table({ props: p }: SpecElementRenderContext) {
   const sort = signal<{ index: number; asc: boolean } | null>(null);
-  const columns = computed(() =>
-    array(p().columns).map((raw, i) => {
+  const width = signal(0);
+  const columns = computed(() => {
+    const rawColumns = array(p().columns);
+    const fixed = rawColumns.map((raw) => {
+      const value = record(raw) ? raw.width : undefined;
+      return typeof value === 'number' && Number.isFinite(value)
+        ? Math.min(480, Math.max(spacing.rowMinHeight, value))
+        : undefined;
+    });
+    const flexible = fixed.filter((value) => value === undefined).length;
+    const remaining = width() - fixed.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+    const flexibleWidth = Math.max(spacing.rowMinHeight, remaining / (flexible || 1));
+    return rawColumns.map((raw, i) => {
       const c = record(raw) ? raw : {};
-      const width = Math.max(spacing.rowMinHeight, num(c.width, 132));
+      const cellWidth = fixed[i] ?? flexibleWidth;
       const textAlign: 'left' | 'center' | 'right' =
         c.align === 'right' || c.align === 'center' ? c.align : 'left';
       return {
         key: str(c.key, String(i)),
         header: typeof raw === 'string' ? raw : str(c.header ?? c.label ?? c.key),
         sortable: typeof c.sortable === 'boolean' ? c.sortable : !!p().sortable,
-        style: { width, textAlign, padding: 8 },
+        width: cellWidth,
+        textAlign,
+        style: { width: cellWidth, textAlign, padding: 8 },
       };
-    }),
-  );
+    });
+  });
   const rows = () => {
     const cols = columns();
     const result = array(p().rows ?? p().data).map((r) =>
@@ -95,44 +108,66 @@ function table({ props: p }: SpecElementRenderContext) {
   };
   return (
     <View style={{ gap: 4, width: '100%' }}>
-      <Scroll horizontal style={{ width: '100%' }}>
-        <View>
-          <View style={{ flexDirection: 'row', backgroundColor: token('surface-muted') }}>
-            <Each of={columns()} key={(_, i) => i}>
-              {(c, i) => {
-                const active = () => sort()?.index === i();
-                const label = () => <Text style={{ ...title(), ...c().style }}>{c().header}</Text>;
-                return (
-                  <If when={c().sortable} else={label()}>
-                    <Button
-                      accessibilityLabel={c().header}
-                      style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}
-                      onPress={() => sort.set({ index: i(), asc: !active() || !sort()?.asc })}
-                    >
-                      <Text style={{ ...title(), ...c().style, color: token('primary') }}>
-                        {c().header}
-                        {active() ? (sort()?.asc ? ' ↑' : ' ↓') : ''}
-                      </Text>
-                    </Button>
-                  </If>
-                );
-              }}
+      <View
+        style={{ width: '100%', borderRadius: spacing.groupRadius, overflow: 'hidden' }}
+        onLayout={({ bounds }) => width.set(bounds.size.width)}
+      >
+        <Scroll horizontal style={{ width: '100%' }}>
+          <View style={{ width: columns().reduce((sum, c) => sum + c.width, 0) }}>
+            <View style={{ flexDirection: 'row', backgroundColor: token('surface-muted') }}>
+              <Each of={columns()} key={(_, i) => i}>
+                {(c, i) => {
+                  const active = () => sort()?.index === i();
+                  const label = () => (
+                    <Text style={{ ...title(), ...c().style }}>{c().header}</Text>
+                  );
+                  return (
+                    <If when={c().sortable} else={label()}>
+                      <Button
+                        accessibilityLabel={c().header}
+                        style={{
+                          width: c().width,
+                          minHeight: spacing.rowMinHeight,
+                          padding: 8,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent:
+                            c().textAlign === 'right'
+                              ? 'flex-end'
+                              : c().textAlign === 'center'
+                                ? 'center'
+                                : 'flex-start',
+                          gap: 4,
+                        }}
+                        onPress={() => sort.set({ index: i(), asc: !active() || !sort()?.asc })}
+                      >
+                        <Text style={{ ...title(), flexShrink: 1 }}>{c().header}</Text>
+                        <If when={active()}>
+                          <Text style={{ ...title(), color: token('primary') }}>
+                            {sort()?.asc ? '↑' : '↓'}
+                          </Text>
+                        </If>
+                      </Button>
+                    </If>
+                  );
+                }}
+              </Each>
+            </View>
+            <Each of={rows()} key={(_, i) => i}>
+              {(r, i) => (
+                <View
+                  class="flex-row"
+                  style={{ ...line(), backgroundColor: stripe(p().striped, i()) }}
+                >
+                  <Each of={columns()} key={(_, j) => j}>
+                    {(c, j) => <Text style={{ ...body(), ...c().style }}>{r()[j()]}</Text>}
+                  </Each>
+                </View>
+              )}
             </Each>
           </View>
-          <Each of={rows()} key={(_, i) => i}>
-            {(r, i) => (
-              <View
-                class="flex-row"
-                style={{ ...line(), backgroundColor: stripe(p().striped, i()) }}
-              >
-                <Each of={columns()} key={(_, j) => j}>
-                  {(c, j) => <Text style={{ ...body(), ...c().style }}>{r()[j()]}</Text>}
-                </Each>
-              </View>
-            )}
-          </Each>
-        </View>
-      </Scroll>
+        </Scroll>
+      </View>
       <Detail value={p().caption} />
     </View>
   );

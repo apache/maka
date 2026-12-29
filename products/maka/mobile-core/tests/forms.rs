@@ -62,11 +62,20 @@ fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical
     app.press("role:button[Finish]").unwrap();
     app.wait_for("text:End of reply").unwrap();
     assert!(app.screen().matches("text:Accepted").unwrap());
-    app.press("role:button[History]").unwrap();
+    // The second card shifts to the start of the footer as the first leaves it.
+    app.press("role:button[Commit first]").unwrap();
     app.wait_for("text:Pending").unwrap();
+    assert!(!app.screen().matches("text:Accepted").unwrap());
+
+    app.press("role:button[History]").unwrap();
     app.wait_for("text:Could not display this interface.")
         .unwrap();
-    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    // Reuse the history view with byte-identical Markdown from another message.
+    app.press("role:button[Other message]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    assert!(!app.screen().matches("text:Accepted").unwrap());
+    app.press("role:button[Back]").unwrap();
     app.wait_for("text:Accepted").unwrap();
 }
 

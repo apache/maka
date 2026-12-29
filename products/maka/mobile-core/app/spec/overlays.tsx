@@ -81,7 +81,7 @@ function tabs(ctx: Context) {
   return (
     <ActiveTab.Provider value={active}>
       <View style={{ gap: 8 }}>
-        <ScopePills items={items()} selectedId={active()} onSelect={select} />
+        <ScopePills inset items={items()} selectedId={active()} onSelect={select} />
         <If when={inline()}>
           <Text style={{ ...type.body, color: token('foreground') }}>{inline()}</Text>
         </If>
@@ -243,20 +243,27 @@ function popover(ctx: Context, tip: boolean) {
         maxWidth: 320,
       }}
       trigger={
-        <Button
-          style={{ ...trigger, alignSelf: 'flex-start' }}
-          accessibilityLabel={label() || undefined}
-        >
-          <If when={label()}>
-            <Text
-              class={tip ? 'underline' : ''}
-              style={{ ...type.bodyMedium, color: token('primary') }}
-            >
-              {label()}
-            </Text>
-          </If>
-          <If when={tip}>{ctx.children()}</If>
-        </Button>
+        tip ? (
+          <View
+            focusable
+            accessibilityLabel={label() || undefined}
+            style={{ ...row, minHeight: spacing.rowMinHeight, alignSelf: 'flex-start' }}
+          >
+            <If when={label()}>
+              <Text class="underline" style={{ ...type.bodyMedium, color: token('primary') }}>
+                {label()}
+              </Text>
+            </If>
+            {ctx.children()}
+          </View>
+        ) : (
+          <Button
+            style={{ ...trigger, alignSelf: 'flex-start' }}
+            accessibilityLabel={label() || undefined}
+          >
+            <Text style={{ ...type.bodyMedium, color: token('primary') }}>{label()}</Text>
+          </Button>
+        )
       }
     >
       <View style={{ gap: 8 }}>

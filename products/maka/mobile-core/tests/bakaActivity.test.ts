@@ -33,6 +33,7 @@ const preview: LivePreviewSnapshot = {
   runId: 'r',
   thinking: '',
   body: '',
+  bodyParts: [],
   activity: [],
   tools: [],
 };
