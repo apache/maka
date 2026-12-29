@@ -3130,8 +3130,9 @@ mod tests {
         .unwrap();
 
         let all = combined_all_migrations();
-        migration::run(&db, &all).unwrap();
-        migration::run(&db, &all).unwrap();
+        let before_work = &all[..all.partition_point(|m| m.version < 117)];
+        migration::run(&db, before_work).unwrap();
+        migration::run(&db, before_work).unwrap();
 
         let remaining_bot: i64 = db
             .query_row(
@@ -3210,6 +3211,18 @@ mod tests {
         .unwrap();
         assert_eq!(watch_val["notified"], worker_run.to_string());
 
+        migration::run(&db, &all).unwrap();
+        migration::run(&db, &all).unwrap();
+        let live: bool = db
+            .query_row(
+                "SELECT value_json IS NOT NULL FROM plugin_data
+                 WHERE package_id='maka.baka' AND scope_id='profile' AND key='watch/w-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!live, "the legacy wake was already enqueued");
+
         let disc: Value = serde_json::from_str(
             &db.query_row::<String, _, _>(
                 "SELECT value_json FROM plugin_data WHERE package_id = 'maka.agent.scheduler' AND key = 'discovery/active'",
@@ -3232,6 +3245,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(task["pauseSource"], "baka");
+    }
+
+    #[test]
+    fn v117_preserves_new_work_and_unsettled_legacy_watches() {
+        let db = Connection::open_in_memory().unwrap();
+        let all = combined_all_migrations();
+        migration::run(&db, &all[..all.partition_point(|m| m.version < 117)]).unwrap();
+        let spec = ContentBlob::json(&json!({})).unwrap().store(&db).unwrap();
+        let admit = |worker: &str, sequence: i64, terminal: Option<&str>| {
+            let run = RunId::new().to_string();
+            db.execute(
+                "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                 VALUES (?1, 1, '{}', ?2, ?3)",
+                params![run, worker, spec],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_runs(run, schema_version, owner, session, admission_sequence, local,
+                 revision, control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans)
+                 VALUES (?1, 1, '{}', ?2, ?3, 1, 1, 1, 0, ?4, 0, 0, 0, '{}')",
+                params![run, worker, sequence, terminal.map(|t| json!(t).to_string())],
+            )
+            .unwrap();
+            run
+        };
+        for (worker, terminal) in [
+            ("failed", "failed"),
+            ("cancelled", "cancelled"),
+            ("queued", "completed"),
+            ("resumed", "completed"),
+            ("unreported", "completed"),
+            ("modern", "failed"),
+        ] {
+            let run = admit(worker, 1, Some(terminal));
+            let watch = if worker == "modern" {
+                json!({"notified":run,"mode":"delegated","adopted":false})
+            } else {
+                json!({"notified":run})
+            };
+            db.execute(
+                "INSERT INTO plugin_data(package_id, scope_id, key, revision, value_json)
+                 VALUES ('maka.baka', 'profile', ?1, 1, ?2)",
+                params![format!("watch/{worker}"), watch.to_string()],
+            )
+            .unwrap();
+        }
+        admit("resumed", 2, None);
+        admit("unreported", 2, Some("failed"));
+        db.execute(
+            "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,entry_json)
+             VALUES ('queued','req','msg','{}',1,'followup','pending','{}')", [],
+        ).unwrap();
+        migration::run(&db, &all).unwrap();
+        let live = db
+            .prepare(
+                "SELECT key FROM plugin_data WHERE package_id='maka.baka'
+                 AND value_json IS NOT NULL ORDER BY key",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            live,
+            [
+                "watch/modern",
+                "watch/queued",
+                "watch/resumed",
+                "watch/unreported"
+            ]
+        );
     }
 
     #[test]

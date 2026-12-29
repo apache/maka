@@ -711,6 +711,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "remove obsolete worker attribution from Baka outbox messages",
         include_str!("../migrations/0116_remove_outbox_worker_attribution.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        117,
+        "retire reported Baka watches predating work items",
+        include_str!("../migrations/0117_retire_reported_baka_watches.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(
