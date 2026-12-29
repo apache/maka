@@ -205,7 +205,6 @@ function Fixture() {
     setComputerFilter() {},
     openSession: (ref) => selected.set(ref.sessionId),
     newConversationOn() {},
-    newConversationMulti() {},
     activateWsl() {},
     openRemoteSettings() {},
     openOfflineMirror() {},

@@ -146,6 +146,8 @@ export interface ConversationSessionHandle {
   automationsOpen?(): boolean;
   /** Opens a pending conversation draft for workspace inside this Root's surface. */
   openDraft?(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
+  /** Starts a generic new conversation using this Root's default workspace rules. */
+  newConversation?(options?: { fromDraft?: boolean }): Promise<void>;
   /** True while a pending conversation draft is open inside this Root's surface. */
   draftOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */

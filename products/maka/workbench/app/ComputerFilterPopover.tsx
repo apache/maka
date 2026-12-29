@@ -73,7 +73,6 @@ export type WorkspaceBrowserFleet = {
   setComputerFilter(rootId: string | null): void;
   openSession(ref: ScopedSessionRef, homeRoomSessionId?: string | null): void;
   newConversationOn(rootId: string, checkout?: ProjectCheckout): void;
-  newConversationMulti(): void;
   activateWsl(distro: string): void;
   connectComputer?(): void;
   openRemoteSettings(): void;

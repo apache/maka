@@ -581,7 +581,6 @@ function Fixture() {
     setComputerFilter() {},
     openSession: select,
     newConversationOn: () => select(null),
-    newConversationMulti: () => select(null),
     activateWsl() {},
     openRemoteSettings() {},
     openOfflineMirror() {},
