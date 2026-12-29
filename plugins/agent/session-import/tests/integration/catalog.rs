@@ -20,7 +20,7 @@
 use futures_util::future::BoxFuture;
 use maka_capabilities::filesystem::{ReadDirectory, ReadRoot, database};
 use maka_session_import::{
-    Error,
+    Error, ExactRecord, ExactSink,
     access::ReadSource,
     catalog::{self, Format, Query},
 };
@@ -62,6 +62,15 @@ fn query() -> Query {
         cursor: None,
     }
 }
+#[derive(Default)]
+struct Records(Vec<ExactRecord>);
+impl ExactSink for Records {
+    fn record(&mut self, record: ExactRecord) -> BoxFuture<'_, Result<(), Error>> {
+        self.0.push(record);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 fn owner() -> maka_capabilities::call::Scope {
     maka_capabilities::call::Issuer::default()
         .issue(
@@ -358,11 +367,11 @@ async fn catalog_titles_follow_import_filtering_without_hiding_user_tag_mentions
     owner.finish().await.unwrap();
 }
 
-struct SqliteCodexDbSource {
+struct DatabaseSource {
     view: ReadDirectory,
 }
 
-impl ReadSource for SqliteCodexDbSource {
+impl ReadSource for DatabaseSource {
     fn open_file(
         &self,
         _path: String,
@@ -504,7 +513,7 @@ async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
             insert_legacy_row("bbb", db_path_b, "Compressed B", 1_790_000_002),
         ],
     );
-    let db_source = SqliteCodexDbSource { view: view.clone() };
+    let db_source = DatabaseSource { view: view.clone() };
     let db_page = catalog::codex(
         &db_source,
         root_path.to_string_lossy().into_owned(),
@@ -1098,7 +1107,7 @@ async fn codex_catalog_skips_imported_session_placeholder_title_and_keeps_forked
     let call_owner = owner();
     let dir_root = ReadRoot::open(directory.path()).await.unwrap();
     let dir_view = dir_root.bind_scope(&call_owner);
-    let db = SqliteCodexDbSource { view: dir_view };
+    let db = DatabaseSource { view: dir_view };
 
     let page = catalog::codex(
         &db,
@@ -1376,3 +1385,4 @@ async fn deepseek_harness_discovers_only_current_root_logs_and_reads_both_encodi
 }
 
 mod deepseek_harness;
+mod opencode;
