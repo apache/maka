@@ -19,12 +19,14 @@
 
 import AppIntents
 import Foundation
+import UIKit
 
 @available(iOS 16.0, *)
 enum MakaIntentError: Error, CustomLocalizedStringResourceConvertible, Sendable {
     case bridgeUnavailable
     case notPaired
     case hostOffline(String)
+    case ambiguousHost(String)
     case emptyQuestion
     case executionFailed(String)
 
@@ -35,6 +37,8 @@ enum MakaIntentError: Error, CustomLocalizedStringResourceConvertible, Sendable 
         case .notPaired:
             return "No paired computer is available. Open Maka to pair a computer first."
         case .hostOffline(let detail):
+            return LocalizedStringResource(stringLiteral: detail)
+        case .ambiguousHost(let detail):
             return LocalizedStringResource(stringLiteral: detail)
         case .emptyQuestion:
             return "Please say or enter a question for Baka."
@@ -65,8 +69,16 @@ struct MakaSessionEntity: AppEntity, Identifiable, Hashable, Sendable {
 
 @available(iOS 16.0, *)
 struct MakaSessionQuery: EntityStringQuery, Sendable {
+    private static func isUnlockedForSessionQuery() async -> Bool {
+        // EntityQuery has no authenticationPolicy; guard against lock-screen
+        // enumeration of private session titles when protected data is locked.
+        await MainActor.run {
+            UIApplication.shared.isProtectedDataAvailable
+        }
+    }
+
     func entities(for identifiers: [MakaSessionEntity.ID]) async throws -> [MakaSessionEntity] {
-        guard !identifiers.isEmpty else { return [] }
+        guard !identifiers.isEmpty, await Self.isUnlockedForSessionQuery() else { return [] }
         let payload = try JSONEncoder().encode(identifiers)
         let json = String(decoding: payload, as: UTF8.self)
         let response: SessionListResponse = try await MakaIntentsFFI.call { ctx, cb in
@@ -78,6 +90,7 @@ struct MakaSessionQuery: EntityStringQuery, Sendable {
     }
 
     func entities(matching string: String) async throws -> [MakaSessionEntity] {
+        guard await Self.isUnlockedForSessionQuery() else { return [] }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         let response: SessionListResponse = try await MakaIntentsFFI.call { ctx, cb in
             trimmed.withCString { ptr in
@@ -88,6 +101,7 @@ struct MakaSessionQuery: EntityStringQuery, Sendable {
     }
 
     func suggestedEntities() async throws -> [MakaSessionEntity] {
+        guard await Self.isUnlockedForSessionQuery() else { return [] }
         let response: SessionListResponse = try await MakaIntentsFFI.call { ctx, cb in
             maka_intents_list_sessions(nil, ctx, cb)
         }
@@ -99,7 +113,7 @@ struct MakaSessionQuery: EntityStringQuery, Sendable {
 struct AskBakaIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Baka"
     static let description = IntentDescription(
-        "Ask Baka a question by voice or text. Replies within 10 seconds are spoken directly; longer tasks continue in the Dynamic Island."
+        "Ask Baka a question by voice or text. Replies within 10 seconds are spoken directly; longer tasks continue in Maka."
     )
     static let openAppWhenRun = false
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
@@ -145,7 +159,7 @@ struct AskBakaIntent: AppIntent {
             return .result(value: display, dialog: IntentDialog(stringLiteral: spoken))
         case "deferred":
             let dialog = outcome.spokenReply
-                ?? "Baka is working on it. Track progress in the Dynamic Island."
+                ?? "Baka is still working on your request. Open Maka to follow progress."
             let value = outcome.displayReply ?? dialog
             return .result(value: value, dialog: IntentDialog(stringLiteral: dialog))
         case "error":
@@ -235,6 +249,10 @@ enum MakaIntentsFFI {
         case "host_offline":
             return .hostOffline(
                 message ?? "Your paired Maka computer could not be reached right now."
+            )
+        case "ambiguous_host":
+            return .ambiguousHost(
+                message ?? "Multiple Maka computers are available. Choose a Session to pick which computer to ask."
             )
         case "empty_question":
             return .emptyQuestion

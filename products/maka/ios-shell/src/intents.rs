@@ -28,12 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_FAST_PATH_TIMEOUT: Duration = Duration::from_secs(10);
-pub const SESSION_LIST_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SESSION_LIST_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
+pub const SESSION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const SESSION_HOST_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+pub const ASK_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub const ASK_PREFLIGHT_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 pub const POLL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_SPOKEN_CHARS: usize = 320;
-pub const LIVE_ACTIVITY_FRESHNESS_SECS: f64 = 300.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionEntityId {
@@ -142,7 +143,7 @@ impl AskBakaOutcome {
 
     pub fn deferred(root_id: String, session_id: String, target_label: &str) -> Self {
         let message = format!(
-            "{target_label} is still working on your request. Track progress in the Dynamic Island."
+            "{target_label} is still working on your request. Open Maka to follow progress."
         );
         Self {
             kind: "deferred",
@@ -156,9 +157,22 @@ impl AskBakaOutcome {
     }
 
     pub fn waiting_for_user(root_id: String, session_id: String, target_label: &str) -> Self {
-        let message = format!(
-            "{target_label} needs your input to continue. Open Maka or check the Dynamic Island."
-        );
+        let message = format!("{target_label} needs your input to continue. Open Maka to respond.");
+        Self {
+            kind: "deferred",
+            spoken_reply: Some(message.clone()),
+            display_reply: Some(message),
+            root_id: Some(root_id),
+            session_id: Some(session_id),
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    pub fn unconfirmed(root_id: String, session_id: String) -> Self {
+        let message =
+            "Your request was sent, but confirmation timed out. Open Maka to check before trying again."
+                .to_owned();
         Self {
             kind: "deferred",
             spoken_reply: Some(message.clone()),
@@ -185,13 +199,21 @@ impl AskBakaOutcome {
 
 pub fn sanitize_send_rejection(reason: &str) -> &'static str {
     match reason {
-        "archived" | "session_archived" => {
-            "This chat is archived. Choose an active chat or leave Session empty to ask Baka."
+        "model_unavailable" => {
+            "No model is currently available on your computer. Open Maka to check your model settings."
         }
-        "busy" | "rate_limited" | "queue_full" => {
-            "Baka is busy right now. Please try again in a moment."
+        "workspace_unavailable" => {
+            "The workspace for this chat is unavailable on your computer. Open Maka to check the session."
         }
-        "not_found" | "session_not_found" => "The selected chat is no longer available.",
+        "skills_unavailable" => {
+            "Required skills are unavailable for this chat. Open Maka to check the session."
+        }
+        "turn_stopped" => {
+            "This turn was stopped before your message could be accepted. Open Maka to check the session."
+        }
+        "original_operation_unsettled" => {
+            "Your previous request is still being processed. Open Maka to check before sending again."
+        }
         _ => "Baka could not accept the request. Open Maka to check the session.",
     }
 }
@@ -262,7 +284,7 @@ pub enum FastSlowDecision {
         session_id: String,
         reply: String,
     },
-    DeferredToLiveActivity {
+    Deferred {
         root_id: String,
         session_id: String,
         waiting_for_user: bool,
@@ -283,7 +305,7 @@ where
     F: Future<Output = WaitReplyOutcome>,
 {
     if fast_timeout.is_zero() {
-        return FastSlowDecision::DeferredToLiveActivity {
+        return FastSlowDecision::Deferred {
             root_id,
             session_id,
             waiting_for_user: false,
@@ -295,7 +317,7 @@ where
             session_id,
             reply,
         },
-        Ok(WaitReplyOutcome::WaitingForUser) => FastSlowDecision::DeferredToLiveActivity {
+        Ok(WaitReplyOutcome::WaitingForUser) => FastSlowDecision::Deferred {
             root_id,
             session_id,
             waiting_for_user: true,
@@ -304,7 +326,7 @@ where
             code: "execution_failed",
             message,
         },
-        Err(_) => FastSlowDecision::DeferredToLiveActivity {
+        Err(_) => FastSlowDecision::Deferred {
             root_id,
             session_id,
             waiting_for_user: false,
@@ -363,9 +385,16 @@ pub fn parse_observation(obs: &Value) -> ObservationSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
-    Started { run_id: Option<String> },
-    Queued,
-    Rejected { reason: String },
+    Started {
+        run_id: Option<String>,
+        message_id: Option<String>,
+    },
+    Queued {
+        message_id: Option<String>,
+    },
+    Rejected {
+        reason: String,
+    },
     Other,
 }
 
@@ -373,8 +402,11 @@ pub fn parse_send_result(value: &Value) -> SendOutcome {
     match value["kind"].as_str() {
         Some("started") => SendOutcome::Started {
             run_id: value["runId"].as_str().map(str::to_owned),
+            message_id: value["messageId"].as_str().map(str::to_owned),
         },
-        Some("queued") => SendOutcome::Queued,
+        Some("queued") => SendOutcome::Queued {
+            message_id: value["messageId"].as_str().map(str::to_owned),
+        },
         Some("rejected") => {
             let reason = value["reason"]
                 .as_str()
@@ -385,6 +417,33 @@ pub fn parse_send_result(value: &Value) -> SendOutcome {
         }
         _ => SendOutcome::Other,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMessageBinding {
+    pub turn_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+pub fn find_user_message_binding(page: &Value, message_id: &str) -> Option<UserMessageBinding> {
+    if page["kind"].as_str() != Some("ready") {
+        return None;
+    }
+    let chunks = page["chunks"].as_array()?;
+    for chunk in chunks.iter().rev() {
+        if chunk["role"].as_str() != Some("user") {
+            continue;
+        }
+        if chunk["messageId"].as_str() != Some(message_id) {
+            continue;
+        }
+        let turn_id = chunk["turnId"].as_str().map(str::to_owned);
+        let run_id = chunk["runId"].as_str().map(str::to_owned);
+        if turn_id.is_some() || run_id.is_some() {
+            return Some(UserMessageBinding { turn_id, run_id });
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -400,60 +459,92 @@ pub enum PollStep {
 
 #[derive(Debug, Clone)]
 pub struct ReplyPollTracker {
-    baseline_turn_id: Option<String>,
-    baseline_through: u64,
     expected_run_id: Option<String>,
-    observed_expected_turn_id: Option<String>,
+    expected_message_id: Option<String>,
+    resolved_turn_id: Option<String>,
 }
 
 impl ReplyPollTracker {
-    pub fn new(baseline: &ObservationSnapshot, expected_run_id: Option<String>) -> Self {
+    pub fn new(expected_run_id: Option<String>, expected_message_id: Option<String>) -> Self {
         Self {
-            baseline_turn_id: baseline.last_completed_turn_id.clone(),
-            baseline_through: baseline.through.unwrap_or(0),
             expected_run_id,
-            observed_expected_turn_id: None,
+            expected_message_id,
+            resolved_turn_id: None,
+        }
+    }
+
+    pub fn expected_message_id(&self) -> Option<&str> {
+        self.expected_message_id.as_deref()
+    }
+
+    pub fn needs_message_binding(&self) -> bool {
+        self.expected_message_id.is_some()
+            && (self.expected_run_id.is_none() || self.resolved_turn_id.is_none())
+    }
+
+    pub fn bind_message(&mut self, binding: UserMessageBinding) {
+        if self.resolved_turn_id.is_none() {
+            self.resolved_turn_id = binding.turn_id;
+        }
+        if self.expected_run_id.is_none() {
+            self.expected_run_id = binding.run_id;
         }
     }
 
     pub fn observe(&mut self, obs: &ObservationSnapshot) -> PollStep {
         if let Some(ref active_state) = obs.active_run {
-            if let Some(ref expected) = self.expected_run_id
-                && obs.active_run_id.as_deref() == Some(expected.as_str())
-                && obs.active_run_turn_id.is_some()
+            let matches_run = self.expected_run_id.is_some()
+                && obs.active_run_id.as_deref() == self.expected_run_id.as_deref();
+            let matches_turn = self.resolved_turn_id.is_some()
+                && obs.active_run_turn_id.as_deref() == self.resolved_turn_id.as_deref();
+
+            if matches_run || matches_turn {
+                if self.resolved_turn_id.is_none() && obs.active_run_turn_id.is_some() {
+                    self.resolved_turn_id = obs.active_run_turn_id.clone();
+                }
+                if self.expected_run_id.is_none() && obs.active_run_id.is_some() {
+                    self.expected_run_id = obs.active_run_id.clone();
+                }
+                return match active_state {
+                    ActiveRunState::WaitingForUser => PollStep::WaitingForUser,
+                    ActiveRunState::Admitted | ActiveRunState::Running => PollStep::KeepPolling,
+                };
+            }
+
+            // A different run is currently active. Only read if our strictly bound
+            // turn has already completed; never mistake another run's state for ours.
+            if self.resolved_turn_id.is_some()
+                && obs.last_completed_turn_id.as_deref() == self.resolved_turn_id.as_deref()
             {
-                self.observed_expected_turn_id = obs.active_run_turn_id.clone();
+                return PollStep::ReadyToRead {
+                    target_turn_id: self.resolved_turn_id.clone(),
+                    target_run_id: self.expected_run_id.clone(),
+                    through: obs.through,
+                };
             }
-            return match active_state {
-                ActiveRunState::WaitingForUser => PollStep::WaitingForUser,
-                ActiveRunState::Admitted | ActiveRunState::Running => PollStep::KeepPolling,
-            };
+            return PollStep::KeepPolling;
         }
 
-        if let Some(ref expected) = self.expected_run_id {
-            if obs.latest_run_id.as_deref() != Some(expected.as_str()) {
-                return PollStep::KeepPolling;
+        if let Some(ref expected_run) = self.expected_run_id {
+            let run_finished = obs.latest_run_id.as_deref() == Some(expected_run.as_str());
+            let turn_finished = self.resolved_turn_id.is_some()
+                && obs.last_completed_turn_id.as_deref() == self.resolved_turn_id.as_deref();
+            if run_finished || turn_finished {
+                return PollStep::ReadyToRead {
+                    target_turn_id: self.resolved_turn_id.clone(),
+                    target_run_id: Some(expected_run.clone()),
+                    through: obs.through,
+                };
             }
-            let target_turn_id = self.observed_expected_turn_id.clone().or_else(|| {
-                obs.last_completed_turn_id
-                    .as_ref()
-                    .filter(|turn| Some(turn.as_str()) != self.baseline_turn_id.as_deref())
-                    .cloned()
-            });
-            return PollStep::ReadyToRead {
-                target_turn_id,
-                target_run_id: Some(expected.clone()),
-                through: obs.through,
-            };
+            return PollStep::KeepPolling;
         }
 
-        let turn_advanced = obs.last_completed_turn_id.is_some()
-            && obs.last_completed_turn_id.as_deref() != self.baseline_turn_id.as_deref();
-        let through_advanced = obs.through.is_some_and(|t| t > self.baseline_through);
-        if turn_advanced && through_advanced {
+        if let Some(ref target_turn) = self.resolved_turn_id
+            && obs.last_completed_turn_id.as_deref() == Some(target_turn.as_str())
+        {
             return PollStep::ReadyToRead {
-                target_turn_id: obs.last_completed_turn_id.clone(),
-                target_run_id: obs.latest_run_id.clone(),
+                target_turn_id: Some(target_turn.clone()),
+                target_run_id: None,
                 through: obs.through,
             };
         }
@@ -472,37 +563,23 @@ pub enum BotOutboxReply {
 pub fn extract_bot_reply_from_outbox(
     outbox: &Value,
     baseline_through: u64,
-    target_turn_id: Option<&str>,
+    target_turn_id: &str,
 ) -> BotOutboxReply {
     let Some(messages) = outbox["messages"].as_array() else {
         return BotOutboxReply::Empty;
     };
-    let post_baseline: Vec<&Value> = messages
+    let selected: Vec<&Value> = messages
         .iter()
         .filter(|msg| {
             msg["sequence"]
                 .as_u64()
                 .is_some_and(|seq| seq > baseline_through)
+                && msg["turnId"].as_str() == Some(target_turn_id)
         })
         .collect();
-    if post_baseline.is_empty() {
+    if selected.is_empty() {
         return BotOutboxReply::Empty;
     }
-
-    let selected: Vec<&Value> = if let Some(turn_id) = target_turn_id {
-        let matched: Vec<&Value> = post_baseline
-            .iter()
-            .copied()
-            .filter(|msg| msg["turnId"].as_str() == Some(turn_id))
-            .collect();
-        if matched.is_empty() {
-            post_baseline
-        } else {
-            matched
-        }
-    } else {
-        post_baseline
-    };
 
     let mut texts = Vec::new();
     let mut has_non_text = false;
@@ -588,65 +665,58 @@ pub fn extract_assistant_reply_from_history(
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LiveActivitySnapshot {
-    pub running: i32,
-    pub waiting: i32,
-    pub observed_at: f64,
-    pub offline_waiting: bool,
-}
-
-pub fn merge_deferred_live_activity(
-    previous: Option<LiveActivitySnapshot>,
-    now: f64,
-    waiting_for_user: bool,
-) -> LiveActivitySnapshot {
-    let fresh = previous.filter(|snap| {
-        let age = now - snap.observed_at;
-        (0.0..LIVE_ACTIVITY_FRESHNESS_SECS).contains(&age)
-            && (snap.running > 0 || snap.waiting > 0 || snap.offline_waiting)
-    });
-    match fresh {
-        Some(prev) => LiveActivitySnapshot {
-            running: if waiting_for_user {
-                prev.running
-            } else {
-                prev.running.max(1)
-            },
-            waiting: if waiting_for_user {
-                prev.waiting.max(1)
-            } else {
-                prev.waiting
-            },
-            observed_at: now,
-            offline_waiting: prev.offline_waiting,
-        },
-        None => LiveActivitySnapshot {
-            running: i32::from(!waiting_for_user),
-            waiting: i32::from(waiting_for_user),
-            observed_at: now,
-            offline_waiting: false,
-        },
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCandidate {
+    pub root_id: String,
+    pub host_name: String,
+    pub connected: bool,
+    pub has_agent: bool,
+    pub generation: Option<u64>,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectedHostCandidate {
-    pub root_id: String,
-    pub connection_id: u64,
-    pub has_agent: bool,
+pub enum DefaultHostSelection {
+    NotPaired,
+    Offline,
+    Ambiguous(Vec<String>),
+    Selected { root_id: String, generation: u64 },
 }
 
-pub fn select_preferred_root(candidates: &[ConnectedHostCandidate]) -> Option<String> {
-    candidates
-        .iter()
-        .filter(|host| host.has_agent)
-        .max_by(|a, b| {
-            a.connection_id
-                .cmp(&b.connection_id)
-                .then_with(|| b.root_id.cmp(&a.root_id))
-        })
-        .map(|host| host.root_id.clone())
+pub fn select_default_host(
+    has_configured_hosts: bool,
+    hosts: &[HostCandidate],
+) -> DefaultHostSelection {
+    if !has_configured_hosts {
+        return DefaultHostSelection::NotPaired;
+    }
+
+    let active_configured: Vec<&HostCandidate> = hosts.iter().filter(|h| !h.paused).collect();
+    if active_configured.len() > 1 {
+        let mut names: Vec<String> = active_configured
+            .iter()
+            .map(|h| h.host_name.clone())
+            .collect();
+        names.sort();
+        return DefaultHostSelection::Ambiguous(names);
+    }
+
+    let ready: Vec<&HostCandidate> = active_configured
+        .into_iter()
+        .filter(|h| h.connected && h.has_agent && h.generation.is_some())
+        .collect();
+    match ready.as_slice() {
+        [] => DefaultHostSelection::Offline,
+        [only] => DefaultHostSelection::Selected {
+            root_id: only.root_id.clone(),
+            generation: only.generation.expect("checked generation"),
+        },
+        many => {
+            let mut names: Vec<String> = many.iter().map(|h| h.host_name.clone()).collect();
+            names.sort();
+            DefaultHostSelection::Ambiguous(names)
+        }
+    }
 }
 
 pub fn filter_and_rank_sessions(
@@ -839,7 +909,7 @@ mod tests {
         .await;
         assert_eq!(
             waiting,
-            FastSlowDecision::DeferredToLiveActivity {
+            FastSlowDecision::Deferred {
                 root_id: "root-1".into(),
                 session_id: "sess-1".into(),
                 waiting_for_user: true,
@@ -858,7 +928,7 @@ mod tests {
         .await;
         assert_eq!(
             slow,
-            FastSlowDecision::DeferredToLiveActivity {
+            FastSlowDecision::Deferred {
                 root_id: "root-1".into(),
                 session_id: "sess-1".into(),
                 waiting_for_user: false,
@@ -867,80 +937,191 @@ mod tests {
     }
 
     #[test]
-    fn bot_outbox_extracts_only_post_baseline_send_user_messages() {
+    fn bot_outbox_strictly_matches_target_turn_and_never_leaks_other_turns() {
         let outbox = json!({
             "enabled": true,
             "isBot": true,
-            "through": 7,
+            "through": 8,
             "messages": [
                 { "sequence": 5, "turnId": "turn-old", "text": "Old reply" },
-                { "sequence": 6, "turnId": "turn-new", "text": "First part." },
-                { "sequence": 7, "turnId": "turn-new", "text": "Second part." }
+                { "sequence": 6, "turnId": "turn-other", "text": "Unrelated concurrent reply" },
+                { "sequence": 7, "turnId": "turn-target", "text": "First part." },
+                { "sequence": 8, "turnId": "turn-target", "text": "Second part." }
             ]
         });
         assert_eq!(
-            extract_bot_reply_from_outbox(&outbox, 5, Some("turn-new")),
+            extract_bot_reply_from_outbox(&outbox, 5, "turn-target"),
             BotOutboxReply::Text("First part.\n\nSecond part.".into())
         );
+        // Must not fall back to turn-other when turn-target has not emitted yet.
         assert_eq!(
-            extract_bot_reply_from_outbox(&outbox, 7, Some("turn-new")),
+            extract_bot_reply_from_outbox(&outbox, 5, "turn-missing"),
             BotOutboxReply::Empty
         );
 
         let choice_only = json!({
             "messages": [
-                { "sequence": 8, "turnId": "turn-choice", "text": "", "choices": { "id": "c1" } }
+                { "sequence": 9, "turnId": "turn-choice", "text": "", "choices": { "id": "c1" } }
             ]
         });
         assert_eq!(
-            extract_bot_reply_from_outbox(&choice_only, 7, Some("turn-choice")),
+            extract_bot_reply_from_outbox(&choice_only, 8, "turn-choice"),
             BotOutboxReply::NonTextUpdate
         );
     }
 
     #[test]
-    fn poll_tracker_ignores_stale_turns_until_expected_run_completes() {
-        let baseline = parse_observation(&json!({
-            "through": 10,
+    fn queued_message_tracker_never_confuses_earlier_turn_or_foreign_waiting_for_user() {
+        assert_eq!(
+            parse_send_result(&json!({
+                "kind": "queued",
+                "sessionId": "s1",
+                "messageId": "msg-queued-99",
+                "revision": 4
+            })),
+            SendOutcome::Queued {
+                message_id: Some("msg-queued-99".into())
+            }
+        );
+
+        let mut tracker = ReplyPollTracker::new(None, Some("msg-queued-99".into()));
+        assert!(tracker.needs_message_binding());
+
+        // Foreign run waiting for user must not trigger WaitingForUser for our queued message.
+        let foreign_wait = parse_observation(&json!({
+            "through": 20,
             "lastCompletedTurnId": "turn-1",
             "latestRunId": "run-1",
-            "run": null,
-            "session": { "title": "Release Checklist" }
+            "run": { "runId": "run-1", "turnId": "turn-1", "state": "waiting_for_user" }
         }));
-        assert_eq!(baseline.session_title.as_deref(), Some("Release Checklist"));
+        assert_eq!(tracker.observe(&foreign_wait), PollStep::KeepPolling);
 
-        let mut tracker = ReplyPollTracker::new(&baseline, Some("run-2".into()));
-
-        // An earlier queued turn completes before run-2 starts: must not be mistaken for run-2.
-        let earlier = parse_observation(&json!({
-            "through": 12,
-            "lastCompletedTurnId": "turn-1b",
-            "latestRunId": "run-1b",
+        // Foreign turn finishes while our queued message is still unbound: must keep polling.
+        let foreign_done = parse_observation(&json!({
+            "through": 21,
+            "lastCompletedTurnId": "turn-1",
+            "latestRunId": "run-1",
             "run": null
         }));
-        assert_eq!(tracker.observe(&earlier), PollStep::KeepPolling);
+        assert_eq!(tracker.observe(&foreign_done), PollStep::KeepPolling);
 
-        // run-2 runs with turn-2, then completes.
-        let active = parse_observation(&json!({
-            "through": 13,
-            "lastCompletedTurnId": "turn-1b",
+        // Bind queued message via history lookup.
+        let history_page = json!({
+            "kind": "ready",
+            "chunks": [
+                { "role": "user", "messageId": "msg-queued-99", "turnId": "turn-2", "runId": "run-2", "text": "Hi" }
+            ]
+        });
+        let binding = find_user_message_binding(&history_page, "msg-queued-99").expect("binding");
+        assert_eq!(binding.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(binding.run_id.as_deref(), Some("run-2"));
+        tracker.bind_message(binding);
+        assert!(!tracker.needs_message_binding());
+
+        // Now waiting_for_user on our bound run triggers WaitingForUser.
+        let our_wait = parse_observation(&json!({
+            "through": 22,
+            "lastCompletedTurnId": "turn-1",
             "latestRunId": "run-2",
-            "run": { "runId": "run-2", "turnId": "turn-2", "state": "running" }
+            "run": { "runId": "run-2", "turnId": "turn-2", "state": "waiting_for_user" }
         }));
-        assert_eq!(tracker.observe(&active), PollStep::KeepPolling);
+        assert_eq!(tracker.observe(&our_wait), PollStep::WaitingForUser);
 
-        let done = parse_observation(&json!({
-            "through": 15,
+        // Completion of our bound run/turn becomes ReadyToRead.
+        let our_done = parse_observation(&json!({
+            "through": 25,
             "lastCompletedTurnId": "turn-2",
             "latestRunId": "run-2",
             "run": null
         }));
         assert_eq!(
-            tracker.observe(&done),
+            tracker.observe(&our_done),
             PollStep::ReadyToRead {
                 target_turn_id: Some("turn-2".into()),
                 target_run_id: Some("run-2".into()),
-                through: Some(15),
+                through: Some(25),
+            }
+        );
+    }
+
+    #[test]
+    fn sanitize_send_rejection_matches_all_contract_variants() {
+        for variant in [
+            "model_unavailable",
+            "workspace_unavailable",
+            "skills_unavailable",
+            "turn_stopped",
+            "original_operation_unsettled",
+        ] {
+            let msg = sanitize_send_rejection(variant);
+            assert_ne!(
+                msg,
+                sanitize_send_rejection("unknown_future_variant"),
+                "expected dedicated message for {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_default_host_handles_server_only_and_rejects_multi_host_drift() {
+        assert_eq!(
+            select_default_host(false, &[]),
+            DefaultHostSelection::NotPaired
+        );
+        // Server enrolled with no connected hosts yet must report Offline, not NotPaired.
+        assert_eq!(
+            select_default_host(true, &[]),
+            DefaultHostSelection::Offline
+        );
+
+        let single_server = vec![HostCandidate {
+            root_id: "srv-root".into(),
+            host_name: "Office Mac".into(),
+            connected: true,
+            has_agent: true,
+            generation: Some(7),
+            paused: false,
+        }];
+        assert_eq!(
+            select_default_host(true, &single_server),
+            DefaultHostSelection::Selected {
+                root_id: "srv-root".into(),
+                generation: 7,
+            }
+        );
+
+        // Two unpaused computers: must require explicit Session even if one is temporarily offline.
+        let multi = vec![
+            HostCandidate {
+                root_id: "root-a".into(),
+                host_name: "Studio Mac".into(),
+                connected: false,
+                has_agent: false,
+                generation: None,
+                paused: false,
+            },
+            HostCandidate {
+                root_id: "root-b".into(),
+                host_name: "MacBook".into(),
+                connected: true,
+                has_agent: true,
+                generation: Some(9),
+                paused: false,
+            },
+        ];
+        assert_eq!(
+            select_default_host(true, &multi),
+            DefaultHostSelection::Ambiguous(vec!["MacBook".into(), "Studio Mac".into()])
+        );
+
+        // If the second computer is explicitly paused, the sole active computer is selected deterministically.
+        let mut one_paused = multi;
+        one_paused[0].paused = true;
+        assert_eq!(
+            select_default_host(true, &one_paused),
+            DefaultHostSelection::Selected {
+                root_id: "root-b".into(),
+                generation: 9,
             }
         );
     }
@@ -1028,56 +1209,24 @@ mod tests {
     }
 
     #[test]
-    fn merge_deferred_live_activity_preserves_existing_multi_task_counts() {
-        let existing = LiveActivitySnapshot {
-            running: 3,
-            waiting: 1,
-            observed_at: 1000.0,
-            offline_waiting: true,
-        };
-        let merged_running = merge_deferred_live_activity(Some(existing), 1010.0, false);
-        assert_eq!(merged_running.running, 3);
-        assert_eq!(merged_running.waiting, 1);
-        assert!(merged_running.offline_waiting);
-
-        let merged_waiting = merge_deferred_live_activity(
-            Some(LiveActivitySnapshot {
-                running: 2,
-                waiting: 0,
-                observed_at: 1000.0,
-                offline_waiting: false,
-            }),
-            1020.0,
-            true,
+    fn deferred_and_unconfirmed_outcomes_do_not_promise_dynamic_island_or_blind_retry() {
+        let deferred = AskBakaOutcome::deferred("r1".into(), "s1".into(), "Baka");
+        assert!(
+            !deferred
+                .spoken_reply
+                .as_deref()
+                .unwrap()
+                .contains("Dynamic Island")
         );
-        assert_eq!(merged_waiting.running, 2);
-        assert_eq!(merged_waiting.waiting, 1);
 
-        let stale = merge_deferred_live_activity(Some(existing), 1400.0, false);
-        assert_eq!(stale.running, 1);
-        assert_eq!(stale.waiting, 0);
-        assert!(!stale.offline_waiting);
-    }
-
-    #[test]
-    fn select_preferred_root_picks_latest_connected_agent_host() {
-        let hosts = vec![
-            ConnectedHostCandidate {
-                root_id: "aaaa".into(),
-                connection_id: 2,
-                has_agent: true,
-            },
-            ConnectedHostCandidate {
-                root_id: "bbbb".into(),
-                connection_id: 9,
-                has_agent: false,
-            },
-            ConnectedHostCandidate {
-                root_id: "cccc".into(),
-                connection_id: 5,
-                has_agent: true,
-            },
-        ];
-        assert_eq!(select_preferred_root(&hosts).as_deref(), Some("cccc"));
+        let unconfirmed = AskBakaOutcome::unconfirmed("r1".into(), "s1".into());
+        assert_eq!(unconfirmed.kind, "deferred");
+        assert!(
+            unconfirmed
+                .spoken_reply
+                .as_deref()
+                .unwrap()
+                .contains("check before trying again")
+        );
     }
 }

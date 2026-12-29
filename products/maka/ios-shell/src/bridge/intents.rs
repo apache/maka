@@ -22,22 +22,23 @@ use std::{
     ffi::{CStr, c_char, c_void},
     future::Future,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use maka_mobile_core::bridge::{Bridge, ConnectedHostInfo};
+use maka_mobile_core::bridge::{Bridge, IntentHostInfo, IntentMutationError};
 use maka_remote_client::RemoteCallHandle;
 use serde_json::{Value, json};
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::Instant};
 
 use crate::intents::{
-    ASK_PREFLIGHT_RPC_TIMEOUT, AskBakaOutcome, AskBakaRequest, BotOutboxReply, CallbackHandle,
-    ConnectedHostCandidate, DEFAULT_FAST_PATH_TIMEOUT, FastSlowDecision, MakaIntentCallback,
-    ObservationSnapshot, POLL_RPC_TIMEOUT, PollStep, ReplyPollTracker, SESSION_HOST_RPC_TIMEOUT,
-    SESSION_LIST_TOTAL_TIMEOUT, SendOutcome, SessionEntityDto, SessionEntityId,
-    SessionListResponse, WaitReplyOutcome, extract_assistant_reply_from_history,
-    extract_bot_reply_from_outbox, filter_and_rank_sessions, parse_observation, parse_send_result,
-    race_fast_path, sanitize_send_rejection, select_preferred_root,
+    ASK_CONNECT_TIMEOUT, ASK_PREFLIGHT_RPC_TIMEOUT, AskBakaOutcome, AskBakaRequest, BotOutboxReply,
+    CallbackHandle, DEFAULT_FAST_PATH_TIMEOUT, DefaultHostSelection, FastSlowDecision,
+    HostCandidate, MakaIntentCallback, POLL_RPC_TIMEOUT, PollStep, ReplyPollTracker,
+    SESSION_CONNECT_TIMEOUT, SESSION_HOST_RPC_TIMEOUT, SESSION_LIST_TOTAL_TIMEOUT, SendOutcome,
+    SessionEntityDto, SessionEntityId, SessionListResponse, WaitReplyOutcome,
+    extract_assistant_reply_from_history, extract_bot_reply_from_outbox, filter_and_rank_sessions,
+    find_user_message_binding, parse_observation, parse_send_result, race_fast_path,
+    sanitize_send_rejection, select_default_host,
 };
 
 static BRIDGE: OnceLock<Arc<Bridge>> = OnceLock::new();
@@ -78,17 +79,29 @@ enum RpcAbort {
 
 async fn list_intent_sessions(bridge: &Arc<Bridge>, query: Option<&str>) -> SessionListResponse {
     let deadline = Instant::now() + SESSION_LIST_TOTAL_TIMEOUT;
-    let (_, connected) = bridge.intent_hosts_snapshot().await;
+    let connect_deadline = deadline.min(Instant::now() + SESSION_CONNECT_TIMEOUT);
+    bridge.ensure_intent_connected(None, connect_deadline).await;
+
+    let snapshot = bridge.intent_hosts_snapshot().await;
+    let query_owned = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
     let mut set = JoinSet::new();
 
-    for host in connected.into_iter().filter(|h| h.has_agent) {
+    for host in snapshot
+        .hosts
+        .into_iter()
+        .filter(|h| h.connected && h.has_agent)
+    {
         let Ok(root_parsed) = host.root_id.parse() else {
             continue;
         };
         let Ok(calls) = bridge.remote_calls_for_root(&root_parsed) else {
             continue;
         };
-        set.spawn(async move { fetch_host_sessions(host, calls, deadline).await });
+        let q = query_owned.clone();
+        set.spawn(async move { fetch_host_sessions(host, calls, q.as_deref(), deadline).await });
     }
 
     let mut collected = Vec::new();
@@ -99,11 +112,7 @@ async fn list_intent_sessions(bridge: &Arc<Bridge>, query: Option<&str>) -> Sess
             }
         }
     };
-    let _ = tokio::time::timeout(
-        deadline.saturating_duration_since(Instant::now()),
-        collect_all,
-    )
-    .await;
+    let _ = tokio::time::timeout_at(deadline, collect_all).await;
 
     SessionListResponse {
         sessions: filter_and_rank_sessions(collected, query),
@@ -111,8 +120,9 @@ async fn list_intent_sessions(bridge: &Arc<Bridge>, query: Option<&str>) -> Sess
 }
 
 async fn fetch_host_sessions(
-    host: ConnectedHostInfo,
+    host: IntentHostInfo,
     calls: RemoteCallHandle,
+    query: Option<&str>,
     deadline: Instant,
 ) -> Vec<SessionEntityDto> {
     let mut sessions = Vec::new();
@@ -123,12 +133,7 @@ async fn fetch_host_sessions(
     )
     .await
     .ok()
-    .and_then(|outbox| {
-        outbox["activeSessionId"]
-            .as_str()
-            .or_else(|| outbox["sessionId"].as_str())
-            .map(str::to_owned)
-    });
+    .and_then(|outbox| outbox["activeSessionId"].as_str().map(str::to_owned));
 
     if let Some(ref bot_id) = bot_session_id
         && let Some(entity_id) = SessionEntityId::new(&host.root_id, bot_id)
@@ -141,46 +146,72 @@ async fn fetch_host_sessions(
         });
     }
 
-    let list_input = json!({
-        "kind": "agent",
-        "filter": "all",
-        "includeArchived": false,
-        "rootsOnly": true,
-        "scope": { "kind": "all" },
-        "titleQuery": "",
-        "position": { "kind": "start" }
-    });
-    if let Ok(page) = bounded_rpc(
-        deadline,
-        SESSION_HOST_RPC_TIMEOUT,
-        calls.query("agent", "list", list_input),
-    )
-    .await
-        && let Some(rows) = page["sessions"].as_array()
-    {
-        for row in rows.iter().take(24) {
-            let Some(session_id) = row["id"].as_str() else {
-                continue;
-            };
-            if bot_session_id.as_deref() == Some(session_id) {
-                continue;
-            }
-            let Some(entity_id) = SessionEntityId::new(&host.root_id, session_id) else {
-                continue;
-            };
-            let title = row["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Untitled Chat")
-                .to_owned();
-            sessions.push(SessionEntityDto {
-                id: entity_id.encode(),
-                title,
-                host_name: host.host_name.clone(),
-                is_baka: false,
-            });
+    let fetch_page = |title_query: &str| {
+        let input = json!({
+            "kind": "agent",
+            "filter": "all",
+            "includeArchived": false,
+            "rootsOnly": true,
+            "scope": { "kind": "all" },
+            "titleQuery": title_query,
+            "position": { "kind": "start" }
+        });
+        bounded_rpc(
+            deadline,
+            SESSION_HOST_RPC_TIMEOUT,
+            calls.query("agent", "list", input),
+        )
+    };
+
+    let mut rows = Vec::new();
+    if let Some(q) = query {
+        if let Ok(page) = fetch_page(q).await
+            && let Some(list) = page["sessions"].as_array()
+        {
+            rows.extend(list.iter().cloned());
         }
+        // agent.list titleQuery is case-sensitive and matches titles only; fall back
+        // to an unfiltered head page when nothing matched or when searching by host name.
+        let host_matches = host.host_name.to_lowercase().contains(&q.to_lowercase());
+        if (rows.is_empty() || host_matches)
+            && let Ok(page) = fetch_page("").await
+            && let Some(list) = page["sessions"].as_array()
+        {
+            for item in list {
+                let id = item["id"].as_str();
+                if !rows.iter().any(|existing| existing["id"].as_str() == id) {
+                    rows.push(item.clone());
+                }
+            }
+        }
+    } else if let Ok(page) = fetch_page("").await
+        && let Some(list) = page["sessions"].as_array()
+    {
+        rows.extend(list.iter().cloned());
+    }
+
+    for row in rows.iter().take(24) {
+        let Some(session_id) = row["id"].as_str() else {
+            continue;
+        };
+        if bot_session_id.as_deref() == Some(session_id) {
+            continue;
+        }
+        let Some(entity_id) = SessionEntityId::new(&host.root_id, session_id) else {
+            continue;
+        };
+        let title = row["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled Chat")
+            .to_owned();
+        sessions.push(SessionEntityDto {
+            id: entity_id.encode(),
+            title,
+            host_name: host.host_name.clone(),
+            is_baka: false,
+        });
     }
 
     sessions
@@ -188,23 +219,52 @@ async fn fetch_host_sessions(
 
 async fn resolve_intent_sessions(bridge: &Arc<Bridge>, ids: &[String]) -> SessionListResponse {
     let deadline = Instant::now() + SESSION_LIST_TOTAL_TIMEOUT;
-    let (_, connected) = bridge.intent_hosts_snapshot().await;
-    let hosts_by_root: HashMap<String, ConnectedHostInfo> = connected
+    let connect_deadline = deadline.min(Instant::now() + SESSION_CONNECT_TIMEOUT);
+
+    let parsed_ids: Vec<(String, SessionEntityId)> = ids
+        .iter()
+        .filter_map(|raw| SessionEntityId::parse(raw).map(|parsed| (raw.clone(), parsed)))
+        .collect();
+    if parsed_ids.is_empty() {
+        return SessionListResponse {
+            sessions: Vec::new(),
+        };
+    }
+
+    let mut connect_roots = JoinSet::new();
+    let mut seen_roots = HashMap::<String, ()>::new();
+    for (_, parsed) in &parsed_ids {
+        if seen_roots.insert(parsed.root_id().to_owned(), ()).is_some() {
+            continue;
+        }
+        let bridge = bridge.clone();
+        let root = parsed.root_id().to_owned();
+        connect_roots.spawn(async move {
+            bridge
+                .ensure_intent_connected(Some(&root), connect_deadline)
+                .await;
+        });
+    }
+    let _ = tokio::time::timeout_at(connect_deadline, async {
+        while connect_roots.join_next().await.is_some() {}
+    })
+    .await;
+
+    let snapshot = bridge.intent_hosts_snapshot().await;
+    let hosts_by_root: HashMap<String, IntentHostInfo> = snapshot
+        .hosts
         .into_iter()
-        .filter(|h| h.has_agent)
+        .filter(|h| h.connected && h.has_agent)
         .map(|h| (h.root_id.clone(), h))
         .collect();
 
     let mut set = JoinSet::new();
     let mut seen = HashMap::<String, ()>::new();
 
-    for raw_id in ids {
-        if seen.insert(raw_id.clone(), ()).is_some() {
+    for (raw_id, parsed) in parsed_ids {
+        if seen.insert(raw_id, ()).is_some() {
             continue;
         }
-        let Some(parsed) = SessionEntityId::parse(raw_id) else {
-            continue;
-        };
         let Some(host) = hosts_by_root.get(parsed.root_id()).cloned() else {
             continue;
         };
@@ -229,11 +289,7 @@ async fn resolve_intent_sessions(bridge: &Arc<Bridge>, ids: &[String]) -> Sessio
             }
         }
     };
-    let _ = tokio::time::timeout(
-        deadline.saturating_duration_since(Instant::now()),
-        collect_all,
-    )
-    .await;
+    let _ = tokio::time::timeout_at(deadline, collect_all).await;
 
     let sessions = ids
         .iter()
@@ -245,7 +301,7 @@ async fn resolve_intent_sessions(bridge: &Arc<Bridge>, ids: &[String]) -> Sessio
 async fn resolve_single_session(
     encoded_id: String,
     session_id: String,
-    host: ConnectedHostInfo,
+    host: IntentHostInfo,
     calls: RemoteCallHandle,
     deadline: Instant,
 ) -> Option<SessionEntityDto> {
@@ -294,11 +350,11 @@ async fn resolve_single_session(
 
 struct AskTarget {
     root_id: String,
+    generation: u64,
     session_id: String,
     label: String,
     is_bot: bool,
     calls: RemoteCallHandle,
-    baseline_obs: ObservationSnapshot,
     baseline_outbox_through: Option<u64>,
 }
 
@@ -306,60 +362,96 @@ async fn resolve_ask_target(
     bridge: &Arc<Bridge>,
     explicit_entity_id: Option<&str>,
     deadline: Instant,
-) -> Result<AskTarget, (&'static str, &'static str)> {
-    let (has_profiles, connected) = bridge.intent_hosts_snapshot().await;
-
-    let (root_id, session_id, explicit) = if let Some(raw_id) = explicit_entity_id {
-        let parsed = SessionEntityId::parse(raw_id).ok_or((
+) -> Result<AskTarget, (&'static str, String)> {
+    let parsed_explicit = match explicit_entity_id {
+        Some(raw_id) => Some(SessionEntityId::parse(raw_id).ok_or((
             "execution_failed",
-            "The selected chat is no longer available.",
-        ))?;
-        let online = connected
+            "The selected chat is no longer available.".to_owned(),
+        ))?),
+        None => None,
+    };
+
+    let connect_deadline = deadline.min(Instant::now() + ASK_CONNECT_TIMEOUT);
+    bridge
+        .ensure_intent_connected(
+            parsed_explicit.as_ref().map(SessionEntityId::root_id),
+            connect_deadline,
+        )
+        .await;
+
+    let snapshot = bridge.intent_hosts_snapshot().await;
+
+    let (root_id, generation, session_id, explicit) = if let Some(parsed) = parsed_explicit {
+        let host = snapshot
+            .hosts
             .iter()
-            .any(|h| h.root_id == parsed.root_id() && h.has_agent);
-        if !online {
+            .find(|h| h.root_id == parsed.root_id() && h.connected && h.has_agent);
+        let Some(generation) = host.and_then(|h| h.generation) else {
             return Err((
                 "host_offline",
-                "The computer for this chat is currently offline.",
+                "The computer for this chat is currently offline.".to_owned(),
             ));
-        }
+        };
         (
             parsed.root_id().to_owned(),
+            generation,
             Some(parsed.session_id().to_owned()),
             true,
         )
     } else {
-        if !has_profiles {
-            return Err((
-                "not_paired",
-                "No paired computer is available. Open Maka to pair a computer first.",
-            ));
-        }
-        let candidates: Vec<ConnectedHostCandidate> = connected
+        let candidates: Vec<HostCandidate> = snapshot
+            .hosts
             .iter()
-            .map(|h| ConnectedHostCandidate {
+            .map(|h| HostCandidate {
                 root_id: h.root_id.clone(),
-                connection_id: h.connection_id,
+                host_name: h.host_name.clone(),
+                connected: h.connected,
                 has_agent: h.has_agent,
+                generation: h.generation,
+                paused: h.paused,
             })
             .collect();
-        let Some(root_id) = select_preferred_root(&candidates) else {
-            return Err(("host_offline", "No paired computer is currently connected."));
-        };
-        (root_id, None, false)
+        match select_default_host(snapshot.has_configured_hosts, &candidates) {
+            DefaultHostSelection::NotPaired => {
+                return Err((
+                    "not_paired",
+                    "No paired computer is available. Open Maka to pair a computer first."
+                        .to_owned(),
+                ));
+            }
+            DefaultHostSelection::Offline => {
+                return Err((
+                    "host_offline",
+                    "No paired computer is currently connected.".to_owned(),
+                ));
+            }
+            DefaultHostSelection::Ambiguous(names) => {
+                return Err((
+                    "ambiguous_host",
+                    format!(
+                        "Multiple Maka computers are available ({}). Choose a Session to pick which computer to ask.",
+                        names.join(", ")
+                    ),
+                ));
+            }
+            DefaultHostSelection::Selected {
+                root_id,
+                generation,
+            } => (root_id, generation, None, false),
+        }
     };
 
     let root_parsed = root_id.parse().map_err(|_| {
         (
             "host_offline",
-            "Your paired Maka computer could not be reached.",
+            "Your paired Maka computer could not be reached.".to_owned(),
         )
     })?;
     let calls = bridge.remote_calls_for_root(&root_parsed).map_err(|err| {
         log::warn!("iOS AppIntent remote_calls_for_root failed: {err}");
         (
             "host_offline",
-            "Your paired Maka computer is currently offline.",
+            "Your paired Maka computer is currently offline.".to_owned(),
         )
     })?;
 
@@ -377,13 +469,14 @@ async fn resolve_ask_target(
         .map_err(|_| {
             (
                 "host_offline",
-                "Your paired Maka computer took too long to respond. Please try again.",
+                "Your paired Maka computer took too long to respond. Please try again.".to_owned(),
             )
         })?;
         let is_bot = outbox["isBot"].as_bool().unwrap_or(false);
         let through = is_bot.then(|| outbox["through"].as_u64().unwrap_or(0));
         (explicit_session, is_bot, through)
     } else {
+        // Read activeSessionId only so archived/replaced Bots trigger openBot instead.
         let outbox = bounded_rpc(
             deadline,
             ASK_PREFLIGHT_RPC_TIMEOUT,
@@ -392,9 +485,7 @@ async fn resolve_ask_target(
         .await
         .ok();
         if let Some(ref outbox) = outbox
-            && let Some(active_id) = outbox["activeSessionId"]
-                .as_str()
-                .or_else(|| outbox["sessionId"].as_str())
+            && let Some(active_id) = outbox["activeSessionId"].as_str()
         {
             (
                 active_id.to_owned(),
@@ -402,32 +493,43 @@ async fn resolve_ask_target(
                 Some(outbox["through"].as_u64().unwrap_or(0)),
             )
         } else {
-            let opened = bounded_rpc(
-                deadline,
-                ASK_PREFLIGHT_RPC_TIMEOUT,
-                calls.mutate("agent", "openBot", json!({})),
-            )
-            .await
-            .map_err(|abort| match abort {
-                RpcAbort::TimedOut => (
-                    "host_offline",
-                    "Your paired Maka computer took too long to respond. Please try again.",
-                ),
-                RpcAbort::Failed => (
-                    "execution_failed",
-                    "Could not open Baka on your computer. Open Maka and try again.",
-                ),
-            })?;
+            let opened = bridge
+                .intent_mutate(
+                    &root_id,
+                    generation,
+                    "agent",
+                    "openBot",
+                    json!({}),
+                    deadline.min(Instant::now() + ASK_PREFLIGHT_RPC_TIMEOUT),
+                )
+                .await
+                .map_err(|err| {
+                    log::warn!("iOS AppIntent openBot failed: {err:?}");
+                    match err {
+                        IntentMutationError::Unconfirmed(_) => (
+                            "host_offline",
+                            "Your paired Maka computer took too long to respond. Please try again."
+                                .to_owned(),
+                        ),
+                        IntentMutationError::NotSubmitted(_) | IntentMutationError::Rejected(_) => {
+                            (
+                                "execution_failed",
+                                "Could not open Baka on your computer. Open Maka and try again."
+                                    .to_owned(),
+                            )
+                        }
+                    }
+                })?;
             if opened["kind"].as_str() != Some("opened") {
                 log::warn!("iOS AppIntent openBot rejected: {opened}");
                 return Err((
                     "execution_failed",
-                    "Could not open Baka on your computer. Open Maka and try again.",
+                    "Could not open Baka on your computer. Open Maka and try again.".to_owned(),
                 ));
             }
             let opened_id = opened["sessionId"].as_str().ok_or((
                 "execution_failed",
-                "Could not open Baka on your computer. Open Maka and try again.",
+                "Could not open Baka on your computer. Open Maka and try again.".to_owned(),
             ))?;
             let head = bounded_rpc(
                 deadline,
@@ -442,7 +544,8 @@ async fn resolve_ask_target(
             .map_err(|_| {
                 (
                     "host_offline",
-                    "Your paired Maka computer took too long to respond. Please try again.",
+                    "Your paired Maka computer took too long to respond. Please try again."
+                        .to_owned(),
                 )
             })?;
             (
@@ -462,7 +565,7 @@ async fn resolve_ask_target(
     .map_err(|_| {
         (
             "host_offline",
-            "Your paired Maka computer took too long to respond. Please try again.",
+            "Your paired Maka computer took too long to respond. Please try again.".to_owned(),
         )
     })?;
     let baseline_obs = parse_observation(&obs_raw);
@@ -471,7 +574,6 @@ async fn resolve_ask_target(
     } else if explicit {
         baseline_obs
             .session_title
-            .clone()
             .unwrap_or_else(|| "Your chat".to_owned())
     } else {
         "Baka".to_owned()
@@ -479,11 +581,11 @@ async fn resolve_ask_target(
 
     Ok(AskTarget {
         root_id,
+        generation,
         session_id,
         label,
         is_bot,
         calls,
-        baseline_obs,
         baseline_outbox_through,
     })
 }
@@ -517,43 +619,60 @@ async fn ask_baka_intent(
         "sessionId": target.session_id,
         "message": question,
     });
-    let send_raw = match bounded_rpc(
-        deadline,
-        ASK_PREFLIGHT_RPC_TIMEOUT,
-        target.calls.mutate("agent", "send", send_payload),
-    )
-    .await
+    let send_raw = match bridge
+        .intent_mutate(
+            &target.root_id,
+            target.generation,
+            "agent",
+            "send",
+            send_payload,
+            deadline.min(Instant::now() + ASK_PREFLIGHT_RPC_TIMEOUT),
+        )
+        .await
     {
         Ok(result) => result,
-        Err(RpcAbort::TimedOut) => {
+        Err(IntentMutationError::Unconfirmed(err)) => {
+            log::warn!("iOS AppIntent agent.send confirmation timed out or unconfirmed: {err}");
+            return AskBakaOutcome::unconfirmed(target.root_id, target.session_id);
+        }
+        Err(IntentMutationError::NotSubmitted(err)) => {
+            log::warn!("iOS AppIntent agent.send not submitted: {err}");
             return AskBakaOutcome::error(
                 "host_offline",
-                "Your paired Maka computer took too long to respond. Please try again.",
+                "Could not send your question. Open Maka to check your connection.",
             );
         }
-        Err(RpcAbort::Failed) => {
+        Err(IntentMutationError::Rejected(err)) => {
+            log::warn!("iOS AppIntent agent.send rejected by Host: {err}");
             return AskBakaOutcome::error(
                 "execution_failed",
-                "Could not send your question. Open Maka to check your connection.",
+                "Baka could not accept the request. Open Maka to check the session.",
             );
         }
     };
 
-    let expected_run_id = match parse_send_result(&send_raw) {
-        SendOutcome::Started { run_id } => run_id,
-        SendOutcome::Queued | SendOutcome::Other => None,
+    let (expected_run_id, expected_message_id) = match parse_send_result(&send_raw) {
+        SendOutcome::Started { run_id, message_id } => (run_id, message_id),
+        SendOutcome::Queued { message_id } => (None, message_id),
         SendOutcome::Rejected { reason } => {
             log::warn!("iOS AppIntent agent.send rejected: {reason}");
             return AskBakaOutcome::error("execution_failed", sanitize_send_rejection(&reason));
         }
+        SendOutcome::Other => {
+            return AskBakaOutcome::deferred(target.root_id, target.session_id, &target.label);
+        }
     };
+
+    if expected_run_id.is_none() && expected_message_id.is_none() {
+        return AskBakaOutcome::deferred(target.root_id, target.session_id, &target.label);
+    }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     let decision = race_fast_path(
         target.root_id.clone(),
         target.session_id.clone(),
         remaining,
-        wait_for_reply(&target, expected_run_id, deadline),
+        wait_for_reply(&target, expected_run_id, expected_message_id, deadline),
     )
     .await;
 
@@ -563,12 +682,11 @@ async fn ask_baka_intent(
             session_id,
             reply,
         } => AskBakaOutcome::completed(root_id, session_id, &reply),
-        FastSlowDecision::DeferredToLiveActivity {
+        FastSlowDecision::Deferred {
             root_id,
             session_id,
             waiting_for_user,
         } => {
-            crate::merge_deferred_live_activity(waiting_for_user);
             if waiting_for_user {
                 AskBakaOutcome::waiting_for_user(root_id, session_id, &target.label)
             } else {
@@ -579,12 +697,39 @@ async fn ask_baka_intent(
     }
 }
 
+async fn lookup_message_binding(
+    target: &AskTarget,
+    message_id: &str,
+    through: Option<u64>,
+    deadline: Instant,
+) -> Option<crate::intents::UserMessageBinding> {
+    let page = bounded_rpc(
+        deadline,
+        POLL_RPC_TIMEOUT,
+        target.calls.query(
+            "agent",
+            "history",
+            json!({
+                "sessionId": target.session_id,
+                "through": through,
+                "position": { "kind": "message", "messageId": message_id },
+                "includeThinking": false,
+                "view": "chat",
+            }),
+        ),
+    )
+    .await
+    .ok()?;
+    find_user_message_binding(&page, message_id)
+}
+
 async fn wait_for_reply(
     target: &AskTarget,
     expected_run_id: Option<String>,
+    expected_message_id: Option<String>,
     deadline: Instant,
 ) -> WaitReplyOutcome {
-    let mut tracker = ReplyPollTracker::new(&target.baseline_obs, expected_run_id);
+    let mut tracker = ReplyPollTracker::new(expected_run_id, expected_message_id);
     let mut empty_after_completion: u8 = 0;
 
     loop {
@@ -603,13 +748,21 @@ async fn wait_for_reply(
             Ok(raw) => raw,
             Err(_) => {
                 // Message was already accepted; retry transient errors until the
-                // fast-path budget expires and hands off to Live Activity.
+                // fast-path budget expires and defers cleanly.
                 continue;
             }
         };
 
         let obs = parse_observation(&obs_raw);
-        let (target_turn_id, target_run_id, through) = match tracker.observe(&obs) {
+        if tracker.needs_message_binding()
+            && let Some(message_id) = tracker.expected_message_id().map(str::to_owned)
+            && let Some(binding) =
+                lookup_message_binding(target, &message_id, obs.through, deadline).await
+        {
+            tracker.bind_message(binding);
+        }
+
+        let (mut target_turn_id, target_run_id, through) = match tracker.observe(&obs) {
             PollStep::KeepPolling => {
                 empty_after_completion = 0;
                 continue;
@@ -623,6 +776,18 @@ async fn wait_for_reply(
         };
 
         if target.is_bot {
+            if target_turn_id.is_none()
+                && let Some(message_id) = tracker.expected_message_id().map(str::to_owned)
+                && let Some(binding) =
+                    lookup_message_binding(target, &message_id, through, deadline).await
+            {
+                target_turn_id = binding.turn_id.clone();
+                tracker.bind_message(binding);
+            }
+            let Some(ref turn_id) = target_turn_id else {
+                // Never read botOutbox without an exact turnId binding.
+                continue;
+            };
             let baseline_seq = target.baseline_outbox_through.unwrap_or(0);
             let outbox = match bounded_rpc(
                 deadline,
@@ -643,7 +808,7 @@ async fn wait_for_reply(
                 Err(_) => continue,
             };
 
-            match extract_bot_reply_from_outbox(&outbox, baseline_seq, target_turn_id.as_deref()) {
+            match extract_bot_reply_from_outbox(&outbox, baseline_seq, turn_id) {
                 BotOutboxReply::Text(reply) => return WaitReplyOutcome::Completed(reply),
                 BotOutboxReply::NonTextUpdate => {
                     return WaitReplyOutcome::Completed(
