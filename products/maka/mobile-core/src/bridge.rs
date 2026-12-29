@@ -2516,12 +2516,25 @@ impl Bridge {
 
     pub async fn intent_hosts_snapshot(&self) -> IntentHostsSnapshot {
         let state = self.state.lock().await;
-        let has_configured_hosts = state
+        let has_profile = state
             .profiles
             .values()
-            .any(|host| !state.revoked(host.root_id()))
-            || state.server.is_some()
-            || !state.connections.is_empty();
+            .any(|host| !state.revoked(host.root_id()));
+        let has_connection = state.connections.keys().any(|root| !state.revoked(root));
+        let has_server = state
+            .server
+            .as_ref()
+            .is_some_and(|server| match &server.sync {
+                DirectorySync::AccessDenied | DirectorySync::DeviceDenied(..) => false,
+                DirectorySync::Ready(directory) | DirectorySync::Unavailable(Some(directory)) => {
+                    directory
+                        .hosts
+                        .iter()
+                        .any(|host| !state.revoked(host.root_id.as_str()))
+                }
+                DirectorySync::Loading | DirectorySync::Unavailable(None) => true,
+            });
+        let has_configured_hosts = has_profile || has_server || has_connection;
 
         let mut seen = BTreeSet::new();
         let mut hosts = Vec::new();
@@ -2653,58 +2666,86 @@ impl Bridge {
             (server_generation, profile_roots)
         };
 
-        let mut dials = tokio::task::JoinSet::new();
+        struct PendingGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        // Spawn onto Bridge::tasks rather than a local JoinSet so timing out an
+        // App Intent caller never aborts an in-flight connect()/refresh_directory()
+        // and leaves state.admissions stuck in Admission::Connecting.
+        let total = usize::from(server_generation.is_some()) + profile_roots.len();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(total));
+
         if let Some(generation) = server_generation {
             let bridge = self.clone();
-            dials.spawn(async move {
-                if let Err(err) = bridge.refresh_directory(generation, None).await {
-                    log::warn!("iOS AppIntent server directory refresh failed: {err}");
-                }
-            });
+            let guard = PendingGuard(pending.clone());
+            self.tasks.spawn_on(
+                async move {
+                    let _guard = guard;
+                    if let Err(err) = bridge.refresh_directory(generation, None).await {
+                        log::warn!("iOS AppIntent server directory refresh failed: {err}");
+                    }
+                },
+                &self.runtime,
+            );
         }
         for root_id in profile_roots {
             let bridge = self.clone();
-            dials.spawn(async move {
-                let request = ConnectHost {
-                    root_id,
-                    automatic: true,
-                    relay_url: None,
-                    relay_token: None,
-                };
-                if let Err(err) = bridge.connect(request).await {
-                    log::warn!("iOS AppIntent on-demand connect failed: {err}");
-                }
-            });
+            let guard = PendingGuard(pending.clone());
+            self.tasks.spawn_on(
+                async move {
+                    let _guard = guard;
+                    let request = ConnectHost {
+                        root_id,
+                        automatic: true,
+                        relay_url: None,
+                        relay_token: None,
+                    };
+                    if let Err(err) = bridge.connect(request).await {
+                        log::warn!("iOS AppIntent on-demand connect failed: {err}");
+                    }
+                },
+                &self.runtime,
+            );
         }
 
-        let work = async {
-            while dials.join_next().await.is_some() {}
-            // Wait briefly if another caller already started an admission for our target.
+        let wait_ready = async {
             loop {
-                let still_connecting = {
-                    let state = self.state.lock().await;
-                    match target_root {
-                        Some(root) => {
-                            !state.connections.contains_key(root)
-                                && matches!(
-                                    state.admissions.get(root),
-                                    Some(Admission::Connecting(..))
-                                )
-                        }
-                        None => state.admissions.iter().any(|(root, admission)| {
-                            !state.connections.contains_key(root)
-                                && matches!(admission, Admission::Connecting(..))
-                        }),
-                    }
-                };
-                if !still_connecting || self.shutdown.is_cancelled() {
+                if self.shutdown.is_cancelled() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let done = {
+                    let state = self.state.lock().await;
+                    let still_launching = pending.load(Ordering::Acquire) > 0;
+                    match target_root {
+                        Some(root) => {
+                            state.connections.contains_key(root)
+                                || (!still_launching
+                                    && !matches!(
+                                        state.admissions.get(root),
+                                        Some(Admission::Connecting(..))
+                                    ))
+                        }
+                        None => {
+                            !still_launching
+                                && !state.admissions.iter().any(|(root, admission)| {
+                                    !state.connections.contains_key(root)
+                                        && matches!(admission, Admission::Connecting(..))
+                                })
+                        }
+                    }
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
 
-        let _ = tokio::time::timeout_at(deadline, work).await;
+        let _ = tokio::time::timeout_at(deadline, wait_ready).await;
     }
 
     pub async fn intent_mutate(

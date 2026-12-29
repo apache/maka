@@ -33,12 +33,12 @@ use tokio::{task::JoinSet, time::Instant};
 use crate::intents::{
     ASK_CONNECT_TIMEOUT, ASK_PREFLIGHT_RPC_TIMEOUT, AskBakaOutcome, AskBakaRequest, BotOutboxReply,
     CallbackHandle, DEFAULT_FAST_PATH_TIMEOUT, DefaultHostSelection, FastSlowDecision,
-    HostCandidate, MakaIntentCallback, POLL_RPC_TIMEOUT, PollStep, ReplyPollTracker,
-    SESSION_CONNECT_TIMEOUT, SESSION_HOST_RPC_TIMEOUT, SESSION_LIST_TOTAL_TIMEOUT, SendOutcome,
-    SessionEntityDto, SessionEntityId, SessionListResponse, WaitReplyOutcome,
-    extract_assistant_reply_from_history, extract_bot_reply_from_outbox, filter_and_rank_sessions,
-    find_user_message_binding, parse_observation, parse_send_result, race_fast_path,
-    sanitize_send_rejection, select_default_host,
+    HostCandidate, MESSAGE_BINDING_MAX_PAGES, MakaIntentCallback, POLL_RPC_TIMEOUT, PollStep,
+    ReplyPollTracker, SESSION_CONNECT_TIMEOUT, SESSION_HOST_RPC_TIMEOUT,
+    SESSION_LIST_TOTAL_TIMEOUT, SendOutcome, SessionEntityDto, SessionEntityId,
+    SessionListResponse, WaitReplyOutcome, extract_assistant_reply_from_history,
+    extract_bot_reply_from_outbox, filter_and_rank_sessions, parse_observation, parse_send_result,
+    race_fast_path, resolve_user_message_binding, sanitize_send_rejection, select_default_host,
 };
 
 static BRIDGE: OnceLock<Arc<Bridge>> = OnceLock::new();
@@ -703,24 +703,22 @@ async fn lookup_message_binding(
     through: Option<u64>,
     deadline: Instant,
 ) -> Option<crate::intents::UserMessageBinding> {
-    let page = bounded_rpc(
-        deadline,
-        POLL_RPC_TIMEOUT,
-        target.calls.query(
-            "agent",
-            "history",
-            json!({
-                "sessionId": target.session_id,
-                "through": through,
-                "position": { "kind": "message", "messageId": message_id },
-                "includeThinking": false,
-                "view": "chat",
-            }),
-        ),
+    resolve_user_message_binding(
+        &target.session_id,
+        message_id,
+        through,
+        MESSAGE_BINDING_MAX_PAGES,
+        |request| async move {
+            bounded_rpc(
+                deadline,
+                POLL_RPC_TIMEOUT,
+                target.calls.query("agent", "history", request),
+            )
+            .await
+            .ok()
+        },
     )
     .await
-    .ok()?;
-    find_user_message_binding(&page, message_id)
 }
 
 async fn wait_for_reply(

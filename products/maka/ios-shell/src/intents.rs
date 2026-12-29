@@ -25,9 +25,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const DEFAULT_FAST_PATH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MESSAGE_BINDING_MAX_PAGES: usize = 5;
 pub const SESSION_LIST_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SESSION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const SESSION_HOST_RPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -423,6 +424,51 @@ pub fn parse_send_result(value: &Value) -> SendOutcome {
 pub struct UserMessageBinding {
     pub turn_id: Option<String>,
     pub run_id: Option<String>,
+}
+
+pub fn history_tail_query(session_id: &str, through: Option<u64>, before: Option<&Value>) -> Value {
+    let position = match before {
+        Some(cursor) => json!({ "kind": "before", "cursor": cursor }),
+        None => json!({ "kind": "tail" }),
+    };
+    json!({
+        "sessionId": session_id,
+        "through": through,
+        "position": position,
+        "includeThinking": false,
+        "view": "chat",
+    })
+}
+
+pub async fn resolve_user_message_binding<F, Fut>(
+    session_id: &str,
+    message_id: &str,
+    through: Option<u64>,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Option<UserMessageBinding>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: Future<Output = Option<Value>>,
+{
+    let mut before: Option<Value> = None;
+    let mut fence = through;
+    for _ in 0..max_pages.max(1) {
+        let request = history_tail_query(session_id, fence, before.as_ref());
+        let page = fetch_page(request).await?;
+        if let Some(binding) = find_user_message_binding(&page, message_id) {
+            return Some(binding);
+        }
+        if fence.is_none() {
+            fence = page["through"].as_u64();
+        }
+        let next_before = page.get("before").filter(|v| !v.is_null()).cloned();
+        match next_before {
+            Some(cursor) => before = Some(cursor),
+            None => break,
+        }
+    }
+    None
 }
 
 pub fn find_user_message_binding(page: &Value, message_id: &str) -> Option<UserMessageBinding> {
@@ -1228,5 +1274,140 @@ mod tests {
                 .unwrap()
                 .contains("check before trying again")
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_user_message_binding_uses_tail_and_before_cursors_never_message_position() {
+        // 1. Direct hit on first tail page (also simulates fast Bot turn finishing before first poll).
+        let seen_requests = Mutex::new(Vec::<Value>::new());
+        let fast_hit = resolve_user_message_binding(
+            "bot-sess",
+            "msg-fast",
+            Some(40),
+            MESSAGE_BINDING_MAX_PAGES,
+            |req| {
+                seen_requests.lock().unwrap().push(req);
+                async {
+                    Some(json!({
+                        "kind": "ready",
+                        "through": 40,
+                        "chunks": [
+                            { "role": "user", "messageId": "msg-fast", "turnId": "turn-fast", "runId": "run-fast", "text": "Ping" }
+                        ],
+                        "before": null
+                    }))
+                }
+            },
+        )
+        .await
+        .expect("fast turn binding");
+        assert_eq!(fast_hit.turn_id.as_deref(), Some("turn-fast"));
+        assert_eq!(fast_hit.run_id.as_deref(), Some("run-fast"));
+        {
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0]["position"]["kind"], "tail");
+            assert_ne!(reqs[0]["position"]["kind"], "message");
+        }
+
+        // Fast Bot completion: tracker saw idle on first poll without running state,
+        // resolved turn_id via tail history, then reads exact turn from botOutbox.
+        let mut tracker = ReplyPollTracker::new(Some("run-fast".into()), Some("msg-fast".into()));
+        let fast_obs = parse_observation(&json!({
+            "through": 40,
+            "lastCompletedTurnId": "turn-fast",
+            "latestRunId": "run-fast",
+            "run": null
+        }));
+        assert!(tracker.needs_message_binding());
+        tracker.bind_message(fast_hit);
+        assert_eq!(
+            tracker.observe(&fast_obs),
+            PollStep::ReadyToRead {
+                target_turn_id: Some("turn-fast".into()),
+                target_run_id: Some("run-fast".into()),
+                through: Some(40),
+            }
+        );
+        let outbox = json!({
+            "messages": [
+                { "sequence": 1, "turnId": "turn-prev", "text": "Old" },
+                { "sequence": 2, "turnId": "turn-fast", "text": "Pong from Baka." }
+            ]
+        });
+        assert_eq!(
+            extract_bot_reply_from_outbox(&outbox, 1, "turn-fast"),
+            BotOutboxReply::Text("Pong from Baka.".into())
+        );
+
+        // 2. Paginated hit across before cursor with locked through fence.
+        let paged_requests = Mutex::new(Vec::<Value>::new());
+        let cursor_page_1 =
+            json!({ "field": "body", "position": { "turn": 3, "index": 0 }, "offset": 0 });
+        let paged_hit = resolve_user_message_binding(
+            "sess-paged",
+            "msg-older",
+            None,
+            MESSAGE_BINDING_MAX_PAGES,
+            |req| {
+                let page_idx = {
+                    let mut guard = paged_requests.lock().unwrap();
+                    guard.push(req);
+                    guard.len()
+                };
+                let cursor = cursor_page_1.clone();
+                async move {
+                    if page_idx == 1 {
+                        Some(json!({
+                            "kind": "ready",
+                            "through": 99,
+                            "chunks": [
+                                { "role": "assistant", "turnId": "turn-newer", "runId": "run-newer", "text": "Newer output" }
+                            ],
+                            "before": cursor
+                        }))
+                    } else {
+                        Some(json!({
+                            "kind": "ready",
+                            "through": 99,
+                            "chunks": [
+                                { "role": "user", "messageId": "msg-older", "turnId": "turn-older", "runId": "run-older", "text": "Earlier prompt" }
+                            ],
+                            "before": null
+                        }))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("paged binding");
+        assert_eq!(paged_hit.turn_id.as_deref(), Some("turn-older"));
+        assert_eq!(paged_hit.run_id.as_deref(), Some("run-older"));
+        {
+            let reqs = paged_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0]["position"]["kind"], "tail");
+            assert_eq!(reqs[1]["position"]["kind"], "before");
+            assert_eq!(reqs[1]["position"]["cursor"], cursor_page_1);
+            assert_eq!(reqs[1]["through"], 99);
+            assert!(reqs.iter().all(|r| r["position"]["kind"] != "message"));
+        }
+
+        // 3. Respects max_pages cap when message is absent and before cursor keeps repeating.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let missing = resolve_user_message_binding("sess-cap", "msg-absent", Some(10), 3, |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Some(json!({
+                    "kind": "ready",
+                    "through": 10,
+                    "chunks": [],
+                    "before": { "field": "body", "position": { "turn": 1, "index": 0 }, "offset": 0 }
+                }))
+            }
+        })
+        .await;
+        assert_eq!(missing, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }
