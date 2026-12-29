@@ -52,6 +52,7 @@ import {
 import {
   createWorkspaceMarkdownCache,
   normalizeNoteStatus,
+  searchPersonalNotes,
   upsertWorkspaceMarkdownEntry,
 } from './noteFilters.ts';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
@@ -879,16 +880,8 @@ export function createPersonalNotesStore(host: Host) {
     }
   };
 
-  const searchPersonal = (query: string): PersonalNote[] => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [...notes()];
-    return notes().filter(
-      (note) =>
-        note.title.toLowerCase().includes(q) ||
-        note.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (note.content?.toLowerCase().includes(q) ?? false),
-    );
-  };
+  const searchPersonal = (query: string, limit?: number): PersonalNote[] =>
+    searchPersonalNotes(notes(), query, limit);
 
   const vault = (): DraftVault => activeVault;
 
