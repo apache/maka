@@ -23,12 +23,8 @@ import {
   fontSizes,
   fontWeights,
   captionTextStyle,
-  controlWellRadius,
-  ink,
   menuDetailTextStyle,
-  PILL,
   radius,
-  segmentedThumbStyle,
 } from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
@@ -73,20 +69,11 @@ type Location = {
 type BrowseAction = { location: number; name: string };
 type FolderAction = { location: number; path: string };
 
-export type WorkspacePickerTarget = {
-  rootId: string;
-  name: string;
-  kind: 'local' | 'wsl' | 'remote';
-  hostFs: boolean;
-  wslDistro?: string | null;
-  query: RootClient['query'];
-};
-
 export function WorkspacePicker(props: {
   instance: number;
   current(): boolean;
   close(instance: number): boolean;
-  create(workspace: AgentWorkspaceSelection, label?: string, rootId?: string): Promise<void> | void;
+  create(workspace: AgentWorkspaceSelection, label?: string): Promise<void> | void;
   purpose?: 'workspace' | 'project';
   target?: {
     name: string;
@@ -94,21 +81,10 @@ export function WorkspacePicker(props: {
     wslDistro?: string | null;
     query: RootClient['query'];
   };
-  targets?: readonly WorkspacePickerTarget[];
-  initialRootId?: string;
-  validateTarget?(rootId: string): string | null;
 }) {
   const host = useHost();
-  const selectedTargetId = signal<string | null>(
-    props.initialRootId ?? props.targets?.[0]?.rootId ?? null,
-  );
-  const activeTarget = () =>
-    props.targets?.find((item) => item.rootId === selectedTargetId()) ??
-    props.targets?.[0] ??
-    props.target;
-  const queryHost: RootClient['query'] = (...args) =>
-    (activeTarget()?.query ?? host.query)(...args);
-  const localFilesystem = () => activeTarget()?.hostFs ?? host.localFolderPicker !== false;
+  const queryHost: RootClient['query'] = (...args) => (props.target?.query ?? host.query)(...args);
+  const localFilesystem = () => props.target?.hostFs ?? host.localFolderPicker !== false;
   const picking = signal(false);
   const query = signal('');
   const selected = signal(0);
@@ -234,18 +210,8 @@ export function WorkspacePicker(props: {
       directory.path !== action.path
     )
       return;
-    const targetRootId = props.targets
-      ? (activeTarget() as WorkspacePickerTarget | undefined)?.rootId
-      : undefined;
-    if (targetRootId && props.validateTarget) {
-      const invalid = props.validateTarget(targetRootId);
-      if (invalid) {
-        error.set(invalid);
-        return;
-      }
-    }
     if (props.close(props.instance))
-      void props.create({ kind: 'directory', path: directory.path }, directory.path, targetRootId);
+      void props.create({ kind: 'directory', path: directory.path }, directory.path);
   };
   /** Chooses the workspace with the system's folder dialog (the desktop window's). */
   const chooseFolder = () => {
@@ -255,25 +221,13 @@ export function WorkspacePicker(props: {
     void (async () => {
       try {
         // The dialog stays open as long as the user needs it.
-        const currentTarget = activeTarget();
-        const wslDistro = currentTarget ? currentTarget.wslDistro : host.wslDistro;
+        const wslDistro = props.target ? props.target.wslDistro : host.wslDistro;
         const folderParams = wslDistro ? { wslDistro } : {};
         const path: string | null = await shell.call('workspace.chooseFolder', folderParams, {
           timeout: 0,
         });
         if (!path || !alive || !props.current()) return;
-        const targetRootId = props.targets
-          ? (currentTarget as WorkspacePickerTarget | undefined)?.rootId
-          : undefined;
-        if (targetRootId && props.validateTarget) {
-          const invalid = props.validateTarget(targetRootId);
-          if (invalid) {
-            error.set(invalid);
-            return;
-          }
-        }
-        if (props.close(props.instance))
-          void props.create({ kind: 'directory', path }, path, targetRootId);
+        if (props.close(props.instance)) void props.create({ kind: 'directory', path }, path);
       } catch (reason) {
         if (alive)
           error.set(
@@ -386,48 +340,12 @@ export function WorkspacePicker(props: {
                 title={
                   props.purpose === 'project'
                     ? tr('Add project')
-                    : activeTarget() && !props.targets
-                      ? tr('Choose workspace on {computer}', { computer: activeTarget()!.name })
+                    : props.target
+                      ? tr('Choose workspace on {computer}', { computer: props.target.name })
                       : tr('Choose workspace')
                 }
                 trailing={<DialogClose onPress={dismiss} />}
               />
-              <If when={(props.targets?.length ?? 0) > 1}>
-                <View
-                  accessibilityLabel={tr('Computers')}
-                  style={{
-                    flexDirection: 'row',
-                    flexWrap: 'wrap',
-                    gap: platform.idiom === 'terminal' ? 4 : 2,
-                    ...(platform.idiom === 'terminal'
-                      ? {}
-                      : {
-                          padding: 2,
-                          borderRadius: controlWellRadius(radius(PILL), 2),
-                          backgroundColor: ink(0.055),
-                          alignSelf: 'flex-start',
-                        }),
-                  }}
-                >
-                  <Each of={props.targets ?? []} key={(item) => item.rootId}>
-                    {(item) => (
-                      <SettingsButton
-                        label={item().kind === 'local' ? tr('This computer') : item().name}
-                        selected={selectedTargetId() === item().rootId}
-                        tone={selectedTargetId() === item().rootId ? undefined : 'quiet'}
-                        style={
-                          selectedTargetId() === item().rootId ? segmentedThumbStyle() : undefined
-                        }
-                        onPress={() => {
-                          if (selectedTargetId() === item().rootId) return;
-                          selectedTargetId.set(item().rootId);
-                          navigate([]);
-                        }}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </If>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <SettingsButton
                   icon="back"

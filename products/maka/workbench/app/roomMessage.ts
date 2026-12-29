@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentRoomHistoryPage,
   AgentRoomMember,
   AgentRoomMessage,
   AgentSession,
@@ -888,4 +889,42 @@ export function resolveRoomSearchSuccess<T>(
 ): RoomSearchState<T> {
   if (items.length === 0) return { kind: 'empty', query };
   return { kind: 'results', query, items };
+}
+
+/** Rough character weight for bounding the room tail SWR cache. */
+export function estimateRoomHistoryPageChars(page: AgentRoomHistoryPage): number {
+  let chars = 0;
+  for (const item of page.items) {
+    chars += item.content.text.length + 64;
+  }
+  return chars;
+}
+
+/**
+ * Whether a cached room tail page can paint immediately before fresh RPCs settle.
+ * Rooms with a saved non-tail anchor skip tail hydration to avoid flashing the wrong span.
+ */
+export function canHydrateRoomTailFromCache(
+  cached: AgentRoomHistoryPage | null,
+  saved: { readonly messageId: string; readonly nearTail: boolean } | null,
+): cached is AgentRoomHistoryPage {
+  if (cached === null) return false;
+  if (saved === null) return true;
+  if (!saved.nearTail) return false;
+  return cached.items.some((message) => message.id === saved.messageId);
+}
+
+/**
+ * Whether a virtualized room list opened at the tail needs to scroll up to reveal the first
+ * unread message instead of staying at the bottom.
+ */
+export function shouldOpenRoomAtUnread(
+  targetIndex: number,
+  viewportStart: { readonly index: number; readonly offset: number } | null,
+): boolean {
+  if (targetIndex < 0 || viewportStart === null) return false;
+  return (
+    targetIndex < viewportStart.index ||
+    (targetIndex === viewportStart.index && viewportStart.offset > 0)
+  );
 }

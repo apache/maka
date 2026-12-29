@@ -225,15 +225,16 @@ impl Handler for Service {
         let result = async move {
             if !matches!(
                 name.as_str(),
-                "execute" | "read" | "health" | "writeStdin" | "stop"
+                "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "stop"
             ) {
                 return Err("workspace_process_method_unavailable".into());
             }
-            if name != "read" && context.operation().is_none() {
+            let is_mutation = !matches!(name.as_str(), "read" | "healthStatus");
+            if is_mutation && context.operation().is_none() {
                 return Err("workspace_process_mutation_required".into());
             }
             let capsule = owner
-                .native_call(&context, name != "read")
+                .native_call(&context, is_mutation)
                 .await
                 .map_err(|error| error.to_string())?;
             let access = capsule.access();
@@ -245,6 +246,8 @@ impl Handler for Service {
             ticket.start();
             let result = if name == "health" {
                 owner.health(&context, input, access).await
+            } else if name == "healthStatus" {
+                owner.health_status(&context, input, access).await
             } else {
                 owner
                     .call(

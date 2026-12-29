@@ -296,7 +296,7 @@ async fn select(
     live: &HistoryCut,
     position: &ForkPosition,
 ) -> Result<Selected, StoreError> {
-    let tree = SourceTree::live(history, live).await?;
+    let tree = SourceTree::live(history, live, None).await?;
     let mut turns = BTreeMap::<Turn, (Coordinate, Coordinate)>::new();
     for (index, section) in tree.sections().iter().enumerate() {
         let ranges = match &section.source {

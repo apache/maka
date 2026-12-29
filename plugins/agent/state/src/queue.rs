@@ -69,6 +69,9 @@ impl PreparedRequest {
         admitted
             .memory_projection
             .clone_from(&self.spec.memory_projection);
+        admitted
+            .tool_selection
+            .clone_from(&self.spec.tool_selection);
         if self.spec.work_facts_delta.is_none() {
             admitted.work_facts_delta = None;
         }

@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { replyAttachment } from '../app/state/replyAttachment.ts';
 import { replyGallery } from '../app/state/replyImages.ts';
-import { collectReplyImages } from '../app/screens/chats/replyGallery.ts';
+import { collectReplyImages, replyMarkdownInput } from '../app/screens/chats/replyGallery.ts';
 
 const text = (text: string) => ({ type: 'text' as const, text });
 const link = (url: string, label = url) => ({
@@ -122,4 +122,31 @@ test('artifact aliases merge only within their owning session and select the exa
     replyGallery(sources, resolve('maka://session/third/attachments/photo')!).gallery,
     undefined,
   );
+});
+
+test('replyMarkdownInput reuses the parsed document even when no gallery groups are produced', () => {
+  const body = 'See photo ![preview](photo.png) inline.';
+  const parsed = {
+    blocks: [
+      {
+        type: 'paragraph' as const,
+        content: [
+          text('See photo '),
+          { type: 'image' as const, src: 'photo.png', alt: 'preview' },
+          text(' inline.'),
+        ],
+      },
+    ],
+  };
+  const gallery = collectReplyImages(parsed, (url) =>
+    url.endsWith('.png') ? { kind: 'workspace', path: url } : undefined,
+  );
+  assert.equal(gallery.groups.length, 0);
+  const input = replyMarkdownInput(body, gallery);
+  assert.equal(input.markdown, undefined);
+  assert.equal(input.document, gallery.document);
+
+  const fallback = replyMarkdownInput(body, undefined);
+  assert.equal(fallback.markdown, body);
+  assert.equal(fallback.document, undefined);
 });

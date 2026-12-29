@@ -437,12 +437,10 @@ impl Owner {
         Ok(frontier.spec.memory_admission == MemoryAdmission::Excluded)
     }
 
-    /// Agent tool `ManageMemory` (Baka-exclusive, blocked in Rooms and non-DM group chats).
-    pub(crate) async fn manage_memory(
+    async fn require_manage_memory_access<'a>(
         &self,
-        input: ManageMemory,
-        scope: &Scope,
-    ) -> Result<ManageMemoryResult, String> {
+        scope: &'a Scope,
+    ) -> Result<&'a maka_agent_facts::durable::ExecutionIdentity, String> {
         let execution = scope
             .identity
             .agent()
@@ -455,59 +453,89 @@ impl Owner {
                 "ManageMemory is unavailable in Rooms and non-DM group chats",
             ));
         }
+        Ok(execution)
+    }
 
+    pub(crate) async fn manage_memory_list(
+        &self,
+        input: maka_agent_api::contract::ManageMemoryList,
+        scope: &Scope,
+    ) -> Result<ManageMemoryResult, String> {
+        self.require_manage_memory_access(scope).await?;
+        if !self.memory_read_enabled().await? {
+            return Err(failed("Baka memory reading is disabled"));
+        }
+        let writer = self.store.data_writer().map_err(failed)?;
+        let now_ms = now();
+        let limit = input
+            .limit
+            .map_or(DEFAULT_MANAGE_LIST_LIMIT, |v| v as usize)
+            .clamp(1, MAX_MANAGE_LIST_LIMIT);
+        let page = writer
+            .query(ListMemories {
+                filter: if input.pinned_only {
+                    MemoryFilter::Pinned
+                } else {
+                    MemoryFilter::All
+                },
+                query: input.query,
+                include_expired: false,
+                now_ms,
+                offset: 0,
+                limit,
+            })
+            .await
+            .map_err(failed)?;
+        let counts = writer
+            .query(ReadMemoryCounts { now_ms })
+            .await
+            .map_err(failed)?;
+        let entries = page
+            .entries
+            .into_iter()
+            .map(|r| ManageMemoryListItem {
+                id: short_memory_id(&r.id),
+                content: r.content,
+                pinned: r.pinned,
+                source: r.source,
+                created_at: r.created_at,
+                expires_at: r.expires_at,
+            })
+            .collect();
+        Ok(ManageMemoryResult {
+            ok: true,
+            id: None,
+            pinned: None,
+            expires_at: None,
+            counts: to_contract_counts(counts),
+            entries: Some(entries),
+        })
+    }
+
+    /// Agent tool `ManageMemory` (Baka-exclusive, blocked in Rooms and non-DM group chats).
+    pub(crate) async fn manage_memory(
+        &self,
+        input: ManageMemory,
+        scope: &Scope,
+    ) -> Result<ManageMemoryResult, String> {
+        if matches!(input.action, ManageMemoryAction::List) {
+            return self
+                .manage_memory_list(
+                    maka_agent_api::contract::ManageMemoryList {
+                        pinned_only: input.pinned_only,
+                        query: input.query,
+                        limit: input.limit,
+                    },
+                    scope,
+                )
+                .await;
+        }
+        let execution = self.require_manage_memory_access(scope).await?;
         let writer = self.store.data_writer().map_err(failed)?;
         let now_ms = now();
 
         match input.action {
-            ManageMemoryAction::List => {
-                if !self.memory_read_enabled().await? {
-                    return Err(failed("Baka memory reading is disabled"));
-                }
-                let limit = input
-                    .limit
-                    .map_or(DEFAULT_MANAGE_LIST_LIMIT, |v| v as usize)
-                    .clamp(1, MAX_MANAGE_LIST_LIMIT);
-                let page = writer
-                    .query(ListMemories {
-                        filter: if input.pinned_only {
-                            MemoryFilter::Pinned
-                        } else {
-                            MemoryFilter::All
-                        },
-                        query: input.query,
-                        include_expired: false,
-                        now_ms,
-                        offset: 0,
-                        limit,
-                    })
-                    .await
-                    .map_err(failed)?;
-                let counts = writer
-                    .query(ReadMemoryCounts { now_ms })
-                    .await
-                    .map_err(failed)?;
-                let entries = page
-                    .entries
-                    .into_iter()
-                    .map(|r| ManageMemoryListItem {
-                        id: short_memory_id(&r.id),
-                        content: r.content,
-                        pinned: r.pinned,
-                        source: r.source,
-                        created_at: r.created_at,
-                        expires_at: r.expires_at,
-                    })
-                    .collect();
-                Ok(ManageMemoryResult {
-                    ok: true,
-                    id: None,
-                    pinned: None,
-                    expires_at: None,
-                    counts: to_contract_counts(counts),
-                    entries: Some(entries),
-                })
-            }
+            ManageMemoryAction::List => unreachable!("handled above"),
             ManageMemoryAction::Add => {
                 let (read_enabled, write_enabled, _) = self.memory_policy_with_epoch().await?;
                 if !write_enabled {
@@ -2280,5 +2308,277 @@ mod tests {
         let decoded: CompactedContext = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.memory_projection.as_ref(), Some(&proj));
         assert_eq!(decoded.memory_projection.unwrap().loaded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pure_read_queries_and_read_only_tool_actions_create_zero_durable_operations() {
+        use maka_plugin_core::contract::{Interface, MethodMode};
+
+        let agent_contract = maka_agent_api::contract::contract();
+        let Interface::Service { methods } = &agent_contract.interface else {
+            panic!("expected agent service contract");
+        };
+        assert_eq!(methods["roomCore"].mode, MethodMode::Query);
+        assert_eq!(methods["manageMemoryList"].mode, MethodMode::Query);
+        assert_eq!(methods["selectWorkspace"].mode, MethodMode::Query);
+
+        let proc_contract = maka_workspace_api::processes::contract();
+        let Interface::Service {
+            methods: proc_methods,
+        } = &proc_contract.interface
+        else {
+            panic!("expected processes service contract");
+        };
+        assert_eq!(proc_methods["healthStatus"].mode, MethodMode::Query);
+        assert_eq!(proc_methods["health"].mode, MethodMode::Mutation);
+
+        let room_id_slot = Arc::new(Mutex::new(String::new()));
+        let room_id_for_mock = Arc::clone(&room_id_slot);
+        let bg_ref_slot = Arc::new(Mutex::new(String::new()));
+        let bg_ref_for_mock = Arc::clone(&bg_ref_slot);
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let room_id_for_mock = Arc::clone(&room_id_for_mock);
+            let bg_ref_for_mock = Arc::clone(&bg_ref_for_mock);
+            let captured = Arc::clone(&captured_clone);
+            async move {
+                captured.lock().await.push(req.raw_body.clone());
+                let last = last_user(&req);
+                let tools_done = tools_after_last_user(&req);
+                if last.contains("probe-baka-memory-list") && tools_done == 0 {
+                    return tool_call(
+                        format!("mm-list-{n}"),
+                        "ManageMemory",
+                        json!({ "action": "list" }),
+                    );
+                }
+                if last.contains("probe-read-only-tools") {
+                    if tools_done == 0 {
+                        return tool_call(
+                            format!("ar-list-{n}"),
+                            "AgentRole",
+                            json!({ "action": "list" }),
+                        );
+                    }
+                    if tools_done == 1 {
+                        return tool_call(
+                            format!("ar-read-{n}"),
+                            "AgentRole",
+                            json!({ "action": "read", "slug": "nonexistent-role" }),
+                        );
+                    }
+                    if tools_done == 2 {
+                        let room_id = room_id_for_mock.lock().await.clone();
+                        return tool_call(
+                            format!("sm-core-{n}"),
+                            "SessionManage",
+                            json!({
+                                "sessionId": room_id,
+                                "action": { "kind": "room_read_core" }
+                            }),
+                        );
+                    }
+                    if tools_done == 3 {
+                        return tool_call(
+                            format!("sm-blank-{n}"),
+                            "SessionManage",
+                            json!({
+                                "sessionId": "   ",
+                                "action": { "kind": "room_read_core" }
+                            }),
+                        );
+                    }
+                    if tools_done == 4 {
+                        return tool_call(
+                            format!("sh-bg-{n}"),
+                            "Shell",
+                            json!({
+                                "command": "printf 'bg_health_log_ok\n' && sleep 10",
+                                "login": false,
+                                "run_in_background": true
+                            }),
+                        );
+                    }
+                    if tools_done == 5 {
+                        let last_msg = req.messages.last().unwrap();
+                        let parsed: Value =
+                            serde_json::from_str(&last_msg.text).unwrap_or_else(|_| json!({}));
+                        let proc_ref = parsed["value"]["ref"]
+                            .as_str()
+                            .or_else(|| parsed["ref"].as_str())
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "expected background Shell ref in tool result: {}",
+                                    last_msg.text
+                                )
+                            })
+                            .to_owned();
+                        *bg_ref_for_mock.lock().await = proc_ref.clone();
+                        return tool_call(
+                            format!("bg-health-{n}"),
+                            "BackgroundTaskHealth",
+                            json!({
+                                "ref": proc_ref,
+                                "include_logs": true
+                            }),
+                        );
+                    }
+                    if tools_done == 6 {
+                        let proc_ref = bg_ref_for_mock.lock().await.clone();
+                        return tool_call(
+                            format!("bg-stop-{n}"),
+                            "ProcessStop",
+                            json!({ "ref": proc_ref }),
+                        );
+                    }
+                }
+                Some(
+                    TurnPlan::new()
+                        .with_response_id(format!("ro-reply-{n}"))
+                        .push_text("OK")
+                        .with_usage(Usage::new(30, 8))
+                        .finish(FinishReason::Stop),
+                )
+            }
+        })
+        .await;
+
+        let fx =
+            Boundary::open_full(mock, true, "danger_full_access", None, None, true, false).await;
+
+        struct CountOps;
+        impl maka_event_log::connection::Query for CountOps {
+            type Output = (i64, Vec<String>);
+            fn execute(
+                self,
+                c: &rusqlite::Connection,
+            ) -> Result<Self::Output, maka_event_log::StoreError> {
+                let total: i64 =
+                    c.query_row("SELECT COUNT(*) FROM application_operations", [], |r| {
+                        r.get(0)
+                    })?;
+                let mut stmt = c.prepare(
+                    "SELECT json_extract(maka_content_text(request_json, request_encoding), '$.method')
+                     FROM application_operations",
+                )?;
+                let methods = stmt
+                    .query_map([], |r| r.get::<_, Option<String>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                Ok((total, methods))
+            }
+        }
+        let writer = fx.owner.store.data_writer().unwrap();
+
+        let (ops_before_ws, _) = writer.query(CountOps).await.unwrap();
+        let selected = fx
+            .query("selectWorkspace", json!({ "path": fx.ws_path }))
+            .await;
+        assert_eq!(
+            selected["path"].as_str().unwrap(),
+            std::fs::canonicalize(&fx.ws_path)
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let (ops_after_ws, _) = writer.query(CountOps).await.unwrap();
+        assert_eq!(
+            ops_after_ws, ops_before_ws,
+            "selectWorkspace Query must not create durable operations"
+        );
+
+        let created_room = fx
+            .mutate(
+                "create",
+                json!({
+                    "kind": "room",
+                    "title": "Read Core Test Room",
+                    "automaticTitle": false,
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path }
+                }),
+            )
+            .await;
+        let room_id = created_room["session"]["id"].as_str().unwrap().to_owned();
+        *room_id_slot.lock().await = room_id.clone();
+
+        let (ops_before_room_reads, _) = writer.query(CountOps).await.unwrap();
+        let room_state = fx.query("roomState", json!({ "sessionId": room_id })).await;
+        assert_eq!(room_state["layout"]["primary"], "chat", "{room_state}");
+        let room_core = fx.query("roomCore", json!({ "sessionId": room_id })).await;
+        assert_eq!(room_core["layout"]["primary"], "chat", "{room_core}");
+        let (ops_after_room_reads, _) = writer.query(CountOps).await.unwrap();
+        assert_eq!(
+            ops_after_room_reads, ops_before_room_reads,
+            "roomState and roomCore Queries must not create durable operations"
+        );
+
+        let baka_id = open_baka(&fx).await;
+        send_and_wait(
+            &fx,
+            &baka_id,
+            json!({ "message": "probe-baka-memory-list", "backend": fx.backend() }),
+        )
+        .await;
+        let baka_req = serde_json::to_string(captured.lock().await.last().unwrap()).unwrap();
+        assert!(
+            baka_req.contains("counts"),
+            "ManageMemory(list) must return memory counts via query: {baka_req}"
+        );
+
+        let worker_id = fx
+            .create_session_with_tools(
+                "Read-only tool probe",
+                &[
+                    "AgentRole",
+                    "SessionManage",
+                    "Shell",
+                    "BackgroundTaskHealth",
+                    "ProcessStop",
+                ],
+            )
+            .await;
+        send_and_wait(
+            &fx,
+            &worker_id,
+            json!({ "message": "probe-read-only-tools", "backend": fx.backend() }),
+        )
+        .await;
+
+        let reqs = captured.lock().await;
+        let final_req = serde_json::to_string(reqs.last().unwrap()).unwrap();
+        assert!(
+            final_req.contains("layout")
+                && final_req.contains("writableLocations")
+                && final_req.contains("sessionId is required except for join_room")
+                && final_req.contains("not_checked")
+                && final_req.contains("tracked"),
+            "read-only tools must return expected payloads including URL-less BackgroundTaskHealth: {final_req}"
+        );
+        assert!(
+            !final_req.contains("Process service requires its original native call capability"),
+            "URL-less BackgroundTaskHealth must keep its bound native capability: {final_req}"
+        );
+        drop(reqs);
+
+        let (_, op_methods) = writer.query(CountOps).await.unwrap();
+        for forbidden in [
+            "manageMemory",
+            "sessionManage",
+            "roomManage",
+            "agentRole",
+            "health",
+        ] {
+            assert!(
+                !op_methods.iter().any(|m| m == forbidden),
+                "read-only tool call must not create durable operation for {forbidden}, saw: {op_methods:?}"
+            );
+        }
+
+        fx.shutdown().await;
     }
 }

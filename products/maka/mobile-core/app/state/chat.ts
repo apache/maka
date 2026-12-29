@@ -1496,10 +1496,12 @@ export function createConversationController(
     return historyFlight;
   };
 
+  let modelRead = 0;
   const loadModels = async () => {
     const connection = activeHostInfo(rootId);
     if (!connection || isRoom()) return;
-    const current = () => !disposed && connection.generation === activeHostInfo(rootId)?.generation;
+    const read = ++modelRead;
+    const current = () => read === modelRead && isCurrent(connection.generation);
     const metadata = connection.endpoints.includes('settings')
       ? loadModelCatalog(settingsRpc(rootId))
       : null;
@@ -1941,15 +1943,13 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
-    void checkBakaIdentity();
-    void refreshQueue();
     try {
-      const [snapshot] = await Promise.all([
-        loadObserve(),
-        loadHistory(),
-        loadInteractions(),
-        loadModels(),
-      ]);
+      const transcript = Promise.all([loadObserve(), loadHistory()]);
+      void checkBakaIdentity();
+      void refreshQueue();
+      void loadInteractions();
+      void loadModels();
+      const [snapshot] = await transcript;
       if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
       return snapshot;
     } finally {

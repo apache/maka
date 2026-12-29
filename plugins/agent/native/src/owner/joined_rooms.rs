@@ -1625,6 +1625,7 @@ impl Owner {
                 &page.historical_members,
             ),
             members: projected_members(&page.members),
+            layout: page.layout,
         })
     }
 

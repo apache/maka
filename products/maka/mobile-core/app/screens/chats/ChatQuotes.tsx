@@ -31,6 +31,7 @@ import {
   signal,
   Text,
   token,
+  untracked,
   View,
   type JSX,
   type ViewRef,
@@ -56,7 +57,7 @@ import {
   type AttachmentPreview,
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
-import { collectReplyImages, type GalleryTile } from './replyGallery';
+import { collectReplyImages, replyMarkdownInput, type GalleryTile } from './replyGallery';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -348,60 +349,67 @@ export function ReplyMarkdown(
           },
         })
       : null;
-  const markdown = (body: () => string, grouped: () => boolean) => (
-    <ChatMarkdown
-      extensions={specExtensions}
-      {...props}
-      markdown={grouped() ? undefined : body()}
-      document={grouped() ? gallery()?.document : undefined}
-      onLinkPress={({ url }) => link(url)}
-      renderImage={candidate() ? renderImage : undefined}
-      renderCustom={(node) => {
-        if (node.name === 'spec')
-          return (
-            <SpecView
-              source={node.text ?? ''}
-              streaming={!!props.options?.streaming}
-              onLink={link}
-              renderImage={renderImage}
-            />
-          );
-        const group = gallery()?.groups[Number(node.attributes?.group)];
-        if (node.name !== 'reply-gallery' || !group) return null;
-        const visible = signal(new Set<number>());
-        return (
-          <List
-            each={group}
-            horizontal
-            estimatedItemSize={104}
-            scrollbar={false}
-            keyboardShouldPersistTaps="handled"
-            style={{
-              flexGrow: 0,
-              height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
-            }}
-            contentStyle={{ gap: 8, paddingVertical: 4 }}
-            onViewableItemsChange={({ viewableItems }) =>
-              visible.set(new Set(viewableItems.map(({ index }) => index)))
-            }
-          >
-            {(tile, index) => (
-              <GalleryThumbnail
-                tile={tile()}
-                visible={visible().has(index())}
-                media={props.media!}
-                open={() => open(tile().source)}
-                onShareFile={props.onShareFile}
+  const markdown = (body: () => string, wholeReply: () => boolean) => {
+    const markdownInput = computed(() =>
+      replyMarkdownInput(body(), wholeReply() ? gallery() : undefined),
+    );
+    return (
+      <ChatMarkdown
+        extensions={specExtensions}
+        {...props}
+        markdown={markdownInput().markdown}
+        document={markdownInput().document}
+        onLinkPress={({ url }) => link(url)}
+        renderImage={candidate() ? renderImage : undefined}
+        renderCustom={(node) => {
+          if (node.name === 'spec')
+            return (
+              <SpecView
+                source={node.text ?? ''}
+                streaming={!!props.options?.streaming}
+                onLink={link}
+                renderImage={renderImage}
               />
-            )}
-          </List>
-        );
-      }}
-    />
-  );
-
-  const grouped = () => !!gallery()?.groups.length;
-  if (!props.live || !specExtensions) return markdown(() => props.body, grouped);
+            );
+          const group = gallery()?.groups[Number(node.attributes?.group)];
+          if (node.name !== 'reply-gallery' || !group) return null;
+          const visible = signal(new Set<number>());
+          return (
+            <List
+              each={group}
+              horizontal
+              estimatedItemSize={104}
+              scrollbar={false}
+              keyboardShouldPersistTaps="handled"
+              style={{
+                flexGrow: 0,
+                height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
+              }}
+              contentStyle={{ gap: 8, paddingVertical: 4 }}
+              onViewableItemsChange={({ viewableItems }) =>
+                visible.set(new Set(viewableItems.map(({ index }) => index)))
+              }
+            >
+              {(tile, index) => (
+                <GalleryThumbnail
+                  tile={tile()}
+                  visible={visible().has(index())}
+                  media={props.media!}
+                  open={() => open(tile().source)}
+                  onShareFile={props.onShareFile}
+                />
+              )}
+            </List>
+          );
+        }}
+      />
+    );
+  };
+  if (!props.live || !specExtensions)
+    return markdown(
+      () => props.body,
+      () => true,
+    );
 
   // TextView remounts a custom node when its text changes. Keep live cards keyed
   // by fence rather than by their growing patch stream.
@@ -413,7 +421,7 @@ export function ReplyMarkdown(
         if (current.kind === 'markdown') {
           return markdown(
             () => (part() as typeof current).text,
-            () => parts().length === 1 && grouped(),
+            () => parts().length === 1,
           );
         }
         const card = () => part() as typeof current;
@@ -467,7 +475,16 @@ export function MessageBody(props: {
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const document = signal<TextViewRef>();
   const outline = signal<TextViewHeading[]>();
+  const rowKey = computed(() => props.row.key);
+  let lastRowKey = untracked(rowKey);
   effect(() => {
+    const nextKey = rowKey();
+    if (nextKey === lastRowKey) return;
+    lastRowKey = nextKey;
+    untracked(() => outline.set(undefined));
+  });
+  effect(() => {
+    if (props.row.first.role === 'user') return;
     const parsed = outline();
     const view = document();
     if (!parsed || !view || sourceId()) return;

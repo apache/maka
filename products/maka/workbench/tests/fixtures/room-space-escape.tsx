@@ -41,7 +41,7 @@ const CHAT_BINDING = {
   authority: 'home' as const,
 };
 
-// Layouts are owned by the fixture host and served via read_core / set_layout.
+// Layouts are owned by the fixture host and served via roomState / roomCore / set_layout.
 const POKER_PRIMARY: RoomLayout = {
   primary: 'poker',
   spaces: [POKER_BINDING, CHAT_BINDING],
@@ -104,7 +104,14 @@ function Fixture() {
       }),
       query: async (_endpoint: string, method: string) => {
         if (method === 'roomState')
-          return { topic: '', members: [], pinned: [], ownerDisplayName: 'Owner' };
+          return {
+            topic: '',
+            members: [],
+            pinned: [],
+            ownerDisplayName: 'Owner',
+            layout: layoutFor(mode()!),
+          };
+        if (method === 'roomCore') return { layout: layoutFor(mode()!), actors: [] };
         if (method === 'history')
           return { kind: 'room', page: { items: [], through: 0, before: null, after: null } };
         if (method === 'observe')
@@ -124,8 +131,7 @@ function Fixture() {
         input: { action?: { kind?: string; layout?: RoomLayout } },
       ) => {
         const action = input?.action?.kind;
-        if (method === 'roomManage' && action === 'read_core')
-          return recorded({ kind: 'core', core: { layout: layoutFor(mode()!) } });
+
         if (method === 'roomManage' && action === 'set_layout') {
           requested.set(input.action?.layout?.primary ?? 'missing');
           if (mode() === 'reject') throw new Error('layout host offline');

@@ -70,11 +70,56 @@ import {
 import { confirmDiscard } from '../../ui/SheetHeader';
 import { ConversationSheet } from './ChatSheet';
 
-interface WorkspaceOption {
+export interface WorkspaceOption {
   id: string;
   label: string;
   subtitle: string;
   selection: AgentWorkspaceSelection;
+}
+
+export function buildNewChatWorkspaceOptions(
+  projects: readonly { reference: { id: string }; name: string; path: string }[],
+  roots: readonly { name: string; path: string }[],
+): WorkspaceOption[] {
+  const homeRoot = roots.find((root) => root.name === '~' && root.path.length > 0) ?? null;
+  const projectOptions: WorkspaceOption[] = projects.map((project) => ({
+    id: 'proj:' + project.reference.id,
+    label: project.name,
+    subtitle: project.path,
+    selection: { kind: 'project', projectId: project.reference.id, path: project.path },
+  }));
+  const opts: WorkspaceOption[] = [];
+  const seenPaths = new Set<string>();
+  if (homeRoot) {
+    const homeProject = projectOptions.find((option) => option.subtitle === homeRoot.path);
+    opts.push(
+      homeProject ?? {
+        id: 'dir:' + homeRoot.path,
+        label: homeRoot.name,
+        subtitle: homeRoot.path,
+        selection: { kind: 'directory', path: homeRoot.path },
+      },
+    );
+    seenPaths.add(homeRoot.path);
+  }
+  for (const option of projectOptions) {
+    if (!seenPaths.has(option.subtitle)) {
+      opts.push(option);
+      seenPaths.add(option.subtitle);
+    }
+  }
+  for (const root of roots) {
+    if (root.path.length > 0 && !seenPaths.has(root.path)) {
+      opts.push({
+        id: 'dir:' + root.path,
+        label: root.name,
+        subtitle: root.path,
+        selection: { kind: 'directory', path: root.path },
+      });
+      seenPaths.add(root.path);
+    }
+  }
+  return opts;
 }
 
 export async function workspaceOptions(rootId: string, current: () => boolean) {
@@ -82,23 +127,7 @@ export async function workspaceOptions(rootId: string, current: () => boolean) {
     listHostProjects(rootId, current),
     listHostDirectoryRoots(rootId),
   ]);
-  const opts: WorkspaceOption[] = projects.map((project) => ({
-    id: 'proj:' + project.reference.id,
-    label: project.name,
-    subtitle: project.path,
-    selection: { kind: 'project', projectId: project.reference.id, path: project.path },
-  }));
-  const paths = new Set(opts.map((option) => option.subtitle));
-  for (const root of roots) {
-    if (!paths.has(root.path))
-      opts.push({
-        id: 'dir:' + root.path,
-        label: root.name,
-        subtitle: root.path,
-        selection: { kind: 'directory', path: root.path },
-      });
-  }
-  return opts;
+  return buildNewChatWorkspaceOptions(projects, roots);
 }
 
 type CreateInput = Omit<Parameters<typeof createHostSession>[0], 'generation' | 'operationId'>;

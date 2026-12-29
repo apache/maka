@@ -25,6 +25,7 @@ import {
   Easing,
   effect,
   lifecycle,
+  List,
   platform,
   Storage,
   reduceMotion,
@@ -36,12 +37,13 @@ import {
   windowSize,
   type InputRef,
   type JSX,
-  type ScrollRef,
+  type ListRef,
   type ViewRef,
 } from 'nsh';
 import { Checkbox, Menu, MenuItem, MenuSeparator, Presence } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import { ChoiceIndicator } from './ChoiceIndicator';
+import { draftWriteQueue } from './draftWriteQueue';
 import { openRoomJoin } from './roomInviteNavigation';
 import { appUpdater } from './appUpdater';
 import type {
@@ -59,16 +61,32 @@ import type {
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
 import {
-  captureRoomReadingPosition,
   clearSessionReadingPosition,
-  computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
+  isRoomReadingPositionKnown,
   isTransientHistoryReadError,
   loadRoomReadingPosition,
   peekRoomReadingPosition,
   saveSessionReadingPosition,
   type RoomReadingPosition,
 } from './sessionScrollPosition';
+import {
+  createSessionHistoryCache,
+  EMPTY_HOT_POOL,
+  evictHotSession,
+  evictRevealSession,
+  expireRevealGrace,
+  hotSessionPoolLimit,
+  INITIAL_REVEAL_STATE,
+  markRevealReady,
+  REVEAL_GRACE_MS,
+  selectRevealSession,
+  sessionSlotPresentation,
+  touchHotSession,
+  type HotSessionPool,
+  type SessionHistoryCache,
+  type SessionRevealState,
+} from '../../../../plugins/agent/conversations/ui/sessionPoolCore';
 import { dedupePromptHistory } from './promptHistory';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -145,7 +163,7 @@ import {
 import { createMessageBatchExportController, MessageSelectionBar } from './MessageSelectionBar';
 import { currentTimeZone, useLocalDayClock } from './localDayClock';
 import { dayLabel } from './TimelineDividers';
-import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
+import { resolveRoomVisit, type RoomVisitMessage } from './timelineMarksCore';
 import {
   RoomEmptySeating,
   RoomHeaderControls,
@@ -164,7 +182,6 @@ import {
   normalizeRoomLayout,
   planRoomMessageReveal,
   primarySpaceBinding,
-  shouldClearRoomAtEndForJump,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
   type RoomLayout,
@@ -172,7 +189,10 @@ import {
 import {
   roomDayKey,
   applyRoomWatchUpdate,
+  canHydrateRoomTailFromCache,
+  estimateRoomHistoryPageChars,
   resolveRoomTimelineInitialSurface,
+  shouldOpenRoomAtUnread,
   createSerialQueue,
   isSameDayGroupContinuation,
   formatGuestMemberLabel,
@@ -205,8 +225,11 @@ const SENDING_PLACEHOLDER: AgentRoomMessage = {
   deliveries: [],
 };
 
+type RoomSessionMeta = Output<'agent', 'sessionMetadata'>['sessions'][number];
+
 export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDirectory) {
   const known = signal(new Map<string, AgentSession>());
+  const knownMeta = signal(new Map<string, RoomSessionMeta>());
   const participants = signal(new Map<string, AgentRoomMember>());
   const unavailableIds = new Set<string>();
   const resolvingRemote = new Set<string>();
@@ -218,6 +241,20 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
   const remember = (sessions: AgentSession[]) => {
     if (!alive || sessions.length === 0) return;
     known.set(new Map([...known(), ...sessions.map((session) => [session.id, session] as const)]));
+  };
+
+  const rememberMeta = (items: readonly { id: string; meta: RoomSessionMeta }[]) => {
+    if (!alive || items.length === 0) return;
+    const next = new Map(knownMeta());
+    for (const item of items) next.set(item.id, item.meta);
+    knownMeta.set(next);
+  };
+
+  const forgetMeta = (id: string) => {
+    if (!alive || !knownMeta().has(id)) return;
+    const next = new Map(knownMeta());
+    next.delete(id);
+    knownMeta.set(next);
   };
 
   const rememberParticipants = (items: readonly AgentRoomMember[]) => {
@@ -232,8 +269,11 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 
   return {
     known,
+    knownMeta,
     participants,
     remember,
+    rememberMeta,
+    forgetMeta,
     rememberParticipants,
     name: (id: string) => {
       const remote = qualifiedRoomSession(id);
@@ -242,6 +282,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
         const title =
           (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
           known().get(id)?.title ||
+          knownMeta().get(id)?.title ||
           tr('Untitled conversation');
         return (
           title + ' · ' + (p?.rootName || roomRootLabel(directory?.roots() ?? [], remote.rootId))
@@ -249,48 +290,91 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
       }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
-      return known().get(id)?.title ?? (unavailableIds.has(id) ? tr('Deleted session') : id);
+      return (
+        known().get(id)?.title ??
+        knownMeta().get(id)?.title ??
+        (unavailableIds.has(id) ? tr('Deleted session') : id)
+      );
     },
     async resolveNames(ids: string[]) {
-      const missing = [...new Set(ids)].flatMap<{ id: string; sessionId: string; rootId?: string }>(
-        (id) => {
-          if (known().has(id) || unavailableIds.has(id) || guestMember(id)) return [];
-          const remote = qualifiedRoomSession(id);
-          if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
-          if (
-            resolvingRemote.has(id) ||
-            !directory
-              ?.roots()
-              .some(
-                (root) =>
-                  root.rootId === remote.rootId &&
-                  root.connected &&
-                  root.endpoints.includes('agent'),
-              )
-          )
-            return [];
-          resolvingRemote.add(id);
-          return [{ id, ...remote }];
-        },
-      );
-      if (missing.length === 0) return;
-      const settled = await Promise.allSettled(
-        missing.map(async ({ sessionId, rootId }) =>
-          rootId
-            ? directory!.observeSession(rootId, sessionId)
-            : (await host.query('agent', 'observe', { sessionId })).session,
-        ),
-      );
-      if (!alive) return;
-      const next = new Map(known());
-      for (let i = 0; i < settled.length; i++) {
-        const result = settled[i]!;
-        const { id, rootId } = missing[i]!;
-        if (rootId) resolvingRemote.delete(id);
-        if (result.status === 'fulfilled') next.set(id, result.value);
-        else if (!rootId) unavailableIds.add(id);
+      const localMissing: string[] = [];
+      const remoteByRoot = new Map<string, { id: string; sessionId: string }[]>();
+      for (const id of new Set(ids)) {
+        if (known().has(id) || knownMeta().has(id) || unavailableIds.has(id) || guestMember(id))
+          continue;
+        const remote = qualifiedRoomSession(id);
+        if (!remote) {
+          if (!participants().has(id)) localMissing.push(id);
+          continue;
+        }
+        if (
+          resolvingRemote.has(id) ||
+          !directory
+            ?.roots()
+            .some(
+              (root) =>
+                root.rootId === remote.rootId && root.connected && root.endpoints.includes('agent'),
+            )
+        )
+          continue;
+        resolvingRemote.add(id);
+        const list = remoteByRoot.get(remote.rootId) ?? [];
+        list.push({ id, sessionId: remote.sessionId });
+        remoteByRoot.set(remote.rootId, list);
       }
-      known.set(next);
+      if (localMissing.length === 0 && remoteByRoot.size === 0) return;
+
+      const resolved: { id: string; meta: RoomSessionMeta }[] = [];
+      const tasks: Promise<void>[] = [];
+
+      if (localMissing.length > 0) {
+        tasks.push(
+          (async () => {
+            const found = new Map<string, RoomSessionMeta>();
+            try {
+              for (let i = 0; i < localMissing.length; i += 128) {
+                const page = await host.query('agent', 'sessionMetadata', {
+                  sessionIds: localMissing.slice(i, i + 128),
+                });
+                for (const item of page.sessions) found.set(item.id, item);
+              }
+            } catch {
+              return;
+            }
+            for (const id of localMissing) {
+              const item = found.get(id);
+              if (item) resolved.push({ id, meta: item });
+              else unavailableIds.add(id);
+            }
+          })(),
+        );
+      }
+
+      for (const [rootId, items] of remoteByRoot) {
+        tasks.push(
+          (async () => {
+            try {
+              const rows = await directory!.sessionMetadata(
+                rootId,
+                items.map((item) => item.sessionId),
+              );
+              const byId = new Map(rows.map((row) => [row.id, row] as const));
+              for (const item of items) {
+                const row = byId.get(item.sessionId);
+                if (row) resolved.push({ id: item.id, meta: row });
+              }
+            } catch {
+              // Ignore transient remote root errors.
+            } finally {
+              for (const item of items) resolvingRemote.delete(item.id);
+            }
+          })(),
+        );
+      }
+
+      await Promise.all(tasks);
+      if (!alive) return;
+      rememberMeta(resolved);
     },
     async searchSessions(query: string) {
       const [rooms, conversations] = await Promise.all([
@@ -322,6 +406,7 @@ export function createRoomWorkspace(options: {
   foreground(): boolean;
   activeStageContext?(sessionId: string): StageActiveContext | null;
   browser(): BrowserHeader;
+  excludedRoomIds?(): readonly string[];
   inspecting?(): string | null;
   closeNavigation(): void;
   openAgent(id: string): void;
@@ -335,8 +420,17 @@ export function createRoomWorkspace(options: {
   const browser = createBrowsing(host, 'room', { onRevision: () => loadJoined() });
   const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
-  const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
-    createRoomPeople(host, options.directory);
+  const {
+    known,
+    knownMeta,
+    remember,
+    rememberMeta,
+    forgetMeta,
+    rememberParticipants,
+    name,
+    resolveNames,
+    searchSessions,
+  } = createRoomPeople(host, options.directory);
   const local = Boolean(host.rootId) && platform.os !== 'web' && host.rootId === nativeHost.rootId;
   const joined = signal(new Map<string, JoinedRoom>());
   const joinedError = signal('');
@@ -369,22 +463,221 @@ export function createRoomWorkspace(options: {
   let createInput: InputRef | undefined;
   const renameTitle = signal('');
   const removing = signal<AgentSession | null>(null);
-  let composer: RoomComposerHandle | null = null;
+  const composers = new Map<string, RoomComposerHandle>();
   let alive = true;
   let navigation = 0;
   const shown = () => options.active() && options.visible();
   const currentRoomId = () => (options.active() ? selected() : null);
+  const activeComposer = () => {
+    const id = currentRoomId();
+    return id ? (composers.get(id) ?? null) : null;
+  };
   const report = (reason: unknown) => {
     toast.show({ tone: 'danger', message: reasonText(reason) });
   };
 
+  const historyCache = createSessionHistoryCache<AgentRoomHistoryPage>();
+  const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
+  const readyRooms = new Set<string>();
+  const revealState = signal<SessionRevealState>(INITIAL_REVEAL_STATE);
+  const poolLimit = signal(hotSessionPoolLimit(platform.idiom, false));
+  const seenRoomRevisions = new Map<string, number>();
+  const mountedGuestMemberships = new Map<string, string>();
+  let revealGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  let hoverPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearRevealGrace = () => {
+    if (revealGraceTimer !== undefined) {
+      clearTimeout(revealGraceTimer);
+      revealGraceTimer = undefined;
+    }
+  };
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimer !== undefined) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = undefined;
+    }
+  };
+  const evictMountedRoom = (id: string) => {
+    readyRooms.delete(id);
+    seenRoomRevisions.delete(id);
+    mountedGuestMemberships.delete(id);
+    historyCache.invalidate(id);
+    const prevPool = untracked(hotPool);
+    const nextPool = evictHotSession(prevPool, id);
+    if (nextPool !== prevPool) {
+      composers.delete(id);
+      hotPool.set(nextPool);
+    }
+    const prevReveal = untracked(revealState);
+    const nextReveal = evictRevealSession(prevReveal, id);
+    if (nextReveal !== prevReveal) {
+      clearRevealGrace();
+      revealState.set(nextReveal);
+    }
+  };
+  const markRoomVisualReady = (id: string) => {
+    if (!alive) return;
+    readyRooms.add(id);
+    const prev = untracked(revealState);
+    const next = markRevealReady(prev, id);
+    if (next !== prev) {
+      clearRevealGrace();
+      revealState.set(next);
+    }
+  };
+
+  const prefetchRoom = (id: string) => {
+    if (!alive) return;
+    if (id === untracked(currentRoomId)) return;
+    if (options.excludedRoomIds?.().includes(id)) return;
+    if (untracked(hotPool).mounted.includes(id)) return;
+    if (qualifiedRoomSession(id) && !untracked(joined).has(id)) return;
+    void loadRoomReadingPosition(id).catch(() => {});
+    const peeked = peekRoomReadingPosition(id);
+    if (peeked && !peeked.nearTail) return;
+    void historyCache
+      .prefetch(
+        id,
+        'room',
+        async () => {
+          const result = await host.query('agent', 'history', {
+            sessionId: id,
+            position: { kind: 'tail' },
+          });
+          if (result.kind !== 'room') throw new Error('Expected Room history.');
+          return result.page;
+        },
+        estimateRoomHistoryPageChars,
+      )
+      .catch((reason) => console.warn('Room history prefetch failed:', reason));
+  };
+  const schedulePrefetchRoom = (id: string) => {
+    cancelHoverPrefetch();
+    if (!alive || id === untracked(currentRoomId)) return;
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = undefined;
+      if (alive && id !== untracked(currentRoomId)) prefetchRoom(id);
+    }, 80);
+  };
+  const prefetchRoomNow = (id: string) => {
+    cancelHoverPrefetch();
+    if (!alive || id === untracked(currentRoomId)) return;
+    prefetchRoom(id);
+  };
+
   effect(() => {
     const sessions = browser.sessions();
-    untracked(() => remember(sessions));
+    untracked(() => {
+      remember(sessions);
+      if (sessions.length === 0) return;
+      const live = new Map(sessions.map((session) => [session.id, session]));
+      for (const id of seenRoomRevisions.keys()) {
+        if (!live.has(id)) seenRoomRevisions.delete(id);
+      }
+      for (const session of sessions) {
+        const prevRevision = seenRoomRevisions.get(session.id);
+        if (prevRevision !== undefined && session.revision > prevRevision) {
+          historyCache.invalidate(session.id);
+        }
+        seenRoomRevisions.set(session.id, session.revision);
+      }
+      const activeId = currentRoomId();
+      for (const id of hotPool().mounted) {
+        if (id === activeId || qualifiedRoomSession(id)) continue;
+        const session = live.get(id);
+        if (session?.archived) evictMountedRoom(id);
+      }
+    });
+  });
+  effect(() => {
+    const guestMap = joined();
+    untracked(() => {
+      for (const id of hotPool().mounted) {
+        if (!qualifiedRoomSession(id)) continue;
+        const membership = guestMap.get(id)?.membershipId;
+        const mountedMembership = mountedGuestMemberships.get(id);
+        if (!membership) {
+          evictMountedRoom(id);
+        } else if (mountedMembership !== undefined && membership !== mountedMembership) {
+          // Guest rejoined with a fresh membershipId: mountKey changes so <Each> remounts cleanly.
+          mountedGuestMemberships.set(id, membership);
+          readyRooms.delete(id);
+          historyCache.invalidate(id);
+        }
+      }
+    });
+  });
+  effect(() => {
+    const activeId = currentRoomId();
+    const guestMap = joined();
+    const excluded = new Set(options.excludedRoomIds?.() ?? []);
+    const limit = poolLimit();
+    let currentPool = untracked(hotPool);
+    let prevReveal = untracked(revealState);
+    for (const excludedId of excluded) {
+      if (currentPool.mounted.includes(excludedId)) {
+        readyRooms.delete(excludedId);
+        mountedGuestMemberships.delete(excludedId);
+        historyCache.invalidate(excludedId);
+        currentPool = evictHotSession(currentPool, excludedId);
+        prevReveal = evictRevealSession(prevReveal, excludedId);
+      }
+    }
+    const mountTarget =
+      activeId !== null &&
+      !excluded.has(activeId) &&
+      (!qualifiedRoomSession(activeId) || guestMap.has(activeId))
+        ? activeId
+        : null;
+    const canHoldPrevious =
+      limit > 1 &&
+      mountTarget !== null &&
+      prevReveal.presented !== null &&
+      currentPool.mounted.includes(prevReveal.presented);
+    const nextReady = mountTarget !== null && readyRooms.has(mountTarget);
+    const nextReveal = selectRevealSession(prevReveal, mountTarget, nextReady, canHoldPrevious);
+    revealState.set(nextReveal);
+    const pinnedIds = new Set<string>();
+    if (mountTarget !== null) pinnedIds.add(mountTarget);
+    if (nextReveal.presented !== null) pinnedIds.add(nextReveal.presented);
+    const { pool: nextPool, evicted } = touchHotSession(
+      currentPool,
+      mountTarget,
+      limit,
+      undefined,
+      pinnedIds,
+    );
+    for (const dropped of evicted) {
+      readyRooms.delete(dropped);
+      mountedGuestMemberships.delete(dropped);
+    }
+    if (mountTarget !== null) {
+      const membership = guestMap.get(mountTarget)?.membershipId;
+      if (membership !== undefined) mountedGuestMemberships.set(mountTarget, membership);
+    }
+    hotPool.set(nextPool);
+    clearRevealGrace();
+    if (mountTarget !== null && nextReveal.presented !== mountTarget) {
+      revealGraceTimer = setTimeout(() => {
+        revealGraceTimer = undefined;
+        if (!alive) return;
+        const current = untracked(revealState);
+        const expired = expireRevealGrace(current, mountTarget);
+        if (expired !== current) revealState.set(expired);
+      }, REVEAL_GRACE_MS);
+    }
   });
   cleanup(() => {
     alive = false;
     navigation++;
+    clearRevealGrace();
+    cancelHoverPrefetch();
+    readyRooms.clear();
+    seenRoomRevisions.clear();
+    mountedGuestMemberships.clear();
+    composers.clear();
+    historyCache.clear();
   });
 
   let joinedRevision = 0;
@@ -412,7 +705,11 @@ export function createRoomWorkspace(options: {
 
   const title = () => {
     const id = selected();
-    return (id ? (joined().get(id)?.title ?? known().get(id)?.title) : undefined) ?? tr('Rooms');
+    return (
+      (id
+        ? (joined().get(id)?.title ?? known().get(id)?.title ?? knownMeta().get(id)?.title)
+        : undefined) ?? tr('Rooms')
+    );
   };
 
   const canLeave = async (id: string) => {
@@ -429,11 +726,10 @@ export function createRoomWorkspace(options: {
   const open = async (id: string | null) => {
     const generation = ++navigation;
     try {
-      await composer?.flush();
       if (id && qualifiedRoomSession(id)) {
         if (!joined().has(id)) await refreshJoined();
         if (!joined().has(id)) return false;
-      } else if (id && !known().has(id)) await resolveNames([id]);
+      } else if (id && !known().has(id) && !knownMeta().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
       const origin = selected();
       if (origin && origin !== id && (!(await canLeave(origin)) || generation !== navigation))
@@ -459,20 +755,23 @@ export function createRoomWorkspace(options: {
     const currentAgent = options.agentSession();
     const currentId = currentRoomId();
     const currentRoom = currentId ? known().get(currentId) : undefined;
-    if (currentRoom) {
-      createWorkspace.set({ kind: 'session', sessionId: currentRoom.id });
-      createWorkspaceLabel.set(workspaceTailName(currentRoom.workspace.path));
+    const currentRoomPath =
+      currentRoom?.workspace.path ??
+      (currentId ? (knownMeta().get(currentId)?.workspacePath ?? undefined) : undefined);
+    if (currentId && currentRoomPath) {
+      createWorkspace.set({ kind: 'session', sessionId: currentId });
+      createWorkspaceLabel.set(workspaceTailName(currentRoomPath));
     } else if (currentAgent) {
+      const existingPath =
+        known().get(currentAgent)?.workspace.path ?? knownMeta().get(currentAgent)?.workspacePath;
       createWorkspace.set({ kind: 'session', sessionId: currentAgent });
-      createWorkspaceLabel.set(
-        known().get(currentAgent)?.workspace.path
-          ? workspaceTailName(known().get(currentAgent)!.workspace.path)
-          : '',
-      );
-      if (!known().has(currentAgent)) {
+      createWorkspaceLabel.set(existingPath ? workspaceTailName(existingPath) : '');
+      if (!existingPath) {
         void host
-          .query('agent', 'observe', { sessionId: currentAgent })
-          .then(({ session }) => {
+          .query('agent', 'sessionMetadata', { sessionIds: [currentAgent] })
+          .then(({ sessions }) => {
+            const meta = sessions[0];
+            if (!meta) return;
             const workspace = createWorkspace();
             if (
               alive &&
@@ -480,9 +779,9 @@ export function createRoomWorkspace(options: {
               workspace?.kind === 'session' &&
               workspace.sessionId === currentAgent
             ) {
-              remember([session]);
-              if (!createWorkspaceLabel())
-                createWorkspaceLabel.set(workspaceTailName(session.workspace.path));
+              rememberMeta([{ id: currentAgent, meta }]);
+              if (!createWorkspaceLabel() && meta.workspacePath)
+                createWorkspaceLabel.set(workspaceTailName(meta.workspacePath));
             }
           })
           .catch((reason) => {
@@ -632,6 +931,7 @@ export function createRoomWorkspace(options: {
       if (currentRoomId() === session.id && !(await canLeave(session.id))) return;
       const archived = await archiveSession(session);
       if (!alive) return;
+      evictMountedRoom(session.id);
       if (currentRoomId() === session.id) options.selectRoom(null);
       toast.show({
         message: tr('Archived “{title}”', { title: archived.title }),
@@ -677,11 +977,13 @@ export function createRoomWorkspace(options: {
         ).reply,
       );
       if (result.kind !== 'removed') throw new Error(result.kind);
+      evictMountedRoom(session.id);
       if (alive && currentRoomId() === session.id) options.selectRoom(null);
       clearSessionReadingPosition(session.id);
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
+      forgetMeta(session.id);
       removing.set(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
@@ -704,7 +1006,7 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
-      if (currentRoomId() === sessionId) await composer?.flush();
+      if (currentRoomId() === sessionId) await activeComposer()?.flush();
       roomResult(
         (
           await host.control('leaveRoom', {
@@ -714,15 +1016,19 @@ export function createRoomWorkspace(options: {
         ).reply,
       );
       joinedRevision++;
+      evictMountedRoom(sessionId);
       if (alive && currentRoomId() === sessionId) options.selectRoom(null);
       const remaining = new Map(joined());
       remaining.delete(sessionId);
       joined.set(remaining);
       leaving.set(null);
       clearSessionReadingPosition(sessionId);
+      const roomDraftKey = 'maka.room.draft.' + membershipId;
+      await draftWriteQueue.drain(host, roomDraftKey).catch(() => {});
+      draftWriteQueue.clear(host, roomDraftKey);
       await Promise.all([
         Storage.removeItem('maka.room.read.' + membershipId),
-        Storage.removeItem('maka.room.draft.' + membershipId),
+        Storage.removeItem(roomDraftKey),
       ]);
     } catch (reason) {
       if (leaving()) error.set(reasonText(reason));
@@ -857,6 +1163,9 @@ export function createRoomWorkspace(options: {
             accessibilityLabel={unread() ? tr('{title}, unread', { title: label() }) : label()}
             accessibilityState={{ selected: active(), current: active() ? 'page' : undefined }}
             tooltip={textTooltip(label)}
+            onMouseEnter={() => schedulePrefetchRoom(roomId(room()))}
+            onMouseLeave={cancelHoverPrefetch}
+            onPressDown={() => prefetchRoomNow(roomId(room()))}
             onPress={({ modifiers }) => {
               const id = roomId(room());
               if (modifiers.alt && options.openBeside && !active()) options.openBeside(id);
@@ -1198,12 +1507,14 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const selectedRooms = computed(() => {
-    const id = options.active() ? selected() : null;
-    if (!id) return [];
-    const guest = joined().get(id);
-    if (!guest && qualifiedRoomSession(id)) return [];
-    return [{ id, guest }];
+  const roomTitleFor = (id: string) =>
+    joined().get(id)?.title ?? known().get(id)?.title ?? knownMeta().get(id)?.title ?? tr('Rooms');
+  const mountedSlots = computed(() => {
+    const guestMap = joined();
+    return hotPool().mounted.map((id) => {
+      const guest = guestMap.get(id);
+      return { id, guest, mountKey: guest?.membershipId ?? id };
+    });
   });
 
   const content = () => (
@@ -1224,55 +1535,110 @@ export function createRoomWorkspace(options: {
             </Button>
           </View>
         </If>
-        <Each of={selectedRooms()} key={({ id, guest }) => guest?.membershipId ?? id}>
-          {(room) => {
-            const { id, guest } = room();
-            return (
-              <RoomTimeline
-                deploymentRevision={options.deploymentRevision}
-                sessionId={id}
-                guest={guest}
-                guestLocalSessionId={
-                  guest ? () => joined().get(id)?.localSessionId ?? undefined : undefined
-                }
-                onGuestUnavailable={guest ? loadJoined : undefined}
-                localOwner={local && !guest}
-                host={host}
-                visible={shown}
-                foreground={options.foreground}
-                title={title}
-                browser={options.browser}
-                inspecting={options.inspecting}
-                workspacePath={() => known().get(id)?.workspace.path}
-                activeStageContext={guest ? undefined : options.activeStageContext}
-                directory={guest ? undefined : options.directory}
-                roomMenuItems={(extra) =>
-                  guest ? (
-                    <>
-                      {extra}
-                      {leaveAction(guest)}
-                    </>
-                  ) : known().has(id) ? (
-                    roomActions(known().get(id)!, extra)
-                  ) : (
-                    extra
-                  )
-                }
-                name={name}
-                resolveNames={resolveNames}
-                rememberParticipants={rememberParticipants}
-                searchSessions={searchSessions}
-                openAgent={options.openAgent}
-                toggleAgent={options.toggleAgent}
-                openLink={(target, restoreFocus) => options.openLink(id, target, restoreFocus)}
-                openAttachment={guest ? undefined : options.openAttachment}
-                attach={(handle) => {
-                  composer = handle;
-                }}
-              />
-            );
+        <View
+          style={{
+            position: 'relative',
+            flex: selected() !== null ? 1 : 0,
+            minHeight: 0,
+            display: selected() !== null ? 'flex' : 'none',
+            flexDirection: 'column',
           }}
-        </Each>
+        >
+          <Each of={mountedSlots()} key={(entry) => entry.mountKey}>
+            {(entry) => {
+              const { id: roomKey, guest } = entry();
+              let attachedHandle: RoomComposerHandle | null = null;
+              const slot = () => sessionSlotPresentation(revealState(), roomKey);
+              const roomVisible = () => shown() && selected() === roomKey;
+              return (
+                <View
+                  style={
+                    slot() === 'visible'
+                      ? {
+                          flex: 1,
+                          minHeight: 0,
+                          display: 'flex',
+                          flexDirection: 'column',
+                        }
+                      : slot() === 'staging'
+                        ? {
+                            position: 'absolute',
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                            left: 0,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            opacity: 0,
+                            pointerEvents: 'none',
+                          }
+                        : { display: 'none' }
+                  }
+                >
+                  <RoomTimeline
+                    deploymentRevision={options.deploymentRevision}
+                    sessionId={roomKey}
+                    guest={guest}
+                    guestLocalSessionId={
+                      guest ? () => joined().get(roomKey)?.localSessionId ?? undefined : undefined
+                    }
+                    onGuestUnavailable={guest ? loadJoined : undefined}
+                    localOwner={local && !guest}
+                    host={host}
+                    visible={roomVisible}
+                    foreground={options.foreground}
+                    title={() => roomTitleFor(roomKey)}
+                    browser={options.browser}
+                    inspecting={options.inspecting}
+                    workspacePath={() =>
+                      known().get(roomKey)?.workspace.path ??
+                      knownMeta().get(roomKey)?.workspacePath ??
+                      undefined
+                    }
+                    activeStageContext={guest ? undefined : options.activeStageContext}
+                    directory={guest ? undefined : options.directory}
+                    historyCache={historyCache}
+                    onVisualReady={markRoomVisualReady}
+                    roomMenuItems={(extra) =>
+                      guest ? (
+                        <>
+                          {extra}
+                          {leaveAction(guest)}
+                        </>
+                      ) : known().has(roomKey) ? (
+                        roomActions(known().get(roomKey)!, extra)
+                      ) : (
+                        extra
+                      )
+                    }
+                    name={name}
+                    resolveNames={resolveNames}
+                    rememberParticipants={rememberParticipants}
+                    searchSessions={searchSessions}
+                    openAgent={options.openAgent}
+                    toggleAgent={options.toggleAgent}
+                    openLink={(target, restoreFocus) =>
+                      options.openLink(roomKey, target, restoreFocus)
+                    }
+                    openAttachment={guest ? undefined : options.openAttachment}
+                    attach={(handle) => {
+                      if (handle) {
+                        attachedHandle = handle;
+                        composers.set(roomKey, handle);
+                      } else if (
+                        attachedHandle !== null &&
+                        composers.get(roomKey) === attachedHandle
+                      ) {
+                        attachedHandle = null;
+                        composers.delete(roomKey);
+                      }
+                    }}
+                  />
+                </View>
+              );
+            }}
+          </Each>
+        </View>
       </View>
     </HostProvider>
   );
@@ -1507,25 +1873,45 @@ export function createRoomWorkspace(options: {
     </HostProvider>
   );
 
+  const loadingRoomIds = new Set<string>();
   effect(() => {
     const id = selected();
-    if (id && !qualifiedRoomSession(id) && !untracked(known).has(id))
-      void untracked(() => resolveNames([id])).catch((reason) => {
+    if (!id || qualifiedRoomSession(id) || untracked(known).has(id) || loadingRoomIds.has(id))
+      return;
+    loadingRoomIds.add(id);
+    void host
+      .query('agent', 'observe', { sessionId: id })
+      .then(({ session }) => {
+        if (alive && untracked(selected) === id) remember([session]);
+      })
+      .catch((reason) => {
         if (alive) error.set(reasonText(reason));
+      })
+      .finally(() => {
+        loadingRoomIds.delete(id);
       });
   });
 
   return {
     title,
     open,
+    evictRoom: evictMountedRoom,
     navigation: navigationView,
     navigationExpanded: () => expanded(),
     navigationContentHeight,
     overlays,
     content,
-    flush: () => composer?.flush() ?? Promise.resolve(),
-    deliverPrompt: (action: RoomComposerPromptAction) => composer?.deliverPrompt(action) ?? false,
-    directory: () => (selected() ? known().get(selected()!)?.workspace.path : undefined),
+    flush: () => activeComposer()?.flush() ?? Promise.resolve(),
+    flushBackground: () => activeComposer()?.flushBackground(),
+    flushForLeave: () => activeComposer()?.flushForLeave() ?? Promise.resolve(),
+    deliverPrompt: (action: RoomComposerPromptAction) =>
+      activeComposer()?.deliverPrompt(action) ?? false,
+    directory: () =>
+      selected()
+        ? (known().get(selected()!)?.workspace.path ??
+          knownMeta().get(selected()!)?.workspacePath ??
+          undefined)
+        : undefined,
     report,
   };
 }
@@ -1590,6 +1976,8 @@ export function RoomTimeline(props: {
   roomMenuItems?(extra?: JSX.Element): JSX.Element;
   workspacePath?(): string | undefined;
   activeStageContext?(sessionId: string): StageActiveContext | null;
+  historyCache?: SessionHistoryCache<AgentRoomHistoryPage>;
+  onVisualReady?(sessionId: string): void;
   name(id: string): string;
   resolveNames(ids: string[]): Promise<void>;
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
@@ -1712,7 +2100,10 @@ export function RoomTimeline(props: {
   const guestLink = signal<RoomLink | null>(null);
   const loadingEarlier = signal(false);
   const loadingNewer = signal(false);
-  const atEnd = signal(peekRoomReadingPosition(props.sessionId) === null);
+  const readingPositionKnown = isRoomReadingPositionKnown(props.sessionId);
+  const peekedRestore = peekRoomReadingPosition(props.sessionId);
+  const opensAwayFromTail = !readingPositionKnown || peekedRestore !== null;
+  const atEnd = signal(!opensAwayFromTail);
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
   const membersOpen = signal(false);
@@ -1772,22 +2163,33 @@ export function RoomTimeline(props: {
   const watchState: RoomWatchState = { through: 0, revision: null };
   const runTimeline = createSerialQueue();
   let alive = true;
-  let scroll: ScrollRef | null = null;
+  let list: ListRef | null = null;
   let stream: { close(): Promise<void> } | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectBackoff = 1000;
   let composer: RoomComposerHandle | null = null;
   const ROOM_CONTENT_PADDING_VERTICAL = 18;
   const ROOM_AT_END_THRESHOLD = 48;
-  let contentHeight = 0;
-  let scrollY = 0;
-  let prependAnchor: { height: number; y: number } | null = null;
+  const ROOM_JUMP_TOP_OFFSET = 80;
   let pendingRestore: RoomReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = false;
+  const initialLoaded = signal(false);
+  let visualReadySent = false;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let highlightClearTimer: ReturnType<typeof setTimeout> | undefined;
+  type DeferredRoomWatch = { through: number; revision: number; seq: number };
+  let watchArrivalSeq = 0;
+  let pendingHiddenWatch: DeferredRoomWatch | null = null;
+  let lastMeasuredPosition: RoomReadingPosition | null = null;
   let lastMarked: string | null = null;
   let viewportHeight = 0;
+  let placingInFlight = false;
+  const notifyVisualReady = () => {
+    if (visualReadySent || !alive) return;
+    visualReadySent = true;
+    props.onVisualReady?.(props.sessionId);
+  };
   const viewing = () => props.visible() && props.foreground();
   useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
 
@@ -1842,7 +2244,7 @@ export function RoomTimeline(props: {
   // Layout skipped the scroll to the end while the visit held it; catch up when it reads.
   const readHere = (readSeq: number | null) => {
     visit.set({ phase: 'reading', readSeq });
-    if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
+    if (atEnd() && after() === null) list?.scrollToEnd({ animated: false });
   };
   const firstUnreadId = () => {
     const current = visit();
@@ -1861,39 +2263,67 @@ export function RoomTimeline(props: {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = undefined;
   };
-  const persistRoomScrollPosition = () => {
+  const persistRoomScrollPosition = async (): Promise<void> => {
     cancelRoomScrollSave();
-    if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (!initialLoaded() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
     if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
+      lastMeasuredPosition = null;
       clearSessionReadingPosition(props.sessionId);
       return;
     }
-    const position = captureRoomReadingPosition(
-      messages().map((message) => message.id),
-      rowOffsets,
-      scrollY,
-      ROOM_CONTENT_PADDING_VERTICAL,
-      after() === null,
-    );
-    if (position) saveSessionReadingPosition(props.sessionId, position);
+    if (!list) return;
+    const measured = await list.measureScrollPosition().catch(() => null);
+    if (!alive || !measured || positionUnsettled()) return;
+    if (atEnd() && after() === null) {
+      lastMeasuredPosition = null;
+      clearSessionReadingPosition(props.sessionId);
+      return;
+    }
+    const items = messages();
+    if (items.length === 0) return;
+    const clampedIndex = Math.max(0, Math.min(measured.index, items.length - 1));
+    const anchor = items[clampedIndex];
+    if (!anchor) return;
+    const position: RoomReadingPosition = {
+      kind: 'room',
+      messageId: anchor.id,
+      offset: Math.round(measured.offset * 100) / 100,
+      nearTail: after() === null,
+    };
+    lastMeasuredPosition = position;
+    saveSessionReadingPosition(props.sessionId, position);
+  };
+  const persistRoomScrollPositionSync = () => {
+    cancelRoomScrollSave();
+    if (!initialLoaded() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (positionUnsettled()) return;
+    if (atEnd() && after() === null) {
+      lastMeasuredPosition = null;
+      clearSessionReadingPosition(props.sessionId);
+      return;
+    }
+    if (lastMeasuredPosition) {
+      saveSessionReadingPosition(props.sessionId, lastMeasuredPosition);
+    }
   };
   const scheduleRoomScrollSave = () => {
-    if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (!initialLoaded() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
     if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
       cancelRoomScrollSave();
+      lastMeasuredPosition = null;
       clearSessionReadingPosition(props.sessionId);
       return;
     }
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
       scrollSaveTimer = undefined;
-      if (alive) persistRoomScrollPosition();
+      if (alive) void persistRoomScrollPosition();
     }, 150);
   };
 
-  const map = () => new Map(messages().map((message) => [message.id, message]));
+  const map = computed(() => new Map(messages().map((message) => [message.id, message])));
   const rememberHistoricalParticipants = (
     list: readonly AgentRoomMember[] | undefined,
     replace = false,
@@ -1979,23 +2409,22 @@ export function RoomTimeline(props: {
     spacesOpen.set(true);
   };
 
+  const applyRoomLayout = (raw: RoomLayout): void => {
+    const next = normalizeRoomLayout(raw);
+    const prevPrimary = untracked(roomLayout).primary;
+    roomLayout.set(next);
+    if (next.primary !== prevPrimary) {
+      localEscapedToChat.set(false);
+    }
+  };
+
   const loadRoomLayout = async (): Promise<void> => {
     try {
-      const res = roomResult<RoomManageOutput>(
-        (
-          await props.host.control('roomManage', {
-            sessionId: props.sessionId,
-            action: { kind: 'read_core' },
-          })
-        ).reply,
-      );
-      if (!alive || res.kind !== 'core') return;
-      const next = normalizeRoomLayout(res.core.layout);
-      const prevPrimary = untracked(roomLayout).primary;
-      roomLayout.set(next);
-      if (next.primary !== prevPrimary) {
-        localEscapedToChat.set(false);
-      }
+      const core = await props.host.query('agent', 'roomCore', {
+        sessionId: props.sessionId,
+      });
+      if (!alive) return;
+      applyRoomLayout(core.layout);
     } catch {
       // Rooms without core layout fall back to built-in chat.
     }
@@ -2052,7 +2481,7 @@ export function RoomTimeline(props: {
     }
   };
 
-  const loadState = async (): Promise<void> => {
+  const loadState = async (options?: { reloadLayout?: boolean }): Promise<void> => {
     const state = await props.host.query('agent', 'roomState', { sessionId: props.sessionId });
     if (!alive) return;
     batch(() => {
@@ -2061,8 +2490,9 @@ export function RoomTimeline(props: {
       ownerAvatarId.set(state.ownerAvatarId ?? undefined);
       members.set(state.members);
       pinnedMessages.set(state.pinned);
+      if (state.layout) applyRoomLayout(state.layout);
     });
-    void loadRoomLayout();
+    if (!state.layout && (options?.reloadLayout ?? true)) void loadRoomLayout();
     if (guest) return;
     props.rememberParticipants?.(state.members);
     void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
@@ -2083,8 +2513,11 @@ export function RoomTimeline(props: {
     page: AgentRoomHistoryPage,
     mode: 'replace' | 'append' | 'prepend',
     markLive = false,
+    options?: { advanceWatchThrough?: boolean; updateAfter?: boolean },
   ) => {
     if (!alive) return;
+    const advanceWatchThrough = options?.advanceWatchThrough ?? true;
+    const updateAfter = options?.updateAfter ?? true;
     if (page.participants && page.participants.length > 0) {
       rememberHistoricalParticipants(page.participants, mode === 'replace');
       if (!guest) props.rememberParticipants?.(page.participants);
@@ -2104,19 +2537,26 @@ export function RoomTimeline(props: {
       );
       messages.set(next);
       if (mode !== 'append') before.set(page.before ?? null);
-      if (mode !== 'prepend') after.set(page.after ?? null);
-      // Never advance watchState.through on prepend or incomplete middle pages, and never roll it
-      // backwards if a newer watch frame arrived while this page read was in flight.
+      if (mode !== 'prepend' && updateAfter) after.set(page.after ?? null);
+      // Never advance watchState.through on prepend, incomplete middle pages, or SWR cache previews,
+      // and never roll it backwards if a newer watch frame arrived while this read was in flight.
       const tailSeq = next.at(-1)?.sequence ?? 0;
-      if (mode === 'replace') {
-        watchState.through = Math.max(watchState.through, page.through);
-      } else if (mode === 'append' && page.after === null) {
-        watchState.through = Math.max(watchState.through, tailSeq);
+      if (advanceWatchThrough) {
+        if (mode === 'replace') {
+          watchState.through = Math.max(watchState.through, page.through);
+        } else if (mode === 'append' && page.after === null) {
+          watchState.through = Math.max(watchState.through, tailSeq);
+        }
       }
       throughSignal.set(Math.max(throughSignal(), page.through));
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
+    if (pendingRestore) {
+      tryApplyRestore();
+    } else if (pendingScrollId) {
+      scrollToMessage(pendingScrollId);
+    }
     if (guest) return;
     const ids = page.items.flatMap((message) => [
       ...message.mentions,
@@ -2125,81 +2565,72 @@ export function RoomTimeline(props: {
     void props.resolveNames(ids).catch(() => {});
   };
 
-  const rowOffsets = new Map<string, number>();
   let pendingScrollId: string | null = null;
 
   const scrollToMessage = (messageId: string): boolean => {
-    const y = rowOffsets.get(messageId);
-    if (y === undefined || !scroll || viewportHeight <= 0 || contentHeight <= y) return false;
+    if (!list) return false;
+    const index = messages().findIndex((message) => message.id === messageId);
+    if (index < 0) return false;
     pendingScrollId = null;
-    const targetY = Math.max(0, y - 80);
-    atEnd.set(
-      after() === null &&
-        !shouldClearRoomAtEndForJump({
-          targetY,
-          contentHeight,
-          viewportHeight,
-          padding: ROOM_CONTENT_PADDING_VERTICAL,
-          threshold: ROOM_AT_END_THRESHOLD,
-        }),
-    );
-    scroll.scrollTo({ y: targetY, animated: !reduceMotion() });
+    if (after() !== null) atEnd.set(false);
+    list.scrollToIndex({
+      index,
+      viewPosition: 0,
+      viewOffset: ROOM_JUMP_TOP_OFFSET,
+      animated: !reduceMotion(),
+    });
     return true;
   };
 
   const tryApplyRestore = (): boolean => {
-    if (!pendingRestore || !scroll) return false;
-    const rowY = rowOffsets.get(pendingRestore.messageId);
-    if (rowY === undefined) return false;
-    const targetY = computeRoomRestoreScrollY(
-      rowY,
-      ROOM_CONTENT_PADDING_VERTICAL,
-      pendingRestore.offset,
-    );
-    scrollY = Math.min(targetY, contentHeight);
-    scroll.scrollTo({ y: targetY, animated: false });
+    if (!pendingRestore || !list) return false;
+    const index = messages().findIndex((message) => message.id === pendingRestore!.messageId);
+    if (index < 0) return false;
+    const offset = pendingRestore.offset;
     pendingRestore = null;
     initialScrollDone = true;
+    list.scrollToIndex({
+      index,
+      viewPosition: 0,
+      viewOffset: -offset,
+      animated: false,
+    });
     return true;
-  };
-
-  const handleRowLayout = (messageId: string, y: number) => {
-    rowOffsets.set(messageId, y);
-    if (pendingScrollId === messageId) {
-      scrollToMessage(messageId);
-    } else if (pendingRestore?.messageId === messageId && contentHeight > 0) {
-      tryApplyRestore();
-    }
-    const current = visit();
-    if (current.phase === 'placing' && current.target === messageId) tryPlace();
   };
 
   const tryPlace = () => {
     const current = visit();
-    if (current.phase !== 'placing' || !scroll) return;
-    if (!map().has(current.target)) {
+    if (current.phase !== 'placing' || !list || viewportHeight <= 0 || placingInFlight) return;
+    const index = messages().findIndex((message) => message.id === current.target);
+    if (index < 0) {
       readHere(current.readSeq);
       return;
     }
-    const rowY = rowOffsets.get(current.target);
-    if (rowY === undefined) return;
-    const target = roomOpenTarget({
-      rowY,
-      contentHeight,
-      viewportHeight,
-      padding: ROOM_CONTENT_PADDING_VERTICAL,
-      atEndThreshold: ROOM_AT_END_THRESHOLD,
-    });
-    if (!target) return;
-    if (target.kind === 'line') {
-      atEnd.set(false);
-      scrollY = target.y;
-      scroll.scrollTo({ y: target.y, animated: false });
-    } else {
-      atEnd.set(true);
-      scroll.scrollToEnd({ animated: false });
-    }
-    visit.set({ phase: 'reading', readSeq: current.readSeq });
+    // Anchor at the live tail before measuring so shouldOpenRoomAtUnread evaluates against
+    // the true bottom viewport (cold opens with opensAwayFromTail or post-SWR/prefetch growth).
+    list.scrollToEnd({ animated: false });
+    placingInFlight = true;
+    void list
+      .measureScrollPosition()
+      .catch(() => null)
+      .then((measured) => {
+        placingInFlight = false;
+        if (!alive || visit() !== current || !list) return;
+        if (measured === null) return;
+        if (shouldOpenRoomAtUnread(index, measured)) {
+          atEnd.set(false);
+          list.scrollToIndex({
+            index,
+            viewPosition: 0,
+            viewOffset: ROOM_JUMP_TOP_OFFSET,
+            animated: false,
+          });
+        } else {
+          atEnd.set(true);
+          list.scrollToEnd({ animated: false });
+        }
+        visit.set({ phase: 'reading', readSeq: current.readSeq });
+      });
   };
 
   // The user scrolling takes over from the automatic placement.
@@ -2211,7 +2642,7 @@ export function RoomTimeline(props: {
   // Runs inside `runTimeline` once history is loaded; the initial load calls it after publishing.
   const settleVisitLocked = async () => {
     const pending = pendingBoundary;
-    if (!pending || !ready() || !alive || pending.ticket !== tickets) return;
+    if (!pending || !initialLoaded() || !alive || pending.ticket !== tickets) return;
     pendingBoundary = null;
     const plan = resolveRoomVisit({
       boundary: pending.boundary,
@@ -2237,7 +2668,6 @@ export function RoomTimeline(props: {
         });
         if (found.kind === 'place') {
           atEnd.set(false);
-          rowOffsets.clear();
           pendingScrollId = found.target;
           publish(page, 'replace');
           visit.set({ phase: 'reading', readSeq: found.readSeq });
@@ -2293,20 +2723,25 @@ export function RoomTimeline(props: {
   };
 
   // Walk from the first loaded row up to `upToSequence` so edits/deletes/reactions refresh in-place without evicting earlier rows.
-  const refreshVisibleMetadata = async (upToSequence?: number): Promise<boolean> => {
+  const refreshVisibleMetadata = async (
+    upToSequence?: number,
+    shouldStop?: () => boolean,
+  ): Promise<boolean> => {
+    if (shouldStop?.()) return false;
     const loaded = messages();
     const first = loaded[0];
     const last = loaded.at(-1);
     await loadState();
-    if (!alive) return false;
+    if (!alive || shouldStop?.()) return false;
     if (!first || !last) return true;
     const stopSeq = upToSequence ?? last.sequence;
     const updated = new Map<string, AgentRoomMessage>();
     const maxPages = Math.ceil(loaded.length / 48) + 2;
     let position: HistoryPosition = { kind: 'message', messageId: first.id };
     for (let i = 0; i < maxPages && alive; i++) {
+      if (shouldStop?.()) return false;
       const page = await read(position);
-      if (!alive) return false;
+      if (!alive || shouldStop?.()) return false;
       if (page.participants?.length) {
         rememberHistoricalParticipants(page.participants);
         if (!guest) props.rememberParticipants?.(page.participants);
@@ -2316,7 +2751,7 @@ export function RoomTimeline(props: {
       if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
       position = { kind: 'after_message', messageId: pageLast.id };
     }
-    if (!alive) return false;
+    if (!alive || shouldStop?.()) return false;
     if (updated.size > 0) {
       messages.set(messages().map((item) => updated.get(item.id) ?? item));
     }
@@ -2327,28 +2762,42 @@ export function RoomTimeline(props: {
   const refreshLocked = async (
     includeMetadata = false,
     targetThrough?: number,
+    shouldStop?: () => boolean,
   ): Promise<boolean> => {
+    if (shouldStop?.()) return false;
     const current = messages();
     const last = current.at(-1);
     if (after() !== null) {
-      if (includeMetadata) return refreshVisibleMetadata();
+      if (includeMetadata) return refreshVisibleMetadata(undefined, shouldStop);
       await loadState();
-      return alive;
+      return alive && !shouldStop?.();
     }
     if (!last) {
       publish(await read({ kind: 'tail' }), 'replace', false);
+      if (!alive || shouldStop?.()) return false;
       await loadState();
-      return alive && (targetThrough === undefined || loadedSequence() >= targetThrough);
+      return (
+        alive &&
+        !shouldStop?.() &&
+        (targetThrough === undefined || loadedSequence() >= targetThrough)
+      );
     }
     let cursor = last.id;
     do {
+      if (shouldStop?.()) return false;
       const page = await read({ kind: 'after_message', messageId: cursor });
-      publish(page, 'append', true);
-      if (!page.after || !alive) break;
+      if (!alive) return false;
+      // Live tail catch-up must keep after() null across intermediate pages so hiding mid-catchup
+      // never leaves the room looking like a detached history window on reveal.
+      publish(page, 'append', untracked(initialLoaded) && untracked(props.visible), {
+        updateAfter: false,
+      });
+      if (shouldStop?.()) return false;
+      if (!page.after) break;
       cursor = page.after;
     } while (alive);
-    if (!alive) return false;
-    if (includeMetadata) return refreshVisibleMetadata(last.sequence);
+    if (!alive || shouldStop?.()) return false;
+    if (includeMetadata) return refreshVisibleMetadata(last.sequence, shouldStop);
     return targetThrough === undefined || loadedSequence() >= targetThrough;
   };
 
@@ -2358,6 +2807,7 @@ export function RoomTimeline(props: {
     cancelRoomRestore();
     cancelRoomScrollSave();
     pendingScrollId = null;
+    lastMeasuredPosition = null;
     clearSessionReadingPosition(props.sessionId);
     try {
       await runTimeline(async () => {
@@ -2365,7 +2815,7 @@ export function RoomTimeline(props: {
         publish(await read({ kind: 'tail' }), 'replace');
         await refreshState();
       });
-      if (alive) scroll?.scrollToEnd({ animated: !reduceMotion() });
+      if (alive) list?.scrollToEnd({ animated: !reduceMotion() });
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     }
@@ -2380,7 +2830,6 @@ export function RoomTimeline(props: {
         const cursor = before();
         if (!cursor || !alive) return;
         const page = await read({ kind: 'before_message', messageId: cursor });
-        prependAnchor = { height: contentHeight, y: scrollY };
         atEnd.set(false);
         publish(page, 'prepend');
       });
@@ -2410,10 +2859,22 @@ export function RoomTimeline(props: {
   };
 
   const flashHighlight = (messageId: string) => {
+    const nextTick = untracked(highlightTick) + 1;
+    clearTimeout(highlightClearTimer);
     batch(() => {
       highlightedId.set(messageId);
-      highlightTick.set(highlightTick() + 1);
+      highlightTick.set(nextTick);
     });
+    highlightClearTimer = setTimeout(() => {
+      highlightClearTimer = undefined;
+      if (
+        alive &&
+        untracked(highlightedId) === messageId &&
+        untracked(highlightTick) === nextTick
+      ) {
+        highlightedId.set(null);
+      }
+    }, 1750);
   };
 
   const focusMessage = async (messageId: string) => {
@@ -2423,13 +2884,9 @@ export function RoomTimeline(props: {
       chatDrawerOpen: chatDrawerOpen(),
     });
     if (revealAction === 'open-drawer') {
-      rowOffsets.clear();
-      contentHeight = 0;
       pendingScrollId = messageId;
       chatDrawerOpen.set(true);
     } else if (revealAction === 'escape-to-chat') {
-      rowOffsets.clear();
-      contentHeight = 0;
       pendingScrollId = messageId;
       localEscapedToChat.set(true);
     }
@@ -2440,7 +2897,6 @@ export function RoomTimeline(props: {
           const page = await read({ kind: 'around_message', messageId });
           if (!alive) return;
           const hasTarget = page.items.some((item) => item.id === messageId);
-          rowOffsets.clear();
           if (hasTarget) {
             pendingScrollId = messageId;
             if (page.after !== null) atEnd.set(false);
@@ -2472,6 +2928,153 @@ export function RoomTimeline(props: {
     }
   };
 
+  const readTailForStart = async (): Promise<{
+    page: AgentRoomHistoryPage;
+    reusedInFlight: boolean;
+  }> => {
+    if (props.historyCache) {
+      let startedFresh = false;
+      const page = await props.historyCache.readTail(props.sessionId, 'room', () => {
+        startedFresh = true;
+        return read({ kind: 'tail' });
+      });
+      if (page !== null) return { page, reusedInFlight: !startedFresh };
+    }
+    return { page: await read({ kind: 'tail' }), reusedInFlight: false };
+  };
+
+  // Watch revision is a non-monotonic 53-bit fingerprint, so keep the latest arriving frame's
+  // exact revision by arrival sequence and never let an aborted older reconcile overwrite it.
+  const deferHiddenWatch = (update: DeferredRoomWatch) => {
+    if (pendingHiddenWatch === null || update.seq >= pendingHiddenWatch.seq) {
+      pendingHiddenWatch = {
+        through: Math.max(pendingHiddenWatch?.through ?? 0, update.through),
+        revision: update.revision,
+        seq: update.seq,
+      };
+    } else if (update.through > pendingHiddenWatch.through) {
+      pendingHiddenWatch = {
+        ...pendingHiddenWatch,
+        through: update.through,
+      };
+    }
+    props.historyCache?.invalidate(props.sessionId);
+  };
+
+  const finalizeInitialLoadLocked = async () => {
+    if (!alive || untracked(initialLoaded)) return;
+    if (!pendingRestore) initialScrollDone = true;
+    initialLoaded.set(true);
+    if (!pendingRestore && opensAwayFromTail && atEnd() && after() === null && !holdTail()) {
+      list?.scrollToEnd({ animated: false });
+    }
+    await settleVisitLocked();
+    notifyVisualReady();
+  };
+
+  const reconcileWatch = async (
+    update: DeferredRoomWatch,
+    options?: { invalidateCache?: boolean; yieldWhenHidden?: boolean },
+  ): Promise<boolean> => {
+    if (options?.yieldWhenHidden && !untracked(props.visible)) {
+      deferHiddenWatch(update);
+      return true;
+    }
+    if (options?.invalidateCache ?? true) {
+      props.historyCache?.invalidate(props.sessionId);
+    }
+    let yieldedToHidden = false;
+    const shouldStop = options?.yieldWhenHidden
+      ? () => {
+          if (!alive || untracked(props.visible)) return false;
+          yieldedToHidden = true;
+          return true;
+        }
+      : undefined;
+    const ok = await applyRoomWatchUpdate(watchState, update, {
+      hasAfterCursor: () => after() !== null,
+      loadedThrough: loadedSequence,
+      onThrough: (nextThrough) => throughSignal.set(Math.max(throughSignal(), nextThrough)),
+      onUnseenDelta: (delta) => unseenCount.set(unseenCount() + delta),
+      appendNew: (refreshExisting, targetThrough) =>
+        refreshLocked(refreshExisting, targetThrough, shouldStop),
+      refreshExisting: () => refreshVisibleMetadata(undefined, shouldStop),
+    });
+    if (!ok && yieldedToHidden && alive) {
+      deferHiddenWatch(update);
+      return true;
+    }
+    return ok;
+  };
+
+  const flushHiddenWatch = () => {
+    const deferred = pendingHiddenWatch;
+    if (deferred === null || (!untracked(initialLoaded) && !untracked(ready))) return;
+    pendingHiddenWatch = null;
+    void runTimeline(async () => {
+      const ok = await reconcileWatch(deferred, { yieldWhenHidden: true });
+      if (ok && alive && !untracked(initialLoaded) && untracked(props.visible)) {
+        await finalizeInitialLoadLocked();
+      }
+      return ok;
+    })
+      .then((ok) => {
+        if (!ok && alive) void start(true);
+      })
+      .catch(() => {
+        if (alive) void start(true);
+      });
+  };
+
+  let wasShown = false;
+  effect(() => {
+    const shownNow = props.visible();
+    if (shownNow && !wasShown) {
+      untracked(flushHiddenWatch);
+    }
+    wasShown = shownNow;
+  });
+
+  let wasVisible = false;
+  effect(() => {
+    const visible = viewing();
+    if (visible !== wasVisible) {
+      wasVisible = visible;
+      untracked(() => {
+        if (visible) {
+          flushHiddenWatch();
+          beginVisit();
+        } else {
+          void persistRoomScrollPosition();
+          endVisit();
+        }
+      });
+    }
+    const tail = messages().at(-1)?.id;
+    if (
+      !visible ||
+      !initialLoaded() ||
+      visit().phase !== 'reading' ||
+      !atEnd() ||
+      after() !== null ||
+      !tail ||
+      lastMarked === tail
+    )
+      return;
+    lastMarked = tail;
+    const mark = guest
+      ? Storage.setItem('maka.room.read.' + guest.membershipId, tail)
+      : props.host
+          .control('markRead', { sessionId: props.sessionId, messageId: tail })
+          .then(({ reply }) => roomResult(reply));
+    void mark.catch((reason) => {
+      if (alive) {
+        lastMarked = null;
+        error.set(reasonText(reason));
+      }
+    });
+  });
+
   let immediateRetry = true;
   const start = async (force = false) => {
     if (connecting()) return;
@@ -2483,52 +3086,67 @@ export function RoomTimeline(props: {
     connecting.set(true);
     let retryNow = false;
     let retryDelayMs: number | null = null;
+    let startActive = true;
     try {
       if (stream) {
         await closeStream();
       }
       if (!alive) return;
-      // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
-      // retraction committed around the initial read emits a newer revision on this same stream.
-      const opened = guest
-        ? await props.host.subscribe('agent', 'watchRoom', { sessionId: props.sessionId })
-        : await props.host.subscribe('agent', 'watch', {
-            sessionId: props.sessionId,
-            after: 0,
-          });
-      if (!alive) {
-        await opened.close();
-        return;
-      }
-      stream = opened;
-      const first = await opened.next();
-      if (!alive) return;
-      if (first === null)
-        throw immediateRetry
-          ? new Error('client subscription cancelled')
-          : new Error(tr('Live updates ended.'));
-      if ('kind' in first && first.kind !== 'room') throw new Error(tr('Live updates ended.'));
-      if (guest) guestLink.set(('link' in first ? first.link : null) ?? null);
-      const reconcileWatch = (update: { through: number; revision: number }) =>
-        applyRoomWatchUpdate(watchState, update, {
-          hasAfterCursor: () => after() !== null,
-          loadedThrough: loadedSequence,
-          onThrough: (nextThrough) => throughSignal.set(Math.max(throughSignal(), nextThrough)),
-          onUnseenDelta: (delta) => unseenCount.set(unseenCount() + delta),
-          appendNew: (refreshExisting, targetThrough) =>
-            refreshLocked(refreshExisting, targetThrough),
-          refreshExisting: () => refreshVisibleMetadata(),
-        });
-      const initialOk = await runTimeline(async () => {
-        if (ready()) {
-          return reconcileWatch(first);
+
+      const openWatch = () =>
+        guest
+          ? props.host.subscribe('agent', 'watchRoom', { sessionId: props.sessionId })
+          : props.host.subscribe('agent', 'watch', {
+              sessionId: props.sessionId,
+              after: 0,
+            });
+
+      let watchFirstArrived = false;
+      // Launch watch concurrently with history, roomState, and boundary observe so cold room opens
+      // never stall behind subscribe + first watch frame before fetching timeline content.
+      const watchResultPromise = (async () => {
+        try {
+          const opened = await openWatch();
+          if (!alive || !startActive) {
+            await opened.close().catch(() => {});
+            return { ok: true as const, opened, first: null };
+          }
+          stream = opened;
+          const first = await opened.next();
+          watchFirstArrived = true;
+          return { ok: true as const, opened, first };
+        } catch (reason) {
+          return { ok: false as const, reason };
         }
-        const saved = !initialScrollDone ? await loadRoomReadingPosition(props.sessionId) : null;
-        if (!alive) return true;
-        if (saved) {
-          pendingRestore = saved;
-          atEnd.set(false);
+      })();
+
+      const didInitialLoad = !untracked(initialLoaded);
+      let historyReadStartedAfterWatchFirst = false;
+      let roomStateStartedAfterWatchFirst = false;
+      let usedPrefetchedTail = false;
+      let watchSettledBeforeInitialPublish = false;
+      let initialSettledOnFirstPublish = false;
+      if (didInitialLoad) {
+        const knownSaved = readingPositionKnown && !initialScrollDone ? peekedRestore : null;
+        if (readingPositionKnown) {
+          const cachedTail = !ready()
+            ? (props.historyCache?.get(props.sessionId, 'room') ?? null)
+            : null;
+          if (knownSaved) {
+            pendingRestore = knownSaved;
+            atEnd.set(false);
+          }
+          if (canHydrateRoomTailFromCache(cachedTail, knownSaved)) {
+            publish(cachedTail, 'replace', false, { advanceWatchThrough: false });
+            notifyVisualReady();
+          }
         }
+        const cacheGeneration = props.historyCache?.generation(props.sessionId);
+        const fetchTailPage = async (): Promise<AgentRoomHistoryPage> => {
+          const result = await readTailForStart();
+          if (result.reusedInFlight) usedPrefetchedTail = true;
+          return result.page;
+        };
         const readAroundOrFallbackTail = async (
           messageId: string,
           existingTail?: AgentRoomHistoryPage,
@@ -2543,29 +3161,41 @@ export function RoomTimeline(props: {
               return { page: around, matched: true, definitiveMissing: false };
             }
             return {
-              page: existingTail ?? (await read({ kind: 'tail' })),
+              page: existingTail ?? (await fetchTailPage()),
               matched: false,
               definitiveMissing: true,
             };
           } catch (reason) {
             if (isMissingHistoryAnchorError(reason)) {
               return {
-                page: existingTail ?? (await read({ kind: 'tail' })),
+                page: existingTail ?? (await fetchTailPage()),
                 matched: false,
                 definitiveMissing: true,
               };
             }
             if (!isObservationCancelled(reason) && !isTransientHistoryReadError(reason)) {
-              const tailPage = await read({ kind: 'tail' });
+              const tailPage = await fetchTailPage();
               return { page: tailPage, matched: false, definitiveMissing: false };
             }
             throw reason;
           }
         };
         const loadInitialPage = async (): Promise<AgentRoomHistoryPage> => {
-          if (!saved) return read({ kind: 'tail' });
+          let saved = knownSaved;
+          if (!readingPositionKnown && !initialScrollDone) {
+            saved = await loadRoomReadingPosition(props.sessionId);
+            if (!alive) return { items: [], through: 0, before: null, after: null };
+            if (saved) {
+              pendingRestore = saved;
+              atEnd.set(false);
+            } else {
+              atEnd.set(true);
+            }
+          }
+          historyReadStartedAfterWatchFirst = watchFirstArrived;
+          if (!saved) return fetchTailPage();
           if (saved.nearTail) {
-            const tailPage = await read({ kind: 'tail' });
+            const tailPage = await fetchTailPage();
             if (tailPage.items.some((message) => message.id === saved.messageId)) return tailPage;
             const resolved = await readAroundOrFallbackTail(saved.messageId, tailPage);
             if (resolved.matched) return resolved.page;
@@ -2583,17 +3213,105 @@ export function RoomTimeline(props: {
           atEnd.set(true);
           return resolved.page;
         };
+        const loadInitialState = () => {
+          roomStateStartedAfterWatchFirst = watchFirstArrived;
+          return loadState();
+        };
+
         // Knowing the visit's read position before the first layout keeps the tail from flashing.
-        const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
-        if (!alive) return true;
-        if (!pendingRestore) initialScrollDone = true;
-        batch(() => {
-          publish(page, 'replace');
-          error.set('');
-          streamBroken.set(false);
+        const [page] = await Promise.all([loadInitialPage(), loadInitialState(), boundaryReady]);
+        if (!alive) return;
+        watchSettledBeforeInitialPublish = watchFirstArrived;
+        if (!usedPrefetchedTail && page.after === null && cacheGeneration !== undefined) {
+          props.historyCache?.setIfGeneration(
+            props.sessionId,
+            'room',
+            page,
+            estimateRoomHistoryPageChars(page),
+            cacheGeneration,
+          );
+        }
+        await runTimeline(async () => {
+          if (!alive) return;
+          if (usedPrefetchedTail) {
+            // Reused in-flight hover prefetch may predate recent messages; paint immediately like
+            // SWR preview, but defer initialLoaded and unread settlement until watch catches up.
+            batch(() => {
+              publish(page, 'replace', false, { advanceWatchThrough: false });
+              error.set('');
+              streamBroken.set(false);
+            });
+            notifyVisualReady();
+            return;
+          }
+          initialSettledOnFirstPublish = true;
+          if (!pendingRestore) initialScrollDone = true;
+          batch(() => {
+            publish(page, 'replace');
+            error.set('');
+            streamBroken.set(false);
+            initialLoaded.set(true);
+          });
+          if (!pendingRestore && opensAwayFromTail && atEnd() && after() === null && !holdTail()) {
+            list?.scrollToEnd({ animated: false });
+          }
+          await settleVisitLocked();
+          notifyVisualReady();
         });
-        watchState.revision = first.revision;
-        await settleVisitLocked();
+        if (!alive) return;
+      }
+
+      const watchResult = await watchResultPromise;
+      if (!alive) return;
+      if (!watchResult.ok) throw watchResult.reason;
+      const { opened, first } = watchResult;
+      if (first === null)
+        throw immediateRetry
+          ? new Error('client subscription cancelled')
+          : new Error(tr('Live updates ended.'));
+      if ('kind' in first && first.kind !== 'room') throw new Error(tr('Live updates ended.'));
+      if (guest) guestLink.set(('link' in first ? first.link : null) ?? null);
+
+      const firstUpdate: DeferredRoomWatch = {
+        through: first.through,
+        revision: first.revision,
+        seq: ++watchArrivalSeq,
+      };
+      const initialOk = await runTimeline(async () => {
+        if (!untracked(props.visible)) {
+          deferHiddenWatch(firstUpdate);
+          return true;
+        }
+        const emptyRoomAligned =
+          didInitialLoad &&
+          !usedPrefetchedTail &&
+          watchSettledBeforeInitialPublish &&
+          messages().length === 0 &&
+          first.through === 0;
+        const historyAligned =
+          didInitialLoad &&
+          !usedPrefetchedTail &&
+          (emptyRoomAligned ||
+            (historyReadStartedAfterWatchFirst && first.through <= watchState.through));
+        if (historyAligned) {
+          if (!roomStateStartedAfterWatchFirst) {
+            await loadState({ reloadLayout: !emptyRoomAligned });
+            if (!alive) return false;
+          }
+          watchState.revision = first.revision;
+          throughSignal.set(Math.max(throughSignal(), first.through));
+          return true;
+        }
+        const invalidateCache = !didInitialLoad || usedPrefetchedTail;
+        const ok = await reconcileWatch(firstUpdate, {
+          invalidateCache,
+          yieldWhenHidden: true,
+        });
+        if (!ok || !alive) return ok;
+        if (didInitialLoad && !initialSettledOnFirstPublish && untracked(props.visible)) {
+          initialSettledOnFirstPublish = true;
+          await finalizeInitialLoadLocked();
+        }
         return true;
       });
       if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
@@ -2615,11 +3333,24 @@ export function RoomTimeline(props: {
         if (!('kind' in update) || update.kind === 'room') {
           if (guest) {
             guestLink.set(('link' in update ? update.link : null) ?? null);
-            if (update.through === watchState.through && update.revision === watchState.revision) {
+            if (
+              pendingHiddenWatch === null &&
+              update.through === watchState.through &&
+              update.revision === watchState.revision
+            ) {
               continue;
             }
           }
-          const ok = await runTimeline(() => reconcileWatch(update));
+          const incoming: DeferredRoomWatch = {
+            through: update.through,
+            revision: update.revision,
+            seq: ++watchArrivalSeq,
+          };
+          if (!untracked(props.visible)) {
+            deferHiddenWatch(incoming);
+            continue;
+          }
+          const ok = await runTimeline(() => reconcileWatch(incoming, { yieldWhenHidden: true }));
           if (!ok && alive) throw new Error(tr('Live updates ended.'));
         }
       }
@@ -2638,6 +3369,7 @@ export function RoomTimeline(props: {
         }
       }
     } finally {
+      startActive = false;
       await closeStream();
       connecting.set(false);
     }
@@ -2654,46 +3386,16 @@ export function RoomTimeline(props: {
   void start();
 
   cleanup(() => {
-    persistRoomScrollPosition();
+    persistRoomScrollPositionSync();
     alive = false;
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    rowOffsets.clear();
+    if (highlightClearTimer) clearTimeout(highlightClearTimer);
+    pendingHiddenWatch = null;
     pendingScrollId = null;
     reactionBursts.set(new Map());
     rise.stop();
     fade.stop();
     void closeStream();
-  });
-
-  let wasVisible = false;
-  effect(() => {
-    const visible = viewing();
-    if (visible !== wasVisible) {
-      wasVisible = visible;
-      untracked(() => (visible ? beginVisit() : endVisit()));
-    }
-    const tail = messages().at(-1)?.id;
-    if (
-      !visible ||
-      visit().phase !== 'reading' ||
-      !atEnd() ||
-      after() !== null ||
-      !tail ||
-      lastMarked === tail
-    )
-      return;
-    lastMarked = tail;
-    const mark = guest
-      ? Storage.setItem('maka.room.read.' + guest.membershipId, tail)
-      : props.host
-          .control('markRead', { sessionId: props.sessionId, messageId: tail })
-          .then(({ reply }) => roomResult(reply));
-    void mark.catch((reason) => {
-      if (alive) {
-        lastMarked = null;
-        error.set(reasonText(reason));
-      }
-    });
   });
 
   const clearReactionBurst = (messageId: string, emoji: string) => {
@@ -2723,7 +3425,10 @@ export function RoomTimeline(props: {
         sessionId: props.sessionId,
         action: { kind: 'react', messageId, emoji, add: wantAdd },
       })
-      .then(({ reply }) => roomResult<RoomManageOutput>(reply))
+      .then(({ reply }) => {
+        roomResult<RoomManageOutput>(reply);
+        props.historyCache?.invalidate(props.sessionId);
+      })
       .catch((reason) => {
         if (alive) {
           messages.set(applyHumanReaction(messages(), messageId, emoji, !wantAdd));
@@ -2744,6 +3449,7 @@ export function RoomTimeline(props: {
       })
       .then(({ reply }) => {
         roomResult(reply);
+        props.historyCache?.invalidate(props.sessionId);
         return refreshState();
       })
       .catch((reason) => {
@@ -2769,6 +3475,7 @@ export function RoomTimeline(props: {
         ).reply,
       );
       if (!alive) return;
+      props.historyCache?.invalidate(props.sessionId);
       editingMessageId.set(null);
       editDraft.set('');
       // Re-read inside the serial queue instead of patching from the RPC snapshot so a late
@@ -2789,6 +3496,7 @@ export function RoomTimeline(props: {
       })
       .then(({ reply }) => {
         roomResult<RoomManageOutput>(reply);
+        props.historyCache?.invalidate(props.sessionId);
         return runTimeline(() => refreshVisibleMetadata());
       })
       .catch((reason) => {
@@ -3026,16 +3734,41 @@ export function RoomTimeline(props: {
             </View>
           </If>
           <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-            <Scroll
+            <List
               accessibilityLabel={tr('Room messages')}
               ref={(node) => {
-                scroll = node;
+                list = node;
               }}
+              each={messages()}
+              keyExtractor={(message) => message.id}
+              estimatedItemSize={76}
+              initialScrollAtEnd={!opensAwayFromTail}
+              maintainVisibleContentPosition={
+                atEnd() &&
+                after() === null &&
+                !holdTail() &&
+                pendingScrollId === null &&
+                pendingRestore === null
+                  ? { autoscrollToBottomThreshold: ROOM_AT_END_THRESHOLD }
+                  : {}
+              }
               style={{ flex: 1, minHeight: 0 }}
+              contentStyle={{
+                paddingHorizontal: 24,
+                paddingVertical: ROOM_CONTENT_PADDING_VERTICAL,
+              }}
               onLayout={({ bounds }) => {
+                if (!untracked(props.visible) || bounds.size.height <= 0) return;
                 viewportHeight = bounds.size.height;
-                if (pendingScrollId) scrollToMessage(pendingScrollId);
+                if (pendingRestore) tryApplyRestore();
+                else if (pendingScrollId) scrollToMessage(pendingScrollId);
                 tryPlace();
+              }}
+              onContentSizeChange={() => {
+                if (!untracked(props.visible)) return;
+                if (pendingRestore) tryApplyRestore();
+                else if (pendingScrollId) scrollToMessage(pendingScrollId);
+                else if (holdTail()) tryPlace();
               }}
               onScrollDragStart={() => {
                 cancelRoomRestore();
@@ -3048,7 +3781,7 @@ export function RoomTimeline(props: {
                 stopPlacing();
               }}
               onScroll={(event) => {
-                scrollY = event.offset.y;
+                if (!untracked(props.visible)) return;
                 viewportHeight = event.size.height;
                 if (pendingRestore === null && !positionUnsettled()) {
                   atEnd.set(
@@ -3058,285 +3791,277 @@ export function RoomTimeline(props: {
                   scheduleRoomScrollSave();
                 }
               }}
-              contentStyle={{
-                paddingHorizontal: 24,
-                paddingVertical: ROOM_CONTENT_PADDING_VERTICAL,
+              onScrollEnd={() => {
+                if (!untracked(props.visible)) return;
+                if (pendingRestore === null && !positionUnsettled()) {
+                  void persistRoomScrollPosition();
+                }
               }}
-            >
-              <View
-                style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}
-                onLayout={({ bounds }) => {
-                  contentHeight = bounds.size.height;
-                  if (prependAnchor) {
-                    scroll?.scrollTo({
-                      y: prependAnchor.y + bounds.size.height - prependAnchor.height,
-                      animated: false,
-                    });
-                    prependAnchor = null;
-                  } else if (pendingRestore) {
-                    tryApplyRestore();
-                  } else if (pendingScrollId) {
-                    scrollToMessage(pendingScrollId);
-                  } else if (holdTail()) {
-                    tryPlace();
-                  } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
-                }}
-              >
-                <If when={before()}>
-                  <Button
-                    accessibilityLabel={tr('Earlier messages')}
-                    disabled={loadingEarlier()}
-                    onPress={() => void earlier()}
-                    style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
-                  >
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                      {tr('Earlier messages')}
-                    </Text>
-                  </Button>
-                </If>
-
-                <If when={initialSurface().kind === 'loading'}>
-                  <View style={{ paddingVertical: 40, gap: 18 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                      <LoadingIndicator size={14} color={C.muted} />
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {guest && streamBroken() ? tr('Reconnecting…') : tr('Connecting…')}
+              header={() => (
+                <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
+                  <If when={before()}>
+                    <Button
+                      accessibilityLabel={tr('Earlier messages')}
+                      disabled={loadingEarlier()}
+                      onPress={() => void earlier()}
+                      style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {tr('Earlier messages')}
                       </Text>
-                    </View>
-                    <View style={{ gap: 14, opacity: 0.55 }}>
-                      <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
-                        <View
-                          style={{
-                            width: 28,
-                            height: 28,
-                            borderRadius: 14,
-                            backgroundColor: C.raised,
-                          }}
-                        />
-                        <View style={{ flex: 1, gap: 6 }}>
+                    </Button>
+                  </If>
+                </View>
+              )}
+              empty={() => (
+                <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
+                  <If when={initialSurface().kind === 'loading'}>
+                    <View style={{ paddingVertical: 40, gap: 18 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <LoadingIndicator size={14} color={C.muted} />
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {guest && streamBroken() ? tr('Reconnecting…') : tr('Connecting…')}
+                        </Text>
+                      </View>
+                      <View style={{ gap: 14, opacity: 0.55 }}>
+                        <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
                           <View
                             style={{
-                              width: 96,
-                              height: 11,
-                              borderRadius: radius(4),
+                              width: 28,
+                              height: 28,
+                              borderRadius: 14,
                               backgroundColor: C.raised,
                             }}
                           />
-                          <View
-                            style={{
-                              width: '68%',
-                              height: 14,
-                              borderRadius: radius(4),
-                              backgroundColor: C.surface,
-                            }}
-                          />
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <View
+                              style={{
+                                width: 96,
+                                height: 11,
+                                borderRadius: radius(4),
+                                backgroundColor: C.raised,
+                              }}
+                            />
+                            <View
+                              style={{
+                                width: '68%',
+                                height: 14,
+                                borderRadius: radius(4),
+                                backgroundColor: C.surface,
+                              }}
+                            />
+                          </View>
                         </View>
-                      </View>
-                      <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
-                        <View
-                          style={{
-                            width: 28,
-                            height: 28,
-                            borderRadius: 14,
-                            backgroundColor: C.raised,
-                          }}
-                        />
-                        <View style={{ flex: 1, gap: 6 }}>
+                        <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
                           <View
                             style={{
-                              width: 120,
-                              height: 11,
-                              borderRadius: radius(4),
+                              width: 28,
+                              height: 28,
+                              borderRadius: 14,
                               backgroundColor: C.raised,
                             }}
                           />
-                          <View
-                            style={{
-                              width: '52%',
-                              height: 14,
-                              borderRadius: radius(4),
-                              backgroundColor: C.surface,
-                            }}
-                          />
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <View
+                              style={{
+                                width: 120,
+                                height: 11,
+                                borderRadius: radius(4),
+                                backgroundColor: C.raised,
+                              }}
+                            />
+                            <View
+                              style={{
+                                width: '52%',
+                                height: 14,
+                                borderRadius: radius(4),
+                                backgroundColor: C.surface,
+                              }}
+                            />
+                          </View>
                         </View>
                       </View>
                     </View>
-                  </View>
-                </If>
+                  </If>
 
-                <If when={initialError() !== null}>
-                  <RegionEmptyError
-                    tone="danger"
-                    title={initialError()?.message ?? ''}
-                    detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
-                    action={{
-                      label: tr('Retry'),
-                      disabled: connecting(),
-                      onPress: () => void start(true),
-                    }}
-                    style={{ paddingVertical: 72 }}
-                  />
-                </If>
+                  <If when={initialError() !== null}>
+                    <RegionEmptyError
+                      tone="danger"
+                      title={initialError()?.message ?? ''}
+                      detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
+                      action={{
+                        label: tr('Retry'),
+                        disabled: connecting(),
+                        onPress: () => void start(true),
+                      }}
+                      style={{ paddingVertical: 72 }}
+                    />
+                  </If>
 
-                <If when={ready() && messages().length === 0 && visibleSending() === null}>
-                  <RoomEmptySeating
+                  <If when={ready() && messages().length === 0 && visibleSending() === null}>
+                    <RoomEmptySeating
+                      sessionId={props.sessionId}
+                      members={members}
+                      name={name}
+                      onOpenAgent={openAgent}
+                      onOpenMembers={() => membersOpen.set(true)}
+                    />
+                  </If>
+                </View>
+              )}
+              footer={() => (
+                <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
+                  <If when={visibleSending() !== null}>
+                    {(() => {
+                      const outgoing = () =>
+                        visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
+                      const prev = () => messages().at(-1);
+                      const sameDayAsPrev = computed(() => {
+                        const p = prev();
+                        if (!p) return false;
+                        const tz = currentTimeZone();
+                        return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
+                      });
+                      const continuation = computed(
+                        () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
+                      );
+                      return (
+                        <RoomMessageRow
+                          guest={guest}
+                          sending
+                          sessionId={props.sessionId}
+                          avatarId={avatarId}
+                          through={throughSignal}
+                          message={outgoing}
+                          isFirst={() => messages().length === 0}
+                          isContinuation={continuation}
+                          showDateDivider={() => !sameDayAsPrev()}
+                          dayLabel={() => dayLabelOf(outgoing().at)}
+                          isLive={() => true}
+                          isHighlighted={() => false}
+                          highlightTick={() => 0}
+                          isEditing={() => false}
+                          editDraft={() => ''}
+                          setEditDraft={() => {}}
+                          inspecting={() => null}
+                          repliedMessage={() =>
+                            outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
+                          }
+                          name={name}
+                          burstFor={() => 0}
+                          onReply={() => {}}
+                          onJump={(id) => void focusMessage(id)}
+                          onReact={() => {}}
+                          onTogglePin={() => {}}
+                          onStartEdit={() => {}}
+                          onSaveEdit={() => {}}
+                          onCancelEdit={() => {}}
+                          onDelete={() => {}}
+                          onOpenAgent={openAgent}
+                          onOpenLink={openLink}
+                          onPreviewImage={(image) => viewer.set(image)}
+                          onOpenAttachment={props.openAttachment}
+                          onUserScroll={() => {}}
+                        />
+                      );
+                    })()}
+                  </If>
+
+                  <If when={after()}>
+                    <Button
+                      accessibilityLabel={tr('Newer messages')}
+                      disabled={loadingNewer()}
+                      onPress={() => void newer()}
+                      style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {tr('Newer messages')}
+                      </Text>
+                    </Button>
+                  </If>
+
+                  <RoomWorkingFooter
                     sessionId={props.sessionId}
                     members={members}
-                    name={name}
                     onOpenAgent={openAgent}
-                    onOpenMembers={() => membersOpen.set(true)}
                   />
-                </If>
-
-                <Each of={messages()} key={(message) => message.id}>
-                  {(message, index) => {
-                    const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
-                    const sameDayAsPrev = computed(() => {
-                      const p = prev();
-                      if (!p) return false;
-                      const tz = currentTimeZone();
-                      return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
-                    });
-                    const showDate = () => !sameDayAsPrev();
-                    const startsNew = () => firstUnreadId() === message().id;
-                    const continuation = computed(
-                      () =>
-                        !startsNew() &&
-                        sameDayAsPrev() &&
-                        isSameDayGroupContinuation(prev(), message()),
-                    );
-                    return (
-                      <RoomMessageRow
-                        guest={guest}
-                        sessionId={props.sessionId}
-                        avatarId={avatarId}
-                        roomTitle={props.title}
-                        multiSelect={batchExport.selection}
-                        through={throughSignal}
-                        message={message}
-                        isFirst={() => index() === 0}
-                        isContinuation={continuation}
-                        showDateDivider={showDate}
-                        showNewDivider={startsNew}
-                        dayLabel={() => dayLabelOf(message().at)}
-                        isLive={() => liveAddedIds.has(message().id)}
-                        isHighlighted={() => highlightedId() === message().id}
-                        highlightTick={highlightTick}
-                        isEditing={() => editingMessageId() === message().id}
-                        isSavingEdit={savingEdit}
-                        editDraft={editDraft}
-                        setEditDraft={(v) => editDraft.set(v)}
-                        inspecting={inspectedMemberId}
-                        repliedMessage={() =>
-                          message().replyTo ? map().get(message().replyTo!) : undefined
-                        }
-                        name={name}
-                        burstFor={(emoji) => reactionBursts().get(message().id + ':' + emoji) ?? 0}
-                        onBurstDone={(emoji) => clearReactionBurst(message().id, emoji)}
-                        onRowLayout={handleRowLayout}
-                        onError={(reason) => error.set(reasonText(reason))}
-                        onReply={(msg) => composer?.reply(msg)}
-                        onJump={(id) => void focusMessage(id)}
-                        onReact={toggleReaction}
-                        onTogglePin={togglePin}
-                        onStartEdit={(msg) => {
-                          if (savingEdit()) return;
-                          editingMessageId.set(msg.id);
-                          editDraft.set(msg.content.text);
-                        }}
-                        onSaveEdit={() => void saveEdit()}
-                        onCancelEdit={() => {
-                          if (savingEdit()) return;
-                          editingMessageId.set(null);
-                          editDraft.set('');
-                        }}
-                        onDelete={deleteMessage}
-                        onOpenAgent={openAgent}
-                        onOpenLink={openLink}
-                        onPreviewImage={(image) => viewer.set(image)}
-                        onOpenAttachment={props.openAttachment}
-                        onUserScroll={() => {}}
-                      />
-                    );
-                  }}
-                </Each>
-
-                <If when={visibleSending() !== null}>
-                  {(() => {
-                    const outgoing = () =>
-                      visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
-                    const prev = () => messages().at(-1);
-                    const sameDayAsPrev = computed(() => {
-                      const p = prev();
-                      if (!p) return false;
-                      const tz = currentTimeZone();
-                      return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
-                    });
-                    const continuation = computed(
-                      () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
-                    );
-                    return (
-                      <RoomMessageRow
-                        guest={guest}
-                        sending
-                        sessionId={props.sessionId}
-                        avatarId={avatarId}
-                        through={throughSignal}
-                        message={outgoing}
-                        isFirst={() => messages().length === 0}
-                        isContinuation={continuation}
-                        showDateDivider={() => !sameDayAsPrev()}
-                        dayLabel={() => dayLabelOf(outgoing().at)}
-                        isLive={() => true}
-                        isHighlighted={() => false}
-                        highlightTick={() => 0}
-                        isEditing={() => false}
-                        editDraft={() => ''}
-                        setEditDraft={() => {}}
-                        inspecting={() => null}
-                        repliedMessage={() =>
-                          outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
-                        }
-                        name={name}
-                        burstFor={() => 0}
-                        onReply={() => {}}
-                        onJump={(id) => void focusMessage(id)}
-                        onReact={() => {}}
-                        onTogglePin={() => {}}
-                        onStartEdit={() => {}}
-                        onSaveEdit={() => {}}
-                        onCancelEdit={() => {}}
-                        onDelete={() => {}}
-                        onOpenAgent={openAgent}
-                        onOpenLink={openLink}
-                        onPreviewImage={(image) => viewer.set(image)}
-                        onOpenAttachment={props.openAttachment}
-                        onUserScroll={() => {}}
-                      />
-                    );
-                  })()}
-                </If>
-
-                <If when={after()}>
-                  <Button
-                    accessibilityLabel={tr('Newer messages')}
-                    disabled={loadingNewer()}
-                    onPress={() => void newer()}
-                    style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
-                  >
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                      {tr('Newer messages')}
-                    </Text>
-                  </Button>
-                </If>
-
-                <RoomWorkingFooter
-                  sessionId={props.sessionId}
-                  members={members}
-                  onOpenAgent={openAgent}
-                />
-              </View>
-            </Scroll>
+                </View>
+              )}
+            >
+              {(message, index) => {
+                // NSH <List> recycles cells across rows; derive all row props reactively from message()/index().
+                const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
+                const sameDayAsPrev = computed(() => {
+                  const p = prev();
+                  if (!p) return false;
+                  const tz = currentTimeZone();
+                  return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
+                });
+                const showDate = () => !sameDayAsPrev();
+                const startsNew = () => firstUnreadId() === message().id;
+                const continuation = computed(
+                  () =>
+                    !startsNew() &&
+                    sameDayAsPrev() &&
+                    isSameDayGroupContinuation(prev(), message()),
+                );
+                return (
+                  <View style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}>
+                    <RoomMessageRow
+                      guest={guest}
+                      sessionId={props.sessionId}
+                      avatarId={avatarId}
+                      roomTitle={props.title}
+                      multiSelect={batchExport.selection}
+                      through={throughSignal}
+                      message={message}
+                      isFirst={() => index() === 0}
+                      isContinuation={continuation}
+                      showDateDivider={showDate}
+                      showNewDivider={startsNew}
+                      dayLabel={() => dayLabelOf(message().at)}
+                      isLive={() => liveAddedIds.has(message().id)}
+                      isHighlighted={() => highlightedId() === message().id}
+                      highlightTick={highlightTick}
+                      isEditing={() => editingMessageId() === message().id}
+                      isSavingEdit={savingEdit}
+                      editDraft={editDraft}
+                      setEditDraft={(v) => editDraft.set(v)}
+                      inspecting={inspectedMemberId}
+                      repliedMessage={() =>
+                        message().replyTo ? map().get(message().replyTo!) : undefined
+                      }
+                      name={name}
+                      burstFor={(emoji) => reactionBursts().get(message().id + ':' + emoji) ?? 0}
+                      onBurstDone={(emoji) => clearReactionBurst(message().id, emoji)}
+                      onLiveAnimated={(id) => liveAddedIds.delete(id)}
+                      onError={(reason) => error.set(reasonText(reason))}
+                      onReply={(msg) => composer?.reply(msg)}
+                      onJump={(id) => void focusMessage(id)}
+                      onReact={toggleReaction}
+                      onTogglePin={togglePin}
+                      onStartEdit={(msg) => {
+                        if (savingEdit()) return;
+                        editingMessageId.set(msg.id);
+                        editDraft.set(msg.content.text);
+                      }}
+                      onSaveEdit={() => void saveEdit()}
+                      onCancelEdit={() => {
+                        if (savingEdit()) return;
+                        editingMessageId.set(null);
+                        editDraft.set('');
+                      }}
+                      onDelete={deleteMessage}
+                      onOpenAgent={openAgent}
+                      onOpenLink={openLink}
+                      onPreviewImage={(image) => viewer.set(image)}
+                      onOpenAttachment={props.openAttachment}
+                      onUserScroll={() => {}}
+                    />
+                  </View>
+                );
+              }}
+            </List>
 
             {/* Floating absolute Latest circular button (never shifts scroll height) */}
             <Presence
@@ -3457,10 +4182,11 @@ export function RoomTimeline(props: {
               if (message && after() === null) {
                 cancelRoomRestore();
                 cancelRoomScrollSave();
+                lastMeasuredPosition = null;
                 clearSessionReadingPosition(props.sessionId);
                 // Following the row's layout keeps it in view even when the user was a little above the end.
                 atEnd.set(true);
-                scroll?.scrollToEnd({ animated: !reduceMotion() });
+                list?.scrollToEnd({ animated: !reduceMotion() });
               }
             }}
             preview={(image) => viewer.set(image)}
@@ -3472,8 +4198,16 @@ export function RoomTimeline(props: {
                   ? {
                       ...handle,
                       async flush() {
-                        persistRoomScrollPosition();
+                        await persistRoomScrollPosition();
                         await handle.flush();
+                      },
+                      flushBackground() {
+                        void persistRoomScrollPosition();
+                        handle.flushBackground();
+                      },
+                      flushForLeave() {
+                        void persistRoomScrollPosition();
+                        return handle.flushForLeave();
                       },
                     }
                   : null,

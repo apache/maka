@@ -357,6 +357,13 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.change_memory(decode(input)?, context.scope()).await?)
             }),
+            "manageMemoryList" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .manage_memory_list(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "manageMemory" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.manage_memory(decode(input)?, context.scope()).await?)
@@ -500,6 +507,9 @@ impl Handler for Agent {
             }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
+            }),
+            "roomCore" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_core(decode(input)?, context.scope()).await?)
             }),
             "roomSearch" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_search(decode(input)?, context.scope()).await?)
@@ -1456,7 +1466,6 @@ impl Handler for Agent {
                 )
             }),
             "selectWorkspace" => json_rpc(&mut args, |owner, input, context| async move {
-                context.operation().ok_or("agent_mutation_required")?;
                 if context.scope().identity.agent().is_some() {
                     return Err("agent_workspace_user_action_required".into());
                 }

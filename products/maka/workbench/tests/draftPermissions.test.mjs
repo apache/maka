@@ -21,12 +21,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   changePendingWorkspace,
+  createNewConversationGate,
   createPendingDraftStash,
   draftCreation,
+  pickHomeDirectoryPath,
   prepareDraftSession,
   trackDraftCreation,
   recordDraftReceipt,
   hasPendingDraftEdits,
+  resolveHostHomeDirectory,
   resolveNewConversationStart,
   resolvePendingWorkspaceTransition,
   sameDraftWorkspace,
@@ -384,64 +387,589 @@ test('sameDraftWorkspace distinguishes project vs directory and matching project
   assert.equal(sameDraftWorkspace(null, dirA), false);
 });
 
-test('in-surface new conversation never inherits Baka home workspace', () => {
+test('pickHomeDirectoryPath and resolveHostHomeDirectory resolve real host home paths across OSes without falling back to / or drive roots', async () => {
+  assert.equal(
+    pickHomeDirectoryPath([
+      { name: '/', path: '/' },
+      { name: '~', path: '/home/ubuntu' },
+    ]),
+    '/home/ubuntu',
+  );
+  assert.equal(
+    pickHomeDirectoryPath([
+      { name: '~', path: 'C:\\Users\\alice' },
+      { name: 'C:\\', path: 'C:\\' },
+    ]),
+    'C:\\Users\\alice',
+  );
+  assert.equal(pickHomeDirectoryPath([{ name: '/', path: '/' }]), null);
+  assert.equal(pickHomeDirectoryPath([{ name: 'C:\\', path: 'C:\\' }]), null);
+  assert.equal(pickHomeDirectoryPath([]), null);
+
+  const queries = [];
+  const home = await resolveHostHomeDirectory(async (endpoint, method, input) => {
+    queries.push({ endpoint, method, input });
+    return {
+      kind: 'roots',
+      roots: [
+        { name: '~', path: '/Users/m4n5ter' },
+        { name: '/', path: '/' },
+      ],
+    };
+  });
+  assert.equal(home, '/Users/m4n5ter');
+  assert.deepEqual(queries, [
+    { endpoint: 'agent', method: 'directories', input: { kind: 'roots' } },
+  ]);
+
+  const wrongPage = await resolveHostHomeDirectory(async () => ({
+    kind: 'children',
+    directory: { name: '/', path: '/' },
+    children: [],
+    after: null,
+  }));
+  assert.equal(wrongPage, null);
+});
+
+test('generic new conversation defaults to target host home directory and preserves active or dirty drafts', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: 's_regular',
-      bakaSessionId: 's_baka',
       hasPendingWorkspace: false,
-      recentWorkspacePath: '/work/proj-a',
+      homeWorkspacePath: '/Users/m4n5ter',
     }),
-    { kind: 'inherit-session', sessionId: 's_regular' },
+    { kind: 'directory', path: '/Users/m4n5ter' },
   );
   assert.deepEqual(
     resolveNewConversationStart({
-      sessionId: 's_baka',
-      bakaSessionId: 's_baka',
-      hasPendingWorkspace: false,
-      recentWorkspacePath: '/work/proj-a',
-    }),
-    { kind: 'directory', path: '/work/proj-a' },
-  );
-  assert.deepEqual(
-    resolveNewConversationStart({
-      sessionId: 's_baka',
-      bakaSessionId: 's_baka',
+      sessionId: 's_regular',
       hasPendingWorkspace: true,
-      recentWorkspacePath: '/work/proj-a',
+      hasPendingEdits: false,
+      homeWorkspacePath: '/Users/m4n5ter',
+    }),
+    { kind: 'directory', path: '/Users/m4n5ter' },
+  );
+  assert.deepEqual(
+    resolveNewConversationStart({
+      sessionId: 's_regular',
+      hasPendingWorkspace: true,
+      hasPendingEdits: true,
+      homeWorkspacePath: '/Users/m4n5ter',
     }),
     { kind: 'resume-pending' },
   );
   assert.deepEqual(
     resolveNewConversationStart({
-      sessionId: 's_baka',
-      bakaSessionId: 's_baka',
-      hasPendingWorkspace: false,
-      recentWorkspacePath: null,
-    }),
-    { kind: 'pick-workspace' },
-  );
-  assert.deepEqual(
-    resolveNewConversationStart({
       sessionId: null,
-      bakaSessionId: 's_baka',
       hasPendingWorkspace: true,
-      recentWorkspacePath: null,
+      hasPendingEdits: false,
+      homeWorkspacePath: '/Users/m4n5ter',
     }),
     { kind: 'focus-pending' },
   );
-});
-
-test('a fresh chat slot uses the recent folder after leaving a Direct draft', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: null,
-      bakaSessionId: 's_baka',
-      hasPendingWorkspace: false,
-      recentWorkspacePath: '/work/recent',
+      fromDraft: false,
+      hasPendingWorkspace: true,
+      hasPendingEdits: true,
+      homeWorkspacePath: '/Users/m4n5ter',
     }),
-    { kind: 'directory', path: '/work/recent' },
+    { kind: 'resume-pending' },
   );
+  assert.deepEqual(
+    resolveNewConversationStart({
+      sessionId: null,
+      fromDraft: false,
+      hasPendingWorkspace: true,
+      hasPendingEdits: false,
+      homeWorkspacePath: '/Users/m4n5ter',
+    }),
+    { kind: 'directory', path: '/Users/m4n5ter' },
+  );
+  assert.deepEqual(
+    resolveNewConversationStart({
+      sessionId: 's_regular',
+      hasPendingWorkspace: false,
+      homeWorkspacePath: null,
+    }),
+    { kind: 'pick-workspace' },
+  );
+});
+
+test('createNewConversationGate ignores stale slow home resolution after navigation, explicit project pick, or manual switch and reads latest draft state', async () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  let alive = true;
+  let currentSession = 's_1';
+  let draft = null;
+  let pendingHome = deferred();
+  const applied = [];
+
+  let visible = true;
+  const gate = createNewConversationGate({
+    isActive: () => alive && visible,
+    selected: () => currentSession,
+    currentDraft: () => draft,
+    resolvedHome: () => ({ resolved: false, path: null }),
+    ensureHome: () => pendingHome.promise,
+    apply: (action, sessionId) => {
+      applied.push({ action, sessionId });
+    },
+  });
+
+  const p1 = gate.start('s_1');
+  currentSession = 's_2';
+  pendingHome.resolve('/home/remote');
+  await p1;
+  assert.deepEqual(applied, []);
+
+  pendingHome = deferred();
+  currentSession = 's_2';
+  const p2 = gate.start('s_2');
+  gate.cancel();
+  pendingHome.resolve('/home/remote');
+  await p2;
+  assert.deepEqual(applied, []);
+
+  pendingHome = deferred();
+  currentSession = 's_2';
+  const pSettings = gate.start('s_2');
+  visible = false;
+  gate.cancel();
+  pendingHome.resolve('/home/remote');
+  await pSettings;
+  assert.deepEqual(applied, []);
+
+  pendingHome = deferred();
+  visible = true;
+  const pSettingsReopen = gate.start('s_2');
+  visible = false;
+  gate.cancel();
+  visible = true;
+  pendingHome.resolve('/home/remote');
+  await pSettingsReopen;
+  assert.deepEqual(applied, []);
+
+  pendingHome = deferred();
+  currentSession = 's_2';
+  draft = null;
+  const p3 = gate.start('s_2');
+  draft = {
+    workspace: projA,
+    workspaceLabel: projA.path,
+    text: 'unsent message',
+    files: [],
+    target: null,
+    role: { slug: 'project-reviewer', scope: 'project' },
+    access: null,
+    requests: null,
+    modelChosen: false,
+  };
+  pendingHome.resolve('/home/remote');
+  await p3;
+  assert.deepEqual(applied, [{ action: { kind: 'resume-pending' }, sessionId: 's_2' }]);
+  assert.deepEqual(draft.workspace, projA);
+  assert.deepEqual(draft.role, { slug: 'project-reviewer', scope: 'project' });
+
+  pendingHome = deferred();
+  applied.length = 0;
+  draft = {
+    workspace: projA,
+    workspaceLabel: projA.path,
+    text: 'unsent across host',
+    files: [],
+    target: null,
+    role: { slug: 'project-reviewer', scope: 'project' },
+    access: null,
+    requests: null,
+    modelChosen: false,
+  };
+  currentSession = null;
+  await gate.start(null, { fromDraft: false });
+  assert.deepEqual(applied, [{ action: { kind: 'resume-pending' }, sessionId: null }]);
+  assert.deepEqual(draft.workspace, projA);
+  assert.deepEqual(draft.role, { slug: 'project-reviewer', scope: 'project' });
+
+  alive = false;
+});
+
+test('remote B new chat keeps surface mounted across openSession(null) and pendingDraft handoff for cold start, open session, and Direct exit', async () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const makeSignal = (initial) => {
+    let value = initial;
+    const read = () => value;
+    read.set = (next) => {
+      value = next;
+    };
+    return read;
+  };
+  const createRemoteHostHarness = (initial) => {
+    let selected = initial.selected;
+    let directDraft = initial.directDraft;
+    let pendingDraft = initial.pendingDraft;
+    const chatSlot = makeSignal(initial.chatDraft ?? null);
+    const taskSlot = makeSignal(initial.taskDraft ?? null);
+    let openingDraft = 0;
+    let pickerOpen = false;
+    let mounted = true;
+    let unmountCount = 0;
+    let openSessionCalls = 0;
+    let focusCalls = 0;
+    let homeState = initial.homeState;
+    const homeQuery = deferred();
+
+    const activeSlot = () => (directDraft ? taskSlot : chatSlot);
+    const draftOpen = () => activeSlot()() !== null || openingDraft > 0 || pickerOpen;
+    const showEmptyRoot = () =>
+      selected === null && !directDraft && pendingDraft === null && !draftOpen();
+    const checkMount = () => {
+      if (showEmptyRoot()) {
+        mounted = false;
+        unmountCount += 1;
+      }
+    };
+    const openSession = async (id) => {
+      assert.equal(id, null);
+      openSessionCalls += 1;
+      await Promise.resolve();
+      directDraft = false;
+      pendingDraft = null;
+      selected = null;
+      checkMount();
+      return mounted;
+    };
+    const createDraft = async (workspace, expectedSessionId, label, intent = 'current') => {
+      if (!mounted || selected !== expectedSessionId) return;
+      openingDraft += 1;
+      try {
+        const change = await changePendingWorkspace({
+          intent,
+          sessionId: expectedSessionId,
+          workspace,
+          workspaceLabel: label,
+          openSession,
+          currentSlot: () => (mounted && selected === null ? activeSlot() : null),
+          readPendingSession: async () => {},
+        });
+        if (!mounted || !change) return;
+        if (change.kind === 'replace') {
+          change.slot.set({
+            workspace,
+            workspaceLabel: label,
+            text: '',
+            files: [],
+            target: null,
+            role: null,
+            access: null,
+            requests: null,
+            modelChosen: false,
+            revision: 0,
+          });
+        }
+        focusCalls += 1;
+      } finally {
+        openingDraft = Math.max(0, openingDraft - 1);
+        checkMount();
+      }
+    };
+    const gate = createNewConversationGate({
+      isActive: () => mounted,
+      selected: () => selected,
+      currentDraft: () => chatSlot(),
+      resolvedHome: () => homeState,
+      ensureHome: async () => {
+        const resolved = await homeQuery.promise;
+        homeState = { resolved: true, path: resolved };
+        return resolved;
+      },
+      async apply(action, sessionId) {
+        switch (action.kind) {
+          case 'resume-pending':
+            if (selected === null) {
+              focusCalls += 1;
+              return;
+            }
+            if (await openSession(null)) focusCalls += 1;
+            return;
+          case 'focus-pending':
+            focusCalls += 1;
+            return;
+          case 'directory':
+            await createDraft(
+              { kind: 'directory', path: action.path },
+              sessionId,
+              action.path,
+              'current',
+            );
+            return;
+          case 'pick-workspace':
+            pickerOpen = true;
+            return;
+        }
+      },
+    });
+    const newConversation = async (sessionId, options) => {
+      if (!mounted || selected !== sessionId) return;
+      openingDraft += 1;
+      try {
+        if (sessionId === null && directDraft) {
+          if (!(await openSession(null))) return;
+          if (!mounted || selected !== null || directDraft) return;
+          await gate.start(null, { fromDraft: false });
+          return;
+        }
+        await gate.start(sessionId, options);
+      } finally {
+        openingDraft = Math.max(0, openingDraft - 1);
+        checkMount();
+      }
+    };
+    return {
+      homeQuery,
+      newConversation,
+      clearPendingDraft: () => {
+        pendingDraft = null;
+        checkMount();
+      },
+      state: () => ({
+        selected,
+        directDraft,
+        pendingDraft,
+        chatDraft: chatSlot(),
+        taskDraft: taskSlot(),
+        openingDraft,
+        pickerOpen,
+        mounted,
+        unmountCount,
+        openSessionCalls,
+        focusCalls,
+        showEmptyRoot: showEmptyRoot(),
+      }),
+    };
+  };
+
+  // 1. Cold-start remote B cross-host new chat (home resolved)
+  const coldHome = createRemoteHostHarness({
+    selected: null,
+    directDraft: false,
+    pendingDraft: { kind: 'default', rootId: 'root-b' },
+    homeState: { resolved: false, path: null },
+  });
+  const coldHomeRun = coldHome
+    .newConversation(null, { fromDraft: false })
+    .finally(coldHome.clearPendingDraft);
+  await Promise.resolve();
+  assert.equal(coldHome.state().mounted, true);
+  assert.notEqual(coldHome.state().pendingDraft, null);
+  coldHome.homeQuery.resolve('/home/remote-b');
+  await coldHomeRun;
+  assert.equal(coldHome.state().unmountCount, 0);
+  assert.equal(coldHome.state().openSessionCalls, 0);
+  assert.equal(coldHome.state().pendingDraft, null);
+  assert.equal(coldHome.state().openingDraft, 0);
+  assert.equal(coldHome.state().showEmptyRoot, false);
+  assert.deepEqual(coldHome.state().chatDraft?.workspace, {
+    kind: 'directory',
+    path: '/home/remote-b',
+  });
+
+  // 2. Cold-start remote B cross-host new chat (no home -> picker fallback)
+  const coldPicker = createRemoteHostHarness({
+    selected: null,
+    directDraft: false,
+    pendingDraft: { kind: 'default', rootId: 'root-b' },
+    homeState: { resolved: false, path: null },
+  });
+  const coldPickerRun = coldPicker
+    .newConversation(null, { fromDraft: false })
+    .finally(coldPicker.clearPendingDraft);
+  coldPicker.homeQuery.resolve(null);
+  await coldPickerRun;
+  assert.equal(coldPicker.state().unmountCount, 0);
+  assert.equal(coldPicker.state().pendingDraft, null);
+  assert.equal(coldPicker.state().pickerOpen, true);
+  assert.equal(coldPicker.state().showEmptyRoot, false);
+
+  // 3. Warm remote B starting a new chat from an existing regular session
+  const warmFromSession = createRemoteHostHarness({
+    selected: 's_remote_1',
+    directDraft: false,
+    pendingDraft: null,
+    homeState: { resolved: true, path: '/home/remote-b' },
+  });
+  await warmFromSession.newConversation('s_remote_1');
+  assert.equal(warmFromSession.state().unmountCount, 0);
+  assert.equal(warmFromSession.state().openSessionCalls, 1);
+  assert.equal(warmFromSession.state().selected, null);
+  assert.equal(warmFromSession.state().openingDraft, 0);
+  assert.equal(warmFromSession.state().showEmptyRoot, false);
+  assert.deepEqual(warmFromSession.state().chatDraft?.workspace, {
+    kind: 'directory',
+    path: '/home/remote-b',
+  });
+
+  // 4. Remote B exiting Direct task draft to create a fresh regular home draft
+  const directToFresh = createRemoteHostHarness({
+    selected: null,
+    directDraft: true,
+    pendingDraft: null,
+    taskDraft: {
+      workspace: { kind: 'directory', path: '/home/remote-b' },
+      workspaceLabel: '/home/remote-b',
+      text: 'direct task draft',
+      files: [],
+      target: null,
+      role: null,
+      access: null,
+      requests: null,
+      modelChosen: false,
+      revision: 0,
+    },
+    homeState: { resolved: true, path: '/home/remote-b' },
+  });
+  await directToFresh.newConversation(null);
+  assert.equal(directToFresh.state().unmountCount, 0);
+  assert.equal(directToFresh.state().openSessionCalls, 1);
+  assert.equal(directToFresh.state().directDraft, false);
+  assert.equal(directToFresh.state().openingDraft, 0);
+  assert.equal(directToFresh.state().showEmptyRoot, false);
+  assert.deepEqual(directToFresh.state().chatDraft?.workspace, {
+    kind: 'directory',
+    path: '/home/remote-b',
+  });
+  assert.equal(directToFresh.state().taskDraft?.text, 'direct task draft');
+
+  // 5. Remote B exiting Direct task draft preserves an existing dirty regular draft
+  const dirtyRegular = {
+    workspace: projA,
+    workspaceLabel: projA.path,
+    text: 'regular dirty draft',
+    files: [],
+    target: null,
+    role: { slug: 'project-reviewer', scope: 'project' },
+    access: null,
+    requests: null,
+    modelChosen: false,
+    revision: 0,
+  };
+  const directToDirty = createRemoteHostHarness({
+    selected: null,
+    directDraft: true,
+    pendingDraft: null,
+    chatDraft: dirtyRegular,
+    homeState: { resolved: true, path: '/home/remote-b' },
+  });
+  await directToDirty.newConversation(null);
+  assert.equal(directToDirty.state().unmountCount, 0);
+  assert.equal(directToDirty.state().openSessionCalls, 1);
+  assert.equal(directToDirty.state().directDraft, false);
+  assert.equal(directToDirty.state().showEmptyRoot, false);
+  assert.deepEqual(directToDirty.state().chatDraft?.workspace, projA);
+  assert.deepEqual(directToDirty.state().chatDraft?.role, {
+    slug: 'project-reviewer',
+    scope: 'project',
+  });
+});
+
+test('local sidebar project "+" still calls openSession(null) to switch back to local when browsing remote B', async () => {
+  let activeRoot = 'root-remote-b';
+  let openSessionCalls = 0;
+  const localChat = slot('');
+  localChat.set(null);
+
+  const change = await changePendingWorkspace({
+    intent: 'new-chat',
+    sessionId: null,
+    workspace: projA,
+    workspaceLabel: projA.path,
+    openSession: async (id) => {
+      assert.equal(id, null);
+      openSessionCalls += 1;
+      activeRoot = 'root-local-a';
+      return true;
+    },
+    currentSlot: () => (activeRoot === 'root-local-a' ? localChat : null),
+    readPendingSession: async () => {},
+  });
+
+  assert.equal(openSessionCalls, 1);
+  assert.equal(activeRoot, 'root-local-a');
+  assert.equal(change?.kind, 'replace');
+});
+
+test('a fresh chat slot defaults to home directory after leaving a Direct draft', () => {
+  assert.deepEqual(
+    resolveNewConversationStart({
+      sessionId: null,
+      hasPendingWorkspace: false,
+      homeWorkspacePath: '/home/dev',
+    }),
+    { kind: 'directory', path: '/home/dev' },
+  );
+});
+
+test('manual workspace switch and explicit project creation override the default home directory draft', async () => {
+  const homeWorkspace = { kind: 'directory', path: '/Users/m4n5ter' };
+  const makeSignal = (initial) => {
+    let value = initial;
+    const read = () => value;
+    read.set = (next) => {
+      value = next;
+    };
+    return read;
+  };
+  const slot = makeSignal({
+    workspace: homeWorkspace,
+    workspaceLabel: '/Users/m4n5ter',
+    text: 'draft note',
+    files: [],
+    target: null,
+    role: null,
+    access: null,
+    requests: null,
+    modelChosen: false,
+    revision: 0,
+  });
+
+  const manualSwitch = await changePendingWorkspace({
+    intent: 'current',
+    sessionId: null,
+    workspace: dirA,
+    workspaceLabel: '/work/proj-a',
+    openSession: async () => true,
+    currentSlot: () => slot,
+    readPendingSession: async () => {},
+  });
+  assert.equal(manualSwitch?.kind, 'update-workspace');
+  assert.deepEqual(slot().workspace, dirA);
+  assert.equal(slot().workspaceLabel, '/work/proj-a');
+  assert.equal(slot().text, 'draft note');
+
+  const projectCreate = await changePendingWorkspace({
+    intent: 'new-chat',
+    sessionId: 's_other',
+    workspace: projB,
+    workspaceLabel: '/work/proj-b',
+    openSession: async () => true,
+    currentSlot: () => slot,
+    readPendingSession: async () => {},
+  });
+  assert.equal(projectCreate?.kind, 'update-workspace');
+  assert.deepEqual(slot().workspace, projB);
+  assert.equal(slot().workspaceLabel, '/work/proj-b');
 });
 
 test('tryRouteRootCreation routes desktop Cmd+N and commandNew to fleetNew before local fallback', () => {
