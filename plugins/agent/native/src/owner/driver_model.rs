@@ -64,7 +64,7 @@ pub(super) use replay_cache::PromptHandoffs;
 pub(super) use replay_cache::take_session_prefix_stats;
 mod summary_repair;
 #[cfg(test)]
-mod tests;
+pub(in crate::owner) mod tests;
 mod tool_projection;
 mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;

@@ -662,6 +662,20 @@ impl<T: Send + 'static, F: FnOnce(&mut dyn std::io::Read) -> Result<T, StoreErro
         super::super::sql::read_blob(c, row, &self.3, |blob| (self.4)(blob))
     }
 }
+fn artifact_record(raw: &str, session: &str) -> Result<PublishedArtifact, StoreError> {
+    let Entry::Artifact { mut record, .. } = serde_json::from_str(raw)? else {
+        return Err(invalid("snapshot artifact index has another entry kind"));
+    };
+    crate::migrate_v96::normalize_media_kind(&mut record);
+    record.artifact.validate().map_err(invalid)?;
+    if record.artifact.session_id != session || record.artifact.size_bytes != record.payload.bytes {
+        return Err(invalid(
+            "snapshot media descriptor differs from its original payload",
+        ));
+    }
+    Ok(record)
+}
+
 fn artifact(
     c: &Connection,
     snapshot: &Snapshot,
@@ -674,18 +688,9 @@ fn artifact(
     let raw:Vec<String>=c.prepare_cached("SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_artifact WHERE snapshot=?1 AND kind='artifact' AND json_extract(entry_json,'$.owner')=?2 AND json_extract(entry_json,'$.session')=?3 AND json_extract(entry_json,'$.record.artifact.id')=?4 AND (?5 IS NULL OR run=?5) ORDER BY sequence LIMIT 2")?.query_map(params![snapshot.id.to_string(),serde_json::to_string(owner)?,session,id,run.map(|r|r.to_string())],|r|r.get(0))?.collect::<Result<_,_>>()?;
     let mut found = None;
     for raw in raw {
-        let Entry::Artifact { mut record, .. } = serde_json::from_str(&raw)? else {
-            return Err(invalid("snapshot artifact index has another entry kind"));
-        };
-        crate::migrate_v96::normalize_media_kind(&mut record);
-        record.artifact.validate().map_err(invalid)?;
-        if record.artifact.id != id
-            || record.artifact.session_id != session
-            || record.artifact.size_bytes != record.payload.bytes
-        {
-            return Err(invalid(
-                "snapshot media descriptor differs from its original payload",
-            ));
+        let record = artifact_record(&raw, session)?;
+        if record.artifact.id != id {
+            return Err(invalid("snapshot artifact identity differs"));
         }
         pinned(c, snapshot, &record.payload, None)?;
         if found.as_ref().is_some_and(|old| old != &record) {
@@ -697,6 +702,96 @@ fn artifact(
     }
     Ok(found)
 }
+pub(crate) struct ImportedArtifact {
+    pub adoption: RunId,
+    pub snapshot: SnapshotId,
+    pub record: PublishedArtifact,
+    pub rowid: i64,
+}
+
+pub(crate) fn imported_artifacts(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    prefix: &str,
+) -> Result<Vec<ImportedArtifact>, StoreError> {
+    #[derive(Deserialize)]
+    struct MediaScope {
+        #[serde(rename = "artifactScope")]
+        scope: maka_agent_facts::history_snapshot::ImportedArtifactScope,
+    }
+
+    let namespace = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.into(),
+    };
+    let Some((adoption, _)) = checkpoint::live_baseline(c, &namespace, i64::MAX as u64)? else {
+        return Ok(Vec::new());
+    };
+    let cut = sql::capture(c, &namespace, None)?;
+    let mut source = TransactionSnapshot::open(c, &namespace, &cut, adoption)?;
+    let mut visited = std::collections::BTreeSet::new();
+    while let Origin::Canonical { cut } = source.manifest()?.origin {
+        if !visited.insert(source.id) {
+            return Err(invalid("historical source snapshot cycle"));
+        }
+        let Some((marker, _)) = checkpoint::snapshot_baseline(c, &source, &cut)? else {
+            return Ok(Vec::new());
+        };
+        let (id, manifest) = nested_manifest(c, source.id, marker)?;
+        pinned_registered(c, source.root, &manifest, None)?;
+        source.id = id;
+        source.manifest = manifest;
+    }
+    let snapshot = source.id;
+    let raw: Option<String> = c
+        .prepare_cached(
+            "SELECT entry_json FROM agent_history_snapshot_entries
+         WHERE snapshot=? AND kind='imported' AND position=0",
+        )?
+        .query_row([snapshot.to_string()], |r| r.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Entry::Imported { message, .. } = serde_json::from_str(&raw)? else {
+        return Err(invalid("imported snapshot index has another entry kind"));
+    };
+    let MediaScope { scope } = decode_registered(c, snapshot, &message, None)?;
+    let mut statement = c.prepare_cached(
+        "SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_artifact
+         WHERE snapshot=?1 AND kind='artifact' AND json_extract(entry_json,'$.owner')=?2
+           AND json_extract(entry_json,'$.session')=?3 AND json_extract(entry_json,'$.record.artifact.id')>=?4
+           AND run IS NULL AND sequence IS NULL
+         ORDER BY json_extract(entry_json,'$.record.artifact.id') LIMIT 2"
+    )?;
+    let mut rows = statement.query(params![
+        snapshot.to_string(),
+        serde_json::to_string(&scope.owner)?,
+        scope.session,
+        prefix
+    ])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut record = artifact_record(&row.get::<_, String>(0)?, &scope.session)?;
+        if !record.artifact.id.starts_with(prefix) {
+            break;
+        }
+        let rowid = pinned_registered(c, snapshot, &record.payload, None)?;
+        if source.root != snapshot {
+            pinned_registered(c, source.root, &record.payload, None)?;
+        }
+        record.artifact.session_id = session.into();
+        found.push(ImportedArtifact {
+            adoption,
+            snapshot,
+            record,
+            rowid,
+        });
+    }
+    Ok(found)
+}
+
 pub(super) struct ArtifactMetadata(
     pub Snapshot,
     pub RunOwner,
@@ -851,6 +946,21 @@ pub(super) fn nested_registered(
     authority: SnapshotId,
     wanted: RunId,
 ) -> Result<(SnapshotId, ContentRef), StoreError> {
+    let (id, reference) = nested_manifest(c, snapshot, wanted)?;
+    let missing:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_pins child WHERE child.snapshot=?1 AND NOT EXISTS(SELECT 1 FROM agent_history_snapshot_pins parent WHERE parent.snapshot=?2 AND parent.content_id=child.content_id))",params![id.to_string(),authority.to_string()],|r|r.get(0))?;
+    if missing {
+        return Err(invalid(
+            "nested snapshot payload closure was not copied into its actual parent",
+        ));
+    }
+    Ok((id, reference))
+}
+
+fn nested_manifest(
+    c: &Connection,
+    snapshot: SnapshotId,
+    wanted: RunId,
+) -> Result<(SnapshotId, ContentRef), StoreError> {
     let source = run_registered(c, snapshot, wanted)?;
     let reference = match source.spec.origin {
         RunOrigin::Imported { source } | RunOrigin::Forked { source, .. } => source,
@@ -864,12 +974,6 @@ pub(super) fn nested_registered(
     if !registered {
         return Err(invalid(
             "nested snapshot index missing; explicit snapshot rebuild required",
-        ));
-    }
-    let missing:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_pins child WHERE child.snapshot=?1 AND NOT EXISTS(SELECT 1 FROM agent_history_snapshot_pins parent WHERE parent.snapshot=?2 AND parent.content_id=child.content_id))",params![manifest.id.to_string(),authority.to_string()],|r|r.get(0))?;
-    if missing {
-        return Err(invalid(
-            "nested snapshot payload closure was not copied into its actual parent",
         ));
     }
     Ok((manifest.id, reference))

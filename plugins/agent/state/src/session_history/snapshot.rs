@@ -55,6 +55,7 @@ pub use install::{AdoptSnapshot, Adoption};
 pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;
 mod read;
+pub(crate) use read::imported_artifacts;
 #[cfg(test)]
 pub(crate) fn open_adopted_manifest_for_test(
     c: &rusqlite::Connection,

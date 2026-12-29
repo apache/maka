@@ -90,22 +90,25 @@ struct ImportFixture {
 impl ImportFixture {
     async fn open() -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
+        let root = RootOwner::create(
+            &temp.path().join("root"),
+            &RootNamespaces {
+                ownership: temp.path().join("ownership"),
+                control: temp.path().join("control"),
+            },
+        )
+        .unwrap();
+        Self::start(temp, root).await
+    }
+
+    async fn start(temp: tempfile::TempDir, root: RootOwner) -> Self {
         let source_root = temp.path().join("sources");
         let codex_dir = source_root.join(".codex");
         let workspace_dir = temp.path().join("workspace");
         std::fs::create_dir_all(codex_dir.join("sessions/2026/12")).expect("codex dir");
         std::fs::create_dir_all(&workspace_dir).expect("workspace dir");
 
-        let root = Arc::new(
-            RootOwner::create(
-                &temp.path().join("root"),
-                &RootNamespaces {
-                    ownership: temp.path().join("ownership"),
-                    control: temp.path().join("control"),
-                },
-            )
-            .expect("create root"),
-        );
+        let root = Arc::new(root);
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -123,6 +126,7 @@ impl ImportFixture {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let mut native = NativeRegistry::default();
+        maka_files_native::provide(&mut native).unwrap();
         crate::provide(
             &mut native,
             Arc::new(maka_providers::catalog::Catalog::new(
@@ -157,11 +161,34 @@ impl ImportFixture {
                     implementation: crate::IMPLEMENTATION.into(),
                 },
                 configuration: crate::configuration_schema().into(),
-                imports: BTreeMap::new(),
+                imports: BTreeMap::from([(
+                    "files".into(),
+                    Import {
+                        contract: maka_workspace_api::files::contract(),
+                        cardinality: Cardinality::One,
+                    },
+                )]),
                 exports: BTreeMap::from([(
                     crate::EXPORT.into(),
                     Export {
                         contract: crate::contract(),
+                        availability: Availability::Required,
+                    },
+                )]),
+            },
+        );
+        let files_pkg = package(
+            "test.files",
+            EntryDeclaration {
+                implementation: Implementation::Native {
+                    implementation: maka_workspace_api::files::IMPLEMENTATION.into(),
+                },
+                configuration: json!({"type":"object"}).into(),
+                imports: BTreeMap::new(),
+                exports: BTreeMap::from([(
+                    maka_workspace_api::files::EXPORT.into(),
+                    Export {
+                        contract: maka_workspace_api::files::contract(),
                         availability: Availability::Required,
                     },
                 )]),
@@ -192,8 +219,14 @@ impl ImportFixture {
                 0,
                 serde_json::from_value(json!({
                     "instances": {
+                        "files": {
+                            "key":Uuid::from_u128(0x1A03),
+                            "package":{"source":"pinned","package":files_pkg.application_ref()},
+                            "usePackage":"host"
+                        },
                         "agent": {
                             "key": AGENT_KEY,
+                            "bindings":{"files":[{"kind":"instance","path":["files"],"export":maka_workspace_api::files::EXPORT}]},
                             "package": { "source": "pinned", "package": agent_pkg.application_ref() },
                             "usePackage": "host",
                             "configuration": {
@@ -205,7 +238,9 @@ impl ImportFixture {
                                         "access": "workspace_write",
                                         "requestPermissions": false
                                     },
-                                    "tools": []
+                                    "tools": [{"name":"Read","nestable":true,"description":"Read a file or image",
+                                        "target":{"kind":"import","name":"files"},"method":"read",
+                                        "result":"image","confirmation":"preapproved"}]
                                 }
                             }
                         },
@@ -221,7 +256,7 @@ impl ImportFixture {
                 }))
                 .expect("application spec"),
                 vec![],
-                vec![agent_pkg, gateway_pkg],
+                vec![files_pkg, agent_pkg, gateway_pkg],
             )
             .await
             .expect("commit application");
@@ -232,7 +267,7 @@ impl ImportFixture {
                     "consumer": [GATEWAY_KEY],
                     "import": "agent",
                     "grant": {
-                        "methods": ["imports", "import", "importDirectories", "changeSession"],
+                        "methods": ["imports", "import", "importDirectories", "changeSession", "fork","send","work","workReadiness","observe"],
                         "recovery": true
                     }
                 }
@@ -1141,11 +1176,65 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
 
 #[tokio::test]
 async fn claude_code_files_that_a_tool_returned_are_copied() {
+    use crate::owner::driver_model::tests::{query, setup_connection, wait_run};
     use maka_agent_facts::{history_snapshot::ImportedPart, tool_output::ProjectionPart};
-    let fixture = ImportFixture::open().await;
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest, TurnPlan,
+    };
+    let image_id = Arc::new(std::sync::OnceLock::<String>::new());
+    let wanted = image_id.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _| {
+            if req.tools.iter().any(|tool| tool.name == "exec")
+                && !req.raw_body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["tool_call_id"] == "emit-imported-image")
+            {
+                let code = format!(
+                    "image(await tools.Read({{path:'maka://runtime/attachments/{}'}}));",
+                    wanted.get().unwrap()
+                );
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "emit-imported-image",
+                        "exec",
+                        json!({"code":code,"yield_time_ms":15000,"max_output_tokens":1000}),
+                    )
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::text("continued")
+        })
+        .start()
+        .await
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let connection = setup_connection(temp.path(), &mock.base_url(), 128000, true).await;
+    let root = RootOwner::open(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("ownership"),
+            control: temp.path().join("control"),
+        },
+    )
+    .unwrap();
+    let fixture = ImportFixture::start(temp, root).await;
     let source = fixture.source_root.join(".claude");
     std::fs::create_dir_all(source.join("projects/demo")).unwrap();
-    let file = |kind: &str, mime: &str| json!({"type": kind, "source": {"type": "base64", "media_type": mime, "data": "Ynl0ZXM="}});
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use maka_agent_facts::read::ReadInput;
+    use maka_agent_state::artifacts::{CopyArtifact, SessionScope};
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
+    let wav = STANDARD
+        .decode("UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YRAAAACAgYB/gIGAf4CBgH+AgYB/")
+        .unwrap();
+    let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] /Resources << >> >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n199\n%%EOF\n";
+    let file = |kind: &str, mime: &str, bytes: &[u8]| json!({"type": kind, "source": {"type": "base64", "media_type": mime, "data": STANDARD.encode(bytes)}});
     let mut parent = Value::Null;
     let mut chat = String::new();
     for (id, role, content) in [
@@ -1159,11 +1248,15 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
             "result",
             "user",
             json!([{"type": "tool_result", "tool_use_id": "read", "content": [
-                file("document", "application/pdf"),
-                file("image", "image/svg+xml"),
-                file("image", "image/PNG"),
+                file("document", "application/pdf", pdf),
+                file("image", "image/svg+xml", b"bytes"),
+                file("image", "image/PNG", &png),
+                file("audio", "audio/wav", &wav),
+                file("file", "text/plain", format!("{}second", "x".repeat(8000)).as_bytes()),
+                file("file", "video/mp4", b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"),
             ]}]),
         ),
+        ("later", "user", json!([file("image", "image/png", &png)])),
     ] {
         let row = json!({
             "type": role, "uuid": id, "parentUuid": parent, "sessionId": "files", "cwd": "/work",
@@ -1186,7 +1279,7 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
             }),
         )
         .await;
-    let (copied, _) = fixture
+    let (copied, revision) = fixture
         .copy_entry(
             saved["sources"][0]["id"].as_str().unwrap(),
             saved["revision"].as_u64().unwrap(),
@@ -1203,13 +1296,14 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
         .unwrap();
     let (_, snapshot) = fixture
         .state
-        .session_history(owner, copied.clone())
+        .session_history(owner.clone(), copied.clone())
         .captured_imported(request.id, CancellationToken::new())
         .await
         .unwrap()
         .unwrap();
     let model = snapshot.model_messages(None, 20).await.unwrap();
-    let (ordinal, message) = model.items.last().unwrap();
+    let (ordinal, message) = &model.items[2];
+    let late_id = model.items[3].1.media[0].clone();
     let part: ImportedPart = snapshot
         .with_imported_content(*ordinal, &message.parts[0], |reader| {
             Ok(serde_json::from_reader(reader))
@@ -1220,7 +1314,7 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
     let ImportedPart::ToolReturn { result, .. } = part else {
         panic!("not a tool result: {part:?}");
     };
-    assert_eq!(result.artifacts.len(), 3);
+    assert_eq!(result.artifacts.len(), 6);
     result.body.projection.validate(&copied).unwrap();
     let maka_agent_facts::tool_output::DurableToolProjection::Content { parts } =
         result.body.projection
@@ -1241,10 +1335,231 @@ async fn claude_code_files_that_a_tool_returned_are_copied() {
     assert_eq!(
         shown,
         [
-            "The tool returned a file (application/pdf, 5 bytes).",
+            "The tool returned a file (application/pdf, 342 bytes).",
             "The tool returned a file (image/svg+xml, 5 bytes).",
             "image/png",
+            "audio/wav",
+            "The tool returned a file (text/plain, 8006 bytes).",
+            "video/mp4",
         ]
     );
+    let store = fixture.state.artifacts();
+    let scope = |session: &str| SessionScope {
+        owner: owner.clone(),
+        session: session.into(),
+    };
+    let history = fixture.state.session_history(owner.clone(), copied.clone());
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
+        &history,
+        &history.capture().await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let position = maka_agent_facts::history::HistoryRowAddress::Imported {
+        path: tree.sources().next().unwrap().0.to_vec(),
+        snapshot: snapshot.id(),
+        message_ordinal: *ordinal,
+        part_ordinal: 0,
+    };
+    let fork = async |session: &str, revision: u64, position: Value| {
+        let reply = fixture.mutate("fork", json!({
+            "sessionId":session, "expectedRevision": revision, "position": position, "title":"Branch", "labels":[],
+        })).await;
+        assert_eq!(reply["kind"], "forked", "{reply}");
+        reply["session"]["id"].as_str().unwrap().to_owned()
+    };
+    let empty = fork(&copied, revision, json!({"kind":"start"})).await;
+    let branch = fork(
+        &copied,
+        revision,
+        json!({"kind":"through_source_turn", "position":position}),
+    )
+    .await;
+    image_id
+        .set(result.artifacts[2].artifact.id.clone())
+        .unwrap();
+    let sent = fixture
+        .mutate(
+            "send",
+            json!({"sessionId":branch,"message":"Show the imported image",
+        "backend":{"kind":"model","connectionId":connection,"modelId":"fixture-default"}}),
+        )
+        .await;
+    let message_id = sent["messageId"].as_str().expect("queued continuation");
+    wait_run(&fixture.services, &branch, message_id).await;
+    let work = query(
+        &fixture.services,
+        "work",
+        json!({"sessionId":branch, "target":{"kind":"message","messageId":message_id}}),
+    )
+    .await;
+    let run = serde_json::from_value(work["execution"]["runId"].clone()).unwrap();
+    let facts = fixture.state.history(run, 0, 128).await.unwrap();
+    let (cell_revision, observation) = facts
+        .iter()
+        .find_map(|fact| match &fact.fact {
+            maka_agent_facts::durable::Fact::Cell {
+                event: maka_agent_facts::cells::CellEvent::Completed { result, .. },
+            } => Some((fact.revision, result)),
+            _ => None,
+        })
+        .expect("completed image cell");
+    let live = fixture.state.session_history(owner.clone(), branch.clone());
+    let observed: Value = live
+        .with_content(&live.capture().await.unwrap(), run, observation, |reader| {
+            Ok(serde_json::from_reader(reader)?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        observed["content"][0]["image"]["ref"]["relativePath"], result.artifacts[2].artifact.id,
+        "{observed}"
+    );
+    let binding = store
+        .chunk(
+            maka_agent_state::artifacts::ArtifactScope {
+                owner: owner.clone(),
+                session: branch.clone(),
+                run,
+                through: cell_revision,
+            },
+            result.artifacts[2].artifact.id.clone(),
+            0,
+            1024,
+        )
+        .await
+        .unwrap()
+        .expect("Cell image binding");
+    assert_eq!(binding.bytes, png);
+    let observed = query(&fixture.services, "observe", json!({"sessionId":branch})).await;
+    let nested = fork(
+        &branch,
+        observed["session"]["revision"].as_u64().unwrap(),
+        json!({"kind":"end"}),
+    )
+    .await;
+    let id = |i: usize| result.artifacts[i].artifact.id.clone();
+    assert!(
+        store
+            .resolve(scope(&copied), late_id.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for session in [&branch, &nested] {
+        assert!(
+            store
+                .reference_descriptor(scope(session), late_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for session in [&copied, &branch, &nested] {
+        for (index, bytes) in [
+            (0, pdf.as_slice()),
+            (2, png.as_slice()),
+            (3, wav.as_slice()),
+        ] {
+            let record = store
+                .resolve(scope(session), id(index)[..16].into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.id, id(index));
+            assert_eq!(&record.session_id, session);
+            let chunk = store
+                .reference_chunk(scope(session), record.id, 1, 1024)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(chunk.bytes, &bytes[1..]);
+        }
+    }
+    assert!(store.resolve(scope(&empty), id(2)).await.unwrap().is_none());
+    assert!(
+        store
+            .reference_copy_source(scope(&empty), id(2))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get(scope(&nested), id(2)).await.unwrap().is_none());
+    let removed = fixture
+        .mutate(
+            "changeSession",
+            json!({
+                "sessionId":copied, "expectedRevision":revision, "action":"remove"
+            }),
+        )
+        .await;
+    assert_eq!(removed["kind"], "removed");
+    let (descriptor, bytes) = store
+        .with_reference_published_content(scope(&nested), id(0), |record, reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            (record.artifact.clone(), bytes)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(descriptor.session_id, nested);
+    assert_eq!(bytes, pdf);
+    let source = store
+        .reference_copy_source(scope(&nested), id(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let copy = store
+        .copy(CopyArtifact::new(source, scope(&empty), "send".into(), 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .chunk(scope(&empty), copy.artifact.id, 0, 1024)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        png
+    );
+    let read = async |index: usize, input: ReadInput, direct| {
+        maka_files_native::resource::read_attachment(
+            fixture.data.clone(),
+            owner.clone(),
+            nested.clone(),
+            id(index),
+            input.resolve().unwrap(),
+            direct,
+            &CancellationToken::new(),
+        )
+        .await
+    };
+    let input = |i| ReadInput {
+        path: format!("maka://runtime/attachments/{}", id(i)),
+        offset: None,
+        limit: None,
+    };
+    assert!(
+        matches!(read(0,input(0),true).await, Err(error) if error.to_string().contains("PDF attachments cannot be decoded"))
+    );
+    assert!(
+        matches!(read(2,input(2),true).await.unwrap(),maka_files_native::Output::MediaRef{reference,..} if reference.resource_ref() == Some(input(2).path))
+    );
+    assert!(
+        matches!(read(3,input(3),false).await.unwrap(),maka_files_native::Output::Audio{bytes,..} if bytes == wav)
+    );
+    assert!(
+        matches!(read(5, input(5), false).await, Err(error) if error.to_string().contains("Cross-session video attachments cannot be read"))
+    );
+    let page = input(4);
+    let maka_files_native::Output::Json(first) = read(4, page, false).await.unwrap() else {
+        panic!("expected text")
+    };
+    let next = serde_json::from_value(first["next"].clone()).unwrap();
+    let maka_files_native::Output::Json(second) = read(4, next, false).await.unwrap() else {
+        panic!("expected continuation")
+    };
+    assert!(second["content"].as_str().unwrap().contains("second"));
     fixture.shutdown().await;
 }
