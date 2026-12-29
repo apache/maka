@@ -88,7 +88,7 @@ import {
 } from '../../../../plugins/agent/conversations/ui/sessionPoolCore';
 import { dedupePromptHistory } from './promptHistory';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
-import { InlineCallout, RegionEmptyError } from './Feedback';
+import { EmptyStateCard, InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { toast } from './toastStore';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
@@ -376,6 +376,16 @@ export function createRoomWorkspace(options: {
   const installedRoomSpaces = signal<InstalledRoomSpaceOption[]>([]);
   const createSpace = signal<InstalledRoomSpaceOption | null>(null);
   const createIncludeChat = signal(true);
+  const createDirty = signal(false);
+  const createWorkspaceChanged = signal(false);
+  const createDraft = signal<{
+    title: string;
+    topic: string;
+    workspace: AgentWorkspaceSelection | null;
+    workspaceLabel: string;
+    space: InstalledRoomSpaceOption | null;
+    includeChat: boolean;
+  } | null>(null);
   const refreshInstalledSpaces = async () => {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
@@ -666,14 +676,62 @@ export function createRoomWorkspace(options: {
     }
   };
 
+  const saveCreateDraft = (): boolean => {
+    if (!createDirty()) return false;
+    const meaningful =
+      Boolean(createTitle().trim()) ||
+      Boolean(createTopic().trim()) ||
+      createWorkspaceChanged() ||
+      createSpace() !== null;
+    if (!meaningful) {
+      createDraft.set(null);
+      return false;
+    }
+    createDraft.set({
+      title: createTitle(),
+      topic: createTopic(),
+      workspace: createWorkspace(),
+      workspaceLabel: createWorkspaceLabel(),
+      space: createSpace(),
+      includeChat: createIncludeChat(),
+    });
+    return true;
+  };
+
+  const closeCreate = () => {
+    if (createBusy()) return;
+    if (saveCreateDraft()) {
+      toast.show({
+        id: 'room.new.draft-saved',
+        tone: 'info',
+        message: tr('Draft saved'),
+      });
+    }
+    creating.set(false);
+  };
+
   const newRoom = () => {
     options.closeNavigation();
     error.set('');
+    void refreshInstalledSpaces();
+    createDirty.set(false);
+    createWorkspaceChanged.set(false);
+    const draft = createDraft();
+    if (draft) {
+      createTitle.set(draft.title);
+      createTopic.set(draft.topic);
+      createWorkspace.set(draft.workspace);
+      createWorkspaceLabel.set(draft.workspaceLabel);
+      createSpace.set(draft.space);
+      createIncludeChat.set(draft.includeChat);
+      choosingWorkspace.set(false);
+      creating.set(true);
+      return;
+    }
     createTitle.set('');
     createTopic.set('');
     createSpace.set(null);
     createIncludeChat.set(true);
-    void refreshInstalledSpaces();
     const currentAgent = options.agentSession();
     const currentId = currentRoomId();
     const currentRoom = currentId ? known().get(currentId) : undefined;
@@ -751,6 +809,9 @@ export function createRoomWorkspace(options: {
       if (!alive) return;
       remember([result.session]);
       batch(() => {
+        createDraft.set(null);
+        createDirty.set(false);
+        createWorkspaceChanged.set(false);
         creating.set(false);
         choosingWorkspace.set(false);
       });
@@ -1437,18 +1498,32 @@ export function createRoomWorkspace(options: {
       <View style={{ flex: 1, minHeight: 0 }}>
         <If when={selected() === null}>
           <Header title={title()} browser={options.browser()} commands={() => {}} />
-          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 }}>
-            <Icon name="rooms" size={32} color={C.muted} />
-            <Button
-              accessibilityLabel={tr('New room')}
-              onPress={newRoom}
-              style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              surface="filled"
-              fill={C.surface}
+          <EmptyStateCard
+            icon="rooms"
+            title={tr('No rooms yet')}
+            detail={tr(
+              'Create a room to collaborate with people and agents, or join an existing room.',
+            )}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+              }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
-            </Button>
-          </View>
+              <ActionButton label={tr('New room')} icon="plus" tone="primary" onPress={newRoom} />
+              <ActionButton
+                label={tr('Join room')}
+                onPress={() => {
+                  options.closeNavigation();
+                  openRoomJoin();
+                }}
+              />
+            </View>
+          </EmptyStateCard>
         </If>
         <View
           style={{
@@ -1563,9 +1638,7 @@ export function createRoomWorkspace(options: {
         open={creating() && !choosingWorkspace()}
         size="form"
         onOpen={() => createInput?.focus()}
-        onCancel={() => {
-          if (!createBusy()) creating.set(false);
-        }}
+        onCancel={closeCreate}
       >
         <DialogHeader title={tr('New room')} />
         <View style={{ gap: 10 }}>
@@ -1576,7 +1649,10 @@ export function createRoomWorkspace(options: {
               createInput = node;
             }}
             value={createTitle()}
-            onChange={({ value }) => createTitle.set(value)}
+            onChange={({ value }) => {
+              createTitle.set(value);
+              createDirty.set(true);
+            }}
             onSubmit={() => void submitCreate()}
             style={{
               ...inputTextStyle,
@@ -1593,7 +1669,10 @@ export function createRoomWorkspace(options: {
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={createTopic()}
-            onChange={({ value }) => createTopic.set(value)}
+            onChange={({ value }) => {
+              createTopic.set(value);
+              createDirty.set(true);
+            }}
             onSubmit={() => void submitCreate()}
             style={{
               ...captionTextStyle,
@@ -1606,16 +1685,50 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={{ borderColor: C.accent }}
           />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Icon name="folder" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
-              {createWorkspaceLabel() || tr('Choose workspace')}
+          <View style={{ gap: 4 }}>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.secondary,
+                fontWeight: fontWeights.medium,
+              }}
+            >
+              {tr('Workspace')}
             </Text>
             <Button
-              accessibilityLabel={tr('Change workspace')}
+              accessibilityLabel={tr(createWorkspace() ? 'Change workspace' : 'Choose workspace')}
               onPress={() => choosingWorkspace.set(true)}
-              style={controlStyle()}
+              style={{
+                width: '100%',
+                minHeight: 42,
+                paddingHorizontal: 10,
+                paddingVertical: 9,
+                borderRadius: inputBorderRadius(),
+                borderWidth: lineWidth(),
+                borderColor: createWorkspace() ? C.line : C.lineSoft,
+                backgroundColor: C.raised,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              hoverStyle={{ borderColor: C.accent }}
+              activeStyle={{ backgroundColor: stateLayer('press') }}
+              focusStyle={{ borderColor: C.accent }}
             >
+              <Icon name="folder" size={16} color={C.secondary} />
+              <Text
+                style={[
+                  {
+                    ...bodyTextStyle,
+                    color: createWorkspace() ? C.text : C.muted,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {createWorkspaceLabel() || tr('Choose workspace')}
+              </Text>
               <Text style={{ ...captionTextStyle, color: C.accentText }}>
                 {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
               </Text>
@@ -1628,6 +1741,7 @@ export function createRoomWorkspace(options: {
               includeChat={createIncludeChat}
               onSelect={(option) => {
                 createSpace.set(option);
+                createDirty.set(true);
                 if (option) {
                   createIncludeChat.set(
                     option.defaultCompanionSpaces.length === 0 ||
@@ -1635,7 +1749,10 @@ export function createRoomWorkspace(options: {
                   );
                 }
               }}
-              onIncludeChatChange={(next) => createIncludeChat.set(next)}
+              onIncludeChatChange={(next) => {
+                createIncludeChat.set(next);
+                createDirty.set(true);
+              }}
             />
           </If>
         </View>
@@ -1646,7 +1763,7 @@ export function createRoomWorkspace(options: {
           <ActionButton
             label={tr('Cancel')}
             tone="quiet"
-            onPress={() => creating.set(false)}
+            onPress={closeCreate}
             disabled={createBusy()}
           />
           <ActionButton
@@ -1668,6 +1785,8 @@ export function createRoomWorkspace(options: {
           }}
           create={async (workspace) => {
             createWorkspace.set(workspace);
+            createWorkspaceChanged.set(true);
+            createDirty.set(true);
             if ('path' in workspace && typeof workspace.path === 'string') {
               createWorkspaceLabel.set(workspaceTailName(workspace.path));
             }

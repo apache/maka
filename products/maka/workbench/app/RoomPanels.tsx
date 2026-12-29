@@ -55,6 +55,7 @@ import {
 } from './RoomAvatar';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
+import { EmptyStateCard } from './Feedback';
 import { InteractionAction } from './InteractionComposer';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
@@ -77,6 +78,7 @@ import {
 } from './roomMessage';
 import { useBreathingStyle } from './roomMotion';
 import {
+  ActionButton,
   Button,
   bodyTextStyle,
   dropdownMotionProps,
@@ -1091,56 +1093,29 @@ export function RoomEmptySeating(props: {
 }) {
   const active = () => props.members().filter((m) => !m.unavailable && !m.archived);
   return (
-    <View
-      style={{
-        alignItems: 'center',
-        justifyContent: 'center',
-        paddingVertical: 72,
-        gap: 14,
-      }}
+    <EmptyStateCard
+      icon="conversation"
+      title={tr('No messages yet')}
+      detail={tr('Add members or send a message to start the conversation.')}
+      maxWidth={420}
+      style={{ flex: 0, paddingVertical: 40 }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-        <If
-          when={active().length > 0}
-          else={
-            <Each of={[0, 1, 2]} key={(i) => i}>
-              {() => (
-                <Button
-                  accessibilityLabel={tr('Room members')}
-                  onPress={props.onOpenMembers}
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: radius(PILL),
-                    borderWidth: lineWidth(),
-                    borderStyle: 'dashed',
-                    borderColor: C.line,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover'), borderColor: C.accent }}
-                  activeStyle={{ backgroundColor: stateLayer('press'), borderColor: C.accent }}
-                >
-                  <Icon name="plus" size={14} color={C.muted} />
-                </Button>
-              )}
-            </Each>
-          }
-        >
+      <If when={active().length > 0}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
           <Each of={active().slice(0, 6)} key={roomMemberId}>
             {(member) => (
               <Button
                 accessibilityLabel={props.name(roomMemberId(member()))}
                 tooltip={textTooltip(() => props.name(roomMemberId(member())))}
                 onPress={() => props.onOpenAgent(roomMemberId(member()))}
-                style={{ borderRadius: 19, overflow: 'hidden' }}
+                style={{ borderRadius: 22, overflow: 'hidden' }}
                 hoverStyle={{ opacity: 0.9 }}
                 activeStyle={{ opacity: 0.78 }}
               >
                 <RoomAvatar
                   id={() => roomMemberId(member())}
                   name={() => props.name(roomMemberId(member()))}
-                  size={38}
+                  size={44}
                   fontSize={fontSizes.title}
                   fontWeight={fontWeights.medium}
                   sessionId={props.sessionId}
@@ -1149,10 +1124,17 @@ export function RoomEmptySeating(props: {
               </Button>
             )}
           </Each>
-        </If>
-      </View>
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Take a seat hint')}</Text>
-    </View>
+        </View>
+      </If>
+      <If when={active().length === 0}>
+        <ActionButton
+          label={tr('Add member')}
+          icon="plus"
+          tone="primary"
+          onPress={props.onOpenMembers}
+        />
+      </If>
+    </EmptyStateCard>
   );
 }
 

@@ -21,7 +21,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   canBulkClearFinishedAutomations,
+  createEditorDraft,
   hasActiveAutomationSearch,
+  parseStoredAutomationDraft,
+  restorableAutomationDraft,
   shouldResetClearFinishedConfirmation,
 } from '../app/automationsCore.ts';
 
@@ -106,4 +109,34 @@ test('Automations bulk clear-finished is disabled during active search and reset
     }),
     false,
   );
+});
+
+test('Automation editor drafts round-trip and only restore for the same target and revision', () => {
+  const draft = createEditorDraft(null, 'sess-1', 'UTC', 1_800_000_000_000, 'create');
+  const record = {
+    rootId: 'root-1',
+    mode: 'create',
+    taskId: null,
+    taskRevision: null,
+    draft: { ...draft, title: 'Daily review', intentBody: 'Summarize changes' },
+  };
+
+  const parsed = parseStoredAutomationDraft(JSON.stringify(record));
+  assert.equal(parsed?.draft.title, 'Daily review');
+  assert.equal(
+    restorableAutomationDraft(parsed, 'root-1', 'create', null, null)?.intentBody,
+    'Summarize changes',
+  );
+  assert.equal(restorableAutomationDraft(parsed, 'root-2', 'create', null, null), null);
+  assert.equal(restorableAutomationDraft(parsed, 'root-1', 'edit', null, null), null);
+
+  const editRecord = { ...record, mode: 'edit', taskId: 'task-1', taskRevision: 4 };
+  const editParsed = parseStoredAutomationDraft(JSON.stringify(editRecord));
+  assert.equal(
+    restorableAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 4)?.title,
+    'Daily review',
+  );
+  assert.equal(restorableAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 5), null);
+  assert.equal(parseStoredAutomationDraft('{broken'), null);
+  assert.equal(parseStoredAutomationDraft(null), null);
 });

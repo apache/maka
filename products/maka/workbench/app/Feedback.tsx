@@ -62,6 +62,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  titleTextStyle,
   fontSizes,
   fontWeights,
   COMPOSER_TRAY_INSET,
@@ -927,6 +928,73 @@ export function RegionEmptyError(props: {
           </Each>
         </View>
       </If>
+    </View>
+  );
+}
+
+/**
+ * Centered card for an empty pane or room: keeps a calm visual anchor and room for actions
+ * instead of leaving a lone icon and one caption in a large blank area.
+ */
+export function EmptyStateCard(props: {
+  icon: Parameters<typeof Icon>[0]['name'];
+  title: string;
+  detail?: string;
+  maxWidth?: number;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 24,
+        ...props.style,
+      }}
+    >
+      <View
+        style={{
+          width: '100%',
+          maxWidth: props.maxWidth ?? 440,
+          alignItems: 'center',
+          gap: 14,
+          paddingHorizontal: 24,
+          paddingVertical: 24,
+          borderRadius: radius(16),
+          backgroundColor: C.panel,
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
+        }}
+      >
+        <View
+          style={{
+            width: 52,
+            height: 52,
+            borderRadius: radius(14),
+            backgroundColor: C.raised,
+            borderWidth: lineWidth(),
+            borderColor: C.lineSoft,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name={props.icon} size={24} color={C.secondary} />
+        </View>
+        <View style={{ alignItems: 'center', gap: 6, maxWidth: 360 }}>
+          <Text style={{ ...titleTextStyle, color: C.text, textAlign: 'center' }}>
+            {props.title}
+          </Text>
+          <If when={Boolean(props.detail)}>
+            <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+              {props.detail}
+            </Text>
+          </If>
+        </View>
+        {props.children}
+      </View>
     </View>
   );
 }

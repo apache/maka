@@ -26,6 +26,7 @@ import {
   platform,
   Scroll,
   signal,
+  Storage,
   Text,
   View,
   windowSize,
@@ -72,6 +73,8 @@ import {
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  parseStoredAutomationDraft,
+  restorableAutomationDraft,
   shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
@@ -82,6 +85,7 @@ import {
   type EditorDraft,
   type IntervalUnit,
   type RepeatKind,
+  type StoredAutomationDraft,
   type TriggerKind,
 } from './automationsCore';
 import { useHost } from './host';
@@ -90,7 +94,8 @@ import { LoadingIndicator } from './Loading';
 import { appUpdater } from './appUpdater';
 import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
-import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
+import { EmptyStateCard } from './Feedback';
+import { SettingsSwitchControl } from './SettingsPage';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, isObservationCancelled, message, renderText } from './text';
 import { toast } from './toastStore';
@@ -128,6 +133,8 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+const AUTOMATION_DRAFT_KEY = 'maka.automations.editorDraft.v1';
+let automationDraftWrite: Promise<unknown> = Promise.resolve();
 
 export type AutomationsProps = {
   selected(): string | null;
@@ -2597,7 +2604,6 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
-  const pendingDiscard = signal<{ run: () => void; cancel?: () => void } | null>(null);
   // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
   const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
@@ -2633,13 +2639,31 @@ export function Automations(props: AutomationsProps) {
 
   cleanup(() => {
     alive = false;
-    const pendingPrompt = pendingDiscard();
-    if (pendingPrompt) {
-      pendingDiscard.set(null);
-      pendingPrompt.cancel?.();
-    }
     props.registerLeaveGuard?.(null);
   });
+
+  const writeAutomationDraft = (current: EditorSession, draft: EditorDraft): Promise<boolean> => {
+    const record: StoredAutomationDraft = {
+      rootId: host.rootId,
+      mode: current.mode,
+      taskId: current.detail?.task.id ?? null,
+      taskRevision: current.detail?.revision ?? null,
+      draft: { ...draft },
+    };
+    return Storage.setItem(AUTOMATION_DRAFT_KEY, JSON.stringify(record)).then(
+      () => true,
+      (reason) => {
+        console.warn('Could not save automation draft:', reason);
+        return false;
+      },
+    );
+  };
+
+  const clearAutomationDraft = () => {
+    automationDraftWrite = Storage.removeItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+      console.warn('Could not clear automation draft:', reason);
+    });
+  };
 
   const fetchRemainingPages = async (
     initialRows: AgentScheduledSummary[],
@@ -2966,28 +2990,18 @@ export function Automations(props: AutomationsProps) {
     })();
   });
 
-  const guardDirty = (action: () => void, onCancel?: () => void): boolean => {
+  const guardDirty = (action: () => void): boolean => {
     const current = editor();
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
-      const previous = pendingDiscard();
-      if (previous) {
-        pendingDiscard.set(null);
-        previous.cancel?.();
-      }
-      pendingDiscard.set({
-        run: () => {
-          pendingDiscard.set(null);
-          editor.set(null);
-          editorDraft.set(null);
-          actionError.set('');
-          saveConflict.set(false);
-          invalidateScriptTest();
-          action();
-        },
-        cancel: onCancel,
+      const snapshot = { ...draft };
+      automationDraftWrite = writeAutomationDraft(current, snapshot).then((ok) => {
+        toast.show({
+          id: 'automations.draft-saved',
+          tone: ok ? 'info' : 'danger',
+          message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
+        });
       });
-      return false;
     }
     action();
     return true;
@@ -3021,8 +3035,24 @@ export function Automations(props: AutomationsProps) {
       loaded?.task.effect.target.sessionId ?? props.sessionFilter() ?? props.selected();
     await ensureSessionLoaded(defaultSession);
     if (!alive) return;
+    await automationDraftWrite;
+    if (!alive) return;
+    const saved = parseStoredAutomationDraft(
+      await Storage.getItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+        console.warn('Could not read automation draft:', reason);
+        return null;
+      }),
+    );
+    if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);
-    editorDraft.set({ ...initial });
+    const restored = restorableAutomationDraft(
+      saved,
+      host.rootId,
+      mode,
+      loaded?.task.id ?? null,
+      loaded?.revision ?? null,
+    );
+    editorDraft.set(restored ? { ...initial, ...restored } : { ...initial });
     editor.set({ mode, detail: loaded, initial });
   };
 
@@ -3057,6 +3087,7 @@ export function Automations(props: AutomationsProps) {
   const handleSave = async (change: AgentScheduleChange) => {
     const result = await runChange(change);
     if (!result || result.kind !== 'committed') return false;
+    clearAutomationDraft();
     editor.set(null);
     editorDraft.set(null);
     selectedId.set(result.taskId);
@@ -3430,7 +3461,25 @@ export function Automations(props: AutomationsProps) {
               </If>
 
               <If when={!loading() && filteredTasks().length === 0 && !listError()}>
-                <View style={{ padding: 24, alignItems: 'center', gap: 8 }}>
+                <View style={{ padding: 24, alignItems: 'center', gap: 10 }}>
+                  <View
+                    style={{
+                      width: 40,
+                      height: 40,
+                      borderRadius: radius(12),
+                      backgroundColor: C.raised,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon
+                      name={search().trim() ? 'search' : 'activity'}
+                      size={18}
+                      color={C.muted}
+                    />
+                  </View>
                   <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
                     {search().trim()
                       ? tr('No matching automations')
@@ -3438,6 +3487,13 @@ export function Automations(props: AutomationsProps) {
                         ? tr('No finished automations')
                         : tr('No automations yet')}
                   </Text>
+                  <If when={Boolean(search().trim())}>
+                    <ActionButton
+                      label={tr('Clear search')}
+                      tone="quiet"
+                      onPress={() => search.set('')}
+                    />
+                  </If>
                 </View>
               </If>
 
@@ -3694,19 +3750,15 @@ export function Automations(props: AutomationsProps) {
             </If>
 
             <If when={!editor() && !selectedSummary() && !loading()}>
-              <View
-                style={{
-                  flex: 1,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 32,
-                  gap: 12,
-                }}
+              <EmptyStateCard
+                icon="activity"
+                title={tr(counts().all === 0 ? 'No automations yet' : 'Select an automation')}
+                detail={
+                  counts().all === 0
+                    ? tr('Create an automation to run a prompt or script automatically.')
+                    : undefined
+                }
               >
-                <Icon name="activity" color={C.muted} size={28} />
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                  {tr(counts().all === 0 ? 'No automations yet' : 'Select an automation')}
-                </Text>
                 <If when={counts().all === 0}>
                   <ActionButton
                     label={tr('New automation')}
@@ -3715,25 +3767,11 @@ export function Automations(props: AutomationsProps) {
                     onPress={() => void openEditor('create')}
                   />
                 </If>
-              </View>
+              </EmptyStateCard>
             </If>
           </View>
         </If>
       </View>
-
-      <If when={pendingDiscard()}>
-        {(proceed) => (
-          <SettingsDiscard
-            name={editorDraft()?.title.trim() || undefined}
-            onDiscard={() => proceed().run()}
-            onKeep={() => {
-              const current = pendingDiscard();
-              pendingDiscard.set(null);
-              current?.cancel?.();
-            }}
-          />
-        )}
-      </If>
     </View>
   );
 }
