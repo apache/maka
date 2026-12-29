@@ -24,6 +24,7 @@ import {
   effect,
   keyboardFrame,
   mount,
+  platform,
   reduceMotion,
   safeArea,
   Scroll,
@@ -101,6 +102,10 @@ type ConsoleSection = 'fleet' | 'config' | 'storage';
 type AppSurface = 'chat' | ConsoleSection;
 
 const COMPACT_BREAKPOINT = 768;
+const TOUCH_CONSOLE_ACTION_STYLE =
+  platform.idiom === 'phone' || platform.idiom === 'pad'
+    ? { minHeight: 36, height: 36, paddingVertical: 0 }
+    : undefined;
 
 function ConsoleSidebarRow(props: {
   icon: Parameters<typeof Icon>[0]['name'];
@@ -485,6 +490,7 @@ export default function App() {
                               label={tr('Sign out')}
                               tone="quiet"
                               onPress={handleSignOut}
+                              style={TOUCH_CONSOLE_ACTION_STYLE}
                             />
                           </View>
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -495,6 +501,7 @@ export default function App() {
                                   selected={surface() === item().id}
                                   tone={surface() === item().id ? undefined : 'quiet'}
                                   onPress={() => navigate(item().id)}
+                                  style={TOUCH_CONSOLE_ACTION_STYLE}
                                 />
                               )}
                             </Each>

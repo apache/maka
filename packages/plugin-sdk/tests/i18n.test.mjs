@@ -34,3 +34,18 @@ test('invalidate rebuilds a lazily filled locale layer', () => {
   i18n.invalidate('ja');
   assert.equal(i18n.t('ja', 'hello'), 'こんにちは');
 });
+
+test('invalidate refreshes overlays when a fallback layer changes', () => {
+  let zhTW = { hello: '你好', bye: '再見' };
+  let zhHK = { bye: '再見' };
+  const bundle = { en: { hello: 'Hello', bye: 'Bye' } };
+  Object.defineProperty(bundle, 'zh-TW', { enumerable: true, get: () => zhTW });
+  Object.defineProperty(bundle, 'zh-HK', { enumerable: true, get: () => zhHK });
+  const i18n = createI18n(bundle);
+
+  assert.equal(i18n.t('zh-HK', 'hello'), '你好');
+  zhTW = { hello: '哈囉', bye: '再見' };
+  i18n.invalidate('zh-TW');
+  assert.equal(i18n.t('zh-HK', 'hello'), '哈囉');
+  assert.equal(i18n.t('zh-HK', 'bye'), '再見');
+});
