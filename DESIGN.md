@@ -94,7 +94,7 @@ One 240 pt inset sidebar stays in place as the main page changes. Search and Bak
 
 ### Baka identity
 
-The optional `38 pt` avatar overlaps the capsule by `6 pt` on one computer and `8 pt` on multiple computers. The body is `32 pt` or `42 pt` tall respectively. Only its background uses masked `4 px` blur, a hairline, a top inset highlight and a soft shadow. Light mode uses 14% white tint, 6% black border and 55% white highlight. Dark mode uses 22% `rgb(20, 20, 24)` tint, 10% white border and 14% white highlight. Keep the avatar sharp and give the text enough local backing to maintain 4.5:1 contrast over images and code.
+The optional `38 pt` avatar overlaps the capsule by `6 pt` on one computer and `8 pt` on multiple computers. The body is `32 pt` or `42 pt` tall respectively. Only its background uses masked `4 px` blur, a single uniform tint, a hairline, a top inset highlight and a soft shadow, with no inner pill behind the label. Light mode uses 50% white tint, 6% black border and 55% white highlight; dark mode uses 59% `rgb(20, 20, 24)` tint, 10% white border and 14% white highlight so single-layer glass keeps at least 4.5:1 text contrast even over bright images and scrolled prose. Keep the avatar sharp, keep the outer trigger `surface="bare"` so hover never paints a rectangle behind the avatar, and apply restrained tint and border feedback on the capsule body itself.
 
 Chat fades only the first `32 pt` of the list. Initial placement, search and turn jumps clear the full capsule by `6 pt`. Trajectory keeps the capsule and board toggle mounted, aligns the named return action across from the toggle and reserves the same space above its toolbar. Only the name may truncate.
 

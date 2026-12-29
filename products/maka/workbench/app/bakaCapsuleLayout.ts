@@ -44,6 +44,24 @@ export function bakaCapsuleLayout(work: BakaWorkbench, rootId: string) {
 
 export function bakaCapsuleColors(dark: boolean) {
   return dark
-    ? { tint: '#14141838', labelBackground: '#00000078', text: '#fffffff7' }
-    : { tint: '#ffffff24', labelBackground: '#ffffff70', text: '#000000eb' };
+    ? {
+        tint: '#14141897',
+        hoverTint: '#24262fa3',
+        activeTint: '#2e313cac',
+        border: '#ffffff1a',
+        hoverBorder: '#ffffff2e',
+        activeBorder: '#ffffff3b',
+        highlight: '#ffffff24',
+        text: '#fffffff7',
+      }
+    : {
+        tint: '#ffffff80',
+        hoverTint: '#f2f4f894',
+        activeTint: '#e6ebf2a3',
+        border: '#0000000f',
+        hoverBorder: '#0000001f',
+        activeBorder: '#00000029',
+        highlight: '#ffffff8c',
+        text: '#000000eb',
+      };
 }
