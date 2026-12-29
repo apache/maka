@@ -289,4 +289,22 @@ test('slicePreviewTailForViewport keeps live CJK and Latin unstableTail visible 
   assert.ok(slicedLatin.stableText.startsWith('…'));
   assert.equal(slicedLatin.unstableTail, liveLatinTail);
   assert.ok(slicedLatin.stableText.length < longLatinStable.length);
+
+  // Word-boundary head trimming must advance to whitespace, never split on literal letter 's'
+  const wordsWithS = 'alpha beta gamma delta epsilon six seven eight nine ten eleven twelve';
+  const slicedS = slicePreviewTailForViewport(wordsWithS, ' tail', {
+    widthPx: 200,
+    fontSizePx: 13,
+    maxLines: 2,
+  });
+  assert.equal(slicedS.headTrimmed, true);
+  assert.ok(slicedS.stableText.startsWith('…'));
+  assert.equal(slicedS.unstableTail, ' tail');
+  const firstToken = slicedS.stableText.slice(1).split(' ')[0];
+  assert.ok(
+    wordsWithS.split(' ').includes(firstToken),
+    `expected whole word after ellipsis, got "${firstToken}" in "${slicedS.stableText}"`,
+  );
+  assert.ok(!slicedS.stableText.startsWith('…ilon'));
+  assert.ok(!slicedS.stableText.startsWith('…ix'));
 });

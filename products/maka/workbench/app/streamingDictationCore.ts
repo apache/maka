@@ -607,9 +607,9 @@ export function slicePreviewTailForViewport(
   ) {
     const limit = Math.min(stableChars.length, start + 12);
     for (let i = start; i < limit; i++) {
-      if (/s/.test(stableChars[i]!)) {
+      if (/\s/.test(stableChars[i]!)) {
         let nextWord = i + 1;
-        while (nextWord < stableChars.length && /s/.test(stableChars[nextWord]!)) {
+        while (nextWord < stableChars.length && /\s/.test(stableChars[nextWord]!)) {
           nextWord += 1;
         }
         start = nextWord;
