@@ -110,6 +110,30 @@ test('extendWorkspaceTrail appends relative descendants and falls back for unrel
   );
   assert.equal(joinWorkspacePath('/Users/alice', 'project'), '/Users/alice/project');
   assert.equal(joinWorkspacePath('/Users/alice', '\\draft'), '/Users/alice/\\draft');
+  assert.equal(joinWorkspacePath('/tmp/reports\\', 'draft'), '/tmp/reports\\/draft');
+  assert.deepEqual(
+    extendWorkspaceTrail(
+      [
+        { name: '/', path: '/' },
+        { name: 'tmp', path: '/tmp' },
+        { name: 'reports\\', path: '/tmp/reports\\' },
+      ],
+      '/tmp/reports\\',
+      '/tmp/reports\\/draft',
+    ),
+    [
+      { name: '/', path: '/' },
+      { name: 'tmp', path: '/tmp' },
+      { name: 'reports\\', path: '/tmp/reports\\' },
+      { name: 'draft', path: '/tmp/reports\\/draft' },
+    ],
+  );
+  assert.deepEqual(workspacePathTrail('/tmp/reports\\/draft'), [
+    { name: '/', path: '/' },
+    { name: 'tmp', path: '/tmp' },
+    { name: 'reports\\', path: '/tmp/reports\\' },
+    { name: 'draft', path: '/tmp/reports\\/draft' },
+  ]);
   assert.equal(
     joinWorkspacePath('C:\\Users\\alice', 'project/sub'),
     'C:\\Users\\alice\\project\\sub',

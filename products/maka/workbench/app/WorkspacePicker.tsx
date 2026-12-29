@@ -182,6 +182,7 @@ export function WorkspacePicker(props: {
   );
   const recursive = signal<RecursiveSearch | null>(null);
   const searchRetry = signal(0);
+  const directoriesOnlyByTarget = new Map<string, boolean>();
   let searchGeneration = 0;
   const asRows = (
     items: readonly AgentDirectory[],
@@ -330,6 +331,10 @@ export function WorkspacePicker(props: {
     if (!value || pasted || !directoryPath || typeof subscribe !== 'function') return;
     let live = true;
     let stream: CandidateSubscription | null = null;
+    const targetKey = props.targets
+      ? ((activeTarget() as WorkspacePickerTarget | undefined)?.rootId ?? '')
+      : '';
+    let directoriesOnly = directoriesOnlyByTarget.get(targetKey) !== false;
     const update = (state: RecursiveSearch) => {
       if (live && generation === searchGeneration) recursive.set(state);
     };
@@ -340,12 +345,27 @@ export function WorkspacePicker(props: {
     });
     void (async () => {
       try {
-        const sub = await subscribe({
-          target: { kind: 'draft', workspace: { kind: 'directory', path: directoryPath } },
+        const request = {
+          target: {
+            kind: 'draft' as const,
+            workspace: { kind: 'directory' as const, path: directoryPath },
+          },
           directory: null,
           query: value,
-          directoriesOnly: true,
-        });
+        };
+        let sub: CandidateSubscription | undefined;
+        if (directoriesOnly) {
+          try {
+            sub = await subscribe({ ...request, directoriesOnly: true });
+          } catch (reason) {
+            if (!live || generation !== searchGeneration) throw reason;
+          }
+        }
+        if (!sub) {
+          sub = await subscribe(request);
+          if (live && generation === searchGeneration)
+            directoriesOnlyByTarget.set(targetKey, false);
+        }
         if (!live || generation !== searchGeneration) {
           await sub.close();
           return;

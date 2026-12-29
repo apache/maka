@@ -91,7 +91,7 @@ export function joinWorkspacePath(base: string, relative: string): string {
   const rest = windows
     ? relative.replace(/^[\\/]+/, '').replace(/\//g, '\\')
     : relative.replace(/^\/+/, '');
-  if (base.endsWith('/') || base.endsWith('\\')) return base + rest;
+  if (base.endsWith('/') || (windows && base.endsWith('\\'))) return base + rest;
   const separator =
     base.startsWith('/') || base === '~' || base.startsWith('~/') ? '/' : windows ? '\\' : '/';
   return base + separator + rest;
