@@ -107,6 +107,11 @@ export async function replaceBrowserHash(
   options?: { history?: 'push' },
 ): Promise<void> {
   if (!canCall()) return;
+  // UrlScheme commits history on a later task, so an awaited replace must use the host call.
+  if (!options?.history) {
+    await nshHost.call('hashReplace', { hash });
+    return;
+  }
   const current = UrlScheme.url();
   if (!current) {
     await nshHost.call('hashReplace', { hash });
@@ -114,7 +119,7 @@ export async function replaceBrowserHash(
   }
   const url = new URL(current);
   url.hash = hash;
-  UrlScheme.setUrl(url.href, options?.history ? { history: options.history } : undefined);
+  UrlScheme.setUrl(url.href, { history: options.history });
 }
 
 export function onBrowserEvent(event: string, listener: (payload: unknown) => void): () => void {
