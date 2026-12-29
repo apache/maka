@@ -33,9 +33,9 @@ const BATCH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Key {
-    updated_at: u64,
-    id: String,
+pub(super) struct Key {
+    pub updated_at: u64,
+    pub id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,37 +45,53 @@ struct Cursor {
     key: Key,
 }
 
-/// Lists root sessions in an explicitly authorized OpenCode database. Keysets
-/// bind the source and query; they do not freeze a live source between pages.
+/// Binds page positions to one source and query. It doesn't freeze a live source.
+pub(super) struct Keyset(String);
+
+impl Keyset {
+    pub fn new(adapter: &str, path: &str, query: &Query) -> Result<Self, Error> {
+        let encoded = serde_json::to_vec(&(
+            adapter,
+            path,
+            &query.cwd,
+            &query.text,
+            query.include_archived,
+        ))
+        .map_err(|_| Error::Invalid("invalid catalog query"))?;
+        Ok(Self(hex::encode(Sha256::digest(encoded))))
+    }
+
+    pub fn position(&self, query: &Query) -> Result<Option<Key>, Error> {
+        let Some(cursor) = &query.cursor else {
+            return Ok(None);
+        };
+        let cursor: Cursor =
+            serde_json::from_str(cursor).map_err(|_| Error::Invalid("invalid catalog cursor"))?;
+        if cursor.query != self.0 || cursor.key.updated_at > 9_007_199_254_740_991 {
+            return Err(Error::Invalid("catalog cursor belongs to another query"));
+        }
+        identity(&cursor.key.id)?;
+        Ok(Some(cursor.key))
+    }
+
+    pub fn cursor(&self, key: Key) -> Result<String, Error> {
+        serde_json::to_string(&Cursor {
+            query: self.0.clone(),
+            key,
+        })
+        .map_err(|_| Error::Invalid("invalid catalog cursor"))
+    }
+}
+
+/// Lists root sessions in an explicitly authorized OpenCode database.
 pub async fn opencode(
     views: &(impl crate::access::ReadSource + ?Sized),
     path: String,
     query: Query,
 ) -> Result<Page, Error> {
     let query = prepare(query)?;
-    let hash = hex::encode(Sha256::digest(
-        serde_json::to_vec(&(
-            "opencode",
-            &path,
-            &query.cwd,
-            &query.text,
-            query.include_archived,
-        ))
-        .map_err(|_| Error::Invalid("invalid catalog query"))?,
-    ));
-    let mut after = query
-        .cursor
-        .as_ref()
-        .map(|cursor| {
-            let cursor: Cursor = serde_json::from_str(cursor)
-                .map_err(|_| Error::Invalid("invalid catalog cursor"))?;
-            if cursor.query != hash || cursor.key.updated_at > 9_007_199_254_740_991 {
-                return Err(Error::Invalid("catalog cursor belongs to another query"));
-            }
-            identity(&cursor.key.id)?;
-            Ok(cursor.key)
-        })
-        .transpose()?;
+    let keyset = Keyset::new("opencode", &path, &query)?;
+    let mut after = keyset.position(&query)?;
     let mut candidates = Vec::new();
     loop {
         let mut parameters = Vec::new();
@@ -168,12 +184,7 @@ pub async fn opencode(
                 archived,
             };
             if matches_query(&entry, &query) {
-                let cursor = serde_json::to_string(&Cursor {
-                    query: hash.clone(),
-                    key,
-                })
-                .map_err(|_| Error::Invalid("invalid catalog cursor"))?;
-                candidates.push(Ok((cursor, entry)));
+                candidates.push(Ok((keyset.cursor(key)?, entry)));
                 if candidates.len() > query.limit {
                     return page(query.limit, candidates);
                 }
