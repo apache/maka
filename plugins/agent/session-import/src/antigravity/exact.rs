@@ -150,11 +150,7 @@ pub async fn read(
                         parts.push((HistoricalRole::Assistant, content::text(text, false, None)));
                     }
                     for (idx, call) in row.tool_calls.into_iter().enumerate() {
-                        let name = if crate::transcript::identity(&call.name).is_ok() {
-                            call.name
-                        } else {
-                            "tool".into()
-                        };
+                        let name = crate::transcript::tool_name(call.name);
                         let call_id = format!("{step_id}:call:{idx}");
                         pending_calls.push_back((call_id.clone(), name.clone()));
                         parts.push((

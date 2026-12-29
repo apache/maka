@@ -18,7 +18,7 @@
  */
 
 use crate::{Error, ExactMessage, ExactRecord, ExactSink, Fingerprint};
-use maka_capabilities::filesystem::database::Cell;
+use maka_capabilities::filesystem::database::{Cell, Table};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -31,6 +31,13 @@ pub(crate) struct Row<'a> {
 impl<'a> Row<'a> {
     pub fn new(columns: &'a [String], cells: &'a [Cell]) -> Self {
         Self { columns, cells }
+    }
+
+    pub fn all(table: &'a Table) -> impl Iterator<Item = Self> {
+        table
+            .rows
+            .iter()
+            .map(|cells| Self::new(&table.columns, cells))
     }
 
     pub fn cell(self, column: &str) -> Result<&'a Cell, Error> {
@@ -54,6 +61,13 @@ impl<'a> Row<'a> {
             Cell::Null => Ok(None),
             Cell::Text(value) => Ok(Some(value)),
             _ => Err(Error::Invalid("source field is not text")),
+        }
+    }
+
+    pub fn integer(self, column: &str) -> Result<i64, Error> {
+        match self.cell(column)? {
+            Cell::Integer(value) => Ok(*value),
+            _ => Err(Error::Invalid("source field is not an integer")),
         }
     }
 

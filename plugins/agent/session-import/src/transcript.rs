@@ -111,6 +111,14 @@ pub(crate) fn identity(value: &str) -> Result<(), Error> {
     }
 }
 
+pub(crate) fn tool_name(name: String) -> String {
+    if identity(&name).is_ok() {
+        name
+    } else {
+        "tool".into()
+    }
+}
+
 pub(crate) fn source_cwd(value: Option<String>) -> Option<String> {
     value.filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
 }
