@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Entry, Page, Query, matches_query, page, prepare};
+use super::{Entry, Page, Query, matches_query, page, prepare, query_hash};
 use crate::{
     Error,
     transcript::{identity, source_cwd, title},
@@ -27,7 +27,6 @@ use maka_capabilities::filesystem::database::Query as Statement;
 use maka_capabilities::filesystem::database::Read;
 use maka_capabilities::filesystem::database::Table;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const BATCH: usize = 256;
 
@@ -45,24 +44,15 @@ struct Cursor {
     key: Key,
 }
 
-/// Binds page positions to one source and query. It doesn't freeze a live source.
 pub(super) struct Keyset(String);
 
 impl Keyset {
     pub fn new(adapter: &str, path: &str, query: &Query) -> Result<Self, Error> {
-        let encoded = serde_json::to_vec(&(
-            adapter,
-            path,
-            &query.cwd,
-            &query.text,
-            query.include_archived,
-        ))
-        .map_err(|_| Error::Invalid("invalid catalog query"))?;
-        Ok(Self(hex::encode(Sha256::digest(encoded))))
+        query_hash(adapter, path, query).map(Self)
     }
 
-    pub fn position(&self, query: &Query) -> Result<Option<Key>, Error> {
-        let Some(cursor) = &query.cursor else {
+    pub fn position(&self, cursor: Option<&str>) -> Result<Option<Key>, Error> {
+        let Some(cursor) = cursor else {
             return Ok(None);
         };
         let cursor: Cursor =
@@ -91,7 +81,7 @@ pub async fn opencode(
 ) -> Result<Page, Error> {
     let query = prepare(query)?;
     let keyset = Keyset::new("opencode", &path, &query)?;
-    let mut after = keyset.position(&query)?;
+    let mut after = keyset.position(query.cursor.as_deref())?;
     let mut candidates = Vec::new();
     loop {
         let mut parameters = Vec::new();

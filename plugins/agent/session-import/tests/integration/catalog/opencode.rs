@@ -90,9 +90,8 @@ async fn archives_every_row_unchanged_beside_the_messages_it_holds() {
     assert_eq!(transcript.title, "Fix the parser");
     assert_eq!(transcript.cwd.as_deref(), Some("/work"));
 
-    let raw = |index: usize| String::from_utf8(records.0[index].raw_record.clone()).unwrap();
     assert_eq!(
-        raw(0),
+        std::str::from_utf8(&records.0[0].raw_record).unwrap(),
         r#"{"table":"session","columns":["id","parent_id","directory","title","revert"],"cells":[{"kind":"text","value":"s"},{"kind":"null"},{"kind":"text","value":"/work"},{"kind":"text","value":"Fix the parser"},{"kind":"null"}]}"#
     );
     assert_eq!(
