@@ -780,7 +780,7 @@ async fn encode_message(
                                 }
                                 _ => false,
                             };
-                        let custom = custom_source && plaintext.is_none();
+                        let custom = custom_source && plaintext.is_none() && freeform_tools;
                         let kind = if custom {
                             "custom_tool_call"
                         } else {
@@ -807,7 +807,7 @@ async fn encode_message(
                             ),
                             ToolInputRecipe::Json(value)
                                 if custom_source
-                                    && plaintext.is_some()
+                                    && !custom
                                     && source::escaped_equals(
                                         &tool_name,
                                         b"exec",
@@ -836,7 +836,7 @@ async fn encode_message(
                             ("name", text(tool_name)),
                             (if custom { "input" } else { "arguments" }, payload),
                         ];
-                        let replay = if plaintext.is_none() {
+                        let replay = if plaintext.is_none() && (!custom_source || freeform_tools) {
                             field(&provider_options, &["openai", "responsesReplay"], &budget)
                                 .await?
                         } else {
@@ -961,7 +961,9 @@ async fn encode_message(
                 tokio::task::coop::consume_budget().await;
                 let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
                 sub_idx += 1;
-                let custom = result.call_kind == ToolCallKind::Custom && plaintext.is_none();
+                let custom = result.call_kind == ToolCallKind::Custom
+                    && plaintext.is_none()
+                    && freeform_tools;
                 if result.kind == ToolResultKind::Notification {
                     let mut owned = 0;
                     let parts = super::chat_source::notification_content(
@@ -1549,6 +1551,7 @@ mod tests {
             recipe,
             Language::EN,
             None,
+            true,
             &options,
             Default::default(),
             Arc::new(files::FixedBudget),

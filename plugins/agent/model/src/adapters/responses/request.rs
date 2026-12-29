@@ -667,8 +667,8 @@ mod tests {
     };
     use maka_agent_facts::model::prompt_source::source::generated::GeneratedMessages;
 
-    #[test]
-    fn function_only_routes_fall_back_for_code_mode_and_its_history() {
+    #[tokio::test]
+    async fn function_only_routes_fall_back_for_code_mode_and_its_history() {
         let definition = Arc::new(ToolDefinition {
             provider: None,
             name: "exec".into(),
@@ -719,6 +719,17 @@ mod tests {
         assert_eq!(body["input"][0]["type"], "function_call");
         assert_eq!(body["input"][0]["arguments"], "{\"code\":\"text('ok')\"}");
         assert_eq!(body["input"][1]["type"], "function_call_output");
+
+        let streamed = encode_streamed(
+            ProviderKind::OpenaiResponses {
+                freeform_tools: false,
+            },
+            &options,
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["input"], Value::Array(streamed));
     }
 
     #[tokio::test]
