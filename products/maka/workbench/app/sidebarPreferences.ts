@@ -20,28 +20,14 @@
 import { platform, signal, Storage } from 'nsh';
 import { SECOND_MIN, WORKBENCH_CELL } from './sideCardLayout';
 import {
-  ALL_SIDEBAR_FEATURES,
-  DEFAULT_PINNED_SIDEBAR_FEATURES,
   SIDEBAR_PREFERENCES_STORAGE_KEY,
   loadSidebarPreferencesFromStorage,
-  migratePinnedSidebarFeatures,
-  normalizePinnedSidebarFeatures,
-  normalizeSidebarSortMode,
-  toggleSidebarFeature,
-  type SidebarFeature,
+  sidebarDefaults,
+  type SidebarPreferences,
   type SidebarSortMode,
 } from './sidebarPreferencesCore';
 
-export {
-  ALL_SIDEBAR_FEATURES,
-  DEFAULT_PINNED_SIDEBAR_FEATURES,
-  migratePinnedSidebarFeatures,
-  normalizePinnedSidebarFeatures,
-  normalizeSidebarSortMode,
-  toggleSidebarFeature,
-  type SidebarFeature,
-  type SidebarSortMode,
-};
+export type { SidebarSortMode };
 
 export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
   const expanded = signal(true);
@@ -105,87 +91,60 @@ export function createStagePreference(store: Pick<typeof Storage, 'getItem' | 's
   };
 }
 
-const STORAGE_KEY = SIDEBAR_PREFERENCES_STORAGE_KEY;
-type Field = 'pinnedFeatures' | 'sortMode';
-
 export function createSidebarPreferencesOwner(
   store: Pick<typeof Storage, 'getItem' | 'setItem'> = Storage,
   isSupported: boolean = platform.idiom !== 'terminal',
 ) {
-  const supported = isSupported;
-  const pinnedFeatures = signal<SidebarFeature[]>([...DEFAULT_PINNED_SIDEBAR_FEATURES]);
-  const sortMode = signal<SidebarSortMode>('project');
-
-  const dirty = new Set<Field>();
-  let loading: Promise<void> | null = null;
-  let initialized = false;
+  const values = signal<Partial<SidebarPreferences>>({});
+  let loading: Promise<void> | undefined;
   let saving: Promise<void> | null = null;
   let queued = false;
 
-  const persist = () => {
+  const initialize = () => {
+    if (!isSupported) return Promise.resolve();
+    return (loading ??= loadSidebarPreferencesFromStorage(store).then(
+      (saved) => {
+        values.update((changes) => ({ ...saved, ...changes }));
+      },
+      (reason) => {
+        loading = undefined;
+        throw reason;
+      },
+    ));
+  };
+  const update = (change: Partial<SidebarPreferences>) => {
+    values.update((current) => ({ ...current, ...change }));
     queued = true;
     if (saving) return;
-    saving = Promise.resolve().then(async () => {
+    saving = (async () => {
       try {
-        if (loading) await loading;
+        await initialize();
         while (queued) {
           queued = false;
-          const payload = JSON.stringify({
-            pinnedFeatures: pinnedFeatures(),
-            sortMode: sortMode(),
-          });
-          try {
-            await store.setItem(STORAGE_KEY, payload);
-          } catch {
-            continue;
-          }
+          await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(values()));
         }
       } finally {
         saving = null;
       }
-    });
+    })();
+    void saving.catch((reason) => console.error('Saving sidebar preferences', reason));
   };
 
   return {
     layout: createSidebarPreference(store),
     stage: createStagePreference(store),
-    pinnedFeatures: () => pinnedFeatures(),
-    isPinned: (feature: SidebarFeature) => pinnedFeatures().includes(feature),
-    sortMode: () => sortMode(),
-    toggleFeature(feature: SidebarFeature) {
-      dirty.add('pinnedFeatures');
-      pinnedFeatures.set(toggleSidebarFeature(pinnedFeatures(), feature));
-      persist();
+    sortMode: () => values().sortMode ?? sidebarDefaults.sortMode,
+    setSortMode(sortMode: SidebarSortMode) {
+      if (sortMode !== values().sortMode) update({ sortMode });
     },
-    setSortMode(mode: SidebarSortMode) {
-      if (mode === sortMode()) return;
-      dirty.add('sortMode');
-      sortMode.set(mode);
-      persist();
+    conversationsCollapsed: () =>
+      values().conversationsCollapsed ?? sidebarDefaults.conversationsCollapsed,
+    setConversationsCollapsed(conversationsCollapsed: boolean) {
+      if (conversationsCollapsed !== values().conversationsCollapsed)
+        update({ conversationsCollapsed });
     },
     whenIdle: () => saving ?? Promise.resolve(),
-    initialize(): Promise<void> {
-      if (!supported) return Promise.resolve();
-      if (initialized) return loading ?? Promise.resolve();
-      initialized = true;
-      loading = loadSidebarPreferencesFromStorage(store, {
-        pinnedFeatures: pinnedFeatures(),
-        sortMode: sortMode(),
-      })
-        .then((loaded) => {
-          if (!dirty.has('pinnedFeatures') && loaded.pinnedFeatures !== undefined) {
-            pinnedFeatures.set(loaded.pinnedFeatures);
-          }
-          if (!dirty.has('sortMode') && loaded.sortMode !== undefined) {
-            sortMode.set(loaded.sortMode);
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          loading = null;
-        });
-      return loading;
-    },
+    initialize,
   };
 }
 
@@ -195,4 +154,7 @@ const shared = globalThis as {
   [OWNER]?: ReturnType<typeof createSidebarPreferencesOwner>;
 };
 export const sidebarPreferences = (shared[OWNER] ??= createSidebarPreferencesOwner());
-export const initializeSidebarPreferences = sidebarPreferences.initialize;
+export const initializeSidebarPreferences = () =>
+  sidebarPreferences
+    .initialize()
+    .catch((reason) => console.error('Loading sidebar preferences', reason));

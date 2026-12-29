@@ -21,6 +21,9 @@ import { createText, errorText, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
 import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
+import { workForRoot } from './bakaWorkbench';
+import { createScopedCatalog } from './scopedCatalog';
+import { mergeBakaChildren } from './conversationGroups';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
   AgentSessionListScope,
@@ -692,12 +695,37 @@ export function createBrowsing(
       void restart(true);
     });
   };
+  const desktop = kind === 'agent' && platform.os !== 'web' && platform.idiom !== 'terminal';
+  const work = computed(() =>
+    desktop && filter() === 'all' ? workForRoot(host.rootId) : undefined,
+  );
+  const parent = computed(() => (scope().kind === 'all' ? work()?.sessionId : null));
+  // The root-only catalog omits idle, unpinned children even after a handoff.
+  const children = createScopedCatalog(
+    host,
+    () => {
+      const id = parent();
+      return id ? { kind: 'children', sessionId: id } : null;
+    },
+    { kind: 'agent', filter: 'all', rootsOnly: false },
+  );
+  const chats = computed(() => {
+    const snapshot = work();
+    if (!snapshot) return sessions();
+    return [...mergeBakaChildren(sessions(), children(), snapshot.native)];
+  });
+  const groupedChats = computed(() => {
+    const snapshot = work();
+    return snapshot
+      ? groupedSessions().filter((row) => !snapshot.native.has(row.id))
+      : groupedSessions();
+  });
   void refresh();
   return {
     scope,
     filter,
-    sessions,
-    groupedSessions,
+    sessions: chats,
+    groupedSessions: groupedChats,
     needsYouCount,
     projects,
     sessionGroups,

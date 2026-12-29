@@ -24,6 +24,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   bakaAvatarStatusKey,
+  customAvatarImage,
+  visualState,
   deriveBakaAvatarState,
   needsStandaloneBakaSelfCatalog,
 } from '../app/bakaAvatarState.ts';
@@ -33,7 +35,6 @@ import {
   sampleBakaAvatarPose,
   setBakaAvatarMotionState,
   stepBakaAvatarMotion,
-  triggerBakaAvatarWakeBurst,
 } from '../app/bakaAvatarMotion.ts';
 import { resolveBakaHiddenTailAnchorKey } from '../app/bakaTranscriptCore.ts';
 
@@ -728,32 +729,80 @@ test('R2 regression #3: Terminal mode enables standalone bakaSelfCatalog despite
   );
 });
 
-test('bakaAvatarMotion animates all 5 states with distinct physics and stops cleanly under reduceMotion', () => {
-  // 1. idle: rests at 0Hz until wake burst triggers natural blink + gentle breath, then settles to false
+test('work states select the corresponding appearance while unread messages keep the default', () => {
+  const states = ['idle', 'has-news', 'thinking', 'waiting-for-you', 'failed'];
+  assert.deepEqual(states.map(visualState), ['idle', 'idle', 'working', 'waiting', 'error']);
+  const avatar = {
+    kind: 'custom',
+    defaultAsset: 'data:image/png;base64,AAAA',
+    workingAsset: 'data:image/gif;base64,BBBB',
+    waitingAsset: null,
+  };
+  assert.deepEqual(customAvatarImage(avatar, 'idle', false), {
+    src: 'data:image/png;base64,AAAA',
+    showStatus: false,
+    play: false,
+  });
+  assert.deepEqual(customAvatarImage(avatar, 'working', false), {
+    src: 'data:image/gif;base64,BBBB',
+    showStatus: false,
+    play: true,
+  });
+  for (const state of ['waiting', 'error']) {
+    assert.deepEqual(customAvatarImage(avatar, state, false), {
+      src: 'data:image/png;base64,AAAA',
+      showStatus: true,
+      play: true,
+    });
+  }
+  assert.deepEqual(
+    customAvatarImage({ ...avatar, waitingAsset: 'data:image/webp;base64,CCCC' }, 'waiting', false),
+    { src: 'data:image/webp;base64,CCCC', showStatus: false, play: true },
+  );
+});
+
+test('animated defaults stay on the first frame at rest and under reduced motion', () => {
+  for (const type of ['gif', 'webp']) {
+    const avatar = { kind: 'custom', defaultAsset: `data:image/${type};base64,AAAA` };
+    assert.equal(customAvatarImage(avatar, 'idle', false).play, false);
+    for (const state of ['working', 'waiting', 'error']) {
+      assert.equal(customAvatarImage(avatar, state, false).play, true);
+      assert.equal(customAvatarImage(avatar, state, true).play, false);
+    }
+  }
+});
+
+test('only finishing work starts a brief bounce, even when the unread badge clears', () => {
+  for (const next of ['idle', 'has-news']) {
+    const engine = createBakaAvatarMotion('thinking');
+    setBakaAvatarMotionState(engine, next, false);
+    let hops = 0;
+    let lifted = false;
+    let ms = 0;
+    while (ms < 3100 && stepBakaAvatarMotion(engine, ms, false)) {
+      if (ms === 640 && next === 'has-news') setBakaAvatarMotionState(engine, 'idle', false);
+      const pose = sampleBakaAvatarPose(engine, false);
+      if (!lifted && pose.dy < -0.35) hops++;
+      lifted = pose.dy < -0.35;
+      ms += 16;
+    }
+    assert.ok(ms >= 2000 && ms <= 3000, `bounce lasted ${ms}ms`);
+    assert.ok(hops >= 2);
+    assert.equal(sampleBakaAvatarPose(engine, false).dy, 0);
+    assert.equal(sampleBakaAvatarPose(engine, false).eyeStyle, 'normal');
+  }
+  for (const state of ['waiting-for-you', 'failed', 'has-news']) {
+    const engine = createBakaAvatarMotion(state);
+    setBakaAvatarMotionState(engine, 'idle', false);
+    assert.equal(stepBakaAvatarMotion(engine, 0, false), false);
+    assert.equal(sampleBakaAvatarPose(engine, false).dy, 0);
+  }
+});
+
+test('bakaAvatarMotion animates active states with distinct physics and stops cleanly under reduceMotion', () => {
   const engine = createBakaAvatarMotion('idle');
   let now = 0;
   assert.equal(stepBakaAvatarMotion(engine, now, false), false, 'initial idle rests at 0Hz');
-  assert.equal(triggerBakaAvatarWakeBurst(engine), true);
-  let minEyeOpen = 1;
-  let maxBreathDy = 0;
-  let idleFinished = false;
-  for (let i = 0; i < 40; i += 1) {
-    now += 16;
-    const keep = stepBakaAvatarMotion(engine, now, false);
-    const pose = sampleBakaAvatarPose(engine, false);
-    minEyeOpen = Math.min(minEyeOpen, pose.eyeOpen);
-    maxBreathDy = Math.max(maxBreathDy, Math.abs(pose.dy));
-    if (!keep) {
-      idleFinished = true;
-      break;
-    }
-  }
-  assert.equal(idleFinished, true, 'idle wake burst should settle and unsubscribe rAF');
-  assert.ok(minEyeOpen < 0.35, `idle wake burst should blink naturally (minEyeOpen=${minEyeOpen})`);
-  assert.ok(
-    maxBreathDy > 0.25,
-    `idle wake burst should breathe gently (maxBreathDy=${maxBreathDy})`,
-  );
 
   // 2. thinking: continuous rhythmic head bob/tilt and gaze scan (no orbiting ring)
   setBakaAvatarMotionState(engine, 'thinking', false);
@@ -903,20 +952,26 @@ test('bakaAvatarMotion driver pauses all rAF and timers when visible=false and r
   assert.equal(timers.size, 0, 'hidden workspace must hold zero wake timers');
   assert.equal(unsubCount, 1);
 
-  // Also verify hidden idle/waiting never schedules wake timers.
   driver.sync('idle', false, false);
   assert.equal(activeRaf, null);
   assert.equal(timers.size, 0);
 
-  // Returning to visible resumes idle timer (and thinking rAF when active).
   visible = true;
   driver.sync('idle', false, true);
-  assert.equal(activeRaf, null, 'resumed idle stays at 0Hz until wake timer');
-  assert.equal(timers.size, 1, 'resumed idle schedules a single wake timer');
+  assert.equal(activeRaf, null, 'resumed idle stays at 0Hz');
+  assert.equal(timers.size, 0, 'resumed idle has no timer');
 
   driver.sync('thinking', false, true);
-  assert.equal(timers.size, 0, 'switching to thinking clears idle wake timer');
+  assert.equal(timers.size, 0);
   assert.notEqual(activeRaf, null, 'switching to thinking resumes rAF');
+
+  driver.sync('idle', false);
+  assert.notEqual(activeRaf, null, 'finishing work starts the bounce');
+  driver.sync('idle', true);
+  assert.equal(activeRaf, null, 'reduce motion cancels an in-flight bounce');
+  driver.sync('idle', false);
+  assert.equal(activeRaf, null, 'disabled motion is not replayed');
+  assert.equal(timers.size, 0);
 
   driver.stop();
   assert.equal(activeRaf, null);
@@ -961,28 +1016,29 @@ test('bakaAvatarMotion driver unsubscribes rAF to 0Hz after idle, has-news, and 
     },
   });
 
-  // 1. idle starts at 0Hz with one wake timer; firing timer runs blink burst then unsubscribes back to 0Hz.
-  assert.equal(activeRaf, null, 'idle must not subscribe rAF while resting');
-  assert.equal(timers.size, 1);
-  const [idleTimer] = [...timers.values()];
-  timers.clear();
-  idleTimer.cb();
-  assert.notEqual(activeRaf, null, 'wake timer starts blink burst');
-  const idleFrames = runBurstToRest();
-  assert.ok(
-    idleFrames > 5 && idleFrames < 60,
-    `idle burst should finish promptly (frames=${idleFrames})`,
-  );
-  assert.equal(activeRaf, null, 'idle must unsubscribe rAF after blink completes');
-  assert.equal(timers.size, 1, 'idle schedules exactly one next wake timer');
+  assert.equal(activeRaf, null);
+  assert.equal(timers.size, 0);
 
-  // 2. has-news runs pop burst then unsubscribes rAF to 0Hz and holds one revisit timer.
+  driver.sync('waiting-for-you', false);
+  assert.ok(runBurstToRest() > 10);
+  assert.equal(activeRaf, null);
+  assert.equal(timers.size, 1);
+  const [wake] = timers.values();
+  timers.clear();
+  wake.cb();
+  assert.notEqual(activeRaf, null);
+  runBurstToRest();
+  assert.equal(timers.size, 1);
+  driver.sync('idle', false);
+  assert.equal(activeRaf, null);
+  assert.equal(timers.size, 0);
+
   driver.sync('has-news', false, true);
   assert.notEqual(activeRaf, null);
   const newsFrames = runBurstToRest();
   assert.ok(newsFrames > 10 && newsFrames < 80);
   assert.equal(activeRaf, null, 'has-news must unsubscribe rAF after pop settles');
-  assert.equal(timers.size, 1, 'has-news schedules one revisit wake timer');
+  assert.equal(timers.size, 0, 'unread badge stays still after entry');
 
   // 3. failed runs error shake burst then unsubscribes rAF permanently with zero wake timers.
   driver.sync('failed', false, true);

@@ -7737,6 +7737,7 @@ export interface MessagePredictionSettings {
 export interface BakaAppearance {
   displayName?: string | null;
   avatar: BakaAvatar;
+  showCapsuleAvatar: boolean;
 }
 export interface MemoryPolicy {
   enabled: boolean;

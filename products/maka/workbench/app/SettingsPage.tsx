@@ -128,9 +128,9 @@ export function useSettingsWide() {
 }
 const inset = settingsInset;
 const rowBoxStyle = {
-  minHeight: terminal ? 16 : 46,
+  minHeight: terminal ? 16 : 48,
   paddingHorizontal: inset,
-  paddingVertical: terminal ? 0 : 10,
+  paddingVertical: terminal ? 0 : 8,
 } as const;
 const rowStyle = {
   ...rowBoxStyle,
@@ -162,8 +162,6 @@ export const settingsSectionCardStyle = () =>
     ? { borderRadius: 0, ...raisedShadow() }
     : {
         backgroundColor: C.surface,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
         borderRadius: radius(12),
       };
 /** Elevated interactive control fill resting inside a `C.surface` settings card. */

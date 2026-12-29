@@ -196,6 +196,7 @@ function roomOrigin(origin: MessageOrigin | null | undefined): boolean {
 export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
   return (
     roomOrigin(origin) ||
+    origin?.kind === 'work_facts_delta' ||
     origin?.kind === 'automation' ||
     origin?.kind === 'discovery' ||
     senderSession(origin) !== null

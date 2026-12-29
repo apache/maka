@@ -8880,8 +8880,11 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
 
     // 3. First boot on downgraded root: runs 0115 + 0020 in place, serves live Baka RPCs,
     //    reads migrated Run 1/Run 2 history, and executes live Run 3 continuation!
-    let appearance =
-        json!({"displayName":"River","avatar":{"kind":"preset","shape":"sprout","color":"sky"}});
+    let appearance = json!({
+        "displayName": "River",
+        "showCapsuleAvatar": false,
+        "avatar": {"kind": "preset", "shape": "sprout", "color": "sky"}
+    });
     let mut host1 = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn upgraded Host 1 {}: {e}", bin.display()));
     {
@@ -8992,7 +8995,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
 
         assert_eq!(
             prefs["bakaAppearance"],
-            json!({"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
+            json!({"showCapsuleAvatar":true,"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
         );
         let changed = call(
             &client,

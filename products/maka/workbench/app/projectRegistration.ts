@@ -31,7 +31,7 @@ import type {
 import type { Host } from './host';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
-import { workspaceSessions } from './sessionNesting';
+import { outsideBakaFamily } from './sessionNesting';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
 export type ProjectControlHost = Pick<
@@ -288,9 +288,7 @@ export async function listActiveGroupSessions(
   }
   if (byId.size === 0) return [];
   const resolvedBakaId = (await host.query('agent', 'bakaOutbox', { limit: 0 })).sessionId ?? null;
-  // Reuse the sidebar's Baka-descendant exclusion over the full group before dropping
-  // archived/pinned rows so multi-hop Baka chains still resolve when parents are filtered.
-  const nonBaka = workspaceSessions([...byId.values()], resolvedBakaId, 'all', true);
+  const nonBaka = outsideBakaFamily([...byId.values()], resolvedBakaId);
   return nonBaka.filter((session) => {
     if (session.archived || session.pinned) return false;
     // Workspace scope matches every conversation at the same path; keep unregistered path

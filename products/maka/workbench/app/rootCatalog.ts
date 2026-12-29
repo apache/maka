@@ -51,6 +51,8 @@ import {
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
 import { collectUnread } from './unread';
+import { workForRoot } from './bakaWorkbench';
+import { mergeBakaChildren } from './conversationGroups';
 
 const PAGE_SIZE = 32;
 
@@ -157,6 +159,7 @@ export function createRootCatalog(
   checkConnections: () => void,
   options?: {
     excludeCatalogRootId?: () => string | null;
+    desktopWorkbench?: boolean;
   },
 ) {
   const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
@@ -549,7 +552,7 @@ export function createRootCatalog(
     const client = rootClient(read.root.rootId);
     const workerQuery = {
       kind: 'agent' as const,
-      filter: 'active' as const,
+      filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
       includeArchived: false,
       scope: { kind: 'children' as const, sessionId },
     };
@@ -713,7 +716,7 @@ export function createRootCatalog(
             if (nextBakaId && read.root.rootId !== excludedCatalogRootId()) {
               watchBakaSelf(read, nextBakaId);
               watchBakaWorkers(read, nextBakaId);
-              watchBakaReceipts(read, nextBakaId);
+              if (!options?.desktopWorkbench) watchBakaReceipts(read, nextBakaId);
             } else {
               stopBakaSelf(read);
               stopBakaWorkers(read);
@@ -1082,24 +1085,28 @@ export function createRootCatalog(
     );
     const loading = activeSources.some((read) => !read.window && !read.catalogError);
     const currentFilter = filter();
-    const ready = activeSources.flatMap(({ root, window, catalogError, bakaSessionId }) =>
-      window
-        ? [
-            {
-              rootId: root.rootId,
-              sessions:
-                currentFilter === 'all' && bakaSessionId
-                  ? [...window.sessions.values()].filter(
-                      (session) =>
-                        session.id !== bakaSessionId &&
-                        session.parentSessionId !== bakaSessionId &&
-                        !session.ancestorIds?.includes(bakaSessionId),
-                    )
-                  : [...window.sessions.values()],
-              after: catalogError ? null : window.page.after,
-            },
-          ]
-        : [],
+    const ready = activeSources.flatMap(
+      ({ root, window, catalogError, bakaSessionId, bakaWorkers }) => {
+        if (!window) return [];
+        const loaded: CatalogSession[] = [...window.sessions.values()];
+        const work =
+          currentFilter === 'all' && options?.desktopWorkbench
+            ? workForRoot(root.rootId)
+            : undefined;
+        const sessions = work
+          ? mergeBakaChildren(loaded, bakaWorkers ?? [], work.native).filter(
+              (row) => row.id !== bakaSessionId,
+            )
+          : currentFilter === 'all' && bakaSessionId
+            ? loaded.filter(
+                (row) =>
+                  row.id !== bakaSessionId &&
+                  row.parentSessionId !== bakaSessionId &&
+                  !row.ancestorIds?.includes(bakaSessionId),
+              )
+            : loaded;
+        return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
+      },
     );
     return loading
       ? { rows: [], waitingFor: null, hasMore: false, loading }
@@ -1253,15 +1260,17 @@ export function createRootCatalog(
       if (read.mirrored || rootId === excluded || !read.groupedSessions?.size) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
       const bakaSessionId = read.bakaSessionId;
+      const snapshot = options?.desktopWorkbench ? workForRoot(rootId) : undefined;
       for (const session of read.groupedSessions.values()) {
         if (
-          bakaSessionId &&
-          (session.id === bakaSessionId ||
-            session.parentSessionId === bakaSessionId ||
-            session.ancestorIds?.includes(bakaSessionId))
-        ) {
+          session.id === bakaSessionId ||
+          (snapshot
+            ? snapshot.native.has(session.id)
+            : bakaSessionId &&
+              (session.parentSessionId === bakaSessionId ||
+                session.ancestorIds?.includes(bakaSessionId)))
+        )
           continue;
-        }
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
           session,

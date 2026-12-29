@@ -606,23 +606,32 @@ impl Desktop {
     }
 
     fn click_at(&self, position: nsh_terminal::Point<nsh_terminal::Pixels>, button: MouseButton) {
+        self.click_with(position, button, Modifiers::default());
+    }
+
+    fn click_with(
+        &self,
+        position: nsh_terminal::Point<nsh_terminal::Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) {
         for input in [
             PlatformInput::MouseMove(native!(MouseMoveEvent {
                 position: position,
                 pressed_button: None,
-                modifiers: Modifiers::default()
+                modifiers: modifiers
             })),
             PlatformInput::MouseDown(native!(MouseDownEvent {
                 button: button,
                 position: position,
-                modifiers: Modifiers::default(),
+                modifiers: modifiers,
                 click_count: 1,
                 first_mouse: false
             })),
             PlatformInput::MouseUp(native!(MouseUpEvent {
                 button: button,
                 position: position,
-                modifiers: Modifiers::default(),
+                modifiers: modifiers,
                 click_count: 1
             })),
         ] {
@@ -637,6 +646,15 @@ impl Desktop {
             gate.held.notified(),
         )
         .await;
+    }
+
+    async fn baka_session(&self) -> String {
+        let state = self
+            .client
+            .query("agent", "bakaWorkItems", json!({}))
+            .await
+            .unwrap();
+        state["sessionId"].as_str().unwrap().to_owned()
     }
 
     async fn sessions(&self) -> Vec<Value> {
@@ -811,12 +829,17 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Choose composer workspace").await;
+    desktop.control("Task board").await;
+    let baka = desktop.baka_session().await;
+    assert_ne!(baka, fixture.session);
     sqlx::query("UPDATE recent_workspaces SET value=?")
         .bind(serde_json::to_string(&recent).unwrap())
         .execute(&mut disk)
         .await
         .unwrap();
+    desktop
+        .press_until("New conversation", "Choose composer workspace")
+        .await;
     desktop.target_after(None).await;
     assert!(desktop.controls("Send message").is_empty());
     assert!(
@@ -827,7 +850,10 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
             ))
             .is_empty()
     );
-    assert_eq!(desktop.sessions().await.len(), 1);
+    let sessions = desktop.sessions().await;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions.iter().any(|row| row["id"] == fixture.session));
+    assert!(sessions.iter().any(|row| row["id"] == baka));
     desktop.type_text("FRESH_AFTER_REOPEN").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -842,7 +868,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
         .sessions()
         .await
         .into_iter()
-        .find(|session| session["id"] != fixture.session)
+        .find(|session| session["id"] != fixture.session && session["id"] != baka)
         .unwrap();
     assert_eq!(sent["workspace"]["path"], workspace.to_str().unwrap());
     desktop.wait("finished conversation could not be removed", async {
@@ -857,10 +883,14 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Task board").await;
+    desktop.new_draft().await;
     desktop.type_text("SAME_FOLDER_AFTER_SESSION_REMOVAL").await;
     desktop.control("Send message").await;
-    assert_eq!(desktop.sessions().await.len(), 1);
+    let sessions = desktop.sessions().await;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions.iter().any(|row| row["id"] == fixture.session));
+    assert!(sessions.iter().any(|row| row["id"] == baka));
     desktop.close().await;
     fixture.finish().await;
 }
@@ -4088,7 +4118,9 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Task board").await;
+    let baka = desktop.baka_session().await;
+    desktop.new_draft().await;
     desktop.type_text("HOME_MODEL_REMEMBERED").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -4111,7 +4143,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
                 let sessions = desktop.sessions().await;
                 let created = sessions
                     .iter()
-                    .find(|session| session["id"] != fixture.session)
+                    .find(|session| session["id"] != fixture.session && session["id"] != baka)
                     .unwrap();
                 if created["backend"]["modelId"] == "fixture-model" {
                     break;
@@ -4135,7 +4167,8 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Task board").await;
+    desktop.new_draft().await;
     desktop.type_text("STALE_SPEED_TIER_NORMALIZED").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -4172,7 +4205,8 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Task board").await;
+    desktop.new_draft().await;
     desktop.type_text("UNAVAILABLE_HOME_MODEL").await;
     desktop
         .retry(
@@ -5256,7 +5290,7 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
         nsh_core::platform::Appearance::Dark,
     )
     .await;
-    desktop.control("▸ Final reply end").await;
+    let tail = desktop.control("▸ Final reply end").await;
     assert!(desktop.controls("Return to latest").is_empty());
 
     use nsh_terminal::{ScrollDelta, ScrollWheelEvent, TouchPhase};
@@ -5322,7 +5356,12 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
     desktop
         .retry(
             "scrolling back down to the tail should resume following",
-            || desktop.controls("Return to latest").is_empty(),
+            // The button hides within 140pt. Keep scrolling until the last reply is back in place.
+            || {
+                desktop.controls("Return to latest").is_empty()
+                    && matches!(desktop.controls("▸ Final reply end").as_slice(), [end]
+                        if (end.origin.y - tail.origin.y).abs() <= px(1.))
+            },
             || {
                 desktop
                     .platform
@@ -5482,7 +5521,78 @@ async fn desktop_composer_and_selection_bar_stay_horizontally_centered() {
 }
 
 /// Native cases run on the process main thread, required by AppKit.
+async fn desktop_undocked_sidebar_task_and_room_creation() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Planning room", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    mutate(
+        &client,
+        "changeBakaWorkItem",
+        json!({"kind":"adopt","sessionId":fixture.session}),
+    )
+    .await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let task = "NSH real Agent, To review";
+    let row = desktop.control(task).await;
+    desktop.press("Task board").await;
+    desktop.press("Expand session browser").await;
+    let drawer_row = desktop
+        .until("task did not appear in the sidebar drawer", || {
+            desktop
+                .controls(task)
+                .into_iter()
+                .find(|item| item.left() < px(240.))
+        })
+        .await;
+    assert_eq!(drawer_row.size.width, row.size.width);
+    desktop.click_with(
+        drawer_row.center(),
+        MouseButton::Left,
+        native!(Modifiers { alt: true }),
+    );
+    desktop.control("Close side pane").await;
+    desktop
+        .until(
+            "drawer stayed open after opening the task beside Baka",
+            || desktop.controls("Planning room").is_empty().then_some(()),
+        )
+        .await;
+    desktop.press("Close side pane").await;
+    desktop
+        .press_until("Planning room", "Mention a session")
+        .await;
+    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
+    desktop.host.handle("workspace.chooseFolder", move |call| {
+        folders.try_send(call).unwrap()
+    });
+    desktop.press("New conversation").await;
+    let picker = desktop
+        .wait("room header did not request a workspace", requests.recv())
+        .await
+        .unwrap();
+    picker.resolve(json!(fixture.directory.path().join("workspace")));
+    desktop.control("Choose composer workspace").await;
+    desktop.control("Focus message composer").await;
+    assert!(desktop.controls("Mention a session").is_empty());
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 pub(crate) const CASES: &[&str] = &[
+    "desktop_undocked_sidebar_task_and_room_creation",
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
@@ -5532,6 +5642,9 @@ pub(crate) fn run(name: &str) {
         .build()
         .unwrap();
     match name {
+        "desktop_undocked_sidebar_task_and_room_creation" => {
+            runtime.block_on(desktop_undocked_sidebar_task_and_room_creation())
+        }
         "desktop_external_agent_satisfies_new_session_connection_prompt" => {
             runtime.block_on(desktop_external_agent_satisfies_new_session_connection_prompt())
         }

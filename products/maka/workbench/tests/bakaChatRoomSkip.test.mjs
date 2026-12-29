@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  bakaChatHidesRow,
   bakaTurnActivity,
   bakaTurnEnding,
   createBakaTranscriptCore,
@@ -46,6 +47,7 @@ import {
 } from '../../../../plugins/shared/userMessagePreview.ts';
 import {
   HistoryRows,
+  senderSession,
   canRegenerateFromText,
   historyFollowPosition,
   historyFollowTail,
@@ -138,6 +140,34 @@ test('outboxStatus tracks initial Baka outbox sync lifecycle from loading to rea
   for (let i = 0; i < 10; i++) await settle();
   assert.equal(failingCore.outboxStatus(), 'failed');
   failingCore.close();
+});
+
+test('task updates stay out of chat and expand as Host activity without a sender', () => {
+  const direct = row('question', 'How is it going?', 1, {
+    role: 'user',
+    turnId: 'turn',
+  });
+  const update = row('tasks', 'Build finished', 2, {
+    role: 'user',
+    turnId: 'turn',
+    origin: { kind: 'work_facts_delta' },
+  });
+  assert.equal(senderSession(update.origin), null);
+  assert.equal(userAuthored(update), false);
+  assert.equal(bakaChatHidesRow(direct), false);
+  assert.equal(bakaChatHidesRow(update), true);
+  assert.equal(historyFollowTail([direct, update], 'chat'), direct);
+  assert.equal(historyFollowTail([direct, update], 'conversation'), update);
+  const projected = projectProcessGroups({
+    rows: [direct, update],
+    toolActivity: [],
+    activeTurnId: 'turn',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]).text, 'Build finished');
 });
 
 test('baka chat follow tail preserves host-origin anchor and closedStarts never skips past tail', () => {

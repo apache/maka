@@ -449,3 +449,64 @@ test('planExistingSideReveal accounts for previewFullscreen, previewOverlay, and
     { kind: 'blocked' },
   );
 });
+
+test('replacing all side panes with the board waits for draft saves and honors veto and navigation', async () => {
+  let saved = '';
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const owner = {
+    async leave(current) {
+      await gate;
+      if (!current()) return false;
+      saved = 'unsent side draft';
+      return true;
+    },
+  };
+  const pane = { handle: () => owner };
+  let slot = [pane];
+  const openBoard = async () => {
+    const previous = slot;
+    if (await layout.leaveSidePanes(previous, () => slot === previous)) slot = 'board';
+  };
+  const pending = openBoard();
+  assert.deepEqual(slot, [pane]);
+  release();
+  await pending;
+  assert.equal(slot, 'board');
+  assert.equal(saved, 'unsent side draft');
+  const refusing = { leave: async () => false };
+  slot = [pane, { handle: () => refusing }];
+  await openBoard();
+  assert.equal(slot.length, 2);
+  slot = [pane];
+  const superseded = openBoard();
+  slot = [];
+  await superseded;
+  assert.deepEqual(slot, []);
+});
+
+test('temporary undock opens and dismisses the drawer without overwriting the sidebar preference', () => {
+  const control = (open) => ({
+    shown: () => open,
+    set: (value) => {
+      open = value;
+    },
+  });
+  for (const expanded of [true, false]) {
+    const preference = control(expanded);
+    const drawer = control(false);
+    const sidebar = (sides) =>
+      layout.selectSidebarControl(
+        layout.insetLayout(1024, 240, sides, false).canDock,
+        preference,
+        drawer,
+      );
+    assert.equal(sidebar(0).shown(), expanded);
+    sidebar(1).set(!sidebar(1).shown());
+    assert.equal(drawer.shown(), true);
+    sidebar(1).set(false);
+    assert.equal(sidebar(0).shown(), expanded);
+  }
+});

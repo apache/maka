@@ -52,6 +52,7 @@ import {
   C,
   controlStyle,
   captionTextStyle,
+  floatingElevation,
   layered,
   quietFocusStyle,
   richTooltipStyle,
@@ -641,6 +642,9 @@ export function ReturnToLatest(props: {
             alignItems: 'center',
             gap: 8,
             backgroundColor: C.cardRaised,
+            ...(terminal
+              ? {}
+              : { borderWidth: 1, borderColor: C.line, boxShadow: floatingElevation() }),
           }}
           surface="filled"
           focusStyle={quietFocusStyle()}

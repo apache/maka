@@ -28,6 +28,7 @@ import {
   controlDisabledStyle,
   menuDetailTextStyle,
   menuRowHoverStyle,
+  quietFocusStyle,
   menuRowStyle,
   menuSeparatorStyle,
 } from './ui';
@@ -50,6 +51,7 @@ export function SessionMenuItems(props: {
   session: SessionActionTarget | undefined;
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
+  onHandToBaka?: (() => void) | undefined;
   onMarkRead?: (() => void) | undefined;
   markReadDisabled?: boolean;
   onMoveToGroup?: (() => void) | undefined;
@@ -62,7 +64,7 @@ export function SessionMenuItems(props: {
   const appliedRole = () => Boolean(props.session?.appliedRole);
   const hasSystemPrompt = () => Boolean(props.session?.hasSystemPrompt);
   const Item = (item: {
-    action: SessionMenuAction;
+    action: SessionMenuAction | (() => void);
     label: string;
     text: string;
     detail?: string;
@@ -73,10 +75,14 @@ export function SessionMenuItems(props: {
     <MenuItem
       accessibilityLabel={item.label}
       disabled={item.disabled}
-      onSelect={() => props.select(item.action)}
+      onSelect={() => {
+        const action = item.action;
+        if (typeof action === 'function') action();
+        else props.select(action);
+      }}
       style={{ ...menuRowStyle(), minWidth: 220 }}
       hoverStyle={menuRowHoverStyle()}
-      focusStyle={menuRowHoverStyle()}
+      focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <Icon name={item.icon} color={item.danger ? C.danger : C.secondary} />
@@ -96,43 +102,24 @@ export function SessionMenuItems(props: {
   );
   return (
     <>
-      <If when={props.childrenAvailable}>
-        <Item
-          action="children"
-          label={tr('Child conversations')}
-          text={tr('Child conversations')}
-          icon="children"
-        />
-      </If>
       <If when={props.besideAvailable}>
         <Item
           action="open_beside"
           label={tr('Open to the side')}
-          text={tr('Open to the side')}
+          text={tr('Open beside')}
           icon="split"
         />
       </If>
-      <If when={appliedRole()}>
-        <Item action="role" label={tr('Applied role')} text={tr('Applied role')} icon="bot" />
+      <If when={Boolean(props.onHandToBaka)}>
+        <Item
+          action={props.onHandToBaka!}
+          label={tr('Hand to Baka')}
+          text={tr('Hand to Baka')}
+          icon="baka"
+        />
       </If>
-      <If when={props.childrenAvailable || props.besideAvailable || appliedRole()}>
+      <If when={props.besideAvailable || Boolean(props.onHandToBaka)}>
         <MenuSeparator style={menuSeparatorStyle()} />
-      </If>
-      <If when={Boolean(props.onMarkRead)}>
-        <MenuItem
-          accessibilityLabel={tr('Mark conversation as read')}
-          disabled={archived() || Boolean(props.markReadDisabled)}
-          onSelect={() => props.onMarkRead?.()}
-          style={{ ...menuRowStyle(), minWidth: 220 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Icon name="check" color={C.secondary} />
-          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
-            {tr('Mark as read')}
-          </Text>
-        </MenuItem>
       </If>
       <Item
         action={pinned() ? 'unpin' : 'pin'}
@@ -141,38 +128,6 @@ export function SessionMenuItems(props: {
         icon="pin"
         disabled={archived()}
       />
-      <If when={Boolean(props.onMoveToGroup) && !archived()}>
-        <MenuItem
-          accessibilityLabel={tr('Move to group')}
-          disabled={Boolean(props.groupActionDisabled)}
-          onSelect={() => props.onMoveToGroup?.()}
-          style={{ ...menuRowStyle(), minWidth: 220 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Icon name="folder" color={C.secondary} />
-          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
-            {tr('Move to group…')}
-          </Text>
-        </MenuItem>
-      </If>
-      <If when={Boolean(props.onRemoveFromGroup) && !archived()}>
-        <MenuItem
-          accessibilityLabel={tr('Remove from group')}
-          disabled={Boolean(props.groupActionDisabled)}
-          onSelect={() => props.onRemoveFromGroup?.()}
-          style={{ ...menuRowStyle(), minWidth: 220 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Icon name="close" color={C.secondary} />
-          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
-            {tr('Remove from group')}
-          </Text>
-        </MenuItem>
-      </If>
       <Item
         action="rename"
         label={tr('Rename conversation')}
@@ -180,13 +135,45 @@ export function SessionMenuItems(props: {
         icon="edit"
         disabled={archived()}
       />
-      <Item
-        action={archived() ? 'restore' : 'archive'}
-        label={archived() ? tr('Restore conversation') : tr('Archive conversation')}
-        text={archived() ? tr('Restore') : tr('Archive')}
-        icon={archived() ? 'latest' : 'archive'}
-      />
+      <If when={Boolean(props.onMarkRead)}>
+        <Item
+          action={props.onMarkRead!}
+          label={tr('Mark conversation as read')}
+          text={tr('Mark as read')}
+          icon="check"
+          disabled={archived() || Boolean(props.markReadDisabled)}
+        />
+      </If>
+      <If when={Boolean(props.onMoveToGroup) && !archived()}>
+        <Item
+          action={props.onMoveToGroup!}
+          label={tr('Move to group')}
+          text={tr('Move to group…')}
+          icon="folder"
+          disabled={props.groupActionDisabled}
+        />
+      </If>
+      <If when={Boolean(props.onRemoveFromGroup) && !archived()}>
+        <Item
+          action={props.onRemoveFromGroup!}
+          label={tr('Remove from group')}
+          text={tr('Remove from group')}
+          icon="close"
+          disabled={props.groupActionDisabled}
+        />
+      </If>
       <MenuSeparator style={menuSeparatorStyle()} />
+      <If when={props.childrenAvailable}>
+        <Item
+          action="children"
+          label={tr('Child conversations')}
+          text={tr('Child conversations')}
+          icon="children"
+        />
+      </If>
+      <If when={appliedRole()}>
+        <Item action="role" label={tr('Applied role')} text={tr('Applied role')} icon="bot" />
+      </If>
       <Item action="fork" label={tr('Fork conversation')} text={tr('Fork…')} icon="fork" />
       <Item
         action="system_prompt"
@@ -204,6 +191,12 @@ export function SessionMenuItems(props: {
         disabled={archived()}
       />
       <MenuSeparator style={menuSeparatorStyle()} />
+      <Item
+        action={archived() ? 'restore' : 'archive'}
+        label={archived() ? tr('Restore conversation') : tr('Archive conversation')}
+        text={archived() ? tr('Restore') : tr('Archive')}
+        icon={archived() ? 'latest' : 'archive'}
+      />
       <Item
         action="remove"
         label={tr('Delete conversation')}

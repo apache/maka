@@ -84,7 +84,7 @@ export type CatalogSource = {
   after: string | null;
 };
 
-export const sessionKey = ({ rootId, sessionId }: ScopedSessionRef) =>
+export const sessionKey = ({ rootId, sessionId }: Pick<ScopedSessionRef, 'rootId' | 'sessionId'>) =>
   JSON.stringify([rootId, sessionId]);
 
 export const checkoutKey = (rootId: string, path: string) => JSON.stringify([rootId, path]);

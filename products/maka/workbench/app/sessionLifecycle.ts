@@ -17,15 +17,9 @@
  * under the License.
  */
 
-import { message as uiMessage, UiError } from './text';
-import {
-  SessionRevisionConflict,
-  forkRejectionError,
-  performSessionAction,
-  type SessionAction,
-  type SessionActionResult,
-  type SessionActionTarget,
-} from './sessionLifecycleErrors.ts';
+import { errorText, message as uiMessage, renderText, UiError } from './text';
+import { toast } from './toastStore';
+import type { SessionActionTarget } from './sessionLifecycleErrors.ts';
 import { tr, type MessageKey } from './locale';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -79,6 +73,63 @@ export const forkTitle = (title: string) => {
   const name = title || tr('Untitled conversation');
   return hasForkPrefix(name) ? name : tr('Fork · {title}', { title: name });
 };
+
+export function archiveFailure(title: string, reason: unknown): string {
+  const detail = renderText(errorText(reason, 'Could not update the conversation.'));
+  return tr('{message} {detail}', {
+    message: title || tr('Untitled conversation'),
+    detail: detail || tr('Could not update the conversation.'),
+  });
+}
+
+export function showArchiveUndo<T extends SessionActionTarget>(
+  archived: readonly T[],
+  restore: (action: { kind: 'restore'; session: T }) => Promise<unknown>,
+  failures: readonly string[] = [],
+) {
+  const count = archived.length;
+  const total = count + failures.length;
+  if (!total) return;
+  if (total === 1 && !count) {
+    toast.show({ tone: 'danger', message: failures[0]! });
+    return;
+  }
+  const undo = async () => {
+    const errors: string[] = [];
+    await Promise.all(
+      archived.map(async (session) => {
+        try {
+          await restore({ kind: 'restore', session });
+        } catch (reason) {
+          errors.push(archiveFailure(session.title, reason));
+        }
+      }),
+    );
+    if (errors.length)
+      toast.show({
+        tone: 'danger',
+        message:
+          errors.length === 1
+            ? errors[0]!
+            : tr('Restored {count} of {total} conversations', {
+                count: count - errors.length,
+                total: count,
+              }),
+        details: errors.length > 1 ? { text: errors.join('\n') } : undefined,
+      });
+  };
+  toast.show({
+    tone: !count ? 'danger' : failures.length ? 'warning' : 'info',
+    title: total === 1 ? archived[0]!.title : undefined,
+    message: failures.length
+      ? tr('Archived {count} of {total} conversations', { count, total })
+      : count === 1
+        ? tr('Conversation is archived')
+        : tr('Archived {count} conversations', { count }),
+    details: failures.length ? { text: failures.join('\n') } : undefined,
+    actions: count ? [{ label: tr('Undo'), onPress: () => void undo() }] : [],
+  });
+}
 
 const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   changeSession: 'Update conversation',

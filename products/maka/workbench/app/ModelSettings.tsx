@@ -115,7 +115,7 @@ import {
   controlStyle,
   controlDisabledStyle,
   layered,
-  lineWidth,
+  insetPanelShadow,
   motion,
   radius,
   sectionHeaderTextStyle,
@@ -492,7 +492,7 @@ export function ModelSettings(props: {
       cleanup(keymap.bind(key, () => move(delta), { when: 'always', repeat: true }));
     cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
-  const railPadding = () => (terminal ? 8 : 16);
+  const railPadding = () => (terminal ? 8 : PANEL_INSET);
   const railWidth = () => {
     const raw = props.input.sidebarWidth?.();
     const requested = raw !== undefined && Number.isFinite(raw) ? raw : DEFAULT_SIDEBAR_WIDTH;
@@ -838,6 +838,7 @@ export function ModelSettings(props: {
   );
   const hasOuterTopChrome = () => topChromeBar || Boolean(props.input.topChrome?.());
   const useInlineTitleBar = () => inlineTitleBar && !props.input.topChrome?.();
+  const computerSwitcher = () => props.input.computerSwitcher?.() as JSX.Element;
   const narrowBackBar = () => {
     if (useInlineTitleBar()) {
       return (
@@ -851,6 +852,8 @@ export function ModelSettings(props: {
             }}
           >
             {backToApp(false)}
+            <View style={{ flex: 1 }} />
+            {computerSwitcher()}
           </View>
         </TitleBar>
       );
@@ -866,6 +869,8 @@ export function ModelSettings(props: {
         }}
       >
         {backToApp(false)}
+        <View style={{ flex: 1 }} />
+        {computerSwitcher()}
       </View>
     );
   };
@@ -928,6 +933,7 @@ export function ModelSettings(props: {
                 }}
               >
                 {backToApp(false)}
+                {computerSwitcher()}
                 {sectionButtons()}
               </View>
             </If>
@@ -959,10 +965,12 @@ export function ModelSettings(props: {
           <View
             style={{
               paddingHorizontal: railPadding(),
+              gap: 8,
               ...(terminal ? { paddingBottom: 16 } : {}),
             }}
           >
             {backToApp(true)}
+            {computerSwitcher()}
           </View>
           {searchBox()}
           <Scroll
@@ -998,7 +1006,8 @@ export function ModelSettings(props: {
             : {
                 backgroundColor: C.panel,
                 borderRadius: radius(PAGE_RADIUS),
-                borderWidth: lineWidth(),
+                borderWidth: 1,
+                boxShadow: insetPanelShadow(),
                 borderColor: C.lineSoft,
               }),
           overflow: 'hidden',

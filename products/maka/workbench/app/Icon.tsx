@@ -28,6 +28,7 @@ const icons = {
   filter: { material: 'tune', glyph: '⊶' },
   settings: { material: 'settings', glyph: '⚙' },
   folder: { material: 'folder', glyph: '📁' },
+  folderPlus: { material: 'folder', glyph: '⊞' },
   refresh: { material: 'refresh', glyph: '↻' },
   file: { material: 'draft', glyph: '📄' },
   terminal: { material: 'terminal', glyph: '⌁' },
@@ -250,6 +251,18 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.beginPath();
           cx.arc(12, 12, 3.75, 0, Math.PI * 2);
           cx.fill();
+          return;
+        }
+        if (props.name === 'folderPlus') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z M9 13.5h6 M12 10.5v6',
+            ),
+          );
           return;
         }
         if (props.name === 'doneAll') {

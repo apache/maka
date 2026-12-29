@@ -5388,6 +5388,10 @@ export interface ServiceMethods {
             sessionId: string;
           }
         | {
+            kind: 'detach_item';
+            id: string;
+          }
+        | {
             kind: 'set_mode';
             id: string;
             mode: Runtime.AgentWorkMode;
@@ -13342,6 +13346,7 @@ export interface SettingsAssistantPreferencesOutput_ModelSelection {
 export interface SettingsAssistantPreferencesOutput_BakaAppearance {
   displayName?: string | null;
   avatar: SettingsAssistantPreferencesOutput_BakaAvatar;
+  showCapsuleAvatar: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -14063,6 +14068,7 @@ export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
 export interface SettingsWatchAssistantPreferencesOutput_BakaAppearance {
   displayName?: string | null;
   avatar: SettingsWatchAssistantPreferencesOutput_BakaAvatar;
+  showCapsuleAvatar: boolean;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;

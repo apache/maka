@@ -35,7 +35,13 @@ export const innerRadius = (outer: number, gap: number) => Math.max(4, outer - g
 export const PAGE_RADIUS = innerRadius(28, CARD_GAP);
 export const CONTROL_RADIUS = innerRadius(PAGE_RADIUS, CARD_GAP);
 
-export function insetLayout(width: number, sidebarWidth: number, sides: number, preview: boolean) {
+export function insetLayout(
+  width: number,
+  sidebarWidth: number,
+  sides: number,
+  preview: boolean,
+  minSidebar = BROWSER_MIN,
+) {
   const compact = width < MOBILE_BREAKPOINT;
   const page = width - 2 * CARD_GAP;
   const slot = SECOND_MIN + CARD_GAP;
@@ -45,7 +51,7 @@ export function insetLayout(width: number, sidebarWidth: number, sides: number, 
   const dockedSides = Math.min(slots, sides);
   const room = width - CARD_GAP - PAGE_MIN;
   const maxSidebar = Math.min(BROWSER_MAX, room - (dockedSides + Number(previewDocked)) * slot);
-  const navigationWidth = Math.min(sidebarWidth, Math.max(BROWSER_MIN, room));
+  const navigationWidth = Math.max(minSidebar, Math.min(sidebarWidth, room));
   const sideOverlay = sides > 0 && slots === 0;
   return {
     canDock:
@@ -458,4 +464,25 @@ export function createSideCardDragController(options: SideCardDragControllerOpti
       options.setDragging(false);
     },
   };
+}
+
+export async function leaveSidePanes(
+  panes: readonly { handle(): { leave(current: () => boolean): Promise<boolean> } | null }[],
+  current: () => boolean,
+) {
+  if (!current()) return false;
+  const owners = panes.map((pane) => pane.handle());
+  const valid = () => current() && panes.every((pane, index) => pane.handle() === owners[index]);
+  const left = await Promise.all(owners.map((owner) => owner?.leave(valid)));
+  return valid() && !left.includes(false);
+}
+
+type SidebarVisibility = { shown(): boolean; set(open: boolean): void };
+
+export function selectSidebarControl(
+  canDock: boolean,
+  preference: SidebarVisibility,
+  drawer: SidebarVisibility,
+) {
+  return canDock ? preference : drawer;
 }

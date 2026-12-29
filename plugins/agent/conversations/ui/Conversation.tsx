@@ -44,7 +44,7 @@ import {
   workingRowActive,
 } from './sendReceipt';
 import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
-import { createHistoryEnd, historyEndTolerance, historyFollowThreshold } from './historyEnd';
+import { createHistoryEnd, historyEndTolerance } from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -113,7 +113,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { JSX, ListRef, ReadonlyListSource, Signal, ViewRef } from 'nsh';
+import type { Bounds, JSX, ListRef, Point, ReadonlyListSource, Signal, ViewRef } from 'nsh';
 import { MenuItem, Presence, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
@@ -272,6 +272,7 @@ import {
   routeKey,
   nativeModelSelection,
   backendName,
+  modelCaption,
 } from '../../../../products/maka/workbench/app/modelSelection';
 import type {
   BackendIdentity,
@@ -358,7 +359,11 @@ import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetai
 import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart';
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
-import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
+import type { BakaChatActions } from '../../../../products/maka/workbench/app/BakaCapsule';
+import {
+  DiscoveryDialog,
+  DiscoveryPanel,
+} from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
@@ -525,6 +530,7 @@ import {
   buildTurnNavigationItems,
   createLandmarkRefreshState,
   failLandmarkRequest,
+  historyFollowThreshold,
   navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
@@ -596,6 +602,7 @@ export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
+  bakaChat(): BakaChatActions | null;
   inspectorInset(): number;
   inspectorSideBySide(): boolean;
   trajectoryWideDrawerOpen?(): boolean;
@@ -644,6 +651,7 @@ export type ConversationHandle = Omit<
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
   /** Current viewport visibility snapshot for Baka choice cards. */
+  newDiscovery?(): boolean;
   bakaChoiceVisibility?(): BakaChoiceVisibilitySnapshot;
   /** Key of the last choice card navigated to via card/strip controls. */
   lastFocusedBakaChoiceKey?(): string | null;
@@ -743,6 +751,7 @@ type ConversationProps = {
   restartBaka?(): Promise<void>;
   /** Replaces the plain title on Baka conversations when multiple computers are available. */
   bakaHeaderSlot?(): JSX.Element | undefined;
+  bakaCapsuleInset?: number;
   chooseModel?(): void;
   /** Opens the Automations workspace scoped to this conversation. */
   openAutomations?(sessionId: string): void;
@@ -784,7 +793,7 @@ const readingColumn = {
   paddingRight: platform.idiom === 'terminal' ? 24 : 16,
 } as const;
 const ANCHOR_INSET = 12;
-const HISTORY_PADDING = 16;
+const HISTORY_PADDING = platform.idiom === 'desktop' ? 52 : 16;
 const PLACING_INTERVAL = 50;
 const PLACING_LOOKS = 20;
 
@@ -796,6 +805,7 @@ type ChatBoundary = ReadBoundary | { kind: 'reply'; through: number; latest: num
 type ChatVisit = UnreadVisitPhase<ChatReadPosition, ChatBoundary>;
 
 export function Conversation(props: ConversationProps) {
+  const historyPadding = props.compact ? 16 : platform.idiom === 'terminal' ? 0 : HISTORY_PADDING;
   const host = useHost();
   const plugins = viewRuntimeContext();
   const focused = signal(false);
@@ -1847,6 +1857,12 @@ export function Conversation(props: ConversationProps) {
       Boolean(props.restartBaka) &&
       props.bakaSession?.() === sessionId,
   );
+  const historyInset = () => (isBakaHeader() && bakaMainChat() ? (props.bakaCapsuleInset ?? 0) : 0);
+  const floatingBaka = () => historyInset() > 0;
+  const historyViewport = (frame: { pagePosition: Point; bounds: Bounds }) => ({
+    top: frame.pagePosition.y + historyInset(),
+    height: frame.bounds.size.height - historyInset(),
+  });
   const familyActiveChildren = createScopedCatalog(
     host,
     () =>
@@ -2977,6 +2993,7 @@ export function Conversation(props: ConversationProps) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
+        if (alive && ticket === chatVisits) bakaReadThrough.set(outbox.readThrough);
         if (outbox.through > outbox.readThrough)
           raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
       } catch {
@@ -3023,7 +3040,8 @@ export function Conversation(props: ConversationProps) {
       reading() === 'trajectory'
         ? displayKeys().indexOf(trajectoryTurnKey(turnKey))
         : displayKeys().findIndex((key) => entryTurn(key) === turnKey);
-    if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
+    if (index >= 0)
+      list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
   };
   const showAnchor = (key: string, highlight: boolean) => {
     const scrollKey = resolveMergedScrollTargetKey(key, mergedSummaryHeaders(), (turnId) => {
@@ -3043,7 +3061,7 @@ export function Conversation(props: ConversationProps) {
     list.scrollToIndex({
       index,
       viewPosition: 0,
-      viewOffset: platform.idiom === 'terminal' ? 0 : ANCHOR_INSET,
+      viewOffset: platform.idiom === 'terminal' ? 0 : ANCHOR_INSET + historyInset(),
       // A distant row can still have estimated geometry. Resolve its native
       // reading pin before drawing the destination rather than traversing it.
       animated: false,
@@ -3442,12 +3460,19 @@ export function Conversation(props: ConversationProps) {
       const step = stepUnreadPlacing(state, {
         index,
         canOpen: canOpenAtUnread(),
-        viewport: start && frame ? { ...start, height: frame.bounds.size.height } : null,
+        viewport:
+          start && frame
+            ? {
+                index: start.index,
+                offset: start.offset + historyInset(),
+                height: frame.bounds.size.height - historyInset(),
+              }
+            : null,
         count: keys.length,
         height: (row) => rowHeights.get(keys[row]!),
         inset: ANCHOR_INSET,
         tolerance: historyFollowThreshold,
-        padding: platform.idiom === 'terminal' && !props.compact ? 0 : HISTORY_PADDING,
+        padding: historyPadding,
         endTolerance: historyEndTolerance,
       });
       if (step.kind === 'done') {
@@ -5322,6 +5347,7 @@ export function Conversation(props: ConversationProps) {
     list?.scrollToIndex({
       index: displayKeys().indexOf(entry.key),
       viewPosition: 0,
+      viewOffset: historyInset(),
       animated: false,
     });
   };
@@ -5766,15 +5792,17 @@ export function Conversation(props: ConversationProps) {
       messageBounds.bounds.size.height > 0 &&
       Number.isFinite(viewportBounds.pagePosition.y) &&
       Number.isFinite(messageBounds.pagePosition.y);
-    const offset = validBounds
-      ? computeChoiceScrollOffset({
-          currentOffset: historyEnd.offset,
-          maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
-          viewportTop: viewportBounds.pagePosition.y,
-          viewportHeight: viewportBounds.bounds.size.height,
-          cardTop: messageBounds.pagePosition.y,
-        })
-      : null;
+    const viewport = validBounds ? historyViewport(viewportBounds) : null;
+    const offset =
+      viewport && messageBounds
+        ? computeChoiceScrollOffset({
+            currentOffset: historyEnd.offset,
+            maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
+            viewportTop: viewport.top,
+            viewportHeight: viewport.height,
+            cardTop: messageBounds.pagePosition.y,
+          })
+        : null;
     if (offset !== null) {
       historyScrollInput = 'idle';
       batch(() => {
@@ -8339,24 +8367,25 @@ export function Conversation(props: ConversationProps) {
       cardNode.measure().catch(() => null),
     ]);
     if (!alive || seq !== choiceJumpSeq || !list) return;
+    const viewport = viewportBounds && historyViewport(viewportBounds);
     const offset =
-      viewportBounds && cardBounds
+      viewport && cardBounds
         ? computeChoiceScrollOffset({
             currentOffset: historyEnd.offset,
             maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
-            viewportTop: viewportBounds.pagePosition.y,
-            viewportHeight: viewportBounds.bounds.size.height,
+            viewportTop: viewport.top,
+            viewportHeight: viewport.height,
             cardTop: cardBounds.pagePosition.y,
           })
         : null;
     if (offset !== null) {
       const alreadyVisible =
         fallbackIndex === null &&
-        viewportBounds !== null &&
+        viewport !== null &&
         cardBounds !== null &&
         isChoiceCardRectVisible(
           { top: cardBounds.pagePosition.y, height: cardBounds.bounds.size.height },
-          { top: viewportBounds.pagePosition.y, height: viewportBounds.bounds.size.height },
+          viewport,
         );
       if (!alreadyVisible || Math.abs(offset - historyEnd.offset) > 8) {
         historyScrollInput = 'idle';
@@ -8437,10 +8466,7 @@ export function Conversation(props: ConversationProps) {
       ...targets.map((target) => target.node.measure().catch(() => null)),
     ]).then(([viewportBounds, ...cardBounds]) => {
       if (!alive || seq !== choiceMeasureSeq || !viewportBounds) return;
-      const viewportRect = {
-        top: viewportBounds.pagePosition.y,
-        height: viewportBounds.bounds.size.height,
-      };
+      const viewportRect = historyViewport(viewportBounds);
       const next = new Map<string, BakaChoiceViewportPlacement>();
       for (let i = 0; i < targets.length; i += 1) {
         const bounds = cardBounds[i];
@@ -9038,8 +9064,50 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     if (!props.visible()) copyRequest++;
   });
+  const appliedRole = () => {
+    const snapshot = permissions.snapshot();
+    const role = snapshot?.appliedRole;
+    return role && props.openRole
+      ? { name: role.name, open: () => props.openRole!(role, snapshot.backend) }
+      : undefined;
+  };
+  const toggleInspector = () => {
+    selectedSourceKey.set(null);
+    inspectorOpen.set(!inspectorOpen());
+  };
+  const bakaChat: BakaChatActions = {
+    empty: isSessionEmpty,
+    model: () => {
+      const current = backend();
+      const details = modelDetails();
+      const caption = modelCaption(current, details);
+      const runtime = current?.kind === 'executor' && current.selection.settings.runtime;
+      if (!runtime || (details.kind === 'ready' && details.choice.sourceName === runtime))
+        return caption;
+      return `${caption} · ${runtime}`;
+    },
+    chooseModel: () => props.chooseModel?.(),
+    role: appliedRole,
+    toggleInspector,
+    trajectory: () => chooseReading({ owner: sessionId, mode: 'trajectory' }),
+    discovery: (close) => (
+      <DiscoveryDialog
+        host={host}
+        sessionId={sessionId}
+        selection={discoverySelection}
+        openWorker={openWorker}
+        chooseModel={() => props.chooseModel?.()}
+        close={close}
+      />
+    ),
+  };
   const ownHandle: ConversationHandle = {
+    bakaChat: () => (floatingBaka() && !floatingInspector() ? bakaChat : null),
     navigateAdjacentTurn,
+    newDiscovery: () => {
+      const latest = baka.latest();
+      return Boolean(latest?.discovery && latest.sequence > bakaReadThrough());
+    },
     bakaChoiceVisibility,
     lastFocusedBakaChoiceKey: lastFocusedChoiceKey,
     jumpToBakaChoice,
@@ -9231,7 +9299,7 @@ export function Conversation(props: ConversationProps) {
           (entry) => entry.kind === 'row' && historyTurnKey(currentRow(entry.rowId)) === turnId,
         );
         if (index >= 0) {
-          list?.scrollToIndex({ index, viewPosition: 0 });
+          list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset() });
           list?.focus();
         }
         return;
@@ -9249,7 +9317,7 @@ export function Conversation(props: ConversationProps) {
       state.open.set(true);
       if (opening) loadGroupSteps(group.key, group.closed ? 'start' : 'end');
       const index = displayKeys().indexOf(group.key);
-      if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0 });
+      if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset() });
       state.requestFocus = true;
       if (state.list) {
         state.requestFocus = false;
@@ -9744,7 +9812,7 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  let bakaReadThrough = 0;
+  const bakaReadThrough = signal(0);
   let bakaReadInFlight = 0;
   let bakaReadFailedThrough = 0;
   let bakaReadVisit = 0;
@@ -9758,7 +9826,7 @@ export function Conversation(props: ConversationProps) {
     const latest = baka.latest();
     if (
       latest === null ||
-      latest.sequence <= bakaReadThrough ||
+      latest.sequence <= bakaReadThrough() ||
       latest.sequence <= bakaReadInFlight ||
       latest.sequence === bakaReadFailedThrough ||
       chatVisit().phase !== 'reading'
@@ -9799,11 +9867,11 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > bakaReadThrough) bakaReadThrough = through;
+      if (through > bakaReadThrough()) bakaReadThrough.set(through);
       if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
-        if (visit === bakaReadVisit && through > bakaReadThrough) bakaReadFailedThrough = through;
+        if (visit === bakaReadVisit && through > bakaReadThrough()) bakaReadFailedThrough = through;
         report(reason, 'Could not mark conversations as read.');
       })
       .finally(() => {
@@ -9816,6 +9884,10 @@ export function Conversation(props: ConversationProps) {
   // Show "Latest" only when the reader paused following or content sits genuinely
   // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
   const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
+  const showHistoryLatest = () =>
+    platform.idiom === 'desktop' && atHistoryTail() && !trajectoryRangeEscape()
+      ? historyEnd.historyZone() === 'showLatest'
+      : awayFromLatest();
   // At the end of a paused group there is nothing below to reach, only
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
@@ -9919,7 +9991,7 @@ export function Conversation(props: ConversationProps) {
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);
       if (index < 0 || !list) return false;
-      list.scrollToIndex({ index, viewPosition: 0, animated: false });
+      list.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
       return true;
     },
     onBeforeJump: () => {
@@ -11011,7 +11083,7 @@ export function Conversation(props: ConversationProps) {
             flexShrink: 1,
             minHeight: 0,
           }}
-          contentStyle={{ paddingVertical: historyList().length ? HISTORY_PADDING : 0 }}
+          contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
           loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
           onLoadMoreAtStart={prefetchOlder}
           onScrollDragStart={() => {
@@ -11116,19 +11188,8 @@ export function Conversation(props: ConversationProps) {
     }
     inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
   });
-  return (
-    <View
-      onFocusIn={() => focused.set(true)}
-      onFocusOut={() => focused.set(false)}
-      style={{
-        flex: ownHandle.empty() ? 0 : 1,
-        flexBasis: 'auto',
-        flexShrink: 0,
-        minHeight: 0,
-        backgroundColor: C.panel,
-        opacity: arriving,
-      }}
-    >
+  const header = () => {
+    return (
       <Header
         title={
           displayTitle() === null
@@ -11161,35 +11222,21 @@ export function Conversation(props: ConversationProps) {
         commands={props.commands}
         browser={props.browser()}
         files={headerWorkspace().files}
-        role={
-          permissions.snapshot()?.appliedRole && props.openRole
-            ? {
-                name: permissions.snapshot()!.appliedRole!.name,
-                open: () =>
-                  props.openRole!(
-                    permissions.snapshot()!.appliedRole!,
-                    permissions.snapshot()?.backend,
-                  ),
-              }
-            : undefined
-        }
+        role={appliedRole()}
         filesOpener={headerWorkspace().filesOpener}
         inspector={
           platform.idiom === 'terminal' || ownHandle.empty()
             ? undefined
             : {
                 open: inspectorOpen(),
-                toggle: () => {
-                  selectedSourceKey.set(null);
-                  inspectorOpen.set(!inspectorOpen());
-                },
+                toggle: toggleInspector,
               }
         }
         stage={headerWorkspace().stage}
         actions={
           isBakaHeader() && props.restartBaka ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
-              <If when={props.openAutomations}>
+              <If when={!bakaMainChat() && props.openAutomations}>
                 <SessionAutomationsBadge
                   sessionId={sessionId}
                   open={() => props.openAutomations?.(sessionId)}
@@ -11262,6 +11309,22 @@ export function Conversation(props: ConversationProps) {
           )
         }
       />
+    );
+  };
+  return (
+    <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{
+        flex: ownHandle.empty() ? 0 : 1,
+        flexBasis: 'auto',
+        flexShrink: 0,
+        minHeight: 0,
+        backgroundColor: C.panel,
+        opacity: arriving,
+      }}
+    >
+      <If when={!floatingBaka()}>{header()}</If>
       <View
         style={{
           // The desktop's header holds these views.
@@ -11482,13 +11545,15 @@ export function Conversation(props: ConversationProps) {
                   ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}
               }
+              fadingEdgeLength={floatingBaka() ? { start: historyInset() } : undefined}
               // The list spans the margins too, so the wheel scrolls it anywhere
               // beside the reading column; the opposite content inset keeps that
               // column centered in the window.
               contentStyle={{
                 paddingLeft: leftTurnRail() ? 0 : railInset(),
                 paddingRight: leftTurnRail() ? railInset() : 0,
-                paddingBottom: platform.idiom === 'terminal' ? 0 : HISTORY_PADDING,
+                paddingTop: historyInset(),
+                paddingBottom: historyPadding,
               }}
               style={{ flex: 1, minHeight: 0 }}
               onScroll={(event) => {
@@ -11616,7 +11681,7 @@ export function Conversation(props: ConversationProps) {
             >
               <ReturnToLatest
                 visible={
-                  awayFromLatest() ||
+                  showHistoryLatest() ||
                   (innerReader() !== null && (!pausedAtEnd() || run() === 'running'))
                 }
                 paused={pausedAtEnd()}

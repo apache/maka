@@ -18,7 +18,7 @@
  */
 
 import { tr, isRtlLayout } from './locale';
-import { Overlay, Text, View } from 'nsh';
+import { context, Overlay, Text, View } from 'nsh';
 import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
@@ -190,6 +190,8 @@ const darkLook = (look: Look | null) => {
 };
 /** Whether the interface is dark. */
 export const isDark = () => darkLook(appearance.look());
+export const insetPanelShadow = () =>
+  isDark() ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
 /** Categorical series colors: the accent, then teal, violet, amber, rose and slate at one
  * lightness per appearance, each >= 3:1 on a card. Status colors stay for status. */
 export const chartColors = () => [
@@ -2194,6 +2196,24 @@ export function ViewSegment(props: {
   );
 }
 
+// The main pane and the conversation plugin are compiled as separate UI bundles.
+type BakaNavigation = {
+  work: import('./bakaWorkbench').BakaWorkbench;
+  board(): JSX.Element;
+  ownsDiscovery(): boolean;
+  inTask(): boolean;
+  openBaka(): void;
+  needsYou(): boolean;
+  showSidebar(): void;
+};
+const bakaNavigationKey = Symbol.for('maka.workbench.bakaNavigation');
+const sharedNavigation = globalThis as {
+  [bakaNavigationKey]?: ReturnType<typeof context<BakaNavigation | null>>;
+};
+export const useBakaNavigation = (sharedNavigation[bakaNavigationKey] ??=
+  context<BakaNavigation | null>(null));
+export const BakaNavigationProvider = useBakaNavigation.Provider;
+
 /**
  * A pane's header. On the desktop it is the content panel's first row, 32
  * points high, so with the panel's top inset its center line is the window
@@ -2222,6 +2242,7 @@ export function Header(props: {
   /** Extra MenuItem entries folded into the narrow-viewport overflow menu. */
   overflowItems?: JSX.Element;
 }) {
+  const bakaNavigation = useBakaNavigation();
   const desktop = platform.idiom !== 'terminal';
   const narrow = signal(false);
   const toolsWidth = signal(0);
@@ -2308,6 +2329,19 @@ export function Header(props: {
           activeStyle={{ backgroundColor: C.pressed }}
         >
           <Icon name="command" color={C.secondary} />
+        </Button>
+      </If>
+      <If when={desktop && !props.browser.close && bakaNavigation?.inTask()}>
+        <Button
+          accessibilityLabel={tr('Back to Baka')}
+          tooltip={textTooltip(() => tr('Back to Baka'), 'bottom')}
+          onPress={() => bakaNavigation!.openBaka()}
+          style={iconStyle()}
+          focusStyle={quietFocusStyle()}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+        >
+          <Icon name="back" size={18} color={C.secondary} />
         </Button>
       </If>
       <If
@@ -2434,6 +2468,7 @@ export function Header(props: {
       <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
+      <If when={desktop && !props.browser.close}>{bakaNavigation?.board()}</If>
       <If when={Boolean(props.actions)}>
         <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
       </If>

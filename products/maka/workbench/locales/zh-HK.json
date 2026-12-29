@@ -355,6 +355,7 @@
   "Send a message to the user": "傳送訊息給用戶",
   "Shared content store, event log & database indexes": "共享內容庫、事件日誌與資料庫索引",
   "Shortcut to open the quick launcher": "開啟快速面板的快捷鍵",
+  "Show avatar in capsule": "在頂部膠囊顯示頭像",
   "Show the permission application in Finder, then drag the selected app into the privacy list in System Settings. You do not need to enter a path.": "在 Finder 中顯示授權應用程式，再將選取的應用程式拖入系統設定的私隱列表，無需輸入路徑。",
   "Show {count} more tasks": "展開其餘 {count} 個任務",
   "Sign in using the agent’s native login. Maka does not manage these credentials.": "請使用該 Agent 內置的登入方式。Maka 不管理這些憑證。",
@@ -648,5 +649,7 @@
   "Back to Remote Access": "返回遙距連線",
   "This link requires sharing this computer as a host.": "呢條連結要求你將呢部電腦共享為主機。",
   "Local voice assets": "本機語音資源",
-  "On-device": "本機裝置"
+  "On-device": "本機裝置",
+  "Open beside": "在旁邊打開",
+  "{key}Click": "{key}點按"
 }

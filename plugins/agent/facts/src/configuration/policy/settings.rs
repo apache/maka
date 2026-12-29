@@ -56,12 +56,23 @@ pub enum ProfileAvatar {
     Amber,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BakaAppearance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub avatar: BakaAvatar,
+    pub show_capsule_avatar: bool,
+}
+
+impl Default for BakaAppearance {
+    fn default() -> Self {
+        Self {
+            display_name: None,
+            avatar: BakaAvatar::default(),
+            show_capsule_avatar: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -461,6 +461,7 @@ export function MessageRow({
                 title: task.title,
               });
             const rawOrigin = row().origin;
+            if (rawOrigin?.kind === 'work_facts_delta') return tr('Task update');
             if (rawOrigin?.kind === 'room_space')
               return `${tr('Room spaces')} · ${rawOrigin.spaceId}`;
             if (rawOrigin?.kind === 'room') {
@@ -490,8 +491,8 @@ export function MessageRow({
             return senderLabel(sender()!, senders);
           };
           const preview = computed(() => {
-            if (expanded()) return '';
             const value = row();
+            if (expanded() || value.origin?.kind === 'work_facts_delta') return '';
             if (value.fragments && value.fragments[0]?.offset !== 0) return '';
             const match = /\S[\s\S]{0,239}/u.exec(value.text);
             const start = match?.[0];
@@ -537,7 +538,9 @@ export function MessageRow({
               <Disclosure
                 label={preview() ? `${title()} · ${preview()}` : title()}
                 tooltip={title()}
-                icon={scheduled() ? 'activity' : 'split'}
+                icon={
+                  scheduled() || row().origin?.kind === 'work_facts_delta' ? 'activity' : 'split'
+                }
                 open={expanded()}
                 terminalInset={controlStyle().paddingHorizontal}
                 onPress={inputAction(setExpanded, {

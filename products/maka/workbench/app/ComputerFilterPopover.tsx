@@ -19,12 +19,14 @@
 
 import { host } from 'maka/host';
 import { HostUpdates, type HostUpdateStatus } from './HostUpdates';
-import { Text, View, platform, signal } from 'nsh';
+import { type JSX, Text, View, platform, signal } from 'nsh';
 import { wslStateCaption } from './ComputerModals';
-import { Popover } from './Workbench';
+import { Popover, sidebarTitleButtonStyle } from './Workbench';
 import { Icon } from './Icon';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
 import type { Host } from './host';
+import type { BakaWorkbench } from './bakaWorkbench';
 import type { RecallAnchor } from './RecallSearch';
 import type { RootCatalog } from './rootCatalog';
 import type { FleetMarkReadTarget } from './sidebarMultiComputer';
@@ -56,6 +58,11 @@ import {
 } from './ui';
 
 export type WorkspaceBrowserFleet = {
+  roomWorkspace?():
+    | import('../../../../packages/plugin-sdk/src/workbench-views.js').RoomWorkspaceHandle<JSX.Element>
+    | null;
+  roomActive?(): boolean;
+  bakaWorkbench?: BakaWorkbench | undefined;
   localRootId: string | null;
   activeRootId(): string | null;
   roots(): readonly RootInfo[];
@@ -100,7 +107,15 @@ type ComputerRow =
   | { kind: 'root'; key: string; root: RootInfo }
   | { kind: 'wsl-standby'; key: string; env: WslEnvironmentInfo };
 
-function WslComputerRow(props: {
+export function standbyWsl(
+  roots: readonly RootInfo[],
+  environments: readonly WslEnvironmentInfo[],
+) {
+  const known = new Set(roots.filter((root) => root.kind === 'wsl').map((root) => root.wslDistro));
+  return environments.filter((env) => !known.has(env.distro));
+}
+
+export function WslComputerRow(props: {
   env: WslEnvironmentInfo;
   activating?: boolean;
   disabled?: boolean;
@@ -261,21 +276,18 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                 : activeFilterRoot()!.name
               : tr('Computers')
           }
-          tooltip={textTooltip(() =>
-            activeFilterRoot()
-              ? activeFilterRoot()!.kind === 'local'
-                ? tr('This computer')
-                : activeFilterRoot()!.name
-              : tr('Computers'),
+          tooltip={textTooltip(
+            () =>
+              activeFilterRoot()
+                ? activeFilterRoot()!.kind === 'local'
+                  ? tr('This computer')
+                  : activeFilterRoot()!.name
+                : tr('Computers'),
+            'bottom',
           )}
           selected={open() || activeFilterRoot() !== null}
           style={{
-            width: 28,
-            height: 28,
-            flexShrink: 0,
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: radius(8),
+            ...sidebarTitleButtonStyle(),
             backgroundColor: activeFilterRoot() ? stateLayer('selected') : 'transparent',
           }}
           selectedStyle={{ backgroundColor: stateLayer('selected') }}
@@ -636,6 +648,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
 
 export function ComputerSwitcher(props: {
   title: string;
+  sidebar?: boolean;
   testID?: string;
   roots: () => readonly RootInfo[];
   wslEnvs: () => readonly WslEnvironmentInfo[];
@@ -649,18 +662,13 @@ export function ComputerSwitcher(props: {
 
   const items = (): ComputerRow[] => {
     const roots = props.roots();
-    const connectedWslDistros = new Set(
-      roots.filter((r) => r.kind === 'wsl' && r.wslDistro).map((r) => r.wslDistro!),
-    );
     const rows: ComputerRow[] = roots.map((root) => ({
       kind: 'root',
       key: `root:${root.rootId}`,
       root,
     }));
-    for (const env of props.wslEnvs()) {
-      if (!connectedWslDistros.has(env.distro)) {
-        rows.push({ kind: 'wsl-standby', key: `wsl:${env.distro}`, env });
-      }
+    for (const env of standbyWsl(roots, props.wslEnvs())) {
+      rows.push({ kind: 'wsl-standby', key: `wsl:${env.distro}`, env });
     }
     return rows;
   };
@@ -698,6 +706,11 @@ export function ComputerSwitcher(props: {
     <Popover
       open={open()}
       onOpenChange={({ open: next }) => open.set(next)}
+      style={
+        props.sidebar
+          ? { minWidth: 0, maxWidth: '100%', flexShrink: 1, alignSelf: 'stretch' }
+          : undefined
+      }
       align="start"
       offset={4}
       margin={8}
@@ -722,14 +735,14 @@ export function ComputerSwitcher(props: {
           )}
           selected={open()}
           style={{
-            height: 26,
+            height: props.sidebar ? 32 : 26,
             paddingHorizontal: 8,
-            maxWidth: 240,
+            maxWidth: props.sidebar ? '100%' : 240,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
-            borderRadius: radius(8),
-            backgroundColor: stateLayer('hover'),
+            borderRadius: radius(CONTROL_RADIUS),
+            backgroundColor: props.sidebar ? C.sheet : stateLayer('hover'),
           }}
           selectedStyle={{ backgroundColor: stateLayer('selected') }}
           surface="subtle"
@@ -745,11 +758,12 @@ export function ComputerSwitcher(props: {
               backgroundColor: activeDotColor(),
             }}
           />
-          <Icon name={activeIcon()} size={13} color={C.secondary} />
+          <Icon name={activeIcon()} size={props.sidebar ? 15 : 13} color={C.secondary} />
           <Text
             style={[
               {
                 ...menuDetailTextStyle,
+                ...(props.sidebar ? { flexGrow: 1, fontSize: fontSizes.secondary } : {}),
                 fontWeight: fontWeights.medium,
                 color: C.text,
                 flexShrink: 1,
@@ -915,5 +929,12 @@ export function SettingsComputerSwitcher(props: {
   onSelectRoot: (rootId: string) => void;
   onActivateWsl: (distro: string) => void;
 }) {
-  return <ComputerSwitcher {...props} title={tr('Settings')} testID="settings-computer-switcher" />;
+  return (
+    <ComputerSwitcher
+      {...props}
+      sidebar
+      title={tr('Settings')}
+      testID="settings-computer-switcher"
+    />
+  );
 }

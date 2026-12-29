@@ -616,6 +616,28 @@ impl Owner {
         self.work_watch(worker).await
     }
 
+    async fn detach_item(
+        &self,
+        manager: &str,
+        id: &str,
+        write: &mut WorkWrite,
+    ) -> Result<(), String> {
+        let mut selection = self.work_record(id).await?;
+        let explicit = selection.virtual_watch.is_none();
+        for member in std::mem::take(&mut selection.item.members) {
+            let (rev, watch) = self.selected_watch(&member, &mut selection).await?;
+            if watch.work_item_id.as_deref() != explicit.then_some(id) {
+                return Err("baka_work_conflict".into());
+            }
+            self.stage_unbind(write, manager, &member, &watch)?;
+            write.delete(watch_key(&self.member_key(&member)), rev);
+        }
+        if explicit {
+            write.delete(format!("{ITEMS}{id}"), selection.revision);
+        }
+        Ok(())
+    }
+
     pub(super) async fn group_work(
         &self,
         group: WorkGroup,
@@ -802,6 +824,11 @@ impl Owner {
                         .map_err(|e| e.to_string())?,
                 );
                 member.qualified_id()
+            }
+            BakaWorkChange::DetachItem { id } => {
+                let id = self.work_id(&id)?;
+                self.detach_item(&manager, &id, &mut write).await?;
+                id
             }
             BakaWorkChange::Accept { id } => {
                 let id = self.work_id(&id)?;
@@ -1341,4 +1368,83 @@ impl Owner {
             "<work_facts_delta>\n{data}\n</work_facts_delta>"
         )))
     }
+}
+
+#[tokio::test]
+async fn work_items_detach_group_rolls_back_all_members_on_revision_conflict() {
+    use crate::owner::settings_test_support::{Boundary, Script, mock_ai};
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    let opened = fx
+        .mutate(
+            "openBaka",
+            json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+        )
+        .await;
+    let baka = opened["sessionId"].as_str().unwrap();
+    let change = "changeBakaWorkItem";
+    let a = fx.create_session_with_tools("first", &[]).await;
+    let b = fx.create_session_with_tools("second", &[]).await;
+    let other = fx.create_session_with_tools("other", &[]).await;
+    for session in [&a, &b, &other] {
+        fx.mutate(change, json!({"kind":"adopt","sessionId":session}))
+            .await;
+    }
+    let (id, group) = fx
+        .owner
+        .group_work(
+            WorkGroup {
+                id: None,
+                title: "release".into(),
+                member_session_ids: vec![a, b],
+                choice_ids: vec![],
+                blocked: false,
+            },
+            baka,
+        )
+        .await
+        .unwrap();
+    let writer = fx.owner.store.data_writer().unwrap();
+    writer.write(group).await.unwrap();
+    let mut pending = fx.owner.work_write().unwrap();
+    fx.owner.detach_item(baka, &id, &mut pending).await.unwrap();
+    fx.mutate(
+        change,
+        json!({"kind":"mute_needs_you","id":id,"muted":true}),
+    )
+    .await;
+    let before = fx.query("bakaWorkItems", json!({})).await;
+    let group = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap();
+    assert_eq!(group["members"].as_array().unwrap().len(), 2);
+    let error = writer.write(pending).await.unwrap_err();
+    assert!(
+        matches!(error.underlying(), RootError::RevisionConflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(fx.query("bakaWorkItems", json!({})).await, before);
+
+    let result = fx
+        .mutate(change, json!({"kind":"detach_item","id":id}))
+        .await;
+    assert_eq!(result["id"], id);
+    let after = fx.query("bakaWorkItems", json!({})).await;
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after["items"][0]["id"],
+        fx.owner.work_member(None, &other).unwrap().qualified_id()
+    );
+    assert_eq!(
+        fx.owner.baka_work_session_ids().await.unwrap(),
+        [other.as_str()]
+    );
+    fx.mutate(change, json!({"kind":"detach_item","id":other}))
+        .await;
+    assert!(fx.owner.baka_work_session_ids().await.unwrap().is_empty());
+    fx.shutdown().await;
 }

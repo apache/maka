@@ -32,30 +32,6 @@ import { errorText, renderText } from './text';
  */
 export function BakaRestart(props: { restart(): Promise<void> }) {
   const asking = signal(false);
-  const pending = signal(false);
-  const error = signal<unknown>(null);
-  let alive = true;
-  cleanup(() => {
-    alive = false;
-  });
-  const confirm = async () => {
-    if (pending()) return;
-    pending.set(true);
-    error.set(null);
-    try {
-      await props.restart();
-      if (alive) asking.set(false);
-    } catch (reason) {
-      if (alive) error.set(reason);
-    } finally {
-      if (alive) pending.set(false);
-    }
-  };
-  const cancel = () => {
-    if (pending()) return;
-    asking.set(false);
-    error.set(null);
-  };
   return (
     <>
       <Button
@@ -71,35 +47,69 @@ export function BakaRestart(props: { restart(): Promise<void> }) {
       >
         <Icon name="refresh" color={C.secondary} />
       </Button>
-      <ModalDialog open={asking()} size="alert" onCancel={cancel}>
-        <DialogHeader
-          title={tr('Start Baka over?')}
-          detail={tr(
-            'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
-          )}
-        />
-        <If when={error() !== null}>
-          <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
-            {renderText(errorText(error(), 'Could not restart Baka.'))}
-          </Text>
-        </If>
-        <DialogFooter>
-          <SettingsButton
-            label={tr('Cancel')}
-            tone="quiet"
-            autoFocus
-            disabled={pending()}
-            onPress={cancel}
-          />
-          <SettingsButton
-            label={pending() ? tr('Starting over…') : tr('Start over')}
-            accessibilityLabel={tr('Start over')}
-            tone="danger"
-            disabled={pending()}
-            onPress={() => void confirm()}
-          />
-        </DialogFooter>
-      </ModalDialog>
+      <BakaRestartDialog open={asking()} close={() => asking.set(false)} restart={props.restart} />
     </>
+  );
+}
+
+export function BakaRestartDialog(props: {
+  open: boolean;
+  close(): void;
+  restart(): Promise<void>;
+}) {
+  const pending = signal(false);
+  const error = signal<unknown>(null);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const confirm = async () => {
+    if (pending()) return;
+    pending.set(true);
+    error.set(null);
+    try {
+      await props.restart();
+      if (alive) props.close();
+    } catch (reason) {
+      if (alive) error.set(reason);
+    } finally {
+      if (alive) pending.set(false);
+    }
+  };
+  const cancel = () => {
+    if (pending()) return;
+    props.close();
+    error.set(null);
+  };
+  return (
+    <ModalDialog open={props.open} size="alert" onCancel={cancel}>
+      <DialogHeader
+        title={tr('Start Baka over?')}
+        detail={tr(
+          'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
+        )}
+      />
+      <If when={error() !== null}>
+        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+          {renderText(errorText(error(), 'Could not restart Baka.'))}
+        </Text>
+      </If>
+      <DialogFooter>
+        <SettingsButton
+          label={tr('Cancel')}
+          tone="quiet"
+          autoFocus
+          disabled={pending()}
+          onPress={cancel}
+        />
+        <SettingsButton
+          label={pending() ? tr('Starting over…') : tr('Start over')}
+          accessibilityLabel={tr('Start over')}
+          tone="danger"
+          disabled={pending()}
+          onPress={() => void confirm()}
+        />
+      </DialogFooter>
+    </ModalDialog>
   );
 }

@@ -68,18 +68,25 @@ export function descendsFrom(
   return false;
 }
 
-/** The desktop's ordinary list puts Baka workers under its own entry; inbox and archive keep them. */
-export function workspaceSessions<T extends Nestable>(
+export function workspaceSessions<T extends { id: string }>(
   sessions: readonly T[],
-  ancestor: string | null,
+  baka: string | null,
   filter: 'all' | 'archived' | 'needs_you',
   desktop: boolean,
+  nativeWorkers?: ReadonlySet<string>,
 ): T[] {
-  if (ancestor === null) return [...sessions];
-  sessions = sessions.filter((session) => session.id !== ancestor);
-  if (!desktop || filter !== 'all') return [...sessions];
+  const hidden = desktop && filter === 'all' ? nativeWorkers : undefined;
+  return sessions.filter((session) => session.id !== baka && !hidden?.has(session.id));
+}
+
+export function outsideBakaFamily<T extends Nestable>(
+  sessions: readonly T[],
+  ancestor: string | null,
+) {
+  if (!ancestor) return [...sessions];
   const parents = new Map(sessions.map((session) => [session.id, session.parentSessionId]));
   return sessions.filter(
-    (session) => !descendsFrom(session.id, ancestor, parents, session.ancestorIds),
+    (session) =>
+      session.id !== ancestor && !descendsFrom(session.id, ancestor, parents, session.ancestorIds),
   );
 }

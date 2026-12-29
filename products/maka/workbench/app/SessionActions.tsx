@@ -80,13 +80,13 @@ export function SessionActions(props: {
       await props.change(currentAction);
       if (active()) props.close();
     } catch (reason) {
-      if (!active()) return;
-      error.set(errorText(reason, 'Could not update the conversation.'));
       if (direct) {
-        props.notice(error());
-        props.close();
+        props.notice(errorText(reason, 'Could not update the conversation.'));
+        if (active()) props.close();
         return;
       }
+      if (!active()) return;
+      error.set(errorText(reason, 'Could not update the conversation.'));
       if (reason instanceof SessionRevisionConflict) {
         // Keep the typed title. The refreshed snapshot supplies the next
         // explicitly requested action, never an automatic mutation retry.
