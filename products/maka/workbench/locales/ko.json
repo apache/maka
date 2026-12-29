@@ -3030,6 +3030,7 @@
   "Select a commit": "커밋 선택",
   "Select a conversation to browse its workspace.": "워크스페이스를 찾아보려면 대화를 선택하세요.",
   "Select a model for Baka first.": "먼저 Baka에 사용할 모델을 선택하세요.",
+  "Select a room": "방 선택",
   "Select an automation": "세부 정보를 볼 자동화를 선택하세요",
   "Select attachment": "첨부 파일 선택",
   "Select base branch": "기준 브랜치 선택",

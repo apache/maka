@@ -995,7 +995,7 @@ function AutomationEditor(props: {
   const submitted = signal(false);
   const fieldErrors = signal<DraftErrors>({});
   const hasAdvancedValues = () => {
-    const d = props.session.initial;
+    const d = draft();
     return (
       d.timezone !== localTz ||
       d.misfire !== 'skip' ||
@@ -2659,10 +2659,43 @@ export function Automations(props: AutomationsProps) {
     );
   };
 
+  const readAutomationDraft = async () =>
+    parseStoredAutomationDraft(
+      await Storage.getItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+        console.warn('Could not read automation draft:', reason);
+        return null;
+      }),
+    );
+
   const clearAutomationDraft = () => {
-    automationDraftWrite = Storage.removeItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
-      console.warn('Could not clear automation draft:', reason);
-    });
+    automationDraftWrite = automationDraftWrite
+      .then(() => Storage.removeItem(AUTOMATION_DRAFT_KEY))
+      .catch((reason) => {
+        console.warn('Could not clear automation draft:', reason);
+      });
+  };
+
+  const clearMatchingAutomationDraft = (current: EditorSession) => {
+    automationDraftWrite = automationDraftWrite
+      .then(async () => {
+        const saved = await readAutomationDraft();
+        if (
+          !restorableAutomationDraft(
+            saved,
+            host.rootId,
+            current.mode,
+            current.detail?.task.id ?? null,
+            current.detail?.revision ?? null,
+          )
+        )
+          return;
+        await Storage.removeItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+          console.warn('Could not clear automation draft:', reason);
+        });
+      })
+      .catch((reason) => {
+        console.warn('Could not clear automation draft:', reason);
+      });
   };
 
   const fetchRemainingPages = async (
@@ -2995,13 +3028,17 @@ export function Automations(props: AutomationsProps) {
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
       const snapshot = { ...draft };
-      automationDraftWrite = writeAutomationDraft(current, snapshot).then((ok) => {
-        toast.show({
-          id: 'automations.draft-saved',
-          tone: ok ? 'info' : 'danger',
-          message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
+      automationDraftWrite = automationDraftWrite
+        .then(() => writeAutomationDraft(current, snapshot))
+        .then((ok) => {
+          toast.show({
+            id: 'automations.draft-saved',
+            tone: ok ? 'info' : 'danger',
+            message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
+          });
         });
-      });
+    } else if (current) {
+      clearMatchingAutomationDraft(current);
     }
     action();
     return true;
@@ -3033,18 +3070,11 @@ export function Automations(props: AutomationsProps) {
     }
     const defaultSession =
       loaded?.task.effect.target.sessionId ?? props.sessionFilter() ?? props.selected();
-    await ensureSessionLoaded(defaultSession);
-    if (!alive) return;
     await automationDraftWrite;
     if (!alive) return;
-    const saved = parseStoredAutomationDraft(
-      await Storage.getItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
-        console.warn('Could not read automation draft:', reason);
-        return null;
-      }),
-    );
-    if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);
+    const saved = await readAutomationDraft();
+    if (!alive) return;
     const restored = restorableAutomationDraft(
       saved,
       host.rootId,
@@ -3052,6 +3082,8 @@ export function Automations(props: AutomationsProps) {
       loaded?.task.id ?? null,
       loaded?.revision ?? null,
     );
+    await ensureSessionLoaded(restored?.sessionId ?? initial.sessionId ?? defaultSession);
+    if (!alive) return;
     editorDraft.set(restored ? { ...initial, ...restored } : { ...initial });
     editor.set({ mode, detail: loaded, initial });
   };

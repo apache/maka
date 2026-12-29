@@ -1492,6 +1492,7 @@ export function createRoomWorkspace(options: {
       return { id, guest, mountKey: guest?.membershipId ?? id };
     });
   });
+  const hasRooms = () => browser.sessions().length > 0 || joined().size > 0;
 
   const content = () => (
     <HostProvider value={host}>
@@ -1500,10 +1501,14 @@ export function createRoomWorkspace(options: {
           <Header title={title()} browser={options.browser()} commands={() => {}} />
           <EmptyStateCard
             icon="rooms"
-            title={tr('No rooms yet')}
-            detail={tr(
-              'Create a room to collaborate with people and agents, or join an existing room.',
-            )}
+            title={tr(hasRooms() ? 'Select a room' : 'No rooms yet')}
+            detail={
+              hasRooms()
+                ? undefined
+                : tr(
+                    'Create a room to collaborate with people and agents, or join an existing room.',
+                  )
+            }
           >
             <View
               style={{
