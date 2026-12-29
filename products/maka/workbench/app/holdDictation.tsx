@@ -510,50 +510,75 @@ export function HoldDictationCapsule(props: {
         </View>
       </If>
       <View
+        testID="hold-dictation-status-bar"
         style={{
           flexDirection: 'row',
+          flexWrap: hasLivePreview() ? 'wrap' : 'nowrap',
           alignItems: 'center',
-          gap: 8,
-          height: hasLivePreview() ? 24 : CAPSULE_HEIGHT,
+          columnGap: 8,
+          rowGap: 4,
+          minHeight: hasLivePreview() ? 24 : CAPSULE_HEIGHT,
+          paddingVertical: hasLivePreview() ? 2 : 0,
         }}
       >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <If when={props.phase() === 'recording'}>
+            <View
+              testID="hold-dictation-dot"
+              style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
+            />
+          </If>
+          <If when={props.phase() === 'starting' || props.phase() === 'transcribing'}>
+            <LoadingIndicator size={13} label={label()} />
+          </If>
+          <Text style={{ fontSize: fontSizes.secondary, fontWeight: '500', color: C.text }}>
+            {label()}
+          </Text>
+          <If when={props.phase() === 'recording'}>
+            <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{elapsed()}</Text>
+            <View
+              testID="hold-dictation-waveform"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                height: 18,
+                overflow: 'hidden',
+              }}
+            >
+              {() =>
+                props.levels().map((v) => (
+                  <View
+                    style={{
+                      width: 2,
+                      height: Math.max(3, Math.round(v * 16)),
+                      borderRadius: 1,
+                      backgroundColor: C.danger,
+                    }}
+                  />
+                ))
+              }
+            </View>
+          </If>
+        </View>
         <If when={props.phase() === 'recording'}>
-          <View
-            testID="hold-dictation-dot"
-            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
-          />
-        </If>
-        <If when={props.phase() === 'starting' || props.phase() === 'transcribing'}>
-          <LoadingIndicator size={13} label={label()} />
-        </If>
-        <Text style={{ fontSize: fontSizes.secondary, fontWeight: '500', color: C.text }}>
-          {label()}
-        </Text>
-        <If when={props.phase() === 'recording'}>
-          <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{elapsed()}</Text>
-          <View
+          <Text
+            testID="hold-dictation-hint"
             style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 2,
-              height: 18,
-              overflow: 'hidden',
+              fontSize: fontSizes.small,
+              lineHeight: 16,
+              color: C.secondary,
+              flexShrink: 1,
+              minWidth: 0,
             }}
           >
-            {() =>
-              props.levels().map((v) => (
-                <View
-                  style={{
-                    width: 2,
-                    height: Math.max(3, Math.round(v * 16)),
-                    borderRadius: 1,
-                    backgroundColor: C.danger,
-                  }}
-                />
-              ))
-            }
-          </View>
-          <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
             {tr('Release to insert · Esc to cancel')}
           </Text>
         </If>

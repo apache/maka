@@ -554,3 +554,97 @@ fn hold_dictation_streams_live_preview_commits_final_and_rolls_back_on_escape() 
     assert!(app.shows("rich-draft:Hello world今天天气不错，我们出发吧。"));
     assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn hold_dictation_capsule_wraps_long_locales_without_horizontal_overflow() {
+    let state = test_state("rich-locale-wrap:", "Final text", false);
+    {
+        let mut events = state.stream_events.lock().unwrap();
+        events.push_back(json!({
+            "seq": 1,
+            "type": "partial",
+            "stablePrefix": "Longer live transcript preview to activate the fixed 420px capsule",
+            "unstableTail": " and verify bottom bar wrapping",
+            "partialSeq": 1
+        }));
+    }
+
+    let mut app = start_hold_dictation_app(Arc::clone(&state));
+    app.wait_for("text:fixture-ready").unwrap();
+    app.wait_for("text:rich-focused:true").unwrap();
+
+    app.drag_and_hold(
+        "id:rich-target",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:hold-phase:recording").unwrap();
+    app.wait_for("id:hold-dictation-live-preview").unwrap();
+
+    // Check en, then cycle fr -> de -> it -> zh-CN via f8.
+    let locales = ["en", "fr", "de", "it", "zh-CN"];
+    for (idx, locale) in locales.iter().enumerate() {
+        if idx > 0 {
+            app.press_key("f8").unwrap();
+        }
+        app.wait_for(&format!("text:hold-locale:{locale}")).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+
+        let screen = app.screen();
+        let capsule = screen
+            .layout("id:hold-dictation-capsule")
+            .unwrap()
+            .expect("capsule layout")
+            .bounds;
+        let status_bar = screen
+            .layout("id:hold-dictation-status-bar")
+            .unwrap()
+            .expect("status bar layout")
+            .bounds;
+        let waveform = screen
+            .layout("id:hold-dictation-waveform")
+            .unwrap()
+            .expect("waveform layout")
+            .bounds;
+        let hint = screen
+            .layout("id:hold-dictation-hint")
+            .unwrap()
+            .expect("hint layout")
+            .bounds;
+
+        let capsule_right = capsule.origin.x.0 + capsule.size.width.0;
+        let capsule_bottom = capsule.origin.y.0 + capsule.size.height.0;
+        let bar_right = status_bar.origin.x.0 + status_bar.size.width.0;
+        let wave_right = waveform.origin.x.0 + waveform.size.width.0;
+        let hint_right = hint.origin.x.0 + hint.size.width.0;
+        let hint_bottom = hint.origin.y.0 + hint.size.height.0;
+
+        assert!(
+            (capsule.size.width.0 - 420.0).abs() <= 0.5,
+            "[{locale}] expected fixed 420px capsule width, got {}",
+            capsule.size.width.0
+        );
+        assert!(
+            bar_right <= capsule_right - 11.5,
+            "[{locale}] status bar overflowed capsule inner width: bar_right={bar_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            wave_right <= capsule_right - 11.5,
+            "[{locale}] 16-bar waveform overflowed capsule: wave_right={wave_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            hint_right <= capsule_right - 11.5,
+            "[{locale}] action hint overflowed 396px inner width: hint_right={hint_right}, capsule_right={capsule_right}"
+        );
+        assert!(
+            hint_bottom <= capsule_bottom - 7.5,
+            "[{locale}] action hint clipped vertically: hint_bottom={hint_bottom}, capsule_bottom={capsule_bottom}"
+        );
+    }
+
+    app.press_key("escape").unwrap();
+    app.wait_for("text:hold-phase:idle").unwrap();
+    app.drop_held().unwrap();
+}
