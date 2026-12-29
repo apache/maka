@@ -1045,7 +1045,7 @@ export type VoiceAssetSettingsOperations = {
   busy(): boolean;
   pending(): readonly unknown[];
   pendingKnown(): boolean;
-  run(operation: () => Promise<void>): Promise<void>;
+  run(operation: () => Promise<void>, options?: { background?: boolean }): Promise<void>;
   onRecovered?(
     listener: (original: VoiceAssetRecoveredOperation, value: unknown) => Promise<void> | void,
   ): () => void;
@@ -1054,23 +1054,29 @@ export type VoiceAssetSettingsOperations = {
   ): () => void;
 };
 
-export type VoiceAssetsControllerDeps = {
-  host: VoiceAssetsHost;
-  signal: <T>(initial: T) => DictationSignal<T>;
+export type VoiceAssetsControllerBinding = {
   operations?: VoiceAssetSettingsOperations;
   externalBusy?: () => boolean;
-  extractMutationValue?: (reply: unknown) => VoiceAssetActionResult | null;
   onAfterMutation?: () => Promise<void> | void;
   onDownloadingChange?: (downloading: boolean) => void;
 };
 
+export type VoiceAssetsControllerDeps = VoiceAssetsControllerBinding & {
+  host: VoiceAssetsHost;
+  signal: <T>(initial: T) => DictationSignal<T>;
+  extractMutationValue?: (reply: unknown) => VoiceAssetActionResult | null;
+};
+
 /**
- * Isolated controller for on-device voice asset status, install, cancel, and remove.
+ * Shared controller for on-device voice asset status, install, cancel, and remove.
  *
  * Guarantees:
- * - Runs `install` and `remove` inside `SettingsOperations.run(...)` (when supplied) so
- *   the shared Settings journal busy/recovery fence disables conflicting writes while
- *   still cancelling in-flight installs on the original `OriginalMutation` Call.
+ * - Runs `install` and `remove` inside `SettingsOperations.run(..., { background: true })`
+ *   so Settings navigation stays responsive (`navigationBusy() === false`) while
+ *   `operations.busy()` still disables conflicting writes across Settings.
+ * - Owns the in-flight `OriginalMutation` Call independently of page mount/unmount:
+ *   pages call `attach(...)` / `detach()` so leaving Settings mid-download keeps the
+ *   download running (pausing UI polling) and returning re-subscribes with working Cancel.
  * - Subscribes to `SettingsOperations.onRecovered` / `onRecoveryError` so reconnected
  *   recovery of `voiceAssetInstall` / `voiceAssetRemove` refreshes status cleanly.
  * - Uses `host.beginSetting('settings', 'voiceAssetInstall', ...)` so mid-download
@@ -1091,11 +1097,11 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   const {
     host,
     signal,
-    operations,
-    externalBusy,
+    operations: baseOperations,
+    externalBusy: baseExternalBusy,
     extractMutationValue,
-    onAfterMutation,
-    onDownloadingChange,
+    onAfterMutation: baseOnAfterMutation,
+    onDownloadingChange: baseOnDownloadingChange,
   } = deps;
   const status = signal<VoiceAssetsStatus | null>(null);
   const loading = signal(false);
@@ -1105,12 +1111,53 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   const removingId = signal<string | null>(null);
   const cancellingId = signal<string | null>(null);
 
+  type AttachmentEntry = {
+    binding: VoiceAssetsControllerBinding;
+    stopRecovered?: () => void;
+    stopRecoveryError?: () => void;
+  };
+
   let alive = true;
   let requestSeq = 0;
   let inFlightRefresh: Promise<VoiceAssetsStatus | null> | null = null;
   let inFlightVerify = false;
   let activeInstallMutation: VoiceAssetOriginalMutation | null = null;
   let cancelRequestedFor: string | null = null;
+  const attachments = new Set<AttachmentEntry>();
+
+  const activeOperations = (): VoiceAssetSettingsOperations | undefined => {
+    let latest: VoiceAssetSettingsOperations | undefined = baseOperations;
+    for (const entry of attachments) {
+      if (entry.binding.operations) latest = entry.binding.operations;
+    }
+    return latest;
+  };
+
+  const hasExternalBusy = (): boolean => {
+    if (baseExternalBusy?.()) return true;
+    for (const entry of attachments) {
+      if (entry.binding.externalBusy?.()) return true;
+    }
+    return false;
+  };
+
+  const notifyDownloading = (downloading: boolean) => {
+    baseOnDownloadingChange?.(downloading);
+    for (const entry of attachments) {
+      entry.binding.onDownloadingChange?.(downloading);
+    }
+  };
+
+  const notifyAfterMutation = async () => {
+    await baseOnAfterMutation?.();
+    for (const entry of [...attachments]) {
+      await entry.binding.onAfterMutation?.();
+    }
+  };
+
+  const hasActiveDownload = (snapshot: VoiceAssetsStatus | null = status()): boolean =>
+    installingId() !== null ||
+    Boolean(snapshot?.assets.some((item) => item.state === 'downloading'));
 
   const parseActionResult = (raw: unknown): VoiceAssetActionResult | null => {
     const reply =
@@ -1152,9 +1199,7 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
         if (!alive || seq !== requestSeq) return status();
         status.set(next);
         loadError.set('');
-        const hasDownloading =
-          installingId() !== null || next.assets.some((item) => item.state === 'downloading');
-        onDownloadingChange?.(hasDownloading);
+        notifyDownloading(hasActiveDownload(next));
         return next;
       } catch (reason) {
         if (alive && seq === requestSeq) {
@@ -1176,32 +1221,61 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     return task;
   };
 
-  const operationsBlocked = () =>
-    Boolean(
-      operations &&
-        (operations.busy() || !operations.pendingKnown() || operations.pending().length > 0),
-    );
+  const operationsBlocked = () => {
+    const ops = activeOperations();
+    return Boolean(ops && (ops.busy() || !ops.pendingKnown() || ops.pending().length > 0));
+  };
   const mutating = () => installingId() !== null || removingId() !== null;
-  const blocked = () => mutating() || operationsBlocked() || Boolean(externalBusy?.());
+  const blocked = () => mutating() || operationsBlocked() || hasExternalBusy();
   const canCancel = (assetId: string) => installingId() === assetId && cancellingId() === null;
 
   const isVoiceAssetOperation = (original?: VoiceAssetRecoveredOperation): boolean =>
     original?.endpoint === 'settings' &&
     (original.method === 'voiceAssetInstall' || original.method === 'voiceAssetRemove');
 
-  const stopRecovered = operations?.onRecovered?.((original) => {
-    if (!alive || !isVoiceAssetOperation(original)) return;
-    void refresh({ verify: false, force: true });
-    void onAfterMutation?.();
-  });
+  const subscribeOperations = (ops?: VoiceAssetSettingsOperations) => {
+    const stopRecovered = ops?.onRecovered?.((original) => {
+      if (!alive || !isVoiceAssetOperation(original)) return;
+      void refresh({ verify: false, force: true });
+      void notifyAfterMutation();
+    });
+    const stopRecoveryError = ops?.onRecoveryError?.((reason, original) => {
+      if (!alive || !isVoiceAssetOperation(original)) return;
+      mutationError.set(reason instanceof Error ? reason.message : String(reason));
+    });
+    return { stopRecovered, stopRecoveryError };
+  };
 
-  const stopRecoveryError = operations?.onRecoveryError?.((reason, original) => {
-    if (!alive || !isVoiceAssetOperation(original)) return;
-    mutationError.set(reason instanceof Error ? reason.message : String(reason));
-  });
+  const baseSubscriptions = subscribeOperations(baseOperations);
 
-  const runWithOperations = (work: () => Promise<void>): Promise<void> =>
-    operations ? operations.run(work) : work();
+  const attach = (binding: VoiceAssetsControllerBinding): (() => void) => {
+    if (!alive) return () => {};
+    const subs: { stopRecovered?: () => void; stopRecoveryError?: () => void } =
+      binding.operations && binding.operations !== baseOperations
+        ? subscribeOperations(binding.operations)
+        : {};
+    const entry: AttachmentEntry = {
+      binding,
+      stopRecovered: subs.stopRecovered,
+      stopRecoveryError: subs.stopRecoveryError,
+    };
+    attachments.add(entry);
+    binding.onDownloadingChange?.(hasActiveDownload());
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      attachments.delete(entry);
+      entry.stopRecovered?.();
+      entry.stopRecoveryError?.();
+      entry.binding.onDownloadingChange?.(false);
+    };
+  };
+
+  const runWithOperations = (work: () => Promise<void>): Promise<void> => {
+    const ops = activeOperations();
+    return ops ? ops.run(work, { background: true }) : work();
+  };
 
   const install = async (assetId: string): Promise<void> => {
     if (!alive || blocked()) return;
@@ -1210,7 +1284,7 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
       mutationError.set('');
       installingId.set(assetId);
       cancelRequestedFor = null;
-      onDownloadingChange?.(true);
+      notifyDownloading(true);
       let installedOk = false;
       try {
         const mutation = await host.beginSetting(
@@ -1259,7 +1333,7 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
           installingId.set(null);
           cancellingId.set(null);
           await refresh({ verify: installedOk, force: true });
-          await onAfterMutation?.();
+          await notifyAfterMutation();
         }
       }
     });
@@ -1292,7 +1366,7 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
         if (alive) {
           removingId.set(null);
           await refresh({ verify: false, force: true });
-          await onAfterMutation?.();
+          await notifyAfterMutation();
         }
       }
     });
@@ -1302,13 +1376,19 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
   const clearMutationError = () => mutationError.set('');
   const dispose = () => {
     alive = false;
-    stopRecovered?.();
-    stopRecoveryError?.();
+    baseSubscriptions.stopRecovered?.();
+    baseSubscriptions.stopRecoveryError?.();
+    for (const entry of [...attachments]) {
+      entry.stopRecovered?.();
+      entry.stopRecoveryError?.();
+      entry.binding.onDownloadingChange?.(false);
+    }
+    attachments.clear();
     activeInstallMutation?.cancel();
     activeInstallMutation = null;
     cancelRequestedFor = null;
     inFlightRefresh = null;
-    onDownloadingChange?.(false);
+    baseOnDownloadingChange?.(false);
   };
 
   return {
@@ -1323,6 +1403,7 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     mutating,
     blocked,
     canCancel,
+    attach,
     refresh,
     install,
     cancel,
@@ -1331,3 +1412,5 @@ export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
     dispose,
   };
 }
+
+export type VoiceAssetsController = ReturnType<typeof createVoiceAssetsController>;

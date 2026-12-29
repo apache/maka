@@ -676,6 +676,52 @@ fn shared_journal_recovers_voice_asset_install_and_remove_receipts() {
     .unwrap();
 }
 
+#[test]
+fn shared_journal_voice_asset_download_survives_navigation_cancels_and_unblocks_writes() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice-bg scenario]").unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+
+    // 1. Start download: busy=true (blocks conflicting writes) while navBusy=false (navigation stays open).
+    app.press("role:button[Start whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 2. Leave Settings mid-download: download stays alive (cancels=0), polling pauses, conflicting write is fenced.
+    app.press("role:button[Leave settings mid-download]")
+        .unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=false busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=false cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 3. Return to Dictation Settings: re-attaches with active download, polling resumed, and live Cancel.
+    app.press("role:button[Return to dictation settings]")
+        .unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 4. Cancel the original Call: settles download and releases busy fence.
+    app.press("role:button[Cancel whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 5. Subsequent asset remove + policy write succeed cleanly on the newly attached operations owner.
+    app.press("role:button[Run subsequent writes]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=1 policyWrites=1 step=done",
+    )
+    .unwrap();
+}
+
 const SIDEBAR_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const SIDEBAR_FLOATING: &str = "text:Floating navigation";
 const SIDEBAR_DOCKED: &str = "text:Docked navigation";

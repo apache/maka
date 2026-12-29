@@ -452,7 +452,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     } else if (original.method === 'updateNetwork') network.reset();
     else if (original.method === 'storageCleanup') storage.reload();
-    else {
+    else if (
+      original.endpoint === 'settings' &&
+      (original.method === 'voiceAssetInstall' || original.method === 'voiceAssetRemove')
+    ) {
+      if (localDictation() && dictationPreferences.status() !== null) {
+        await dictationPreferences.refresh({ force: true }).catch(() => {});
+      }
+    } else {
       connections.reset();
       await imageGeneration.load();
       if (localDictation() && dictationPreferences.status() !== null) {

@@ -45,6 +45,7 @@ import {
   type DictationChoice,
   type SummarizedAssetGroup,
   type VoiceAssetActionResult,
+  type VoiceAssetsController,
 } from './dictationSettingsCore';
 import { createHost, uiHost } from './host';
 import {
@@ -218,9 +219,33 @@ export function createDictationDraft() {
 
 export type DictationDraft = ReturnType<typeof createDictationDraft>;
 
+const voiceAssetsRegistrySymbol = Symbol.for('maka.dictation.voiceAssets');
+
+function getSharedVoiceAssetsController(): VoiceAssetsController {
+  const globals = globalThis as Record<symbol, Map<string, VoiceAssetsController> | undefined>;
+  const registry = (globals[voiceAssetsRegistrySymbol] ??= new Map());
+  const rootKey = host.rootId || 'local';
+  let controller = registry.get(rootKey);
+  if (!controller) {
+    controller = createVoiceAssetsController({
+      host,
+      signal,
+      extractMutationValue: (reply) => settingsValue(reply) as VoiceAssetActionResult,
+      onAfterMutation: () =>
+        dictation.refresh({ force: true }).then(
+          () => undefined,
+          () => undefined,
+        ),
+    });
+    registry.set(rootKey, controller);
+  }
+  return controller;
+}
+
 export function DictationSettings(props: {
   draft?: DictationDraft;
   operations?: SettingsOperations;
+  voiceAssets?: VoiceAssetsController;
   addConnection?: () => void;
   managedLifecycle?: boolean;
 }): JSX.Element {
@@ -236,17 +261,10 @@ export function DictationSettings(props: {
     }
   };
 
-  const assetsController = createVoiceAssetsController({
-    host,
-    signal,
+  const assetsController = props.voiceAssets ?? getSharedVoiceAssetsController();
+  const detachAssets = assetsController.attach({
     operations,
     externalBusy: () => dictation.busy(),
-    extractMutationValue: (reply) => settingsValue(reply) as VoiceAssetActionResult,
-    onAfterMutation: () =>
-      dictation.refresh({ force: true }).then(
-        () => undefined,
-        () => undefined,
-      ),
     onDownloadingChange: (downloading) => {
       if (downloading) {
         if (pollTimer === null) {
@@ -268,7 +286,7 @@ export function DictationSettings(props: {
 
   cleanup(() => {
     stopPolling();
-    assetsController.dispose();
+    detachAssets();
   });
 
   if (!props.managedLifecycle) {

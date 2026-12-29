@@ -1742,3 +1742,127 @@ test('createVoiceAssetsController integrates SettingsOperations busy fence, canc
   assert.equal(recoveredListeners.size, 0);
   assert.equal(recoveryErrorListeners.size, 0);
 });
+
+test('createVoiceAssetsController runs in background mode and survives page detach/reattach until cancelled', async () => {
+  const runOptions = [];
+  let opsBusy = false;
+  let releaseInstall = null;
+  let cancelCount = 0;
+  let removeCount = 0;
+
+  const makeOps = () => ({
+    busy: () => opsBusy,
+    pending: () => [],
+    pendingKnown: () => true,
+    run: async (work, options) => {
+      runOptions.push(options ?? null);
+      if (opsBusy) return;
+      opsBusy = true;
+      try {
+        await work();
+      } finally {
+        opsBusy = false;
+      }
+    },
+  });
+
+  const host = {
+    async query() {
+      return {
+        assetsDir: '/tmp/voice-assets',
+        totalDiskBytes: 0,
+        installedBytes: 0,
+        stagingBytes: 0,
+        ortRuntime: {
+          state: 'configured',
+          ready: true,
+          loaded: false,
+          source: 'asset',
+          managedAssetId: 'onnxruntime',
+          detail: null,
+        },
+        localAsr: {
+          modelId: 'whisper-base-int8',
+          ready: false,
+          assetsReady: false,
+          ortReady: true,
+          blockedReason: 'local_assets_not_installed',
+          detail: null,
+        },
+        assets: [],
+      };
+    },
+    async beginSetting() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            releaseInstall = resolve;
+          });
+        },
+        cancel() {
+          cancelCount += 1;
+          releaseInstall?.({
+            kind: 'finished',
+            reply: {
+              assetId: 'whisper-base-int8',
+              status: 'cancelled',
+              freedBytes: 0,
+              message: 'Download cancelled',
+            },
+            cleanupError: null,
+          });
+        },
+      };
+    },
+    async settingsMutation() {
+      removeCount += 1;
+      return {
+        reply: { assetId: 'whisper-base-int8', status: 'removed', freedBytes: 0, message: null },
+      };
+    },
+  };
+
+  const shared = createVoiceAssetsController({ host, signal: makeSignal });
+  const page1Polling = [];
+  const detach1 = shared.attach({
+    operations: makeOps(),
+    onDownloadingChange: (active) => page1Polling.push(active),
+  });
+
+  const installPromise = shared.install('whisper-base-int8');
+  await Promise.resolve();
+  assert.deepEqual(runOptions[0], { background: true });
+  assert.equal(opsBusy, true);
+  assert.equal(shared.canCancel('whisper-base-int8'), true);
+  assert.equal(page1Polling.at(-1), true);
+
+  // Page 1 unmounts mid-download: stops page1 polling without cancelling original Call.
+  detach1();
+  assert.equal(page1Polling.at(-1), false);
+  assert.equal(cancelCount, 0);
+  assert.equal(opsBusy, true);
+
+  // Page 2 mounts later with fresh operations owner: immediately resumes polling & Cancel.
+  const page2Polling = [];
+  const ops2 = makeOps();
+  const detach2 = shared.attach({
+    operations: ops2,
+    onDownloadingChange: (active) => page2Polling.push(active),
+  });
+  assert.equal(page2Polling.at(-1), true);
+  assert.equal(shared.installingId(), 'whisper-base-int8');
+  assert.equal(shared.canCancel('whisper-base-int8'), true);
+
+  // Cancel settles the original Call and releases busy fence for subsequent writes.
+  await shared.cancel('whisper-base-int8');
+  await installPromise;
+  assert.equal(cancelCount, 1);
+  assert.equal(opsBusy, false);
+
+  await shared.remove('whisper-base-int8');
+  assert.equal(removeCount, 1);
+  assert.deepEqual(runOptions[1], { background: true });
+
+  detach2();
+  shared.dispose();
+});
