@@ -869,7 +869,12 @@ impl Keyboard {
         };
         // The wheel scrolls the pane under the pointer and leaves the
         // keyboard focus where it is, in sight or not.
-        scroll_intent(cx.tree, id, "scroll", cx.control);
+        let offset = if scroll.horizontal {
+            scroll.x
+        } else {
+            scroll.y
+        };
+        scroll_intent(cx.tree, id, "scroll", Some(to - offset), cx.control);
         move_scroll(cx.tree, id, to);
         Handled::Yes
     }
@@ -1185,7 +1190,7 @@ impl Keyboard {
                         candidates.last()
                     };
                     if let Some(&target) = target {
-                        scroll_intent(tree, id, intent, control);
+                        scroll_intent(tree, id, intent, None, control);
                         self.focus(Some(target), tree, control);
                         reveal(tree, geometry, target);
                         return Handled::Yes;
@@ -1216,7 +1221,13 @@ impl Keyboard {
                 if !candidates.is_empty() {
                     self.queue_scroll_focus(geometry, id, FocusPosition::Nearest);
                 }
-                scroll_intent(tree, id, intent, control);
+                scroll_intent(
+                    tree,
+                    id,
+                    intent,
+                    (intent == "scroll").then_some(to - offset),
+                    control,
+                );
                 move_scroll(tree, id, to);
                 Handled::Yes
             }
@@ -1386,17 +1397,18 @@ pub(crate) fn scroll_intent(
     tree: &Mounter,
     id: NodeId,
     intent: &'static str,
+    delta: Option<nsh_core::Points>,
     control: &EngineControl,
 ) {
     if tree
         .get(id)
         .is_some_and(|view| view.events.contains(EventKind::ScrollIntent))
     {
-        control.dispatch_event(
-            id,
-            EventKind::ScrollIntent,
-            EventPayload::Map(vec![("intent", PayloadValue::Str(intent.into()))]),
-        );
+        let mut fields = vec![("intent", PayloadValue::Str(intent.into()))];
+        if let Some(delta) = delta {
+            fields.push(("delta", PayloadValue::Number(delta.0.into())));
+        }
+        control.dispatch_event(id, EventKind::ScrollIntent, EventPayload::Map(fields));
     }
 }
 
