@@ -1054,7 +1054,6 @@ export function createConversationUi(
           !result.temporary &&
           pending()?.rememberedModel &&
           selected() === null &&
-          !pendingSending() &&
           sameBackend(pendingBackend(), backend)
         ) {
           updatePending({ backend: null, backendLabel: null, rememberedModel: false });
@@ -2294,13 +2293,15 @@ export function createConversationUi(
             if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
             requireUnchangedDraft();
             const initialBackend = pendingBackend();
-            if (!initialBackend) {
+            if (initialBackend) {
+              await pendingModel.refreshModel();
+              if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
+              requireUnchangedDraft();
+            }
+            if (!initialBackend || !pendingBackend()) {
               pendingModelInstance.set(++overlayInstance);
               return;
             }
-            await pendingModel.refreshModel();
-            if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
-            requireUnchangedDraft();
             const details = pendingModelDetails();
             const backend =
               details.kind === 'ready'
