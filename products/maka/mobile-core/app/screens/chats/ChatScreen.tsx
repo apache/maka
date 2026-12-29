@@ -61,7 +61,7 @@ import {
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen } from '../../CodeBlockModal';
-import { inlineCitations } from './inlineCitations';
+import { mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -2685,7 +2685,7 @@ export function ChatScreen(
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
-    citations?: ReturnType<typeof inlineCitations>;
+    citations?: ReturnType<typeof mountedCitations>;
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
@@ -2953,9 +2953,6 @@ export function ChatScreen(
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
 
-    const citations = computed(() =>
-      platform.os === 'ios' ? inlineCitations(props.turn.bodies) : undefined,
-    );
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -2965,6 +2962,25 @@ export function ChatScreen(
     );
     const activity = computed(() =>
       orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail),
+    );
+    const citations = computed(() =>
+      platform.os === 'ios'
+        ? mountedCitations(
+            [
+              ...(expanded()
+                ? activity().flatMap((entry) =>
+                    entry.kind === 'body' &&
+                    !workerReceipt(entry.row) &&
+                    (!isBaka() || entry.row.first.role === 'assistant')
+                      ? [entry.row]
+                      : [],
+                  )
+                : []),
+              ...bodies().tail,
+            ],
+            (text, extensions) => TextView.parse(text, undefined, extensions),
+          )
+        : undefined,
     );
     return (
       <If
@@ -3087,7 +3103,8 @@ export function ChatScreen(
                       projected
                       share={props.share}
                       publishOutline={
-                        props.turn.bodies.length === 1 &&
+                        props.turn.bodies.filter((body) => !body.first.sourceCitation).length ===
+                          1 &&
                         !expanded() &&
                         (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
                           ? publishOutline
