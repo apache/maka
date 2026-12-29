@@ -335,7 +335,7 @@ export function createAttachmentPreview(
     epoch: number;
     source: PreviewSource;
     info?: AttachmentInfo;
-    listeners: Set<(entry?: Entry) => void>;
+    listeners: Set<(entry?: Entry, failed?: boolean) => void>;
     bytes: number;
     failed: boolean;
   };
@@ -395,6 +395,7 @@ export function createAttachmentPreview(
   type Read = Download & {
     key: string;
     preview?: Preview;
+    source: PreviewSource;
     info?: AttachmentInfo;
     done?: Promise<void>;
     abandoned?: boolean;
@@ -445,15 +446,19 @@ export function createAttachmentPreview(
   function inlineAttachment(
     address: Accessor<{ source: AgentAttachmentImageSource; info: AttachmentInfo } | undefined>,
   ) {
-    return inline(
+    const failed = signal(false);
+    const image = inline(
       () => address()?.source,
       () => address()?.info,
+      failed.set,
     );
+    return { image, failed };
   }
 
   function inline(
     address: Accessor<PreviewSource | undefined>,
     info?: Accessor<AttachmentInfo | undefined>,
+    setFailed?: (failed: boolean) => void,
   ) {
     const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
       undefined,
@@ -465,34 +470,56 @@ export function createAttachmentPreview(
       // Cross-session reads require a tap, even for Markdown image nodes.
       if (!source || (source.kind === 'artifact' && source.sessionId)) return;
       const key = keyFor(source);
+      const details = info?.();
+      const expectedSource = JSON.stringify(sourceKey(source));
       let row = rows.get(key);
       if (row?.epoch !== epoch) {
-        row = { epoch, source, info: info?.(), listeners: new Set(), bytes: 0, failed: false };
+        row = { epoch, source, info: details, listeners: new Set(), bytes: 0, failed: false };
         rows.set(key, row);
+      } else if (!matches(row.source, row.info, source, details)) {
+        row.source = source;
+        row.info = details;
+        row.bytes = 0;
+        row.failed = false;
+        for (const listener of row.listeners) listener();
       }
-      const notify = (entry?: Entry) => {
+      row.source = source;
+      row.info = details;
+      let notification = 0;
+      const notify = (entry?: Entry, failed = false) => {
+        const revision = ++notification;
+        setFailed?.(failed);
+        if (details && entry !== verifiedEntry(key, expectedSource, details)) entry = undefined;
         if (!entry || !isPreviewableImage(entry.blob.type)) return image.set(undefined);
-        const current = () => row.listeners.has(notify) && cache.get(key) === entry;
+        const current = () =>
+          row.listeners.has(notify) &&
+          notification === revision &&
+          cache.get(key) === entry &&
+          (!details || verifiedEntry(key, expectedSource, details) === entry);
         const { url } = entry;
         void (entry.size ??= Image.getSize(url)).then(
           (size) => {
             if (current()) image.set({ url, size });
           },
           (cause) => {
-            if (current()) console.warn('Could not load reply image', cause);
+            if (current()) {
+              setFailed?.(true);
+              console.warn('Could not load reply image', cause);
+            }
           },
         );
       };
       row.listeners.add(notify);
-      const details = info?.();
       const cached = details
         ? verifiedEntry(key, JSON.stringify(sourceKey(source)), details)
         : cache.get(key);
       if (cached && (source.kind !== 'workspace' || row.bytes)) notify(cached);
+      else if (row.failed) notify(undefined, true);
       else untracked(pump);
       cleanup(() => {
         row.listeners.delete(notify);
         image.set(undefined);
+        setFailed?.(false);
         if (row.listeners.size || rows.get(key) !== row) return;
         rows.delete(key);
         if (reading?.key === key && !reading.preview) {
@@ -506,6 +533,19 @@ export function createAttachmentPreview(
     return image;
   }
 
+  function matches(
+    a: PreviewSource,
+    aInfo: AttachmentInfo | undefined,
+    b: PreviewSource,
+    bInfo: AttachmentInfo | undefined,
+  ) {
+    return (
+      JSON.stringify(sourceKey(a)) === JSON.stringify(sourceKey(b)) &&
+      ((!aInfo && a.kind !== 'history') ||
+        (aInfo?.mimeType === bInfo?.mimeType && aInfo?.bytes === bInfo?.bytes))
+    );
+  }
+
   function start(
     key: string,
     source: PreviewSource,
@@ -513,7 +553,7 @@ export function createAttachmentPreview(
     preview?: Preview,
     info?: AttachmentInfo,
   ) {
-    const job: Read = { key, preview, info };
+    const job: Read = { key, source, preview, info: preview?.info ?? info };
     reading = job;
     job.done = load(job, source, epoch);
     return job.done;
@@ -564,7 +604,7 @@ export function createAttachmentPreview(
         }
       }
       const { page } = decodePage(input, expectedSource, 0, info);
-      if (row) row.bytes = info.bytes;
+      if (row && matches(row.source, row.info, address, job.info)) row.bytes = info.bytes;
       let entry = cache.get(key);
       // A newer history fence must authorize this address again.
       if (
@@ -601,7 +641,7 @@ export function createAttachmentPreview(
       cache.set(key, entry);
       cacheRevision.update((n) => n + 1);
       const mounted = rows.get(key);
-      if (mounted) {
+      if (mounted && matches(mounted.source, mounted.info, address, job.info)) {
         mounted.bytes = info.bytes;
         mounted.failed = false;
       }
@@ -617,7 +657,10 @@ export function createAttachmentPreview(
       console.warn('Could not load attachment', cause);
       if (source.kind === 'workspace' && cache.has(key)) evict(key);
       const row = rows.get(key);
-      if (row) row.failed = true;
+      if (row && matches(row.source, row.info, address, job.info)) {
+        row.failed = true;
+        for (const notify of row.listeners) notify(undefined, true);
+      }
       if (job.preview) state.set({ request: job.preview, kind: 'failed' });
     } finally {
       if (reading === job) {
@@ -630,7 +673,14 @@ export function createAttachmentPreview(
   function close() {
     if (reading?.preview) {
       const row = rows.get(reading.key);
-      if (row && (row.source.kind === 'artifact' || reading.preview.imageOnly))
+      if (
+        row &&
+        (row.source.kind === 'artifact' ||
+          reading.preview.imageOnly ||
+          row.source.kind === 'history') &&
+        (row.source.kind !== 'history' ||
+          matches(row.source, row.info, reading.source, reading.info))
+      )
         reading.preview = undefined;
       else cancelDownload();
     }
@@ -669,9 +719,11 @@ export function createAttachmentPreview(
       state.set({ request: preview, kind: 'loading' });
       if (
         (source.kind === 'artifact' ||
+          source.kind === 'history' ||
           (source.kind === 'workspace' && preview.imageOnly && !reading?.preview)) &&
         reading?.key === key &&
-        !reading.abandoned
+        !reading.abandoned &&
+        (source.kind !== 'history' || matches(reading.source, reading.info, source, preview.info))
       ) {
         reading.preview = preview;
         return reading.done;

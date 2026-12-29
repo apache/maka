@@ -139,6 +139,7 @@ function durationLabel(seconds: number) {
 export function AttachmentMenu(props: {
   name: string;
   detail?: string;
+  identity?: string;
   image?: string;
   file?:
     | { url: string; name: string; draft?: { issue?: string; add(): void } }
@@ -169,10 +170,11 @@ export function AttachmentMenu(props: {
     const file = props.file;
     return file && ('path' in file ? file.path : file.url);
   };
+  const identity = () => props.identity ?? fileKey();
   let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.name !== props.name || shown.key !== fileKey()) return;
+    if (!shown || shown.name !== props.name || shown.key !== identity()) return;
     if (id === 'open') return props.open();
     if (!file) return;
     if ('path' in file) {
@@ -190,7 +192,7 @@ export function AttachmentMenu(props: {
       items={items()}
       onSelect={select}
       onOpen={() => {
-        shown = { name: props.name, key: fileKey() };
+        shown = { name: props.name, key: identity() };
       }}
       onPreviewPress={() => select({ id: 'open' })}
       trigger={props.children}
@@ -543,50 +545,66 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   sheet?: boolean;
   thumbnails?: { visible: boolean; inlineAttachment: AttachmentPreview['inlineAttachment'] };
 }) {
+  const isThumbnail = (item: T, index: number) =>
+    !!props.thumbnails &&
+    !!props.onPreview &&
+    !!props.source(item, index) &&
+    isPreviewableImage(item.mimeType);
+  const hasImages = computed(() => props.items.some(isThumbnail));
   const multipleImages = computed(() => {
     let count = 0;
-    return props.items.some((item) => isPreviewableImage(item.mimeType) && ++count > 1);
+    return props.items.some((item, index) => isThumbnail(item, index) && ++count > 1);
   });
   return (
     <If when={props.items.length}>
-      <View
-        style={props.thumbnails ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }}
-      >
+      <View style={{ gap: 4 }}>
+        <If when={hasImages()}>
+          <View
+            style={
+              multipleImages() ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }
+            }
+          >
+            <Each of={props.items}>
+              {(item, index) => (
+                <If when={isThumbnail(item(), index())}>
+                  <HistoryImage
+                    item={item()}
+                    source={props.source(item(), index())!}
+                    visible={props.thumbnails!.visible}
+                    multiple={multipleImages()}
+                    inlineAttachment={props.thumbnails!.inlineAttachment}
+                    open={(zoom) =>
+                      props.onPreview!.open(
+                        item(),
+                        props.source(item(), index())!,
+                        zoom,
+                        props.items,
+                      )
+                    }
+                  />
+                </If>
+              )}
+            </Each>
+          </View>
+        </If>
         <Each of={props.items}>
           {(item, index) => {
             const source = () => props.source(item(), index());
             return (
-              <If
-                when={
-                  props.thumbnails &&
-                  props.onPreview &&
-                  source() &&
-                  isPreviewableImage(item().mimeType)
-                }
-                else={
-                  <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
-                    {(location) => (
-                      <AttachmentChip
-                        item={item()}
-                        sheet={props.sheet}
-                        onPress={(source) =>
-                          props.onPreview!.open(item(), location(), source, props.items)
-                        }
-                        duration={() => props.onPreview!.duration(location())}
-                        cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
-                      />
-                    )}
-                  </If>
-                }
-              >
-                <HistoryImage
-                  item={item()}
-                  source={source()!}
-                  visible={props.thumbnails!.visible}
-                  multiple={multipleImages()}
-                  inlineAttachment={props.thumbnails!.inlineAttachment}
-                  open={(zoom) => props.onPreview!.open(item(), source()!, zoom, props.items)}
-                />
+              <If when={!isThumbnail(item(), index())}>
+                <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
+                  {(location) => (
+                    <AttachmentChip
+                      item={item()}
+                      sheet={props.sheet}
+                      onPress={(source) =>
+                        props.onPreview!.open(item(), location(), source, props.items)
+                      }
+                      duration={() => props.onPreview!.duration(location())}
+                      cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
+                    />
+                  )}
+                </If>
               </If>
             );
           }}
@@ -604,9 +622,19 @@ function HistoryImage(props: {
   inlineAttachment: AttachmentPreview['inlineAttachment'];
   open: (zoom?: string) => void;
 }) {
-  const loaded = props.inlineAttachment(() =>
-    props.visible ? { source: props.source, info: props.item } : undefined,
+  const address = computed(
+    () => (props.visible ? { source: props.source, info: props.item } : undefined),
+    {
+      equals: (a, b) =>
+        a === b ||
+        (!!a &&
+          !!b &&
+          JSON.stringify(a.source) === JSON.stringify(b.source) &&
+          a.info.mimeType === b.info.mimeType &&
+          a.info.bytes === b.info.bytes),
+    },
   );
+  const { image: loaded, failed: downloadFailed } = props.inlineAttachment(address);
   const zoom = 'chat-attachment-' + ++nextPreviewSource;
   const failed = signal<string>();
   const url = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
@@ -615,8 +643,11 @@ function HistoryImage(props: {
     const image = loaded()?.size;
     if (props.multiple) return { width: 104, height: 104 };
     if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
-    const scale = Math.min(1, 240 / image.width, 240 / image.height);
-    return { width: image.width * scale, height: image.height * scale };
+    const ratio = Math.max(0.5, Math.min(2, image.width / image.height));
+    const longest = Math.min(240, Math.max(image.width, image.height));
+    return ratio >= 1
+      ? { width: longest, height: longest / ratio }
+      : { width: longest * ratio, height: longest };
   };
   const file = () => {
     const value = url();
@@ -625,6 +656,13 @@ function HistoryImage(props: {
   return (
     <AttachmentMenu
       name={props.item.name}
+      detail={sizeLabel(props.item.bytes)}
+      identity={JSON.stringify([
+        props.source,
+        props.item.name,
+        props.item.mimeType,
+        props.item.bytes,
+      ])}
       image={url()}
       file={file()}
       open={() => props.open(zoomSource())}
@@ -640,6 +678,9 @@ function HistoryImage(props: {
           maxWidth: '100%',
           overflow: 'hidden',
           borderRadius: 10,
+          borderCurve: 'continuous',
+          borderWidth: 0.5,
+          borderColor: token('glass-border'),
           backgroundColor: token('inline-card'),
           alignItems: 'center',
           justifyContent: 'center',
@@ -648,9 +689,22 @@ function HistoryImage(props: {
         <If
           when={url()}
           else={
-            <Text style={{ ...type.footnote, color: token('glass-foreground'), numberOfLines: 2 }}>
-              {props.item.name}
-            </Text>
+            <View style={{ alignItems: 'center', gap: 4, paddingHorizontal: 8 }}>
+              <If when={downloadFailed() || (!!failed() && failed() === loaded()?.url)}>
+                <AttachmentGlyph mimeType={props.item.mimeType} failed />
+              </If>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('glass-foreground'),
+                  numberOfLines: 2,
+                  textAlign: 'center',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {props.item.name}
+              </Text>
+            </View>
           }
         >
           {(url) => (
@@ -665,7 +719,7 @@ function HistoryImage(props: {
               style={{
                 width: '100%',
                 height: '100%',
-                objectFit: props.multiple ? 'cover' : 'contain',
+                objectFit: 'cover',
                 pointerEvents: 'none',
               }}
             />
