@@ -5258,14 +5258,11 @@
   "Move to Chats": "Move to Chats",
   "Hand to Baka": "Hand to Baka",
   "Managed by Baka": "Managed by Baka",
-  "Discovery": "Discovery",
   "Tasks Baka is tracking appear here.": "Tasks Baka is tracking appear here.",
   "Could not update Baka tasks.": "Could not update Baka tasks.",
   "Could not load Baka tasks.": "Could not load Baka tasks.",
   "Task update": "Task update",
-  "Task board": "Task board",
   "{key}Click": "{key}Click",
-  "Tasks and discovery": "Tasks and discovery",
   "{count} more": "{count} more",
   "In progress ({count})": "In progress ({count})",
   "Baka tasks needing attention": "{count, plural, one {# Baka task needs you} other {# Baka tasks need you}}",
@@ -5317,5 +5314,10 @@
   "Open task board": "Open task board",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Accept all {section} tasks",
-  "Could not accept {failed} of {total} tasks: {reason}": "Could not accept {failed} of {total} tasks: {reason}"
+  "Could not accept {failed} of {total} tasks: {reason}": "Could not accept {failed} of {total} tasks: {reason}",
+  "Back to {name}": "Back to {name}",
+  "Stage": "Stage",
+  "Toggle right panel": "Toggle right panel",
+  "Appearance…": "Appearance…",
+  "Start over…": "Start over…"
 }

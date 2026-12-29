@@ -426,6 +426,15 @@ export function workRef({ rootId, sessionId }: Member): ScopedSessionRef {
   return { rootId, sessionId, kind: 'agent' };
 }
 
+export function selectedBakaRoot(
+  selection: ScopedSessionRef | null,
+  sessionOn: (rootId: string) => string | null,
+): string | null {
+  return selection?.kind === 'agent' && selection.sessionId === sessionOn(selection.rootId)
+    ? selection.rootId
+    : null;
+}
+
 export function sameSession(a: ScopedSessionRef | null, b: ScopedSessionRef | null): boolean {
   return (
     a !== null &&

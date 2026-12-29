@@ -83,6 +83,8 @@ import {
   hasComposerContent,
   type ComposerSessionCandidate,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { BakaPanel } from '../../../../products/maka/workbench/app/BakaPanel';
+import { DiscoveryWorkspace } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
 import type {
@@ -724,6 +726,24 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const panelWork = () => {
+    const work = effectiveFleet()?.bakaWorkbench;
+    return !side && work?.enabled() && work.isBakaSelected() && work.managerRootId() === host.rootId
+      ? work
+      : undefined;
+  };
+  const stagePanel = computed(() => {
+    const panel = panelWork()?.panel;
+    if (!panel) return;
+    return {
+      hidden: () => panel.page() !== 'stage',
+      reveal: () => panel.select('stage'),
+      close() {
+        if (panel.current() === 'stage') panel.dismiss();
+      },
+      run: panel.navigate,
+    };
+  });
   const taskDraft = computed(() => {
     const fleet = effectiveFleet();
     return !side && fleet?.bakaWorkbench?.draftRootId() === host.rootId;
@@ -4559,6 +4579,13 @@ export function createConversationUi(
     let restored = false;
     effect(() => {
       const sessionId = selected();
+      if (!sessionId || !workspace() || panelWork()?.panel.current() !== 'stage') return;
+      untracked(() => {
+        if (!resources.shown()) resources.toggleStage({ sessionId });
+      });
+    });
+    effect(() => {
+      const sessionId = selected();
       if (
         !sessionId ||
         !workspace() ||
@@ -4571,15 +4598,29 @@ export function createConversationUi(
       if (!restored) {
         restored = true;
         untracked(() => {
-          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+          if (
+            !panelWork() &&
+            canDockPreview() &&
+            sidebarPreferences.stage.value().open &&
+            !resources.shown()
+          )
             resources.openLaunchpad({ sessionId });
         });
       }
       if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
-      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
-        when: 'always',
-        overFocused: true,
-      });
+      return keymap.bind(
+        stageShortcut,
+        () => {
+          const panel = panelWork()?.panel;
+          if (!panel) resources.toggleStage({ sessionId });
+          else if (panel.current() === 'stage') panel.close();
+          else panel.select('stage');
+        },
+        {
+          when: 'always',
+          overFocused: true,
+        },
+      );
     });
   }
   const previewHandle = {
@@ -4653,42 +4694,79 @@ export function createConversationUi(
     preview(input: ConversationPreviewInput) {
       bind(input.shell);
       input.attach(previewHandle);
-      const workspaceView = runtime.renderView(
-        context.configuration.workspace as UiTarget,
-        workspaceViewContract,
-        {
-          sessions: window.sessions,
-          fileDropTarget: window.fileDropTarget,
-          directory: (id) => {
-            const found = browsing.sessions().find((session) => session.id === id);
-            return found?.workspace.worktree?.directory ?? found?.workspace.path;
+      const workspaceView = () =>
+        runtime.renderView(
+          context.configuration.workspace as UiTarget,
+          workspaceViewContract,
+          {
+            get stagePanel() {
+              return stagePanel();
+            },
+            sessions: window.sessions,
+            fileDropTarget: window.fileDropTarget,
+            directory: (id) => {
+              const found = browsing.sessions().find((session) => session.id === id);
+              return found?.workspace.worktree?.directory ?? found?.workspace.path;
+            },
+            bakaSession: () => bakaSession() ?? null,
+            hideWorkspaceTools: (id) => Boolean(bakaSession()) && id === bakaSession(),
+            selectionAskMode: window.selectionAskMode,
+            prompt: (id, action) => window.prompt?.(id, action) ?? false,
+            blocked: () => reloading() || !(shell()?.visible() ?? false),
+            get sidebarDocked() {
+              return navigationDocked();
+            },
+            get docked() {
+              return input.docked;
+            },
+            get surface() {
+              return input.surface;
+            },
+            report,
+            attach: (next) => {
+              if (workspace() !== next) workspace.set(next);
+            },
           },
-          bakaSession: () => bakaSession() ?? null,
-          hideWorkspaceTools: (id) => Boolean(bakaSession()) && id === bakaSession(),
-          selectionAskMode: window.selectionAskMode,
-          prompt: (id, action) => window.prompt?.(id, action) ?? false,
-          blocked: () => reloading() || !(shell()?.visible() ?? false),
-          get sidebarDocked() {
-            return navigationDocked();
+          {
+            get loading() {
+              return input.surface !== 'overlays';
+            },
           },
-          get docked() {
-            return input.docked;
-          },
-          get surface() {
-            return input.surface;
-          },
-          report,
-          attach: (next) => {
-            if (workspace() !== next) workspace.set(next);
-          },
-        },
-        {
-          get loading() {
-            return input.surface !== 'overlays';
-          },
-        },
+        );
+      if (input.surface !== 'pane') return workspaceView();
+      return (
+        <If when={panelWork()} else={workspaceView()}>
+          {(current) => {
+            const work = current();
+            return (
+              <BakaPanel
+                work={work}
+                docked={input.docked}
+                fullscreen={resources.fullscreen()}
+                newDiscovery={handle()?.newDiscovery?.() ?? false}
+                discovery={(header) => (
+                  <DiscoveryWorkspace
+                    host={host}
+                    sessionId={work.sessionId()!}
+                    header={header}
+                    attach={work.panel.guard}
+                    close={work.panel.dismiss}
+                    openWorker={(id) => void input.shell.openSession(id)}
+                    chooseModel={() => input.shell.openSettings(undefined, 'connections')}
+                  />
+                )}
+                details={() => (
+                  <Each of={handle() ? [handle()!] : []} key={(owner) => owner}>
+                    {(owner) => owner().details()}
+                  </Each>
+                )}
+              >
+                {workspaceView()}
+              </BakaPanel>
+            );
+          }}
+        </If>
       );
-      return workspaceView;
     },
     session(input: ConversationSessionInput) {
       const nextLimit = hotSessionPoolLimit(platform.idiom, input.compact !== undefined);
@@ -4702,21 +4780,29 @@ export function createConversationUi(
       bind(input.shell);
       input.attach(sessionHandle);
       const capsule = computed(() => {
-        const work = !side && !input.compact && effectiveFleet()?.bakaWorkbench;
+        const work = !input.compact && panelWork();
         return work ? bakaCapsuleLayout(work, host.rootId) : null;
       });
-      const bakaChat = computed(() => {
-        if (!capsule() || !paneVisible() || automationsOpen() || holdingPrevious()) return null;
-        return handle()?.bakaChat() ?? null;
+      const capsuleActions = computed(() => {
+        if (!capsule() || automationsOpen() || holdingPrevious()) return null;
+        if (
+          !paneVisible() &&
+          !(overlay() === null && input.shell.visible() && panelWork()?.panel.floating())
+        )
+          return null;
+        return handle()?.bakaCapsule() ?? null;
       });
       const notes = () => {
         const stage = runtime.stageForScheme('note');
-        return stage && runtime.hasStageHandler()
+        const panel = panelWork()?.panel;
+        return panel && stage && runtime.hasStageHandler()
           ? () =>
-              runtime.openStage(
-                { path: stage.instance.path, id: stage.id },
-                { sessionId: selected() },
-              )
+              panel.navigate(() => {
+                runtime.openStage(
+                  { path: stage.instance.path, id: stage.id },
+                  { sessionId: selected() },
+                );
+              })
           : undefined;
       };
       // Route transient action feedback, fork banner, and recovered-fork CTA to Mode A Toasts.
@@ -5035,7 +5121,7 @@ export function createConversationUi(
         const inset = capsule()?.inset;
         const before = previousInset;
         previousInset = inset;
-        if (before && inset && before !== inset && bakaChat() && !reduceMotion())
+        if (before && inset && before !== inset && capsuleActions() && !reduceMotion())
           pane?.animateLayout(inspectorLayoutTransition(inset > before));
       });
       return (
@@ -5085,7 +5171,7 @@ export function createConversationUi(
                 />
               </View>
             </If>
-            <If when={bakaChat()}>
+            <If when={capsuleActions()}>
               <BakaCapsule
                 layout={capsule()!}
                 selfSession={bakaSelfSession()}
@@ -5093,8 +5179,9 @@ export function createConversationUi(
                 rootId={host.rootId}
                 work={effectiveFleet()!.bakaWorkbench!}
                 fleet={effectiveFleet()!}
-                chat={bakaChat()!}
+                chat={capsuleActions()!}
                 inspectorInset={handle()!.inspectorInset()}
+                sidebarDocked={navigationDocked()}
                 memory={() => open({ kind: 'settings', sessionId: selected(), page: 'memory' })}
                 notes={notes()}
                 restart={restartBaka}
@@ -5163,6 +5250,7 @@ export function createConversationUi(
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                    bakaPanel={id() === selected() ? panelWork()?.panel : undefined}
                     bakaCapsuleInset={capsule()?.inset}
                     bakaHeaderSlot={
                       side || input.compact !== undefined || capsule()
@@ -5400,7 +5488,9 @@ export function createConversationUi(
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
                     activeStageContext={() =>
-                      previewHandle.shown() ? (workspace()?.activeContext?.(id()) ?? null) : null
+                      previewHandle.shown() && !stagePanel()?.hidden()
+                        ? (workspace()?.activeContext?.(id()) ?? null)
+                        : null
                     }
                     previewImage={previewImage}
                     openAttachment={openAttachment}

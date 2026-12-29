@@ -309,6 +309,7 @@ function ToolbarPill(props: {
 }
 
 export function TrajectoryToolbar(props: {
+  capsuleInset: number;
   query(): string;
   search(value: string): void;
   durationMode(): boolean;
@@ -338,6 +339,7 @@ export function TrajectoryToolbar(props: {
   return (
     <View
       style={{
+        marginTop: props.capsuleInset,
         flexDirection: 'row',
         alignItems: 'center',
         flexWrap: 'wrap',

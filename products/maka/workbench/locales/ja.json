@@ -5258,14 +5258,11 @@
   "Move to Chats": "会話に戻す",
   "Hand to Baka": "Baka に任せる",
   "Managed by Baka": "Baka が対応中",
-  "Discovery": "プロアクティブ調査",
   "Tasks Baka is tracking appear here.": "Baka に任せたバックグラウンドタスクがここに表示されます。",
   "Could not update Baka tasks.": "Baka のタスクを更新できませんでした。",
   "Could not load Baka tasks.": "Baka のタスクを読み込めませんでした。",
   "Task update": "タスクの更新",
-  "Task board": "タスクボード",
   "{key}Click": "{key}クリック",
-  "Tasks and discovery": "タスクとプロアクティブ調査",
   "{count} more": "ほか {count} 件",
   "In progress ({count})": "進行中 ({count})",
   "Archived {count} conversations": "{count} 件の会話をアーカイブしました",
@@ -5317,5 +5314,10 @@
   "Open task board": "タスクボードを開く",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "「{section}」のタスクをすべて承認",
-  "Could not accept {failed} of {total} tasks: {reason}": "{total} 件中 {failed} 件のタスクを承認できませんでした: {reason}"
+  "Could not accept {failed} of {total} tasks: {reason}": "{total} 件中 {failed} 件のタスクを承認できませんでした: {reason}",
+  "Back to {name}": "{name} に戻る",
+  "Stage": "ワークスペース",
+  "Toggle right panel": "右パネルを切り替え",
+  "Appearance…": "外観…",
+  "Start over…": "最初からやり直す…"
 }

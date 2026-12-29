@@ -85,6 +85,7 @@ import {
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
+import { CompactStageHeader } from './CompactStageHeader';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
@@ -96,8 +97,13 @@ export function bindStageShortcuts(
       }
     | undefined,
   resources: Pick<Resources, 'openPluginStage' | 'toggleTerminal'>,
-  options?: { active?: () => boolean; sessionId?: () => string | null },
+  options?: {
+    active?: () => boolean;
+    sessionId?: () => string | null;
+    run?(action: () => void): void;
+  },
 ) {
+  const run = options?.run ?? ((action: () => void) => action());
   effect(() => {
     const bindings: (() => void)[] = [];
     if (platform.os !== 'web') {
@@ -107,7 +113,7 @@ export function bindStageShortcuts(
           () => {
             if (options?.active && !options.active()) return;
             const sid = options?.sessionId ? options.sessionId() : null;
-            resources.toggleTerminal(sid);
+            run(() => resources.toggleTerminal(sid));
           },
           { when: 'always', overFocused: true },
         ),
@@ -121,7 +127,7 @@ export function bindStageShortcuts(
               if (options?.active && !options.active()) return;
               const sid = options?.sessionId ? options.sessionId() : undefined;
               if (options?.sessionId && !sid) return;
-              resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
+              run(() => resources.openPluginStage(item, sid ? { sessionId: sid } : undefined));
             }),
           );
         }
@@ -149,9 +155,13 @@ export function ResourcePane(props: {
   resources: Resources;
   docked: boolean;
   sidebarDocked?: boolean;
+  compact?: boolean;
+  hidden?: boolean;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
+  const compact = () => props.compact && !resources.fullscreen();
+  const visible = () => !props.hidden && resources.shown();
   const sessionId = resources.sessionId();
   const paneScope =
     sessionId !== null ? ({ kind: 'session', sessionId } as const) : ({ kind: 'root' } as const);
@@ -176,7 +186,7 @@ export function ResourcePane(props: {
     resources.setFocused(false);
   });
   effect(() => {
-    if (!focused() || !resources.shown() || hasOpenModalSurface()) return;
+    if (!focused() || !visible() || hasOpenModalSurface()) return;
     cleanup(
       keymap.bind(
         'escape',
@@ -209,7 +219,7 @@ export function ResourcePane(props: {
   effect(() => {
     if (
       !canCloseActiveWithShortcut ||
-      !resources.shown() ||
+      !visible() ||
       resources.blocked() ||
       hasOpenModalSurface() ||
       resources.imageViewer() !== null ||
@@ -221,10 +231,22 @@ export function ResourcePane(props: {
     return keymap.bind('mod+w', () => resources.closeActive(closeTarget()), { when: 'always' });
   });
 
-  effect(() => {
-    if (resources.focusRequest() && firstControl) {
+  const focusHeader = () => {
+    if (!props.hidden && resources.focusRequest() && firstControl) {
       resources.focusHandled();
       if (props.docked || platform.idiom !== 'terminal') firstControl.focus();
+    }
+  };
+  const attachFirstControl = (node: ViewRef) => {
+    firstControl = node;
+    focusHeader();
+  };
+  effect(focusHeader);
+  effect(() => {
+    if (props.hidden) {
+      firstControl = undefined;
+      focused.set(false);
+      resources.setFocused(false);
     }
   });
 
@@ -388,41 +410,8 @@ export function ResourcePane(props: {
     cleanup(() => target.highlight(null));
   });
 
-  return (
-    <View
-      ref={(node) => {
-        resources.attach(node);
-      }}
-      onLayout={({ bounds }) => {
-        const scale = Math.max(0.5, fontScale());
-        const cellW = 13 * 0.6 * scale;
-        const cellH = 18 * scale;
-        const bodyW = bounds.size.width - 16;
-        const bodyH = bounds.size.height - PANEL_HEADER_HEIGHT - 1 - 16 - 32;
-        if (bodyW >= cellW * 2 && bodyH >= cellH) {
-          const cols = Math.max(2, Math.min(1024, Math.floor(bodyW / cellW)));
-          const rows = Math.max(
-            1,
-            Math.min(1024, Math.floor(65536 / cols), Math.floor(bodyH / cellH)),
-          );
-          resources.terminals.setInitialSize({ cols, rows });
-        }
-      }}
-      onFocusIn={() => {
-        focused.set(true);
-        resources.setFocused(true);
-      }}
-      onFocusOut={() => {
-        focused.set(false);
-        resources.setFocused(false);
-      }}
-      style={{
-        flex: 1,
-        minHeight: 0,
-        backgroundColor: C.panel,
-      }}
-    >
-      {/* Unified Browser-Style Stage Tab Bar (36pt high; aligned with conversation header) */}
+  function BrowserHeader() {
+    return (
       <View
         desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
         style={{
@@ -484,21 +473,6 @@ export function ResourcePane(props: {
           </Button>
         </If>
 
-        <DragGhostOverlay
-          active={() => {
-            const sec = sectionReorder.state();
-            if (sec) {
-              return { label: sec.label, point: sec.point, icon: sectionReorder.icon() };
-            }
-            const tab = tabReorder.state();
-            if (tab) {
-              return { label: tab.label, point: tab.point, icon: tabReorder.icon() };
-            }
-            const file = treeDrag.state();
-            if (file) return { label: file.label, point: file.point, icon: treeDrag.icon() };
-            return null;
-          }}
-        />
         <Scroll
           horizontal
           focusable={false}
@@ -565,18 +539,7 @@ export function ResourcePane(props: {
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
                           <Tab
-                            ref={
-                              idx() === 0
-                                ? (node) => {
-                                    firstControl = node;
-                                    if (resources.focusRequest()) {
-                                      resources.focusHandled();
-                                      if (props.docked || platform.idiom !== 'terminal')
-                                        node.focus();
-                                    }
-                                  }
-                                : undefined
-                            }
+                            ref={idx() === 0 ? attachFirstControl : undefined}
                             selected={selected()}
                             accessibilityLabel={meta().a11y}
                             onPress={inputAction(resources.inventory, {
@@ -739,14 +702,7 @@ export function ResourcePane(props: {
                           <Tab
                             ref={
                               resources.openSections().length === 0 && idx() === 0
-                                ? (node) => {
-                                    firstControl = node;
-                                    if (resources.focusRequest()) {
-                                      resources.focusHandled();
-                                      if (props.docked || platform.idiom !== 'terminal')
-                                        node.focus();
-                                    }
-                                  }
+                                ? attachFirstControl
                                 : undefined
                             }
                             selected={selected()}
@@ -946,6 +902,84 @@ export function ResourcePane(props: {
           </Button>
         </If>
       </View>
+    );
+  }
+
+  return (
+    <View
+      ref={(node) => {
+        resources.attach(node);
+      }}
+      onLayout={({ bounds }) => {
+        const scale = Math.max(0.5, fontScale());
+        const cellW = 13 * 0.6 * scale;
+        const cellH = 18 * scale;
+        const bodyW = bounds.size.width - (compact() ? 20 : 16);
+        const bodyH = bounds.size.height - PANEL_HEADER_HEIGHT - (compact() ? 12 : 49);
+        if (bodyW >= cellW * 2 && bodyH >= cellH) {
+          const cols = Math.max(2, Math.min(1024, Math.floor(bodyW / cellW)));
+          const rows = Math.max(
+            1,
+            Math.min(1024, Math.floor(65536 / cols), Math.floor(bodyH / cellH)),
+          );
+          resources.terminals.setInitialSize({ cols, rows });
+        }
+      }}
+      onFocusIn={() => {
+        if (props.hidden) return;
+        focused.set(true);
+        resources.setFocused(true);
+      }}
+      onFocusOut={() => {
+        focused.set(false);
+        resources.setFocused(false);
+      }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: C.panel,
+      }}
+    >
+      <DragGhostOverlay
+        active={() => {
+          const sec = sectionReorder.state();
+          if (sec) {
+            return {
+              label: sec.label,
+              point: sec.point,
+              icon: sectionReorder.icon(),
+            };
+          }
+          const tab = tabReorder.state();
+          if (tab) {
+            return {
+              label: tab.label,
+              point: tab.point,
+              icon: tabReorder.icon(),
+            };
+          }
+          const file = treeDrag.state();
+          if (file)
+            return {
+              label: file.label,
+              point: file.point,
+              icon: treeDrag.icon(),
+            };
+          return null;
+        }}
+      />
+      <If when={!props.hidden}>
+        <If when={compact()} else={<BrowserHeader />}>
+          <CompactStageHeader
+            resources={resources}
+            docked={props.docked}
+            attachFirstControl={attachFirstControl}
+            sectionMeta={sectionMeta}
+            tabDisplayTitle={tabDisplayTitle}
+            tabIcon={tabIcon}
+          />
+        </If>
+      </If>
 
       {/* New Tab Launchpad */}
       <If when={resources.active() === 'launchpad'}>
@@ -1007,14 +1041,16 @@ export function ResourcePane(props: {
           style={{
             flex: 1,
             minHeight: 0,
-            padding: 8,
+            padding: compact() ? 0 : 8,
+            flexDirection: 'column',
             display: personal() ? 'flex' : 'none',
           }}
         >
           <PersonalTerminals
             model={resources.terminals}
             cwd={() => (resources.humanOnlyTerminal() ? undefined : resources.directory())}
-            active={personal}
+            compact={compact()}
+            active={() => visible() && personal()}
             humanOnly={resources.humanOnlyTerminal}
             canAskAgent={() =>
               !resources.humanOnlyTerminal() && sessionId !== null && resources.canPrompt()
@@ -1033,7 +1069,7 @@ export function ResourcePane(props: {
         </View>
       </If>
 
-      <TerminalCloseConfirmDialog model={resources.terminals} />
+      <TerminalCloseConfirmDialog model={resources.terminals} hidden={props.hidden} />
 
       {/* Agent Commands inventory & live output viewer */}
       <If when={agent()}>
@@ -1060,6 +1096,7 @@ export function ResourcePane(props: {
               return (
                 <Terminal
                   model={model}
+                  active={() => visible() && agent()}
                   back={resources.terminals.clearAgent}
                   actions={{
                     fontSize: resources.terminals.fontSize,
@@ -1109,7 +1146,7 @@ export function ResourcePane(props: {
                     ),
                   tabKey: current.tabKey,
                   params: current.params,
-                  active: () => resources.shown() && resources.active() === current.instance,
+                  active: () => visible() && resources.active() === current.instance,
                   docked: () => props.docked,
                   fullscreen: resources.fullscreen,
                   stage: {

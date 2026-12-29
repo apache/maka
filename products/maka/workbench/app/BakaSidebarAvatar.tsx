@@ -239,6 +239,7 @@ export function BakaAvatarView(props: {
   state: BakaVisualState;
   size: number;
   visible?: boolean;
+  hideBadge?: boolean;
 }) {
   return (
     <BakaSidebarAvatar
@@ -248,6 +249,7 @@ export function BakaAvatarView(props: {
       selected={() => false}
       cutoutColor={() => C.background}
       visible={() => props.visible ?? true}
+      hideBadge={props.hideBadge}
     />
   );
 }
@@ -280,6 +282,7 @@ export function BakaSidebarAvatar(props: {
   size(): number;
   cutoutColor(): string;
   visible?(): boolean;
+  hideBadge?: boolean;
 }) {
   if (platform.idiom === 'terminal') {
     const color = () => {
@@ -385,7 +388,12 @@ export function BakaSidebarAvatar(props: {
           </If>
         </View>
       </If>
-      <If when={visible() && (!image() || image()?.showStatus || props.state() === 'has-news')}>
+      <If
+        when={
+          visible() &&
+          (!image() || (!props.hideBadge && (image()?.showStatus || props.state() === 'has-news')))
+        }
+      >
         <Canvas
           accessibilityElementsHidden
           style={{
@@ -422,7 +430,7 @@ export function BakaSidebarAvatar(props: {
               cx.restore();
             }
             const state = props.state();
-            if (state !== 'thinking' || value.kind === 'custom') {
+            if (!props.hideBadge && (state !== 'thinking' || value.kind === 'custom')) {
               badge(cx, state, frame.badgeScale, props.cutoutColor());
             }
             cx.restore();

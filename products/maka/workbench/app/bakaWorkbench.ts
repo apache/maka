@@ -18,6 +18,7 @@
  */
 
 import { cleanup, computed, effect, signal, type Signal } from 'nsh';
+import type { ConversationPreviewHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { defaultBakaAppearance, type BakaAppearance, type BakaVisualState } from './bakaAppearance';
 import type { BakaAvatarState } from './bakaAvatarState';
 import type { Host, Input, Output } from './host';
@@ -51,7 +52,51 @@ import { errorText, renderText, UiError } from './text';
 import { toast } from './toastStore';
 
 export type { WorkItem };
+export type BakaDestination = 'tasks' | 'discovery' | 'stage' | 'details';
+
+export function createBakaPanel(
+  stage: () => Pick<ConversationPreviewHandle, 'stageShown' | 'hide' | 'setFullscreen'> | undefined,
+  docked: () => boolean,
+) {
+  const state = signal<{ open: boolean; page: BakaDestination }>({ open: false, page: 'tasks' });
+  const current = () => (state().open ? state().page : null);
+  let leave: ((proceed?: () => void) => boolean) | undefined;
+  const navigate = (proceed: () => void) => {
+    if (current() === 'discovery' && leave) leave(proceed);
+    else proceed();
+  };
+  const select = (page: BakaDestination) => {
+    if (current() === page) return;
+    navigate(() => {
+      if (current() === 'stage') stage()?.setFullscreen?.(false);
+      state.set({ open: true, page });
+    });
+  };
+  const dismiss = () => {
+    if (!state().open) return;
+    state.set({ ...state(), open: false });
+    const preview = stage();
+    if (preview?.stageShown?.()) preview.hide?.();
+  };
+  const close = () => navigate(dismiss);
+  return {
+    current,
+    floating: () => state().open && !docked(),
+    page: () => state().page,
+    select,
+    close,
+    dismiss,
+    navigate,
+    toggle: () => (state().open ? close() : select(state().page)),
+    canLeave: () => current() !== 'discovery' || !leave || leave(),
+    guard(check?: typeof leave) {
+      leave = check;
+    },
+  };
+}
+
 export type BakaWorkbench = {
+  panel: ReturnType<typeof createBakaPanel>;
   active(): boolean;
   enabled(rootId?: string): boolean;
   items(): readonly WorkItem[];

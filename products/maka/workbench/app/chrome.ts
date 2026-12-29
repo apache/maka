@@ -151,6 +151,11 @@ export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right 
   }
   return { marginLeft: atStart ? toggle - left : 0 };
 }
+export const compactPanelInsets = (docked: boolean) => ({
+  paddingStart: 4 * 28 + 8,
+  paddingEnd: docked ? 4 : 32,
+});
+
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 /** Whether a pane `Header` renders its own `SidebarToggle` button. */
