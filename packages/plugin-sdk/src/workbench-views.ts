@@ -480,6 +480,8 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
+  /** Evict a hidden room from the hot pool before a split pane mounts it. */
+  evictRoom?(sessionId: string): void;
   flush(): Promise<void>;
   leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
@@ -508,6 +510,8 @@ export interface RoomWorkspaceInput<Element = unknown> {
   openSettings(model?: ModelSelection, page?: string): void;
   openRoom(id: string): void;
   openRoomBeside?(id: string): void;
+  /** Room ids currently hosted in split panes on this root, excluded from the main hot pool. */
+  besideRoomIds?(): readonly string[];
   attach(handle: RoomWorkspaceHandle<Element>): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   sessionRemoved?(sessionId: string): Promise<boolean>;

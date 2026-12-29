@@ -1719,6 +1719,9 @@ function App(
         }
         if (openElsewhere(ref)) return false;
       }
+      if (ref !== null && changed && ref.kind === 'room') {
+        roomWorkspace()?.evictRoom?.(ref.sessionId);
+      }
       batch(() => {
         if (ref === null) {
           sides.set(sides().filter((side) => side !== pane));
@@ -3126,8 +3129,10 @@ function App(
     if (!panel.canLeave()) return;
     panel.dismiss();
     const open = sides();
-    if (open.length < room) sides.set([...open, createSide(ref)]);
-    else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
+    if (open.length < room) {
+      if (ref.kind === 'room') roomWorkspace()?.evictRoom?.(ref.sessionId);
+      sides.set([...open, createSide(ref)]);
+    } else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
@@ -4020,6 +4025,12 @@ function App(
                           openSession: (id) => void openSession(id),
                           openSettings: (model, page) => shell.openSettings(model, page),
                           openRoom: (id) => void openSessionOn(root, id, { kind: 'room' }),
+                          besideRoomIds: () =>
+                            sides()
+                              .filter(
+                                (pane) => pane.ref.rootId === root && pane.ref.kind === 'room',
+                              )
+                              .map((pane) => pane.ref.sessionId),
                           get openRoomBeside() {
                             if (blocked()) return undefined;
                             if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;

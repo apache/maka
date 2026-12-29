@@ -47,6 +47,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/spreadsheet-viewer.tsx",
     "products/maka/workbench/tests/fixtures/room-split.tsx",
     "products/maka/workbench/tests/fixtures/room-space-escape.tsx",
+    "products/maka/workbench/tests/fixtures/room-switch-perf.tsx",
     "products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "products/maka/workbench/tests/fixtures/room-composer-delivery.tsx",
     "products/maka/workbench/tests/fixtures/dictation-settings-page.tsx",

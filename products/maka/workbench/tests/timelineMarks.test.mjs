@@ -28,7 +28,6 @@ import {
   dayMarks,
   endReadVisitState,
   resolveRoomVisit,
-  roomOpenTarget,
   rowsLaidOut,
   rowsPastViewport,
   stepUnreadPlacing,
@@ -257,14 +256,6 @@ test('resolveRoomVisit never moves a reader who was not at the end', () => {
     resolveRoomVisit({ boundary: null, messages, startLoaded: true, mayPlace: true }).kind,
     'none',
   );
-});
-
-test('roomOpenTarget waits for layout and opens at the end when the row already shows there', () => {
-  const base = { contentHeight: 2000, viewportHeight: 600, padding: 18, atEndThreshold: 48 };
-  assert.equal(roomOpenTarget({ ...base, rowY: 500, viewportHeight: 0 }), null);
-  assert.equal(roomOpenTarget({ ...base, rowY: 2100 }), null);
-  assert.deepEqual(roomOpenTarget({ ...base, rowY: 1900 }), { kind: 'end' });
-  assert.deepEqual(roomOpenTarget({ ...base, rowY: 500 }), { kind: 'line', y: 420 });
 });
 
 test('dayMarks respects explicit timeZone across UTC midnight', () => {

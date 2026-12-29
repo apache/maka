@@ -26,6 +26,7 @@ import {
   platform,
   signal,
   Storage,
+  untracked,
   Text,
   View,
   type JSX,
@@ -785,6 +786,7 @@ function RoomReactionPill(props: {
     if (tick > prevBurstTick) {
       prevBurstTick = tick;
       playPop(true);
+      untracked(() => props.onBurstDone?.());
     } else if (tick === 0) {
       prevBurstTick = 0;
     }
@@ -830,7 +832,6 @@ function RoomReactionPill(props: {
               emoji={props.reaction().emoji}
               onDone={() => {
                 burstId.set(0);
-                props.onBurstDone?.();
               }}
             />
           )}
@@ -996,6 +997,7 @@ function RoomReactionPill(props: {
 /** Row of reaction pills on a message, plus a quiet trailing '+' pill to add more. */
 export function RoomReactionStrip(props: {
   sessionId?: string;
+  messageId?(): string;
   avatarId?(id: string): string | undefined;
   reactions(): readonly AgentRoomReaction[];
   burstFor(emoji: string): number;
@@ -1006,6 +1008,14 @@ export function RoomReactionStrip(props: {
   onOpenAgent(id: string): void;
 }) {
   const pickerOpen = signal(false);
+  let lastMessageId: string | undefined;
+  effect(() => {
+    const id = props.messageId?.();
+    if (lastMessageId !== undefined && id !== lastMessageId) {
+      pickerOpen.set(false);
+    }
+    lastMessageId = id;
+  });
   return (
     <If when={props.reactions().length > 0}>
       <View
@@ -1018,14 +1028,20 @@ export function RoomReactionStrip(props: {
           marginTop: 4,
         }}
       >
-        <Each of={props.reactions()} key={(r) => r.emoji}>
-          {(reaction) => (
+        <Each
+          of={props.reactions().map((reaction) => ({
+            reaction,
+            pillKey: (props.messageId?.() ?? '') + ':' + reaction.emoji,
+          }))}
+          key={(entry) => entry.pillKey}
+        >
+          {(entry) => (
             <RoomReactionPill
               sessionId={props.sessionId}
               avatarId={props.avatarId}
-              reaction={reaction}
-              burstTick={() => props.burstFor(reaction().emoji)}
-              onBurstDone={() => props.onBurstDone?.(reaction().emoji)}
+              reaction={() => entry().reaction}
+              burstTick={() => props.burstFor(entry().reaction.emoji)}
+              onBurstDone={() => props.onBurstDone?.(entry().reaction.emoji)}
               name={props.name}
               onToggle={props.onToggle}
               onOpenAgent={props.onOpenAgent}
