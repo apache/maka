@@ -49,7 +49,7 @@ const BAKA: &str = "role:button[Baka · Waiting for you]";
 const BOARD: &str = "role:button[Toggle right panel]";
 const CHAT: &str = "role:button[Open conversation Main task]";
 const WAITING: &str = "id:navigation >> role:button[Deploy staging, Needs you]";
-const REVIEW: &str = "id:navigation >> role:button[Release notes, To review]";
+const NOTES: &str = "id:navigation >> role:button[Release notes, In progress]";
 const BACK: &str = "role:button[Back to Baka]";
 const INBOX: &str = "id:main >> text:Baka inbox";
 const TAKE: &str = "id:main >> role:button[Take over]";
@@ -266,8 +266,8 @@ fn baka_and_conversations_share_one_sidebar() {
     let room = "role:button[Release room]";
     assert!(bounds(search).origin.y < bounds(BAKA).origin.y);
     assert!(bounds(BAKA).origin.y < bounds(WAITING).origin.y);
-    assert!(bounds(WAITING).origin.y < bounds(REVIEW).origin.y);
-    assert!(bounds(REVIEW).origin.y < bounds(running).origin.y);
+    assert!(bounds(WAITING).origin.y < bounds(NOTES).origin.y);
+    assert!(bounds(NOTES).origin.y < bounds(running).origin.y);
     assert!(bounds(running).origin.y < bounds(room).origin.y);
     assert!(bounds(room).origin.y < bounds(CHAT).origin.y);
     assert!(bounds(CHAT).origin.y < bounds("role:button[Automations]").origin.y);
@@ -291,7 +291,7 @@ fn baka_and_conversations_share_one_sidebar() {
 
     app.press("id:navigation >> role:button[Tasks]").unwrap();
     app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
-    assert!(!app.screen().matches(REVIEW).unwrap());
+    assert!(!app.screen().matches(NOTES).unwrap());
     assert!(!app.screen().matches(running).unwrap());
     app.wait_for(CHAT).unwrap();
     app.press("id:navigation >> role:button[Tasks]").unwrap();
@@ -423,25 +423,52 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
 }
 
 #[test]
+fn long_task_titles_wrap_only_on_the_board() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    let heights = |app: &mut nsh_testing::Headless, title: &str| {
+        ["navigation", "board"].map(|pane| {
+            let selector = format!("id:{pane} >> text:{title}");
+            app.wait_for(&selector).unwrap();
+            app.screen()
+                .layout(&selector)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .height
+        })
+    };
+    let [sidebar, board] = heights(&mut app, "Build package");
+    let title = "Check the release package and signing permissions on all staging computers before publishing the next application build";
+    app.send_host_event("task-title", serde_json::json!(title))
+        .unwrap();
+    let [compact, expanded] = heights(&mut app, title);
+    assert_eq!(compact, sidebar);
+    assert!(
+        (expanded.0 - 2.0 * board.0).abs() <= 1.0,
+        "{expanded:?} vs {board:?}"
+    );
+}
+
+#[test]
 fn task_board_sections_collapse_and_expand_independently() {
     let mut app = workbench();
     app.wait_for(BOARD).unwrap();
     app.press(BOARD).unwrap();
 
     let needs_you_header = "id:board >> role:button[Needs you (1)]";
-    let in_progress_header = "id:board >> role:button[In progress (1)]";
-    let to_review_header = "id:board >> role:button[To review (1)]";
+    let in_progress_header = "id:board >> role:button[In progress (2)]";
     let done_header = "id:board >> role:button[Done (1)]";
 
     let needs_you_row = "id:board >> role:button[Deploy staging, Needs you]";
     let in_progress_row = "id:board >> role:button[Build package, In progress]";
-    let to_review_row = "id:board >> role:button[Release notes, To review]";
     let done_row = "id:board >> role:button[Publish docs, Done]";
 
     app.wait_for(needs_you_header).unwrap();
     app.wait_for(needs_you_row).unwrap();
     app.wait_for(in_progress_row).unwrap();
-    app.wait_for(to_review_row).unwrap();
     assert!(!app.screen().matches(done_row).unwrap());
 
     assert_eq!(
@@ -454,13 +481,6 @@ fn task_board_sections_collapse_and_expand_independently() {
     assert_eq!(
         app.screen()
             .accessibility_state(in_progress_header)
-            .unwrap()
-            .expanded,
-        Some(true)
-    );
-    assert_eq!(
-        app.screen()
-            .accessibility_state(to_review_header)
             .unwrap()
             .expanded,
         Some(true)
@@ -494,7 +514,6 @@ fn task_board_sections_collapse_and_expand_independently() {
         Some(false)
     );
     assert!(app.screen().matches(in_progress_row).unwrap());
-    assert!(app.screen().matches(to_review_row).unwrap());
     let in_progress_after = app
         .screen()
         .layout(in_progress_header)
@@ -504,18 +523,6 @@ fn task_board_sections_collapse_and_expand_independently() {
         .origin
         .y;
     assert!(in_progress_after < in_progress_before);
-
-    app.press(to_review_header).unwrap();
-    app.wait_for_gone(to_review_row, Duration::from_secs(2))
-        .unwrap();
-    assert_eq!(
-        app.screen()
-            .accessibility_state(to_review_header)
-            .unwrap()
-            .expanded,
-        Some(false)
-    );
-    assert!(app.screen().matches(in_progress_row).unwrap());
 
     app.press(done_header).unwrap();
     app.wait_for(done_row).unwrap();
@@ -537,14 +544,12 @@ fn task_board_sections_collapse_and_expand_independently() {
             .expanded,
         Some(true)
     );
-    assert!(!app.screen().matches(to_review_row).unwrap());
     assert!(app.screen().matches(done_row).unwrap());
 
     app.press("role:tab[Proactive discovery]").unwrap();
     app.wait_for("id:board >> text:Discovery plans").unwrap();
     app.press("role:tab[Tasks]").unwrap();
     app.wait_for(needs_you_row).unwrap();
-    assert!(!app.screen().matches(to_review_row).unwrap());
     assert!(app.screen().matches(done_row).unwrap());
 
     app.press(BOARD).unwrap();
@@ -552,29 +557,20 @@ fn task_board_sections_collapse_and_expand_independently() {
         .unwrap();
     app.press(BOARD).unwrap();
     app.wait_for(needs_you_row).unwrap();
-    assert!(!app.screen().matches(to_review_row).unwrap());
     assert!(app.screen().matches(done_row).unwrap());
-
-    app.press("id:board >> role:button[Accept all To review tasks]")
-        .unwrap();
-    app.wait_for_gone(to_review_header, Duration::from_secs(2))
-        .unwrap();
-    app.wait_for("id:board >> role:button[Done (2)]").unwrap();
 }
 
 #[test]
-fn sidebar_bucket_headers_collapse_in_place_remember_state_and_accept_all_review() {
+fn sidebar_bucket_headers_collapse_in_place_remember_state() {
     let mut app = workbench();
     let needs_you_header = "id:navigation >> role:button[Needs you (1)]";
-    let to_review_header = "id:navigation >> role:button[To review (1)]";
-    let in_progress_header = "id:navigation >> role:button[In progress (1)]";
+    let in_progress_header = "id:navigation >> role:button[In progress (2)]";
     let running_row = "id:navigation >> role:button[Build package, In progress]";
 
     app.wait_for(needs_you_header).unwrap();
-    app.wait_for(to_review_header).unwrap();
     app.wait_for(in_progress_header).unwrap();
     app.wait_for(WAITING).unwrap();
-    app.wait_for(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
     app.wait_for(running_row).unwrap();
 
     let y = |selector| {
@@ -586,8 +582,7 @@ fn sidebar_bucket_headers_collapse_in_place_remember_state_and_accept_all_review
             .origin
             .y
     };
-    assert!(y(needs_you_header) < y(to_review_header));
-    assert!(y(to_review_header) < y(in_progress_header));
+    assert!(y(needs_you_header) < y(in_progress_header));
     assert!(
         !app.screen()
             .matches("id:navigation >> role:button[Deploy staging, Needs you] >> text:Needs you")
@@ -605,13 +600,21 @@ fn sidebar_bucket_headers_collapse_in_place_remember_state_and_accept_all_review
     );
     assert!(!app.screen().matches("id:board").unwrap());
     assert!(app.screen().matches(INBOX).unwrap());
-    assert!(app.screen().matches(REVIEW).unwrap());
+    assert!(app.screen().matches(NOTES).unwrap());
     assert!(app.screen().matches(running_row).unwrap());
 
+    app.hover(in_progress_header).unwrap();
     app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
-    app.wait_for("id:navigation >> role:button[To review (2)]")
+    let updated = "id:navigation >> role:button[In progress (3)]";
+    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
+    app.wait_for(updated).unwrap();
+    assert!(!app.screen().matches(remote).unwrap());
+    app.press(updated).unwrap();
+    app.wait_for_gone(running_row, Duration::from_secs(2))
         .unwrap();
+    app.press(updated).unwrap();
+    app.wait_for(remote).unwrap();
     assert_eq!(
         app.screen()
             .accessibility_state(needs_you_header)
@@ -636,58 +639,10 @@ fn sidebar_bucket_headers_collapse_in_place_remember_state_and_accept_all_review
     app.wait_for_gone("id:board", Duration::from_secs(2))
         .unwrap();
 
-    app.press("id:navigation >> role:button[Accept all To review tasks]")
-        .unwrap();
-    app.wait_for_gone(
-        "id:navigation >> role:button[To review (2)]",
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    assert!(!app.screen().matches(REVIEW).unwrap());
-    assert!(app.screen().matches(running_row).unwrap());
-
-    app.send_host_event("accept-all-to-done", serde_json::json!(true))
+    app.send_host_event("work-finished", serde_json::json!(true))
         .unwrap();
     app.wait_for_gone("id:sidebar-tasks-section", Duration::from_secs(2))
         .unwrap();
-}
-
-#[test]
-fn accept_all_review_reports_partial_failure_and_blocks_duplicate_submit_before_watch() {
-    let mut app = workbench();
-    let accept_all = "id:navigation >> role:button[Accept all To review tasks]";
-    app.wait_for(REVIEW).unwrap();
-    app.send_host_event("remote-task", serde_json::json!(true))
-        .unwrap();
-    app.wait_for("id:navigation >> role:button[To review (2)]")
-        .unwrap();
-    app.send_host_event("accept-fail", serde_json::json!("remote"))
-        .unwrap();
-    app.press(accept_all).unwrap();
-    app.wait_for("text:Could not accept 1 of 2 tasks: The computer is unavailable.")
-        .unwrap();
-    app.wait_for("id:navigation >> role:button[To review (1)]")
-        .unwrap();
-    assert!(!app.screen().matches(REVIEW).unwrap());
-
-    app.send_host_event("accept-fail", serde_json::Value::Null)
-        .unwrap();
-    app.send_host_event("accept-hold", serde_json::json!(true))
-        .unwrap();
-    app.press(accept_all).unwrap();
-    app.wait_for("text:accept-calls:2").unwrap();
-    assert!(!app.screen().enabled(accept_all).unwrap());
-    assert_eq!(
-        app.screen().accessibility_state(accept_all).unwrap().busy,
-        true
-    );
-    app.send_host_event("accept-hold", serde_json::json!(false))
-        .unwrap();
-    app.wait_for_gone(
-        "id:navigation >> role:button[To review (1)]",
-        Duration::from_secs(2),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -754,7 +709,6 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
     let mut previous = None;
     for (heading, title) in [
         ("Needs you", "Deploy staging"),
-        ("To review", "Release notes"),
         ("In progress", "Build package"),
         ("Done", "Publish docs"),
     ] {
@@ -805,7 +759,7 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
             assert!(!app.screen().matches(TAKE).unwrap());
             assert!(!app.screen().matches(HAND_BACK).unwrap());
         }
-        if matches!(heading, "Needs you" | "To review") {
+        if matches!(heading, "Needs you" | "In progress") {
             assert!(
                 app.screen()
                     .selected(&format!("id:navigation >> role:button[{title}, {heading}]"))
@@ -864,55 +818,25 @@ fn task_header_switches_members_and_hides_the_strip_for_a_single_chat() {
 }
 
 #[test]
-fn header_hands_control_back_and_the_review_menu_moves_work_to_done() {
+fn header_hands_control_back() {
     let mut app = workbench();
-    let record = "id:record >> text:Record for Release notes";
-    let done = "role:menuitem[Mark as done]";
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for(TAKE).unwrap();
     assert!(
         !app.screen()
             .matches("id:main >> role:button[Done]")
             .unwrap()
     );
-    assert!(
-        !app.screen()
-            .matches("id:main >> role:button[Mark as done]")
-            .unwrap()
-    );
     app.press(TAKE).unwrap();
     app.wait_for(HAND_BACK).unwrap();
     assert!(app.screen().matches("id:main >> text:Manual").unwrap());
     assert!(!app.screen().matches(TAKE).unwrap());
-    assert!(app.screen().selected(REVIEW).unwrap());
+    assert!(app.screen().selected(NOTES).unwrap());
     app.press(HAND_BACK).unwrap();
     app.wait_for(TAKE).unwrap();
     assert!(!app.screen().matches(HAND_BACK).unwrap());
     assert!(!app.shows("Manual"));
-
-    app.right_click(REVIEW).unwrap();
-    app.wait_for(done).unwrap();
-    app.press(done).unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
-    assert!(!app.screen().matches(done).unwrap());
-    assert!(app.screen().matches(record).unwrap());
-    app.press(BACK).unwrap();
-    app.wait_for(BOARD).unwrap();
-    app.press(BOARD).unwrap();
-    let group = "id:board >> role:button[Done (2)]";
-    let completed = "id:board >> role:button[Release notes, Done]";
-    app.wait_for(group).unwrap();
-    assert!(!app.screen().matches(completed).unwrap());
-    app.press(group).unwrap();
-    app.wait_for(completed).unwrap();
-    app.right_click(completed).unwrap();
-    app.wait_for("role:menuitem[Archive]").unwrap();
-    assert!(!app.screen().matches(done).unwrap());
-    app.press_key("escape").unwrap();
-    app.press(completed).unwrap();
-    app.wait_for(record).unwrap();
-    app.wait_for(BACK).unwrap();
 }
 
 #[test]
@@ -1003,7 +927,7 @@ fn handoff_and_member_strip_distinguish_same_id_on_another_computer() {
     app.wait_for(WAITING).unwrap();
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
-    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, To review]")
+    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, In progress]")
         .unwrap();
     app.send_host_event("baka-handoff", serde_json::json!("remote"))
         .unwrap();
@@ -1064,7 +988,7 @@ fn new_task_from_the_board_returns_to_baka_unlike_a_regular_draft() {
 fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     let mut app = workbench();
     let handoff = "role:menuitem[Hand to Baka]";
-    let task = "id:navigation >> role:button[Main task, To review]";
+    let task = "id:navigation >> role:button[Main task, In progress]";
     app.wait_for(WAITING).unwrap();
     app.wait_for(CHAT).unwrap();
     app.hover(CHAT).unwrap();
@@ -1072,7 +996,9 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     app.wait_for(handoff).unwrap();
     app.press(handoff).unwrap();
     app.wait_for_gone(handoff, Duration::from_secs(2)).unwrap();
-    app.wait_for("role:button[3 Baka tasks need you]").unwrap();
+    app.wait_for("id:navigation >> role:button[In progress (3)]")
+        .unwrap();
+    app.wait_for("role:button[1 Baka task needs you]").unwrap();
     assert!(!app.screen().matches(task).unwrap());
     app.hover("id:main").unwrap();
     app.wait_for(task).unwrap();
@@ -1088,26 +1014,26 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
 #[test]
 fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin() {
     let mut app = workbench();
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for(BACK).unwrap();
     app.hover("id:main").unwrap();
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
-    let offline = "id:navigation >> role:button[Check build on Studio · Offline, To review]";
+    let offline = "id:navigation >> role:button[Check build on Studio · Offline, In progress]";
     app.wait_for(offline).unwrap();
     assert!(!app.screen().enabled(offline).unwrap());
     assert!(!app.screen().selected(offline).unwrap());
-    assert!(app.screen().selected(REVIEW).unwrap());
+    assert!(app.screen().selected(NOTES).unwrap());
     app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
-    let remote = "id:navigation >> role:button[Check build on Studio, To review]";
+    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
     app.wait_for(remote).unwrap();
     assert!(app.screen().enabled(remote).unwrap());
     app.press(remote).unwrap();
     app.wait_for("id:main >> text:Studio conversation").unwrap();
     assert!(app.screen().selected(remote).unwrap());
-    assert!(!app.screen().selected(REVIEW).unwrap());
+    assert!(!app.screen().selected(NOTES).unwrap());
     app.press(BACK).unwrap();
     app.wait_for("id:main >> text:Baka inbox").unwrap();
     app.right_click(remote).unwrap();
@@ -1116,16 +1042,16 @@ fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin(
         "text:Record for Check build on Studio This conversation action is no longer current.",
     )
     .unwrap();
-    assert!(app.screen().matches(REVIEW).unwrap());
+    assert!(app.screen().matches(NOTES).unwrap());
     assert!(!app.screen().matches("role:button[Undo]").unwrap());
 }
 
 #[test]
 fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
     let mut app = workbench();
-    let chat = "role:button[Open conversation Record for Release notes]";
-    let task = "id:board >> role:button[Release notes, To review]";
-    app.wait_for(REVIEW).unwrap();
+    let chat = "role:button[Open conversation Record for Release notes · Working]";
+    let task = "id:board >> role:button[Release notes, In progress]";
+    app.wait_for(NOTES).unwrap();
     app.wait_for(CHAT).unwrap();
     assert!(!app.screen().matches(chat).unwrap());
     app.press(BOARD).unwrap();
@@ -1139,7 +1065,7 @@ fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
     );
     app.press("role:menuitem[Move to Chats]").unwrap();
     app.wait_for_gone(task, Duration::from_secs(2)).unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(NOTES, Duration::from_secs(2)).unwrap();
     app.wait_for(chat).unwrap();
     app.press(chat).unwrap();
     app.wait_for("id:main >> text:Record for Release notes")
@@ -1148,13 +1074,12 @@ fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
 }
 
 #[test]
-fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
+fn right_clicking_a_running_task_offers_all_actions_without_opening_the_task() {
     let mut app = workbench();
-    app.wait_for(REVIEW).unwrap();
-    app.right_click(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.right_click(NOTES).unwrap();
     app.wait_for("role:menuitem[Move to Chats]").unwrap();
     assert!(app.screen().matches("role:menuitem[Open beside]").unwrap());
-    assert!(app.screen().matches("role:menuitem[Mark as done]").unwrap());
     assert!(
         !app.screen()
             .matches("role:menuitem[Mute reminder]")
@@ -1163,12 +1088,12 @@ fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
     app.press("role:menuitem[Archive]").unwrap();
     app.wait_for("text:Archived Record for Release notes")
         .unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(NOTES, Duration::from_secs(2)).unwrap();
     app.wait_for("role:button[Undo]").unwrap();
     app.press("role:button[Undo]").unwrap();
     app.wait_for("text:Restored Record for Release notes")
         .unwrap();
-    app.wait_for(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
     app.wait_for(INBOX).unwrap();
 }
 
@@ -1176,12 +1101,12 @@ fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
 fn work_rows_only_offer_valid_comparisons_and_reminders() {
     let mut app = workbench();
     let compare = "role:menuitem[Open beside]";
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for("id:record >> text:Record for Release notes")
         .unwrap();
-    app.right_click(REVIEW).unwrap();
-    app.wait_for("role:menuitem[Mark as done]").unwrap();
+    app.right_click(NOTES).unwrap();
+    app.wait_for("role:menuitem[Move to Chats]").unwrap();
     assert!(!app.screen().matches(compare).unwrap());
     app.press_key("escape").unwrap();
     app.press(WAITING).unwrap();
@@ -1189,7 +1114,6 @@ fn work_rows_only_offer_valid_comparisons_and_reminders() {
         .unwrap();
     app.right_click(WAITING).unwrap();
     app.wait_for("role:menuitem[Mute reminder]").unwrap();
-    assert!(!app.screen().matches("role:menuitem[Mark as done]").unwrap());
     app.press(compare).unwrap();
     app.wait_for("id:side >> text:Record for staging setup")
         .unwrap();
@@ -1569,7 +1493,7 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
     app.wait_for("text:Running cargo test --workspace").unwrap();
 
     // Collapsing In progress transfers the calm pulse to the group header dot.
-    app.press("id:navigation >> role:button[In progress (1)]")
+    app.press("id:navigation >> role:button[In progress (2)]")
         .unwrap();
     app.wait_for_gone(build_row, Duration::from_secs(1))
         .unwrap();
@@ -1599,7 +1523,7 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
         .unwrap();
     assert_eq!(
         app.screen()
-            .layout("id:board >> role:button[Release notes, To review]")
+            .layout("id:board >> role:button[Release notes, In progress]")
             .unwrap()
             .unwrap()
             .bounds
@@ -1706,4 +1630,115 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
         .unwrap();
     app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
     assert!(is_pulsing());
+}
+
+#[test]
+fn task_board_and_pending_badge_toggle_symmetry() {
+    let mut app = workbench();
+    let open_board = "id:navigation >> role:button[Open task board]";
+    let close_board = "id:navigation >> role:button[Close task board]";
+    let pending_badge = "id:navigation >> role:button[1 Baka task needs you]";
+
+    app.wait_for(open_board).unwrap();
+    app.wait_for(pending_badge).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(open_board)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
+    let close_rest_bg = app
+        .screen()
+        .view_style(close_board)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(close_board).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(close_board)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        close_rest_bg,
+        "hovering selected task board toggle must keep selected background"
+    );
+    let badge_rest_bg = app
+        .screen()
+        .view_style(pending_badge)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(pending_badge).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(pending_badge)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        badge_rest_bg,
+        "hovering selected pending badge must keep selected background"
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(close_board)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+
+    app.press(close_board).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert!(app.screen().selected(close_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
 }

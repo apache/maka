@@ -694,12 +694,7 @@ impl RunAccess {
             && owner.settings.baka
             && owner.baka.is(&self.execution.session_id)
         {
-            tools.extend([
-                baka::SEND_USER.to_owned(),
-                baka::DISMISS_CHOICE.to_owned(),
-                baka::GROUP_WORK.to_owned(),
-                baka::SLEEP.to_owned(),
-            ]);
+            tools.extend(baka::TOOLS.map(str::to_owned));
         }
         current.permissions.request_permissions &= self
             .spec

@@ -579,6 +579,24 @@ impl Desktop {
         self.press_at(bounds.center());
     }
 
+    async fn press_panel_control(&self, label: &str) {
+        // Native hit bounds move and clip while the panel slides into view.
+        let mut previous = None;
+        let button = self
+            .until(&format!("{label} did not settle"), || {
+                let [button] = self.controls(label)[..] else {
+                    previous = None;
+                    return None;
+                };
+                (previous.replace(button) == Some(button)
+                    && button.size.width >= button.size.height
+                    && self.draws_in(button))
+                .then_some(button)
+            })
+            .await;
+        self.press_at(button.center());
+    }
+
     async fn right_click(&self, label: &str) {
         let bounds = self.control(label).await;
         self.click_at(bounds.center(), MouseButton::Right);
@@ -4220,6 +4238,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
             },
         )
         .await;
+    desktop.artifact("unavailable-home-model");
     assert_eq!(
         desktop.client.recent_model().await.unwrap(),
         Some(unavailable)
@@ -4658,12 +4677,24 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
                 1.0,
             )
             .unwrap();
-        desktop.pump();
+        desktop
+            .until("composer should fit the resized viewport", || {
+                let [composer] = desktop.controls("Focus message composer")[..] else {
+                    return None;
+                };
+                (composer.right() <= px(width as f32)).then_some(())
+            })
+            .await;
         let visible_action = || {
             desktop
                 .controls("Table of contents")
                 .into_iter()
-                .find(|bounds| bounds.top() >= px(40.) && bounds.bottom() <= px(450.))
+                .find(|bounds| {
+                    bounds.size.width >= px(24.)
+                        && bounds.top() >= px(40.)
+                        && bounds.bottom() <= px(450.)
+                        && bounds.right() <= px(width as f32)
+                })
         };
         desktop
             .retry(
@@ -4761,9 +4792,8 @@ async fn desktop_groups_folded_baka_turns_around_the_reply() {
         )
         .await;
     desktop.artifact("grouped-baka-turns");
-    // Desktop Baka replies render BakaReplyHeader (22pt) + 6pt gap above the body,
-    // and reserve a 24pt hover action slot directly below the body with 0pt outer padding.
-    assert_eq!(reply.top() - first.bottom(), px(28.));
+    assert_eq!(first.size.height, px(22.));
+    assert_eq!(reply.top() - first.bottom(), px(6.));
     assert_eq!(copy.top() - reply.bottom(), px(0.));
     assert_eq!(background.top() - copy.bottom(), px(0.));
     assert_eq!(desktop.controls("Turn work details").len(), 1);
@@ -5536,17 +5566,9 @@ async fn desktop_baka_panel_guards_unsaved_discovery_navigation() {
         nsh_core::platform::Appearance::Dark,
     )
     .await;
-    app.press("Toggle right panel").await;
-    app.press("Proactive discovery").await;
-    let schedule = app
-        .until("Check schedule did not paint", || {
-            let [button] = app.controls("Check schedule")[..] else {
-                return None;
-            };
-            app.draws_in(button).then_some(button)
-        })
-        .await;
-    app.press_at(schedule.center());
+    app.press_panel_control("Toggle right panel").await;
+    app.press_panel_control("Proactive discovery").await;
+    app.press_panel_control("Check schedule").await;
     app.press("Fixed interval").await;
     app.press("Open settings").await;
     app.press("Keep editing").await;
@@ -5585,6 +5607,17 @@ async fn desktop_baka_panel_defers_read_until_the_message_is_revealed() {
         .with(bindings.reload())
         .with(maka_workbench::Foreground(receiver));
     let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_until(
+        "Baka chat and composer",
+        super::support::WAIT_TIMEOUT,
+        |screen| {
+            screen.matches("id:baka-capsule").unwrap()
+                && screen
+                    .matches("role:button[Focus message composer]")
+                    .unwrap()
+        },
+    )
+    .unwrap();
     let toggle = "id:baka-panel-toggle";
     app.wait_for(toggle).unwrap();
     app.press(toggle).unwrap();
@@ -5657,13 +5690,18 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
         json!({"kind":"adopt","sessionId":fixture.session}),
     )
     .await;
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session, "message":"Check the plan",
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]}
+    })).await;
+    let mut worker = fixture.next_request().await;
     fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     client.close().await.unwrap();
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let task = "NSH real Agent, To review";
+    let task = "NSH real Agent, In progress";
     let row = desktop.control(task).await;
-    desktop.press("Toggle right panel").await;
+    desktop.press_panel_control("Toggle right panel").await;
     desktop.press("Expand session browser").await;
     let drawer_row = desktop
         .until("task did not appear in the sidebar drawer", || {
@@ -5704,6 +5742,8 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     desktop.control("Focus message composer").await;
     assert!(desktop.controls("Mention a session").is_empty());
     desktop.close().await;
+    worker.delta("Checked").await;
+    worker.finish().await;
     fixture.finish().await;
 }
 
@@ -5728,18 +5768,8 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     let open_task = || async {
-        desktop.press("Toggle right panel").await;
-        let new_task = desktop
-            .until("New task did not paint", || {
-                let [button] = desktop.controls("New task")[..] else {
-                    return None;
-                };
-                // Native bounds are clipped while the panel slides in from the right.
-                (button.size.width >= button.size.height && desktop.draws_in(button))
-                    .then_some(button)
-            })
-            .await;
-        desktop.press_at(new_task.center());
+        desktop.press_panel_control("Toggle right panel").await;
+        desktop.press_panel_control("New task").await;
         desktop.control("Back to Baka").await;
     };
     open_task().await;

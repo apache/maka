@@ -92,6 +92,20 @@ function Fixture() {
           return { ok: true };
         }
         if (method === 'joinedRooms') return { rooms: [guest] };
+        if (method === 'sessionMetadata')
+          return {
+            sessions: [
+              {
+                id: room.id,
+                kind: room.kind,
+                title: room.title,
+                workspacePath: room.workspace.path,
+                parentSessionId: null,
+                ancestorIds: [],
+                archived: false,
+              },
+            ],
+          };
         if (method === 'observe') return { session: room };
         if (method === 'roomSpaces') {
           const packages = ['first', 'second', 'rebuild']

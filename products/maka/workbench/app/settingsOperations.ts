@@ -282,9 +282,7 @@ export function createSettingsOperations(host: Host) {
               if (
                 original.endpoint === 'skills' ||
                 (original.endpoint === 'agent' &&
-                  ['selectWorkspace', 'manageMcpServer', 'setProjectMcpDecision'].includes(
-                    original.method,
-                  ))
+                  ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method))
               ) {
                 await notifyRecovered(original, value, afterKnown);
                 if (record(value) && (value.kind === 'rejected' || value.kind === 'changed'))

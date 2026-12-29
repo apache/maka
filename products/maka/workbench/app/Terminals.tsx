@@ -784,9 +784,26 @@ export function AgentTerminals(props: {
               style={{ flex: 1, minHeight: 0 }}
             >
               {(item) => {
-                const current = item();
-                if (current.kind === 'finished')
-                  return (
+                // NSH <List> reuses cells across kinds; read item() reactively per branch.
+                const entry = () => {
+                  const current = item();
+                  return current.kind === 'entry' ? current.row.value() : null;
+                };
+                return (
+                  <If
+                    when={item().kind === 'finished'}
+                    else={
+                      <If when={entry()}>
+                        {(value) => (
+                          <AgentTerminalRow
+                            entry={value()}
+                            open={props.open}
+                            openShellInDir={props.openShellInDir}
+                          />
+                        )}
+                      </If>
+                    }
+                  >
                     <Button
                       accessibilityLabel={tr('Finished commands')}
                       onPress={() => expanded.set(!expanded())}
@@ -803,13 +820,7 @@ export function AgentTerminals(props: {
                         {tr('Finished commands')}
                       </Text>
                     </Button>
-                  );
-                return (
-                  <AgentTerminalRow
-                    entry={current.row.value()}
-                    open={props.open}
-                    openShellInDir={props.openShellInDir}
-                  />
+                  </If>
                 );
               }}
             </List>

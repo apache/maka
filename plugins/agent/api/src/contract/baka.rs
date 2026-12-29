@@ -440,8 +440,7 @@ pub enum WorkMode {
 pub enum WorkBucket {
     NeedsYou,
     InProgress,
-    ToReview,
-    Accepted,
+    Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -450,7 +449,6 @@ pub enum WorkBucket {
 pub enum WorkItemOverride {
     Proposed,
     Blocked,
-    Accepted,
 }
 
 #[derive(
@@ -540,9 +538,6 @@ pub enum BakaWorkChange {
     SetMode {
         id: String,
         mode: WorkMode,
-    },
-    Accept {
-        id: String,
     },
     MuteNeedsYou {
         id: String,

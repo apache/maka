@@ -20,10 +20,14 @@
 use super::cross_root::workers::WorkArchive;
 use super::scheduler::Retry;
 use super::*;
-use maka_agent_state::{SessionQuiescenceGuard, unarchived_descendants_in_tx};
+use maka_agent_facts::durable::RunId;
+use maka_agent_state::{
+    SessionQuiescenceGuard, room::lifecycle::RoomHomes, session_catalog::promote_to_conversations,
+    unarchived_descendants_in_tx,
+};
 use maka_event_log::{
     StoreError,
-    root_store::SessionArchive,
+    root_store::{SessionArchive, SessionRemoval},
     sessions::SessionRetirement,
     writeback::{Notification, Prepared, Statement},
 };
@@ -243,16 +247,16 @@ impl Owner {
         input: ChangeSession,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_session_change(input, Vec::new(), None).await
+        self.prepare_lifecycle(input, None).await
     }
 
-    pub(super) async fn prepare_session_change(
+    pub(super) async fn archive_reported_worker(
         self: &Arc<Self>,
         input: ChangeSession,
-        additional: Vec<String>,
-        work: Option<baka::WorkWrite>,
+        run: RunId,
+        work: baka::WorkWrite,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_lifecycle(input, additional, work.map(LifecycleWork::Local))
+        self.prepare_lifecycle(input, Some(LifecycleWork::Local(run, work)))
             .await
     }
 
@@ -261,25 +265,99 @@ impl Owner {
         input: ChangeSession,
         archive: WorkArchive,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        self.prepare_lifecycle(input, Vec::new(), Some(LifecycleWork::Remote(archive)))
+        self.prepare_lifecycle(input, Some(LifecycleWork::Remote(archive)))
             .await
     }
 
-    async fn prepare_lifecycle(
+    pub(super) async fn prepare_lifecycle(
         self: &Arc<Self>,
         input: ChangeSession,
-        additional: Vec<String>,
         work: Option<LifecycleWork>,
     ) -> Result<NativeMutation<SessionChanged>, String> {
         if !self.owns(&input.session_id) {
             return Ok(session_rejected(Rejection::SessionUnavailable));
         }
+        let removing = matches!(
+            input.action,
+            SessionAction::Remove | SessionAction::RemoveKeepMembers
+        );
+        if removing
+            && self
+                .store
+                .session_retirement(&input.session_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(SessionRetirement::removes)
+        {
+            self.finish_removed_session(
+                input.session_id.clone(),
+                &tokio::runtime::Handle::current(),
+            );
+            return Ok(NativeMutation::Returned(SessionChanged::Removed {
+                session_id: input.session_id,
+            }));
+        }
+        let Some(mut record) = self
+            .canonical_catalog()?
+            .record(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(session_rejected(Rejection::SessionUnavailable));
+        };
+        if record.metadata.revision != input.expected_revision {
+            return Ok(NativeMutation::Returned(SessionChanged::RevisionConflict {
+                expected: input.expected_revision,
+                actual: record.metadata.revision,
+            }));
+        }
+        let mut additional = Vec::new();
+        let mut restore = Vec::new();
+        let room_homes = if record.is_room {
+            let mut homes = self
+                .rooms()?
+                .homes(&input.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let confirmed: BTreeSet<_> = input.confirmed_member_ids.into_iter().collect();
+            for member in &mut homes.members {
+                match input.action {
+                    SessionAction::Archive if !member.shared && !member.archived => {
+                        member.archived = true;
+                        additional.push(member.session.clone());
+                    }
+                    SessionAction::Restore if member.archived_with_room => {
+                        member.archived = false;
+                        additional.push(member.session.clone());
+                    }
+                    SessionAction::Remove
+                        if !member.shared && confirmed.contains(&member.session) =>
+                    {
+                        additional.push(member.session.clone())
+                    }
+                    SessionAction::RemoveKeepMembers if member.archived => {
+                        member.archived = false;
+                        restore.push(member.session.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Some(homes)
+        } else {
+            if matches!(input.action, SessionAction::RemoveKeepMembers) {
+                return Ok(session_rejected(Rejection::SessionUnavailable));
+            }
+            None
+        };
         if matches!(input.action, SessionAction::Archive) {
             self.baka.load().await.map_err(|error| error.to_string())?;
         }
         let mut cascade_descendants =
             matches!(input.action, SessionAction::Archive) && self.baka.is(&input.session_id);
-        let producer = if matches!(input.action, SessionAction::Restore) || cascade_descendants {
+        let producer = if matches!(input.action, SessionAction::Restore)
+            || cascade_descendants
+            || !restore.is_empty()
+        {
             Some(Arc::new(self.producer_gate.clone().lock_owned().await))
         } else {
             None
@@ -302,7 +380,7 @@ impl Owner {
             };
             let mut lock_ids = BTreeSet::new();
             lock_ids.insert(input.session_id.clone());
-            lock_ids.extend(descendants.iter().cloned());
+            lock_ids.extend(descendants.iter().chain(&restore).cloned());
             let mut ordered = Vec::with_capacity(lock_ids.len());
             for id in &lock_ids {
                 ordered.push(Arc::new(self.runs.ordered(id).await));
@@ -331,22 +409,6 @@ impl Owner {
                 return Ok(session_rejected(Rejection::Busy));
             }
         }
-        if matches!(input.action, SessionAction::Remove)
-            && self
-                .store
-                .session_retirement(&input.session_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some_and(SessionRetirement::removes)
-        {
-            self.finish_removed_session(
-                input.session_id.clone(),
-                &tokio::runtime::Handle::current(),
-            );
-            return Ok(NativeMutation::Returned(SessionChanged::Removed {
-                session_id: input.session_id,
-            }));
-        }
         let guard = self
             .durable
             .quiescence_guard(self.run_owner(), input.session_id.clone())
@@ -373,19 +435,20 @@ impl Owner {
             }
             additional_guards.push(descendant_guard);
         }
-        let Some(mut record) = self
-            .canonical_catalog()?
-            .record(&input.session_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(session_rejected(Rejection::SessionUnavailable));
+        let worker_run = match &work {
+            Some(LifecycleWork::Local(run, _)) => Some(*run),
+            Some(LifecycleWork::Remote(archive)) => Some(archive.run),
+            Some(LifecycleWork::LeaveRoom(_)) | None => None,
         };
-        if record.metadata.revision != input.expected_revision {
-            return Ok(NativeMutation::Returned(SessionChanged::RevisionConflict {
-                expected: input.expected_revision,
-                actual: record.metadata.revision,
-            }));
+        if let Some(run) = worker_run
+            && self
+                .durable
+                .latest_run(input.session_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+                != Some(run)
+        {
+            return Ok(session_rejected(Rejection::Busy));
         }
         if !matches!(input.action, SessionAction::Restore) {
             for id in std::iter::once(&input.session_id).chain(&descendants) {
@@ -396,28 +459,39 @@ impl Owner {
             }
         }
         if record.metadata.archived && matches!(input.action, SessionAction::Restore) {
-            self.retire_caller_completions(&input.session_id).await?;
+            for id in std::iter::once(&input.session_id).chain(&descendants) {
+                self.retire_caller_completions(id).await?;
+            }
+        }
+        for id in &restore {
+            self.retire_caller_completions(id).await?;
         }
         let writer = guard.data_writer().clone();
+        let background = matches!(work, Some(LifecycleWork::Local(..)));
         let statement = SessionLifecycle {
-            mark_read: matches!(input.action, SessionAction::Archive) && work.is_some(),
             work,
             owner: self.clone(),
             guard,
             additional_guards,
             ordered,
             producer: cascade_descendants.then(|| producer.clone()).flatten(),
-            cleanup: matches!(input.action, SessionAction::Remove)
-                .then(tokio::runtime::Handle::current),
+            cleanup: removing.then(tokio::runtime::Handle::current),
+            room_homes,
+            action: input.action,
             cascade_root: cascade_descendants
                 .then(|| (self.prefix.clone(), input.session_id.clone())),
         };
         match input.action {
-            SessionAction::Remove => match self
+            SessionAction::Remove | SessionAction::RemoveKeepMembers => match self
                 .store
                 .prepare_session_removal(
-                    &input.session_id,
-                    input.expected_revision,
+                    SessionRemoval {
+                        id: &input.session_id,
+                        expected: input.expected_revision,
+                        additional: &descendants,
+                        restore: &restore,
+                        now: now(),
+                    },
                     &writer,
                     statement,
                 )
@@ -433,7 +507,7 @@ impl Owner {
             },
             SessionAction::Archive | SessionAction::Restore => match self
                 .store
-                .prepare_sessions_archived::<serde_json::Value, _>(
+                .sessions_archive_statement::<serde_json::Value, _>(
                     SessionArchive {
                         id: &input.session_id,
                         expected: input.expected_revision,
@@ -448,12 +522,24 @@ impl Owner {
             {
                 Ok((metadata, change)) => {
                     record.metadata = metadata;
-                    Ok(NativeMutation::Commit {
-                        value: SessionChanged::Changed {
-                            session: Box::new(crate::service::summary(self, record)?),
-                        },
-                        change,
-                    })
+                    let value = SessionChanged::Changed {
+                        session: Box::new(crate::service::summary(self, record)?),
+                    };
+                    if background {
+                        if let Err(error) = writer.write(change).await {
+                            return if worker_archive_conflict(&error) {
+                                Ok(session_rejected(Rejection::Busy))
+                            } else {
+                                Err(error.to_string())
+                            };
+                        }
+                        Ok(NativeMutation::Returned(value))
+                    } else {
+                        Ok(NativeMutation::Commit {
+                            value,
+                            change: writer.prepare(change),
+                        })
+                    }
                 }
                 Err(error) => session_change_error(error),
             },
@@ -750,13 +836,15 @@ impl Owner {
         }
     }
 }
-enum LifecycleWork {
-    Local(baka::WorkWrite),
+pub(super) enum LifecycleWork {
+    LeaveRoom(String),
+    Local(RunId, baka::WorkWrite),
     Remote(WorkArchive),
 }
 
 struct SessionLifecycle {
-    mark_read: bool,
+    room_homes: Option<RoomHomes>,
+    action: SessionAction,
     work: Option<LifecycleWork>,
     guard: SessionQuiescenceGuard,
     additional_guards: Vec<SessionQuiescenceGuard>,
@@ -827,7 +915,11 @@ impl Statement for SessionLifecycle {
         Arc<Owner>,
         String,
         Option<tokio::runtime::Handle>,
-        Vec<maka_agent_state::room::guest::RemovedGuestBinding>,
+        Option<String>,
+        Vec<(
+            String,
+            Vec<maka_agent_state::room::guest::RemovedGuestBinding>,
+        )>,
     );
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
@@ -846,46 +938,81 @@ impl Statement for SessionLifecycle {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
+        if let Some(homes) = &self.room_homes {
+            homes.validate(connection)?;
+            if matches!(self.action, SessionAction::Archive | SessionAction::Restore) {
+                for guard in &self.additional_guards {
+                    homes.mark_archived(
+                        connection,
+                        guard.session(),
+                        matches!(self.action, SessionAction::Archive),
+                    )?;
+                }
+            }
+        } else if matches!(self.action, SessionAction::Restore) {
+            connection.execute(
+                "UPDATE agent_room_members SET archived_with_room=0 WHERE member_session=? AND archived_with_room=1",
+                [self.guard.session()],
+            )?;
+        }
+        let mut leaving = None;
         let (changed, notification, guest_bindings) = if self.cleanup.is_some() {
-            let released = self
-                .owner
-                .durable
-                .artifacts()
-                .retire_session_in_transaction(connection, &self.guard, &self.owner.store)?;
-            let session = self.guard.session();
+            let mut affected = Vec::new();
+            let mut notification = Notification::NONE;
+            let mut removed = Vec::new();
+            if let Some(homes) = &self.room_homes {
+                for member in &homes.members {
+                    if self
+                        .additional_guards
+                        .binary_search_by(|guard| guard.session().cmp(&member.session))
+                        .is_err()
+                    {
+                        promote_to_conversations(connection, &member.session, None)?;
+                        affected.push(member.session.clone());
+                    }
+                }
+            }
             let mut room_stmt = connection.prepare_cached(
                 "SELECT DISTINCT session FROM agent_room_members WHERE member_session = ?1",
             )?;
-            let affected_rooms: Vec<String> = room_stmt
-                .query_map([session], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            let removed_members = connection.execute(
-                "DELETE FROM agent_room_members WHERE member_session = ?1",
-                [session],
-            )?;
             let at = i64::try_from(now()).unwrap_or(0);
-            let (guest_changed, guest_bindings) =
-                maka_agent_state::room::guest::detach_removed_local_session_in_tx(
-                    connection, session, at,
+            for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
+                let released = self
+                    .owner
+                    .durable
+                    .artifacts()
+                    .retire_session_in_transaction(connection, guard, &self.owner.store)?;
+                notification = notification.combine(released.notification);
+                let session = guard.session();
+                for room in room_stmt.query_map([session], |row| row.get::<_, String>(0))? {
+                    affected.push(room?);
+                }
+                connection.execute(
+                    "DELETE FROM agent_room_members WHERE member_session = ?1",
+                    [session],
                 )?;
-            let mut notify_sessions = affected_rooms;
-            if guest_changed {
-                notify_sessions.push(session.to_owned());
+                let (guest_changed, bindings) =
+                    maka_agent_state::room::guest::detach_removed_local_session_in_tx(
+                        connection, session, at,
+                    )?;
+                if guest_changed {
+                    affected.push(session.to_owned());
+                }
+                removed.push((session.to_owned(), bindings));
             }
-            let room_notification = if notify_sessions.is_empty() {
-                Notification::NONE
-            } else {
-                Notification::METADATA.with_sessions(notify_sessions)
-            };
-            (
-                released.changed || removed_members > 0 || guest_changed,
-                released.notification.combine(room_notification),
-                guest_bindings,
-            )
+            if !affected.is_empty() {
+                notification = notification.combine(Notification::METADATA.with_sessions(affected));
+            }
+            (true, notification, removed)
         } else {
             for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
                 guard.validate(connection)?;
-                if self.mark_read {
+                if matches!(self.action, SessionAction::Archive)
+                    && matches!(
+                        self.work,
+                        Some(LifecycleWork::Local(..) | LifecycleWork::Remote(_))
+                    )
+                {
                     maka_agent_state::session_catalog::mark_archived_worker_read_in_tx(
                         connection,
                         guard.session(),
@@ -902,7 +1029,17 @@ impl Statement for SessionLifecycle {
                 (result.changed, result.notification, Vec::new())
             } else {
                 match &self.work {
-                    Some(LifecycleWork::Local(work)) => {
+                    Some(LifecycleWork::LeaveRoom(membership)) => {
+                        let notification = maka_agent_state::room::guest::leave_and_archive_in_tx(
+                            connection,
+                            membership,
+                            self.guard.session(),
+                            now() as i64,
+                        )?;
+                        leaving = Some(membership.clone());
+                        (true, notification, Vec::new())
+                    }
+                    Some(LifecycleWork::Local(_, work)) => {
                         let result = work.execute(connection)?;
                         (result.changed, result.notification, Vec::new())
                     }
@@ -919,23 +1056,43 @@ impl Statement for SessionLifecycle {
                 self.owner.clone(),
                 self.guard.session().to_owned(),
                 self.cleanup.clone(),
+                leaving,
                 guest_bindings,
             ),
             changed,
             notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
-    fn committed((owner, session, cleanup, guest_bindings): Self::Value) {
+    fn committed((owner, session, cleanup, leaving, guest_bindings): Self::Value) {
         owner.baka.session_changed(&session);
+        if let Some(membership) = leaving {
+            owner
+                .network
+                .as_ref()
+                .expect("Room transport checked before archive")
+                .leave_committed(&membership);
+        }
         if let Some(runtime) = cleanup {
-            owner.sync_removed_guest_bindings(session.clone(), guest_bindings, &runtime);
-            owner.finish_removed_session(session, &runtime);
+            for (removed, bindings) in guest_bindings {
+                owner.sync_removed_guest_bindings(removed.clone(), bindings, &runtime);
+                owner.finish_removed_session(removed, &runtime);
+            }
         }
     }
     fn isolated_rejection(_: &StoreError) -> bool {
         false
     }
 }
+
+pub(super) fn worker_archive_conflict(error: &StoreError) -> bool {
+    matches!(
+        RetirementFailure::leaf(error),
+        StoreError::SessionBusy
+            | StoreError::SessionRevisionConflict { .. }
+            | StoreError::RevisionConflict { .. }
+    )
+}
+
 fn session_rejected(reason: Rejection) -> NativeMutation<SessionChanged> {
     NativeMutation::Returned(SessionChanged::Rejected { reason })
 }
@@ -1188,6 +1345,173 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn room_lifecycle_only_retires_exclusive_home_agents() {
+        use serde_json::{Value, json};
+
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { reply("ok") }).await;
+        let fx = Boundary::open(mock, false).await;
+        let create = async |title: &str, home: Option<&str>| {
+            let mut input = json!({
+                "title": title, "labels": [],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            });
+            if let Some(room) = home {
+                input["homeRoom"] = json!({"kind":"local", "roomSessionId":room});
+                input["backend"] = fx.backend();
+            } else {
+                input["kind"] = json!("room");
+            }
+            let result = fx.mutate("create", input).await;
+            assert_eq!(result["kind"], "created", "{result}");
+            result["session"]["id"].as_str().unwrap().to_owned()
+        };
+        let manage = async |room: &str, action: Value| {
+            fx.mutate("roomManage", json!({"sessionId":room, "action":action}))
+                .await
+        };
+        let change = async |session: &str, action: &str| {
+            let revision = fx.owner.session(session).await.unwrap().revision;
+            let result = fx
+                .mutate(
+                    "changeSession",
+                    json!({
+                        "sessionId":session, "expectedRevision":revision, "action":action
+                    }),
+                )
+                .await;
+            assert_eq!(
+                result["kind"],
+                if action.starts_with("remove") {
+                    "removed"
+                } else {
+                    "changed"
+                },
+                "{result}"
+            );
+        };
+
+        let room = create("Project", None).await;
+        let other = create("Other", None).await;
+        let exclusive = create("Builder", Some(&room)).await;
+        let shared = create("Shared", Some(&room)).await;
+        let separate = create("Archived independently", Some(&room)).await;
+        let detached = create("Detached", Some(&room)).await;
+        let private = create("Private", Some(&room)).await;
+        let retained = create("Retained", Some(&other)).await;
+        let moved = create("Moved", Some(&room)).await;
+        let existing = fx.create_session_with_tools("Existing", &[]).await;
+        manage(
+            &room,
+            json!({
+                "kind":"add_members",
+                "memberSessionIds":[exclusive,shared,separate,detached,existing,private,moved]
+            }),
+        )
+        .await;
+        let sent = fx.send(&existing, json!("An existing conversation")).await;
+        fx.wait_done(&existing, &sent).await;
+        let sent = fx.send(&private, json!("Direct message")).await;
+        fx.wait_done(&private, &sent).await;
+        manage(
+            &other,
+            json!({"kind":"add_members","memberSessionIds":[shared,retained,moved]}),
+        )
+        .await;
+        let removed = manage(
+            &room,
+            json!({"kind":"remove_members","memberSessionIds":[detached,existing,private,moved]}),
+        )
+        .await;
+        assert_eq!(removed["archived"], json!([detached]));
+        assert_eq!(removed["promoted"], json!([moved]), "{removed}");
+        assert!(
+            fx.owner
+                .session(&moved)
+                .await
+                .unwrap()
+                .configuration
+                .home_room
+                .is_none()
+        );
+        assert!(!fx.owner.session(&private).await.unwrap().archived);
+        assert!(fx.owner.session(&detached).await.unwrap().archived);
+        assert!(!fx.owner.session(&existing).await.unwrap().archived);
+        change(&detached, "restore").await;
+        assert!(
+            fx.owner
+                .session(&detached)
+                .await
+                .unwrap()
+                .configuration
+                .home_room
+                .is_none()
+        );
+
+        change(&other, "archive").await;
+        change(&separate, "archive").await;
+        change(&room, "archive").await;
+        assert!(fx.owner.session(&exclusive).await.unwrap().archived);
+        assert!(!fx.owner.session(&shared).await.unwrap().archived);
+        change(&room, "restore").await;
+        let restored = fx.owner.session(&exclusive).await.unwrap();
+        assert!(!restored.archived);
+        assert_eq!(
+            restored.configuration.home_room,
+            Some(HomeRoomRef::Local {
+                room_session_id: room.clone()
+            })
+        );
+        assert!(fx.owner.session(&separate).await.unwrap().archived);
+
+        let preview = manage(&room, json!({"kind":"preview_removal"})).await;
+        let mut expected = [exclusive.clone(), separate.clone()];
+        expected.sort();
+        assert_eq!(preview["exclusiveSessionIds"], json!(expected));
+        assert!(!fx.owner.session(&shared).await.unwrap().archived);
+        let late = create("New since preview", Some(&room)).await;
+        manage(
+            &room,
+            json!({"kind":"add_members","memberSessionIds":[late]}),
+        )
+        .await;
+        let removed = fx.mutate("changeSession", json!({
+            "sessionId":room, "expectedRevision":fx.owner.session(&room).await.unwrap().revision,
+            "action":"remove", "confirmedMemberIds":preview["exclusiveSessionIds"]
+        })).await;
+        assert_eq!(removed["kind"], "removed", "{removed}");
+        let unconfirmed = fx.owner.session(&late).await.unwrap();
+        assert!(!unconfirmed.archived && unconfirmed.configuration.home_room.is_none());
+        for id in [&exclusive, &separate] {
+            assert!(
+                fx.owner
+                    .store
+                    .get_session::<Value>(id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let survivor = fx.owner.session(&shared).await.unwrap();
+        assert!(!survivor.archived && survivor.configuration.home_room.is_none());
+
+        change(&other, "restore").await;
+        let restored_room = fx.query("roomState", json!({"sessionId": other})).await;
+        assert!(
+            restored_room["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| member["sessionId"] == shared)
+        );
+        change(&other, "archive").await;
+        assert!(fx.owner.session(&retained).await.unwrap().archived);
+        change(&other, "remove_keep_members").await;
+        let kept = fx.owner.session(&retained).await.unwrap();
+        assert!(!kept.archived && kept.configuration.home_room.is_none());
+        fx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn removing_and_archiving_room_member_updates_room_watchers_and_preserves_history() {
         use maka_agent_facts::{
             durable::{RunId, UnixMillis},
@@ -1278,6 +1602,17 @@ mod tests {
             .membership("peer_lifecycle", &membership_id)
             .await
             .unwrap();
+
+        let preview = fixture
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId":room_id, "action":{"kind":"preview_removal"}
+                }),
+            )
+            .await;
+        assert_eq!(preview["externalHumanCount"], 1);
+        assert_eq!(preview["exclusiveSessionIds"], serde_json::json!([]));
 
         let mut room_sub = fixture.owner.store.subscribe_session(&room_id).unwrap();
         let (_, rev_initial) = rooms.watch_watermark(&room_id).await.unwrap();
@@ -1483,9 +1818,7 @@ mod tests {
             ) -> BoxFuture<'a, Result<RoomJoined, String>> {
                 Box::pin(async { Err("unused".into()) })
             }
-            fn leave<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
-                Box::pin(async { Ok(()) })
-            }
+            fn leave_committed(&self, _: &str) {}
             fn issue<'a>(
                 &'a self,
                 _: &'a str,
@@ -1556,6 +1889,7 @@ mod tests {
         data.write(GuestUpdate {
             membership_id: "mem_default".into(),
             change: GuestChange::Activate {
+                new_agent: false,
                 join_id: j_default.join_id,
                 routes_json: None,
             },
@@ -1585,6 +1919,7 @@ mod tests {
         data.write(GuestUpdate {
             membership_id: "mem_attached".into(),
             change: GuestChange::Activate {
+                new_agent: false,
                 join_id: j_attached.join_id,
                 routes_json: None,
             },

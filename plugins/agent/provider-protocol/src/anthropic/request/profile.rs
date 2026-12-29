@@ -58,7 +58,10 @@ impl Profile {
         if id.contains("claude-sonnet-5-5") {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, between_tools);
         }
-        if id.contains("claude-opus-5-5") {
+        if ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"]
+            .iter()
+            .any(|name| id.contains(name))
+        {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced);
         }
         if id.contains("claude-haiku-5-5") {
@@ -67,7 +70,10 @@ impl Profile {
         if id.contains("claude-opus-5") {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort);
         }
-        if id.contains("claude-fable-5-1") {
+        if ["claude-fable-5-2", "claude-fable-5-1"]
+            .iter()
+            .any(|name| id.contains(name))
+        {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, reject_disabled, reject_budget, reject_forced);
         }
         if id.contains("claude-fable-5") {
@@ -94,19 +100,20 @@ impl Profile {
         if id.contains("claude-opus-4-1") {
             return profile!(32000; structured);
         }
-        if followed_by(id, "claude-sonnet-4", "-@", false) {
+        if followed_by(id, "claude-sonnet-4", "-@") {
             return profile!(64000;);
         }
-        if followed_by(id, "claude-opus-4", "-@", false) {
+        if followed_by(id, "claude-opus-4", "-@") {
             return profile!(32000;);
         }
         if id.contains("claude-3-haiku") {
             return profile!(4096;);
         }
-        let legacy = followed_by(id, "claude-instant", "-", true)
-            || followed_by(id, "claude-2", "-.:", true)
-            || followed_by(id, "claude-v2", "-.:", true)
-            || followed_by(id, "claude-3", "-.", true);
+        let legacy = followed_by(id, "claude-instant", "-")
+            || followed_by(id, "claude-2", "-.:")
+            || followed_by(id, "claude-v2", "-.:")
+            || followed_by(id, "claude-3", "-.")
+            || followed_by(id, "claude-4", "-.");
         let mut profile = if !legacy && id.contains("claude-") {
             profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort)
         } else {
@@ -116,11 +123,11 @@ impl Profile {
         profile
     }
 }
-fn followed_by(id: &str, prefix: &str, delimiters: &str, end: bool) -> bool {
+fn followed_by(id: &str, prefix: &str, delimiters: &str) -> bool {
     id.match_indices(prefix).any(|(index, _)| {
         id[index + prefix.len()..]
             .chars()
             .next()
-            .map_or(end, |c| delimiters.contains(c))
+            .is_none_or(|c| delimiters.contains(c))
     })
 }

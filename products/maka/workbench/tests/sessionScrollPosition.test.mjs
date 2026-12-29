@@ -20,8 +20,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  captureRoomReadingPosition,
-  computeRoomRestoreScrollY,
   createSessionScrollPositionStore,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
@@ -402,46 +400,4 @@ test('isMissingHistoryAnchorError and isTransientHistoryReadError separate ancho
   assert.equal(isTransientHistoryReadError(new Error("Root 'root-1' is disconnected")), true);
   assert.equal(isTransientHistoryReadError(new Error('agent_history_source_missing')), false);
   assert.equal(isTransientHistoryReadError(new Error('invalid history read')), false);
-});
-
-test('room reading position round-trips scrollY across rows and above the first message', () => {
-  const ids = ['m1', 'm2', 'm3'];
-  const rowOffsets = new Map([
-    ['m1', 40],
-    ['m2', 220],
-    ['m3', 680],
-  ]);
-  const paddingTop = 18;
-
-  const insideLongMessage = captureRoomReadingPosition(ids, rowOffsets, 410.75, paddingTop, true);
-  assert.deepEqual(insideLongMessage, {
-    kind: 'room',
-    messageId: 'm2',
-    offset: 172.75,
-    nearTail: true,
-  });
-  assert.equal(
-    computeRoomRestoreScrollY(
-      rowOffsets.get(insideLongMessage.messageId),
-      paddingTop,
-      insideLongMessage.offset,
-    ),
-    410.75,
-  );
-
-  const aboveFirstRow = captureRoomReadingPosition(ids, rowOffsets, 12, paddingTop, false);
-  assert.deepEqual(aboveFirstRow, {
-    kind: 'room',
-    messageId: 'm1',
-    offset: -46,
-    nearTail: false,
-  });
-  assert.equal(
-    computeRoomRestoreScrollY(
-      rowOffsets.get(aboveFirstRow.messageId),
-      paddingTop,
-      aboveFirstRow.offset,
-    ),
-    12,
-  );
 });

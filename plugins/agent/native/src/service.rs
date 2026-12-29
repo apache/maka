@@ -357,6 +357,13 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.change_memory(decode(input)?, context.scope()).await?)
             }),
+            "manageMemoryList" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .manage_memory_list(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "manageMemory" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.manage_memory(decode(input)?, context.scope()).await?)
@@ -459,20 +466,32 @@ impl Handler for Agent {
                 encode(owner.joined_rooms(context.scope()).await?)
             }),
             "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: JoinRoom = decode(input)?;
+                let new_agent = input.new_agent;
                 encode(
                     owner
                         .join_room(
-                            decode(input)?,
-                            crate::RoomJoinSource::JoinRoom,
+                            input,
+                            crate::RoomJoinSource::JoinRoom { new_agent },
                             context.scope(),
                         )
                         .await?,
                 )
             }),
-            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
-                let RoomStateRead { session_id } = decode(input)?;
-                owner.leave_room(&session_id, context.scope()).await?;
-                encode(true)
+            "leaveRoom" => handler_rpc(&mut args, |owner, input, context| async move {
+                let LeaveRoom {
+                    session_id,
+                    archive_agent,
+                } = decode(input)?;
+                if archive_agent {
+                    owner
+                        .leave_and_archive(&session_id, context.scope())
+                        .await?
+                        .complete(&context)
+                } else {
+                    owner.leave_room(&session_id, context.scope()).await?;
+                    encode(true).map(HandlerValue::Json)
+                }
             }),
             "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -488,6 +507,9 @@ impl Handler for Agent {
             }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
+            }),
+            "roomCore" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_core(decode(input)?, context.scope()).await?)
             }),
             "roomSearch" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_search(decode(input)?, context.scope()).await?)
@@ -1444,7 +1466,6 @@ impl Handler for Agent {
                 )
             }),
             "selectWorkspace" => json_rpc(&mut args, |owner, input, context| async move {
-                context.operation().ok_or("agent_mutation_required")?;
                 if context.scope().identity.agent().is_some() {
                     return Err("agent_workspace_user_action_required".into());
                 }

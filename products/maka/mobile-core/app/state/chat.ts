@@ -1338,7 +1338,7 @@ export function createConversationController(
             );
         }
       }
-      return true;
+      return result;
     } catch (cause) {
       if (isCurrent(generation)) {
         const message = cause instanceof Error ? cause.message : String(cause);

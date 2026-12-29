@@ -29,6 +29,7 @@ import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { RoleSelect } from './RoleSelect';
 import type { RoleSummary } from './roleSettingsState';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { roomInviteNavigation } from './roomInviteNavigation';
 import {
   defaultJoinRootId,
@@ -176,11 +177,13 @@ function JoinDialog(props: Props & { uri: string }) {
             let resolvedBakaTitle: string | null = null;
             if (head.sessionId) {
               try {
-                const observed = await host.query('agent', 'observe', {
-                  sessionId: head.sessionId,
-                });
+                const meta = (
+                  await host.query('agent', 'sessionMetadata', {
+                    sessionIds: [head.sessionId],
+                  })
+                ).sessions[0];
                 if (!alive || seq !== submitSeq) return;
-                resolvedBakaTitle = observed.session.title || null;
+                resolvedBakaTitle = meta?.title || null;
               } catch {
                 resolvedBakaTitle = null;
               }
@@ -206,6 +209,7 @@ function JoinDialog(props: Props & { uri: string }) {
               (
                 await host.control('create', {
                   kind: 'agent',
+                  guestAgent: true,
                   title: selected?.name ?? room.title,
                   labels: [],
                   role: selected?.slug,
@@ -229,6 +233,7 @@ function JoinDialog(props: Props & { uri: string }) {
             uri: uri().trim(),
             name: displayName(),
             sessionId,
+            ...(choice() === 'new' ? { newAgent: true } : {}),
             ...(customAgentName ? { agentDisplayName: customAgentName } : {}),
           })
         ).reply,
@@ -502,6 +507,13 @@ function JoinDialog(props: Props & { uri: string }) {
                           clear={() => role.set(null)}
                         />
                       </View>
+                      <Text
+                        style={{ ...captionTextStyle, color: C.secondary, paddingHorizontal: 10 }}
+                      >
+                        {!role() || role()!.permissions === 'inherit'
+                          ? tr('This agent will run with full access.')
+                          : roomRoleAccess(role()!.permissions)}
+                      </Text>
                     </If>
                   </View>
                   <If when={choice() !== 'human'}>
@@ -614,6 +626,7 @@ function SessionSearch(props: {
           return (
             <Button
               accessibilityLabel={session().title}
+              accessibilityDescription={session().homeRoomTitle ?? undefined}
               selected={selected()}
               onPress={() => props.select(session())}
               style={{
@@ -629,6 +642,7 @@ function SessionSearch(props: {
               <Text style={{ ...bodyTextStyle, color: C.text, flex: 1, numberOfLines: 1 }}>
                 {session().title}
               </Text>
+              <RoomHomeLabel title={() => session().homeRoomTitle} />
               <If when={selected()}>
                 <Icon name="check" size={14} color={C.accentText} />
               </If>

@@ -374,6 +374,7 @@ struct PreparedServiceTool {
     selected: SelectedTool,
     services: NativeServices,
     target: String,
+    is_agent: bool,
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
@@ -413,6 +414,7 @@ impl PreparedServiceTool {
             target: self.target.clone(),
             tool_names,
             selection: self.selected.selection.clone(),
+            is_agent: self.is_agent,
             computer: self.computer,
             network_ceiling: self.network_ceiling,
             file_ceiling: self.file_ceiling,
@@ -788,6 +790,7 @@ pub(crate) fn catalog(
                 services: selected.services(&services)?,
                 selected: selected.clone(),
                 target,
+                is_agent: contract == agent_contract,
                 computer: contract == &computer_contract,
                 network_ceiling: if contract == &computer_contract {
                     selection.method == "browser"
@@ -912,6 +915,7 @@ pub(crate) struct Service<A = Arc<RunAccess>> {
     binding: String,
     target: String,
     selection: ServiceTool,
+    is_agent: bool,
     computer: bool,
     /// Host Web effects and the workspace process tools ask for network per
     /// request, so their floor carries the Run's network approval ceiling.
@@ -1260,12 +1264,36 @@ impl<A> Service<A> {
         cancellation: CancellationToken,
     ) -> Result<ToolSuccess, ToolError> {
         let context = capsule.access().call();
+        let caller_session_id = context.execution.session_id.clone();
         let operation = operation_uuid(&context.execution, &context.operation_id);
         let mode = self.mode;
+        let is_agent = self.is_agent;
         let error_contract = self.error_contract;
         let selection = self.selection;
-        let request = self
-            .services
+        let read_only_call = if mode == MethodMode::Mutation {
+            match plan_read_only_query(
+                &selection,
+                is_agent,
+                error_contract,
+                &caller_session_id,
+                &input,
+            ) {
+                Some(Ok(ReadOnlyPlan::Immediate(value))) => return Ok(ToolSuccess::from(value)),
+                Some(Ok(ReadOnlyPlan::Call(call))) => Some(call),
+                Some(Err(error)) => return Err(error),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let services = match &read_only_call {
+            Some(call) => self
+                .services
+                .select_method(&selection.target, call.method)
+                .map_err(ToolError::Failed)?,
+            None => self.services,
+        };
+        let request = services
             .request_with_work_and_context(
                 Identity::Agent {
                     execution: context.execution.clone(),
@@ -1303,6 +1331,15 @@ impl<A> Service<A> {
                             Ok(ToolSuccess::from(result).reporting_error(failed))
                         }
                         MethodMode::Mutation => {
+                            if let Some(call) = read_only_call {
+                                return execute_read_only_query(
+                                    &request,
+                                    &selection,
+                                    error_contract,
+                                    call,
+                                )
+                                .await;
+                            }
                             let resources =
                                 maka_host_runtime::application::CallResources::default();
                             let recovery = if let Some(correlation) = correlation {
@@ -1426,6 +1463,259 @@ impl<A> Service<A> {
             (result, _) => result,
         }
     }
+}
+
+enum ReadOnlyPlan {
+    Immediate(Value),
+    Call(ReadOnlyCall),
+}
+
+struct ReadOnlyCall {
+    method: &'static str,
+    input: Value,
+    humanize_agent_error: bool,
+    transform: ReadOnlyTransform,
+}
+
+enum ReadOnlyTransform {
+    Passthrough,
+    SessionManageRoomCore,
+    RoomManageCore,
+    AgentRoleList,
+    AgentRoleRead,
+}
+
+fn plan_read_only_query(
+    selection: &ServiceTool,
+    is_agent: bool,
+    error_contract: ResultErrorContract,
+    caller_session_id: &str,
+    input: &Value,
+) -> Option<Result<ReadOnlyPlan, ToolError>> {
+    if is_agent {
+        match selection.method.as_str() {
+            "sessionManage" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::SessionManageInput>(
+                        input.clone(),
+                    )
+                    .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::SessionManageAction::RoomReadCore
+                ) {
+                    return None;
+                }
+                let Some(session_id) = parsed
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    return Some(Err(ToolError::Failed(
+                        "sessionId is required except for join_room".into(),
+                    )));
+                };
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "roomCore",
+                    input: serde_json::json!({ "sessionId": session_id }),
+                    humanize_agent_error: true,
+                    transform: ReadOnlyTransform::SessionManageRoomCore,
+                })));
+            }
+            "roomManage" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::RoomManage>(input.clone())
+                        .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::RoomManageAction::ReadCore
+                ) {
+                    return None;
+                }
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "roomCore",
+                    input: serde_json::json!({ "sessionId": parsed.session_id }),
+                    humanize_agent_error: false,
+                    transform: ReadOnlyTransform::RoomManageCore,
+                })));
+            }
+            "agentRole" => {
+                let parsed = serde_json::from_value::<maka_agent_api::role::AgentRoleToolInput>(
+                    input.clone(),
+                )
+                .ok()?;
+                match parsed.action {
+                    maka_agent_api::role::AgentRoleToolAction::List => {
+                        let query_input =
+                            match serde_json::to_value(maka_agent_api::role::RolesRead {
+                                session_id: Some(caller_session_id.to_owned()),
+                                workspace: None,
+                            }) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Some(Err(ToolError::Failed(error.to_string())));
+                                }
+                            };
+                        return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                            method: "roles",
+                            input: query_input,
+                            humanize_agent_error: false,
+                            transform: ReadOnlyTransform::AgentRoleList,
+                        })));
+                    }
+                    maka_agent_api::role::AgentRoleToolAction::Read => match parsed.slug {
+                        None => {
+                            let value = match serde_json::to_value(
+                                maka_agent_api::role::AgentRoleToolOutput::Result {
+                                    result: maka_agent_api::role::RoleResult::InvalidInput {
+                                        field: "slug".into(),
+                                    },
+                                },
+                            ) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Some(Err(ToolError::Failed(error.to_string())));
+                                }
+                            };
+                            return Some(Ok(ReadOnlyPlan::Immediate(value)));
+                        }
+                        Some(slug) => {
+                            let query_input =
+                                match serde_json::to_value(maka_agent_api::role::RoleRead {
+                                    slug,
+                                    location: parsed.location,
+                                    session_id: Some(caller_session_id.to_owned()),
+                                    workspace: None,
+                                }) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return Some(Err(ToolError::Failed(error.to_string())));
+                                    }
+                                };
+                            return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                                method: "role",
+                                input: query_input,
+                                humanize_agent_error: false,
+                                transform: ReadOnlyTransform::AgentRoleRead,
+                            })));
+                        }
+                    },
+                    _ => return None,
+                }
+            }
+            "manageMemory" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::ManageMemory>(input.clone())
+                        .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::ManageMemoryAction::List
+                ) {
+                    return None;
+                }
+                let query_input =
+                    match serde_json::to_value(maka_agent_api::contract::ManageMemoryList {
+                        pinned_only: parsed.pinned_only,
+                        query: parsed.query,
+                        limit: parsed.limit,
+                    }) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(ToolError::Failed(error.to_string()))),
+                    };
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "manageMemoryList",
+                    input: query_input,
+                    humanize_agent_error: false,
+                    transform: ReadOnlyTransform::Passthrough,
+                })));
+            }
+            _ => return None,
+        }
+    }
+    if error_contract == ResultErrorContract::Processes && selection.method == "health" {
+        let parsed =
+            serde_json::from_value::<maka_workspace_api::processes::Health>(input.clone()).ok()?;
+        if parsed.url.is_some() {
+            return None;
+        }
+        let query_input = match serde_json::to_value(maka_workspace_api::processes::HealthStatus {
+            reference: parsed.reference,
+            include_logs: parsed.include_logs,
+        }) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(ToolError::Failed(error.to_string()))),
+        };
+        return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+            method: "healthStatus",
+            input: query_input,
+            humanize_agent_error: false,
+            transform: ReadOnlyTransform::Passthrough,
+        })));
+    }
+    None
+}
+
+async fn execute_read_only_query(
+    request: &maka_host_runtime::application::NativeRequest,
+    selection: &ServiceTool,
+    error_contract: ResultErrorContract,
+    call: ReadOnlyCall,
+) -> Result<ToolSuccess, ToolError> {
+    let raw = request
+        .call_target(
+            &selection.target,
+            call.method.into(),
+            call.input,
+            Attachments::default(),
+        )
+        .map_err(ToolError::Failed)?
+        .await
+        .map_err(|error| {
+            if call.humanize_agent_error {
+                ToolError::Failed(crate::owner::session_tools::humanize_agent_error(error))
+            } else {
+                ToolError::Failed(error)
+            }
+        })?;
+    let value = match call.transform {
+        ReadOnlyTransform::Passthrough => {
+            let failed = error_contract.is_error(call.method, &raw);
+            return Ok(ToolSuccess::from(raw).reporting_error(failed));
+        }
+        ReadOnlyTransform::SessionManageRoomCore => {
+            let core: maka_agent_facts::room::RoomCore = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::contract::SessionManageOutput::RoomUpdated {
+                result: maka_agent_api::contract::RoomManageResult::Core { core },
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::RoomManageCore => {
+            let core: maka_agent_facts::room::RoomCore = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::contract::RoomManageResult::Core { core })
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::AgentRoleList => {
+            let view: maka_agent_api::role::RolesView = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::role::AgentRoleToolOutput::Listed {
+                roles: view.roles,
+                writable_locations: view.writable_locations,
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::AgentRoleRead => {
+            let detail: Option<maka_agent_api::role::RoleDetail> = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::role::AgentRoleToolOutput::Read {
+                role: detail.map(Box::new),
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+    };
+    Ok(ToolSuccess::from(value))
 }
 
 pub(crate) fn operation_uuid(

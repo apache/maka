@@ -22,6 +22,8 @@ import type {
   AgentRecallPassage,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { sessionKey } from './scopedRoots.ts';
+import type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { hiddenInConversations } from './sessionNesting.ts';
 import type { BrowserProject } from './browsing';
 import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
@@ -263,7 +265,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         (row.session.activity === 'waiting' || Boolean(row.session.hasUnread))
       );
     }
-    return !row.session.archived;
+    return !row.session.archived && !hiddenInConversations(row.session);
   });
 
   for (const row of filteredRemoteRows) {
@@ -797,7 +799,8 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
           (localRootId === null || row.ref.rootId !== localRootId) &&
           (computerFilter === null || row.ref.rootId === computerFilter) &&
           !row.session.pinned &&
-          !row.session.archived,
+          !row.session.archived &&
+          !hiddenInConversations(row.session),
       )
       .map((row) => remoteRowKey(row.ref));
 
@@ -984,29 +987,33 @@ type ComputerTarget = {
 
 export type NewConversationRoute =
   | { readonly kind: 'on-root'; readonly rootId: string }
-  | { readonly kind: 'multi' }
   | { readonly kind: 'surface' };
 
-/**
- * Single source of truth for routing top-level "New conversation" triggers
- * (sidebar button, Cmd+N, and native menu) across local, remote/WSL, and web.
- */
 export function resolveNewConversationRoute(input: {
   computerFilter: string | null;
   activeRootId: string | null;
   localRootId: string | null;
   roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
   isWeb?: boolean;
-}): NewConversationRoute {
+}): NewConversationRoute | null {
   const { computerFilter: filter, activeRootId, localRootId, roots, isWeb } = input;
-  if (filter && (filter !== localRootId || activeRootId !== localRootId)) {
+  if (filter) {
+    if (!isWeb && filter === localRootId && activeRootId === localRootId) {
+      return { kind: 'surface' };
+    }
     return { kind: 'on-root', rootId: filter };
   }
-  const connected = roots.filter((r) => r.connected && r.endpoints.includes('agent'));
-  if (isWeb || (filter === null && (connected.length > 1 || localRootId === null))) {
-    return { kind: 'multi' };
+  const target = resolveMultiComputerTargetRoot({
+    computerFilter: null,
+    activeRootId,
+    localRootId,
+    roots,
+  });
+  if (!target) return null;
+  if (!isWeb && target === localRootId && activeRootId === localRootId) {
+    return { kind: 'surface' };
   }
-  return { kind: 'surface' };
+  return { kind: 'on-root', rootId: target };
 }
 
 export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
@@ -1023,15 +1030,30 @@ export type RecallResult =
   | { kind: 'title'; session: AgentSession }
   | { kind: 'passage'; passage: AgentRecallPassage };
 
-export function recallDestination(rootId: string, result: RecallResult) {
+export function recallDestination(
+  rootId: string,
+  result: RecallResult,
+): {
+  ref: ScopedSessionRef;
+  homeRoomSessionId?: string;
+  anchor?: RecallAnchor;
+} {
   const session = result.kind === 'title' ? result.session : result.passage.session;
   const ref: ScopedSessionRef = { rootId, sessionId: session.id, kind: session.kind };
-  if (result.kind === 'title') return { ref };
+  const target = session.homeRoomSessionId
+    ? { ref, homeRoomSessionId: session.homeRoomSessionId }
+    : { ref };
+  if (result.kind === 'title') return target;
   const { anchorMessageId, anchorPosition, through } = result.passage;
-  return { ref, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
+  return { ...target, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
 }
 
-export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {
+export function resolveMultiComputerTargetRoot(input: {
+  computerFilter: string | null;
+  activeRootId: string | null;
+  localRootId: string | null;
+  roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
+}): string | null {
   const { computerFilter, activeRootId, localRootId, roots } = input;
   const usable = (id: string | null): string | null => {
     if (!id) return null;

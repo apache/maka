@@ -419,6 +419,7 @@ impl Owner {
                 let configuration = StoredSessionConfiguration {
                     incognito: false,
                     parent_session_id: None,
+                    home_room: None,
                     backend: Some(input.backend),
                     applied_role: input.applied_role.or(inherited_role),
                     compaction_prompt: None,

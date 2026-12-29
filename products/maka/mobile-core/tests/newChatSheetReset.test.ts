@@ -164,7 +164,8 @@ const stubSources: Record<string, string> = {
     'export const hapticNotification = (kind) => globalThis.__newChatTest.hapticNotification?.(kind); export const hapticSelection = () => {};',
   '../../state/sessions': [
     'export const createHostSession = (input) => globalThis.__newChatTest.createHostSession(input);',
-    'export const hostSessions = () => [];',
+    "import { signal } from 'nsh';",
+    "export const roomInviteCandidates = () => ({ query: signal(''), agents: () => [], error: () => undefined });",
     'export const spawnRoomMember = (...args) => globalThis.__newChatTest.spawnRoomMember(...args);',
     'export const manageRoom = (...args) => globalThis.__newChatTest.manageRoom(...args);',
     'export const listHostDirectoryRoots = (rootId) => globalThis.__newChatTest.listHostDirectoryRoots(rootId);',
@@ -176,7 +177,7 @@ const stubSources: Record<string, string> = {
   '../../theme/tokens':
     'export const spacing = { pageX: 16, rowMinHeight: 44 }; export const type = { body: {}, subheadlineMedium: {} };',
   '../../ui':
-    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot';",
+    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot'; export const SearchField = 'SearchField';",
   '../../ui/SheetHeader':
     "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader';",
 };
@@ -185,7 +186,7 @@ async function loadSheet() {
   const bundled = await build({
     stdin: {
       contents: [
-        'export { NewChatSheet } from ' + JSON.stringify(entry) + ';',
+        'export { NewChatSheet, buildNewChatWorkspaceOptions } from ' + JSON.stringify(entry) + ';',
         "export { MutationRejected } from '../../bridge';",
         "export { signal, __mountRoot } from 'nsh';",
       ].join('\n'),
@@ -894,6 +895,131 @@ test('stale room spawnRoomMember settling after external close and reopen does n
     assert.equal(closeCalls, 0);
     assert.equal(createdSessions.length, 0);
     assert.deepEqual(env.haptics, []);
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+test('NewChatSheet defaults to target host home directory, supports manual override, and updates home path when switching hosts', async () => {
+  const { NewChatSheet, buildNewChatWorkspaceOptions, signal, __mountRoot } = await loadSheet();
+
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p1' }, name: 'Proj', path: '/repo/host-a' }],
+      [
+        { name: '/', path: '/' },
+        { name: '~', path: '/Users/m4n5ter' },
+      ],
+    ).map((opt: any) => opt.id),
+    ['dir:/Users/m4n5ter', 'proj:p1', 'dir:/'],
+  );
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p-home' }, name: 'Home Project', path: '/Users/m4n5ter' }],
+      [
+        { name: '~', path: '/Users/m4n5ter' },
+        { name: '/', path: '/' },
+      ],
+    ).map((opt: any) => ({ id: opt.id, kind: opt.selection.kind })),
+    [
+      { id: 'proj:p-home', kind: 'project' },
+      { id: 'dir:/', kind: 'directory' },
+    ],
+  );
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p1' }, name: 'Proj', path: '/repo/host-a' }],
+      [{ name: '/', path: '/' }],
+    ).map((opt: any) => opt.id),
+    ['proj:p1', 'dir:/'],
+  );
+
+  const env = setupEnv(signal);
+  const homeByRoot: Record<string, string> = {
+    'host-a': '/Users/m4n5ter',
+    'host-b': '/home/linux-peer',
+    'host-c': 'C:\\Users\\win-peer',
+  };
+  (globalThis as any).__newChatTest.listHostDirectoryRoots = async (rootId: string) => [
+    { name: '~', path: homeByRoot[rootId] },
+    { name: '/', path: '/' },
+  ];
+
+  const open = signal(false);
+  const createdSessions: Array<Record<string, any>> = [];
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: (session: Record<string, any>) => {
+        createdSessions.push(session);
+      },
+    }),
+  );
+
+  try {
+    const tree = mounted.result;
+    const workspaceMenu = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Workspace',
+    );
+    const hostMenu = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Target computer',
+    );
+    const primary = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(workspaceMenu, 'Workspace MenuButton should exist');
+    assert.ok(hostMenu, 'Target computer MenuButton should exist');
+    assert.ok(primary, 'primary ActionButton should exist');
+
+    open.set(true);
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+    assert.equal(env.createCalls[0].rootId, 'host-a');
+    assert.deepEqual(env.createCalls[0].workspace, {
+      kind: 'directory',
+      path: '/Users/m4n5ter',
+    });
+
+    open.set(true);
+    await flushMicrotasks();
+    hostMenu.props.onSelect({ id: 'host-b' });
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 2);
+    assert.equal(env.createCalls[1].rootId, 'host-b');
+    assert.deepEqual(env.createCalls[1].workspace, {
+      kind: 'directory',
+      path: '/home/linux-peer',
+    });
+
+    open.set(true);
+    await flushMicrotasks();
+    hostMenu.props.onSelect({ id: 'host-b' });
+    await flushMicrotasks();
+    workspaceMenu.props.onSelect({ id: 'proj:p1' });
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 3);
+    assert.equal(env.createCalls[2].rootId, 'host-b');
+    assert.deepEqual(env.createCalls[2].workspace, {
+      kind: 'project',
+      projectId: 'p1',
+      path: '/repo/host-b',
+    });
   } finally {
     mounted.dispose();
     delete (globalThis as any).__newChatTest;

@@ -66,6 +66,7 @@ export interface WorkspaceSourceItem {
 
 export interface WorkspaceActions {
   openFiles(target: { sessionId: string }): void;
+  toggleFiles?(target: { sessionId: string }): void;
   openChanges?(target: { sessionId: string; worktreePath?: string | null }): void;
   toggleStage?(target: { sessionId: string }): void;
   openLaunchpad?(target: { sessionId: string }): void;
@@ -95,6 +96,7 @@ export interface SelectionConversation {
 
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
+  filesOpen?(sessionId: string): boolean;
   fullscreen?(): boolean;
   stageSessionId?(): string | null;
   selectionConversation?(): SelectionConversation | null;

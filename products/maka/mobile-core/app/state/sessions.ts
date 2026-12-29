@@ -35,7 +35,16 @@ import {
   type BakaWorkItemsSnapshot,
   type BakaWorkSessionMatch,
 } from './bakaWorkItems';
-import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  lifecycle,
+  resource,
+  signal,
+  untracked,
+  type Signal,
+} from 'nsh';
 import {
   hasAgentEndpoint,
   takeSessionHead,
@@ -66,6 +75,7 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
+import { agentLookupInput, type RemovalChoice } from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
 import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
@@ -563,6 +573,51 @@ export const runningChats = computed(() => {
     .sort(compareSessionHeads);
 });
 
+export async function findRoomAgents(rootId: string, title: string, generation: number) {
+  const page = await hostQuery<AgentSessionPage>(
+    'agent',
+    'list',
+    agentLookupInput(title),
+    rootId,
+    generation,
+  );
+  return page.sessions.filter((session) => session.homeRoom);
+}
+
+export function roomInviteCandidates(rootId: () => string | undefined) {
+  const query = signal('');
+  const page = resource(
+    () => {
+      const root = rootId();
+      if (!root) return;
+      const generation = activeHostInfo(root)?.generation;
+      if (generation !== undefined) return { root, generation, title: query().trim() };
+    },
+    ({ root, generation, title }) => findRoomAgents(root, title, generation),
+  );
+  const agents = computed(() => {
+    const root = rootId();
+    if (!root) return [];
+    const title = query().trim().toLowerCase();
+    const visible = hostSessions(root)
+      .map(({ session }) => session)
+      .filter(
+        (session) =>
+          session.kind === 'agent' &&
+          !session.archived &&
+          session.title.toLowerCase().includes(title),
+      );
+    const merged = new Map(visible.map((session) => [session.id, session]));
+    if (page.state() === 'ready') {
+      for (const session of page()!) {
+        if (!merged.has(session.id)) merged.set(session.id, session);
+      }
+    }
+    return [...merged.values()];
+  });
+  return { query, agents, error: page.error };
+}
+
 export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
   const q = searchQuery().trim().toLowerCase();
   if (!q) return catalogSessions();
@@ -894,6 +949,8 @@ const liveHeads = new Map<string, number>();
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
   liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
+  const revision = pendingHeads()[rootId]?.page.revision ?? window?.snapshot?.catalog.revision;
+  if (revision !== undefined && revision !== head.page.revision) void refreshJoinedRooms(rootId);
   if (
     holdsCatalog(rootId) &&
     window?.snapshot &&
@@ -1098,7 +1155,18 @@ export async function changeSessionArchive(
   await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
-export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+export function togglePinSession(item: ScopedSession) {
+  return updatePlacement(item, { pinned: !item.session.pinned });
+}
+
+export function moveToConversations(item: ScopedSession) {
+  return updatePlacement(item, { pinned: item.session.pinned, moveToConversations: true });
+}
+
+async function updatePlacement(
+  item: ScopedSession,
+  placement: Pick<ServiceMethods['agent']['metadata']['input'], 'pinned' | 'moveToConversations'>,
+): Promise<boolean> {
   const { rootId } = item;
   const generation = activeHostInfo(rootId)?.generation;
   try {
@@ -1110,7 +1178,7 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
         expectedRevision: item.session.revision,
         title: item.session.title,
         labels: item.session.labels ?? [],
-        pinned: !item.session.pinned,
+        ...placement,
       },
       { rootId, generation },
     );
@@ -1198,7 +1266,7 @@ function changeRejection(
 
 export async function deleteSession(
   item: ScopedSession,
-  confirm: (title: string, computer: string) => Promise<boolean>,
+  confirm: (title: string, computer: string, generation: number) => Promise<RemovalChoice>,
 ) {
   const { rootId, hostName } = item;
   const generation = activeHostInfo(rootId)?.generation;
@@ -1208,14 +1276,15 @@ export async function deleteSession(
   }
   const { id, title, revision } =
     pendingHeads()[rootId]?.page.sessions.find((s) => s.id === item.session.id) ?? item.session;
-  if (!(await confirm(title, hostName))) return;
+  const remove = await confirm(title, hostName, generation);
+  if (!remove) return;
 
   let res: SessionChange['output'] | undefined;
   try {
     res = await submitSessionChange(rootId, generation, {
       sessionId: id,
       expectedRevision: revision,
-      action: 'remove',
+      ...remove(item.key),
     });
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
@@ -1250,7 +1319,7 @@ export async function editCatalogSession(
     generation: number;
     session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
   },
-  action: SessionChange['input']['action'] | { path: string },
+  change: Omit<SessionChange['input'], 'sessionId' | 'expectedRevision'> | { path: string },
 ): Promise<'changed' | 'unchanged'> {
   const sessionId = session.id;
   const expectedRevision = session.revision;
@@ -1266,7 +1335,7 @@ export async function editCatalogSession(
     if (head.sessionId === sessionId) throw new Error(tr('Baka can’t be edited in bulk.'));
   }
   // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
-  if (typeof action !== 'string' && session.workspace.path === action.path) {
+  if ('path' in change && session.workspace.path === change.path) {
     const { session: live } = await hostQuery<{ session: AgentSession }>(
       'agent',
       'observe',
@@ -1274,18 +1343,19 @@ export async function editCatalogSession(
       rootId,
       generation,
     );
-    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+    if (live.revision !== expectedRevision || live.workspace.path !== change.path)
       throw new Error(tr('Refresh and try again.'));
     return 'unchanged';
   }
-  const deleting = action === 'remove';
+  const action = 'action' in change ? change.action : undefined;
+  const deleting = action === 'remove' || action === 'remove_keep_members';
   let result: SessionChange['output'] | WorkspaceChange['output'];
   try {
-    if (typeof action === 'string') {
+    if ('action' in change) {
       const lifecycle = await submitSessionChange(rootId, generation, {
         sessionId,
         expectedRevision,
-        action,
+        ...change,
       });
       if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
         return 'changed';
@@ -1301,7 +1371,7 @@ export async function editCatalogSession(
       result = await hostMutate<WorkspaceChange['output']>(
         'agent',
         'changeSessionWorkspace',
-        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { sessionId, expectedRevision, path: change.path } satisfies WorkspaceChange['input'],
         { rootId, generation },
       );
       if (result.kind === 'changed') return 'changed';
@@ -1404,6 +1474,14 @@ export const scopedJoinedRooms = computed(() =>
   }),
 );
 
+export function joinedRoomForMember(rootId: string, membershipId: string) {
+  const group = joinedByHost()[rootId];
+  if (!group || !('rooms' in group) || activeHostInfo(rootId)?.generation !== group.generation)
+    return;
+  const room = group.rooms.find((r) => r.membershipId === membershipId);
+  if (room) return { room: { rootId, ...room }, computer: group.computer };
+}
+
 export async function refreshJoinedRooms(rootId: string) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
@@ -1493,6 +1571,7 @@ export async function spawnRoomMember(
   const path = room.session.workspace?.path;
   try {
     const created = await createHostSession({
+      homeRoom: { kind: 'local', roomSessionId: room.session.id },
       rootId: room.rootId,
       generation,
       operationId,
@@ -1536,6 +1615,8 @@ export async function createHostSession(params: {
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
   role?: string | null;
+  homeRoom?: ServiceMethods['agent']['create']['input']['homeRoom'];
+  guestAgent?: boolean;
   roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
   backend?: AgentBackendPreference | null;
 }): Promise<ScopedSession> {
@@ -1545,6 +1626,8 @@ export async function createHostSession(params: {
     {
       incognito: false,
       kind: params.kind,
+      ...(params.homeRoom && { homeRoom: params.homeRoom }),
+      ...(params.guestAgent && { guestAgent: true }),
       role: params.role ?? null,
       roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),

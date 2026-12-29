@@ -342,7 +342,9 @@ export function ReviewDetailScreen(props: {
               testID="review-open-conversation"
               leading={<Icon name="laptop" color={token('primary')} size={18} />}
               title={props.item.sessionTitle}
-              subtitle={[hostName(), props.item.workspaceName].filter(Boolean).join(' · ')}
+              subtitle={[props.item.homeRoomTitle, hostName(), props.item.workspaceName]
+                .filter(Boolean)
+                .join(' · ')}
               chevron
               disabled={!online() && !hasOfflineMirror(hostById(rootId))}
               accessibilityLabel={[

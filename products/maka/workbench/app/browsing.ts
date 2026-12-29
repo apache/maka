@@ -120,7 +120,7 @@ function mountedCatalog() {
 export function createBrowsing(
   host: Host,
   kind: AgentSessionKind = 'agent',
-  options?: { sessionGroups?: boolean },
+  options?: { sessionGroups?: boolean; onRevision?(): void },
 ): Browsing {
   const enableSessionGroups = kind === 'agent' && Boolean(options?.sessionGroups);
   const scope = signal<BrowserScope>({ kind: 'all' });
@@ -449,6 +449,7 @@ export function createBrowsing(
             }
             reconnects = 0;
             if (headRevision === next.revision) continue;
+            options?.onRevision?.();
             // Reassemble the currently mounted range before replacing the snapshot.
             continuation = next;
             if (sessions().length) loading.set(false);

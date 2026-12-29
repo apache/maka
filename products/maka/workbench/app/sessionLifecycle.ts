@@ -34,6 +34,7 @@ export function sessionActionTarget(
         | 'labels'
         | 'archived'
         | 'groupId'
+        | 'homeRoom'
         | 'appliedRole'
         | 'backend'
         | 'hasSystemPrompt'
@@ -48,6 +49,7 @@ export function sessionActionTarget(
     archived: Boolean(session.archived),
     pinned: session.pinned,
     groupId: session.groupId ?? null,
+    homeRoom: session.homeRoom,
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,

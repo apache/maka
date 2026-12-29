@@ -54,6 +54,17 @@ pub(super) struct Watch {
     /// The last finished logical Run already reported to the Baka.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) notified: Option<RunId>,
+    pub(super) report: Report,
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Report {
+    #[default]
+    Idle,
+    Pending,
+    Archiving(Uuid),
+    Archived,
 }
 
 #[derive(Deserialize)]
@@ -124,7 +135,7 @@ impl Statement for EnqueueWake {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct WakePassOutcome {
+pub(in crate::owner) struct WakePassOutcome {
     awaiting_completions: bool,
     needs_poll_retry: bool,
 }
@@ -238,6 +249,11 @@ impl Baka {
                 revision,
                 &Watch {
                     notified: Some(run),
+                    report: if watch.mode == WorkMode::Delegated {
+                        Report::Pending
+                    } else {
+                        Report::Idle
+                    },
                     ..watch
                 },
             )?])
@@ -423,7 +439,7 @@ impl Owner {
 
     /// Runs a Baka wake pass while ensuring external dynamic-effort classification
     /// executes outside `producer_gate`, then reacquires the lock and revalidates state.
-    pub(super) async fn run_baka_wake_pass(
+    pub(in crate::owner) async fn run_baka_wake_pass(
         self: &Arc<Self>,
     ) -> Result<Option<WakePassOutcome>, String> {
         let Some(producer) = self.producer().await else {
@@ -476,7 +492,7 @@ impl Owner {
         self.deliver_baka_wakes(candidates, effort_pass).await
     }
 
-    async fn baka_wake_candidates(&self) -> Result<Option<WakeCandidates>, String> {
+    async fn baka_wake_candidates(self: &Arc<Self>) -> Result<Option<WakeCandidates>, String> {
         let Some(baka) = self.baka.session() else {
             return Ok(None);
         };
@@ -484,6 +500,25 @@ impl Owner {
         if watches.is_empty() {
             return Ok(None);
         }
+        let awaiting: Vec<_> = watches
+            .iter()
+            .filter_map(|(id, _, watch)| {
+                let watch = watch.as_ref().ok()?;
+                watch
+                    .notified
+                    .filter(|_| watch.report == Report::Pending)
+                    .map(|run| (id.clone(), run))
+            })
+            .collect();
+        let consumed = if awaiting.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.durable
+                .queue()
+                .consumed_worker_reports(baka.clone(), awaiting)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let worker_ids: Vec<String> = watches
             .iter()
             .filter(|(_, _, watch)| watch.as_ref().is_ok_and(|w| w.remote.is_none()))
@@ -513,6 +548,17 @@ impl Owner {
                 let Some(run) = snapshot.run else {
                     continue;
                 };
+                if consumed.contains(&run)
+                    && watch.report == Report::Pending
+                    && !snapshot.member.working
+                {
+                    let archive = !snapshot.member.archived
+                        && !snapshot.member.failed
+                        && !snapshot.member.waiting;
+                    self.settle_worker(&baka, &worker, revision, watch, run, archive)
+                        .await?;
+                    continue;
+                }
                 if watch.mode == WorkMode::Direct
                     || snapshot.member.archived
                     || watch.notified == Some(run)
@@ -537,7 +583,9 @@ impl Owner {
                 continue;
             }
             let stored = sessions.remove(&worker);
-            if stored.as_ref().is_some_and(|s| s.archived) && watch.work_item_id.is_some() {
+            if stored.as_ref().is_some_and(|s| s.archived)
+                && (watch.work_item_id.is_some() || watch.report == Report::Archived)
+            {
                 continue;
             }
             let Some(stored) = stored.filter(|s| !s.archived) else {
@@ -590,6 +638,17 @@ impl Owner {
                 continue;
             };
             if watch.notified == Some(latest.run) {
+                if watch.report == Report::Pending && consumed.contains(&latest.run) {
+                    self.settle_worker(
+                        &baka,
+                        &worker,
+                        Some(revision),
+                        watch,
+                        latest.run,
+                        latest.terminal != Some(Terminal::Failed),
+                    )
+                    .await?;
+                }
                 continue;
             }
             let source = WakeSource {
@@ -729,10 +788,7 @@ impl Owner {
                 Terminal::Failed => WorkerResult::Failed,
                 Terminal::Cancelled => WorkerResult::Cancelled,
             };
-            let identity = hex::encode(Sha256::digest(
-                format!("baka-worker/{worker}/{run}").as_bytes(),
-            ))[..32]
-                .to_owned();
+            let identity = maka_agent_facts::message::worker_wake_identity(worker, run);
             let (source, route) = match self
                 .baka_wake_source_and_route(&baka, &baka_session.configuration)
                 .await
@@ -2054,6 +2110,14 @@ mod tests {
             run
         }
 
+        async fn complete_run(&self, session: &str, at: i64) -> RunId {
+            // RunScheduling can dispatch a real driver between admission and RunTerminated.
+            let _runs = self.owner.runs.state().await;
+            let run = self.admit_run(session, at).await;
+            self.finish_run(run, Terminal::Completed, at + 1).await;
+            run
+        }
+
         async fn finish_run(&self, run: RunId, terminal: Terminal, at: i64) {
             let claim = self.owner.durable.claim(run).await.expect("claim run");
             let view = self.owner.durable.frontier(run).await.expect("frontier");
@@ -2197,8 +2261,7 @@ mod tests {
 
         fx.create_worker_from(&baka_id, &other_parent, "Other", None)
             .await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
 
         fx.create_worker_from(&baka_id, &w_archived, "Archived", Some(&baka_id))
             .await;
@@ -2237,13 +2300,9 @@ mod tests {
             },
         );
         let _active_run = fx.admit_run(&w_active, 200).await;
-        let completed_run = fx.admit_run(&w_completed, 201).await;
-        fx.finish_run(completed_run, Terminal::Completed, 202).await;
-        let notified_run = fx.admit_run(&w_notified, 203).await;
-        fx.finish_run(notified_run, Terminal::Completed, 204).await;
-        let completion_run = fx.admit_run(&w_completion, 205).await;
-        fx.finish_run(completion_run, Terminal::Completed, 206)
-            .await;
+        let completed_run = fx.complete_run(&w_completed, 201).await;
+        let notified_run = fx.complete_run(&w_notified, 203).await;
+        let completion_run = fx.complete_run(&w_completion, 205).await;
 
         fx.store
             .register_message_completion(
@@ -2466,8 +2525,7 @@ mod tests {
         let w_event = fx.session_id("w_event");
         let w_busy = fx.session_id("w_busy");
 
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        let baka_run = fx.complete_run(&baka_id, 100).await;
 
         for (id, title) in [
             (&w_idle, "Idle"),
@@ -2481,8 +2539,7 @@ mod tests {
                 .await;
         }
 
-        let idle_run = fx.admit_run(&w_idle, 110).await;
-        fx.finish_run(idle_run, Terminal::Completed, 111).await;
+        let idle_run = fx.complete_run(&w_idle, 110).await;
         fx.watch_worker(&w_idle, Some(idle_run)).await;
         fx.watch_worker(&w_event, None).await;
 
@@ -2526,8 +2583,7 @@ mod tests {
 
         // Terminal worker waiting on MessageCompletions must listen on CommitTopic::MessageCompletions
         // without arming POLL, then wake immediately when the completion settles.
-        let idle_comp_run = fx.admit_run(&w_idle_comp, 121).await;
-        fx.finish_run(idle_comp_run, Terminal::Completed, 122).await;
+        let idle_comp_run = fx.complete_run(&w_idle_comp, 121).await;
         fx.watch_worker(&w_idle_comp, Some(idle_comp_run)).await;
         let comp_shield =
             futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
@@ -2652,8 +2708,8 @@ mod tests {
             .await
             .expect("register pending completion");
         fx.watch_worker(&w_comp_wait, None).await;
-        fx.owner.runs.lock().await.preparing.remove(&w_comp_wait);
         fx.finish_run(comp_wait_run, Terminal::Completed, 124).await;
+        fx.owner.runs.lock().await.preparing.remove(&w_comp_wait);
         // Let the RunFinished pass observe awaiting_completions=true and park without POLL.
         tokio::time::sleep(Duration::from_millis(500)).await;
         fx.store
@@ -2719,29 +2775,8 @@ mod tests {
                 .expect("has_watch idle_comp after wake")
         );
 
-        // Admit and terminate w_event (emitting CommitTopic::RunFinished) while shielding the
-        // synthetic run from Owner::schedule() before termination; start_baka_wake must wake immediately (< POLL).
-        let event_shield =
-            futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
-                maka_plugin_core::operation::OperationCleanup,
-            >())
-                as futures_util::future::BoxFuture<
-                    'static,
-                    maka_plugin_core::operation::OperationCleanup,
-                >);
-        fx.owner.runs.lock().await.preparing.insert(
-            w_event.clone(),
-            crate::owner::PreparingRun {
-                run: RunId::new(),
-                client_mcp: None,
-                cancellation: CancellationToken::new(),
-                completion: event_shield,
-            },
-        );
-        let event_run = fx.admit_run(&w_event, 129).await;
-        fx.owner.runs.lock().await.preparing.remove(&w_event);
         let wake_start = std::time::Instant::now();
-        fx.finish_run(event_run, Terminal::Completed, 130).await;
+        let event_run = fx.complete_run(&w_event, 129).await;
         let event_identity = RequestId(
             hex::encode(Sha256::digest(
                 format!("baka-worker/{w_event}/{event_run}").as_bytes(),
@@ -2858,19 +2893,21 @@ mod tests {
                 .await;
             fx.watch_worker(worker, None).await;
         }
-        let finished = fx.admit_run(&completed, 200).await;
-        fx.finish_run(finished, Terminal::Completed, 201).await;
+        let finished = fx.complete_run(&completed, 200).await;
         let pending = fx.admit_run(&detached, 202).await;
         fx.establish_question(&detached, pending, "detached_question")
             .await;
         let blocked = fx.admit_run(&direct, 203).await;
         fx.establish_question(&direct, blocked, "direct_question")
             .await;
-        let restored_run = fx.admit_run(&restored, 204).await;
-        fx.finish_run(restored_run, Terminal::Completed, 205).await;
+        let restored_run = fx.complete_run(&restored, 204).await;
 
-        let failure = fx.admit_run(&failed, 206).await;
-        fx.finish_run(failure, Terminal::Failed, 207).await;
+        let failure = {
+            let _runs = fx.owner.runs.state().await;
+            let run = fx.admit_run(&failed, 206).await;
+            fx.finish_run(run, Terminal::Failed, 207).await;
+            run
+        };
         let candidates = fx.owner.baka_wake_candidates().await.unwrap().unwrap();
         let change = "changeBakaWorkItem";
         for worker in [&completed, &failed, &direct, &restored] {
@@ -2923,6 +2960,41 @@ mod tests {
         fx.owner.wake_baka_pass().await.unwrap();
         for id in [attention, failure] {
             assert!(queue.entry(baka.clone(), id).await.unwrap().is_some());
+        }
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_baka_does_not_settle_delivered_worker_results() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        for (at, terminal) in [(100, Terminal::Failed), (200, Terminal::Cancelled)] {
+            let worker = fx.session_id("worker");
+            fx.create_worker_from(&baka, &worker, "Release", Some(&baka))
+                .await;
+            fx.watch_worker(&worker, None).await;
+            let run = fx.admit_run(&worker, at).await;
+            fx.finish_run(run, Terminal::Completed, at + 1).await;
+            let request = wake_request_id(&worker, run).0;
+            let recipient = fx
+                .admit_queued_message(&baka, &request, &format!("m_{request}"), at + 2)
+                .await;
+            fx.owner.baka.mark_completion(&worker, run).await.unwrap();
+            fx.finish_run(recipient, terminal, at + 3).await;
+            fx.owner.wake_baka_pass().await.unwrap();
+            let tasks = fx.owner.baka_work_items().await.unwrap();
+            assert!(
+                tasks
+                    .items
+                    .iter()
+                    .any(|item| item.members[0].session_id == worker)
+            );
+            for item in tasks.items {
+                assert_eq!(item.bucket, WorkBucket::InProgress);
+                assert!(!item.members[0].archived);
+            }
         }
         drop(gate);
         fx.close().await;
@@ -3074,8 +3146,7 @@ mod tests {
         let mut fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
 
         let pending = fx.session_id("w_pending");
         let answered = fx.session_id("w_answered");
@@ -3205,8 +3276,7 @@ mod tests {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_parallel");
         fx.create_worker_from(&baka_id, &worker, "Parallel", Some(&baka_id))
             .await;
@@ -3392,15 +3462,17 @@ mod tests {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_unrelated");
         fx.create_worker_from(&baka_id, &worker, "Earlier", Some(&baka_id))
             .await;
-        let earlier = fx
-            .admit_queued_message(&worker, "req_earlier", "msg_earlier", 200)
-            .await;
-        fx.finish_run(earlier, Terminal::Completed, 201).await;
+        {
+            let _runs = fx.owner.runs.state().await;
+            let earlier = fx
+                .admit_queued_message(&worker, "req_earlier", "msg_earlier", 200)
+                .await;
+            fx.finish_run(earlier, Terminal::Completed, 201).await;
+        }
         fx.store
             .register_message_completion(
                 &fx.owner.prefix,
@@ -3520,8 +3592,7 @@ mod tests {
     async fn start_baka_wake_reports_pending_interaction_before_run_finishes() {
         let fx = WakeFixture::open().await;
         let baka_id = fx.open_baka().await;
-        let baka_run = fx.admit_run(&baka_id, 100).await;
-        fx.finish_run(baka_run, Terminal::Completed, 101).await;
+        fx.complete_run(&baka_id, 100).await;
         let worker = fx.session_id("w_interaction_event");
         fx.create_worker_from(&baka_id, &worker, "Waiting", Some(&baka_id))
             .await;

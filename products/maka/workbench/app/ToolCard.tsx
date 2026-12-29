@@ -673,6 +673,19 @@ export function ToolCard(props: {
   // returned or failed settlement is taken to show it so arguments are not duplicated.
   const resultShowsCommand = signal<boolean | null>(null);
   const argumentsShown = signal(false);
+  const toolRowIdentity = computed(
+    () => `${props.sessionId}\0${props.ownerKey()}\0${tool()?.toolUseId ?? ''}`,
+  );
+  let lastToolRowIdentity = untracked(toolRowIdentity);
+  effect(() => {
+    const nextIdentity = toolRowIdentity();
+    if (nextIdentity === lastToolRowIdentity) return;
+    lastToolRowIdentity = nextIdentity;
+    untracked(() => {
+      resultShowsCommand.set(null);
+      argumentsShown.set(false);
+    });
+  });
   const presentation = () => activityPresentation(tool()?.call?.presentation);
   const progress = () => {
     const phase = props.progress?.();

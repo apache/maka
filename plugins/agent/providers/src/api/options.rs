@@ -23,6 +23,7 @@ use crate::facts::{ProviderFacts, ThinkingOffBehavior};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::model::ProviderKind;
 use maka_agent_ports::provider::Error;
+use maka_provider_protocol::anthropic::request::profile::Profile;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -148,7 +149,6 @@ fn anthropic(
                 .and_then(|metadata| metadata.thinking_options.as_ref())
                 .and_then(|thinking| thinking.off_behavior)
         });
-    let bare_legacy = matches!(family.as_ref(), "claude-opus-4" | "claude-sonnet-4");
     let visible = family.starts_with("claude-")
         && (model.capabilities.and_then(|caps| caps.reasoning) == Some(true)
             || levels.iter().any(|level| *level != ThinkingLevel::Off));
@@ -161,10 +161,10 @@ fn anthropic(
     {
         options["thinking"] = json!({"type":"disabled"});
     } else if visible {
-        let adaptive = !bare_legacy
-            && known
-                .or(family_facts)
-                .is_some_and(|item| item.anthropic_adaptive_thinking == Some(true));
+        let adaptive = known
+            .or(family_facts)
+            .and_then(|item| item.anthropic_adaptive_thinking)
+            .unwrap_or_else(|| Profile::for_model(&family).adaptive);
         options["thinking"] = if adaptive {
             json!({"type":"adaptive", "display":"summarized"})
         } else {

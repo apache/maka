@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  archivableGuestAgent,
   defaultInviteComputer,
   parseRoomInviteUri,
   roomComputer,
@@ -97,6 +98,19 @@ test('Room invitations require confirmation before joining or refreshing a route
   assert.equal(roomInviteAction(joined, ''), 'open');
   assert.equal(roomInviteAction({ ...joined, needsRouteRefresh: true }, ''), 'refresh');
   assert.equal(roomInviteAction({ ...joined, membershipId: null }, 'Guest'), 'waiting');
+});
+
+test('leaving a Room offers archiving only for the agent the Host marks exclusive', () => {
+  const shared = { localSessionId: 'local', canArchiveAgent: false };
+  const exclusive = { ...shared, canArchiveAgent: true };
+  assert.equal(archivableGuestAgent(exclusive), 'local');
+  assert.equal(archivableGuestAgent(shared), undefined);
+  assert.equal(archivableGuestAgent({ localSessionId: 'local' }), undefined);
+  assert.equal(archivableGuestAgent(undefined), undefined);
+  assert.equal(
+    archivableGuestAgent({ ...exclusive, localSessionId: 'replacement' }),
+    'replacement',
+  );
 });
 
 test('pasted invitations use the same Room URI boundary without retaining unrelated links', () => {

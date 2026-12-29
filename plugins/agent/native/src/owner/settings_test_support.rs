@@ -965,10 +965,10 @@ impl Boundary {
         });
         if baka {
             values["baka"] = json!(true);
-            values["tools"]
-                .as_array_mut()
-                .unwrap()
-                .push(service_tool("ManageMemory", "manageMemory"));
+            values["tools"].as_array_mut().unwrap().extend([
+                service_tool("ManageMemory", "manageMemory"),
+                service_tool("SessionRead", "sessionRead"),
+            ]);
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
@@ -981,6 +981,7 @@ impl Boundary {
                 ("RoomSpaceObserve", "roomSpaceObserve"),
                 ("ListChildren", "sessionList"),
                 ("PostToRoom", "sessionSend"),
+                ("AgentRole", "agentRole"),
                 ("SessionManage", "sessionManage"),
                 ("SessionRespond", "respond"),
                 ("RawSend", "send"),
@@ -996,6 +997,14 @@ impl Boundary {
             }
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
+                (
+                    "BackgroundTaskHealth",
+                    "processes",
+                    "health",
+                    "json",
+                    "json",
+                ),
+                ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
             ] {

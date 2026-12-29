@@ -31,7 +31,6 @@ import {
   windowSize,
 } from 'nsh';
 import { ContextMenu, Dialog, MenuButton, type MenuButtonItem } from 'nsh/base';
-import { parseWorkerPillTitle } from '../../../../workbench/app/bakaWorkerStatus';
 import {
   hasAgentEndpoint,
   type AgentWorkBucket,
@@ -41,7 +40,6 @@ import {
 import { formatCount, tr } from '../../locale';
 import {
   enabledAccessibilityActions,
-  isWorkActionDisabled,
   pickPrimaryWorkMember,
   showManualBadge,
   workItemActions,
@@ -79,9 +77,7 @@ export function bakaWorkBucketLabel(bucket: AgentWorkBucket): string {
       return tr('Needs you');
     case 'in_progress':
       return tr('In progress');
-    case 'to_review':
-      return tr('To review');
-    case 'accepted':
+    case 'done':
       return tr('Work bucket: Done');
   }
 }
@@ -116,15 +112,6 @@ export function bakaWorkActionMenuItems(
         icon: action.muted ? 'bell.slash' : 'bell',
         disabled: busy,
       });
-    } else if (action.kind === 'accept') {
-      const id = `work-accept:${item.id}:${generation}`;
-      lookup.set(id, action);
-      items.push({
-        id,
-        label: tr('Mark as done'),
-        icon: 'checkmark.circle',
-        disabled: busy || action.disabled,
-      });
     } else if (action.kind === 'detach_item') {
       const id = `work-detach-item:${action.id}:${generation}`;
       lookup.set(id, action);
@@ -153,7 +140,6 @@ export async function performBakaWorkAction(
   generation: number | undefined,
   action: BakaWorkAction,
 ): Promise<boolean> {
-  if (isWorkActionDisabled(action)) return false;
   if (generation === undefined || activeHostInfo(rootId)?.generation !== generation) {
     showToast(tr('Refresh and try again.'));
     return false;
@@ -171,8 +157,6 @@ export async function performBakaWorkAction(
         { kind: 'mute_needs_you', id: action.id, muted: action.muted },
         generation,
       );
-    } else if (action.kind === 'accept') {
-      await changeHostBakaWorkItem(rootId, { kind: 'accept', id: action.id }, generation);
     } else if (action.kind === 'detach_item') {
       await changeHostBakaWorkItem(rootId, { kind: 'detach_item', id: action.id }, generation);
     } else {
@@ -193,28 +177,20 @@ export function BakaTaskButton(props: { groups: BakaWorkGroups; onPress: () => v
   const lead = () => props.groups.leadItem;
   const needsYou = () => props.groups.needsYou;
   const inProgress = () => props.groups.inProgress;
-  const toReview = () => props.groups.toReview;
   const fullSummary = () =>
     [
       needsYou() && tr('{count} needs you', { count: formatCount(needsYou()) }),
       inProgress() && tr('{count} in progress', { count: formatCount(inProgress()) }),
-      toReview() && tr('{count} to review', { count: formatCount(toReview()) }),
     ]
       .filter(Boolean)
       .join(' · ');
   const compactSummary = () => {
     if (needsYou() > 0) return tr('{count} needs you', { count: formatCount(needsYou()) });
     if (inProgress() > 0) return tr('{count} in progress', { count: formatCount(inProgress()) });
-    if (toReview() > 0) return tr('{count} to review', { count: formatCount(toReview()) });
     return '';
   };
-  const title = () => {
-    const first = lead()?.title ?? '';
-    return [tr('Tasks'), parseWorkerPillTitle(first).shortLabel || first]
-      .filter(Boolean)
-      .join(' · ');
-  };
-  const dotKind = () => (needsYou() ? 'waiting' : inProgress() ? 'working' : 'unread');
+  const title = () => [tr('Tasks'), lead()?.title].filter(Boolean).join(' · ');
+  const dotKind = () => (needsYou() ? 'waiting' : 'working');
   return (
     <Button
       testID="baka-tasks"
@@ -290,7 +266,6 @@ function BakaWorkRow(props: {
     if (busy()) return;
     const action = menu().lookup.get(id);
     if (!action) return showToast(tr('Refresh and try again.'));
-    if (isWorkActionDisabled(action)) return;
     busy.set(true);
     void performBakaWorkAction(props.rootId, props.generation(), action).finally(() =>
       busy.set(false),
@@ -349,10 +324,7 @@ function BakaWorkRow(props: {
         <If when={props.item.bucket === 'in_progress'}>
           <StatusDot kind="working" />
         </If>
-        <If when={props.item.bucket === 'to_review'}>
-          <StatusDot kind="unread" />
-        </If>
-        <If when={props.item.bucket === 'accepted'}>
+        <If when={props.item.bucket === 'done'}>
           <Icon name="checkCircle" size={15} color={token('muted-foreground')} />
         </If>
       </View>
@@ -514,7 +486,7 @@ export function BakaWorkSheet(props: {
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
   const visibleRows = () => {
     const groups = props.groups();
-    return groups.activeCount + (groups.accepted ? (doneExpanded() ? groups.accepted : 1) : 0);
+    return groups.activeCount + (groups.done ? (doneExpanded() ? groups.done : 1) : 0);
   };
   const detent = () =>
     familyDetent(
@@ -660,8 +632,8 @@ export function BakaWorkContent(props: {
         >
           <Each of={props.groups().buckets} key={(group) => group.bucket}>
             {(group) => {
-              const isAccepted = () => group().bucket === 'accepted';
-              const expanded = () => !isAccepted() || props.doneExpanded();
+              const isDone = () => group().bucket === 'done';
+              const expanded = () => !isDone() || props.doneExpanded();
               const headerLabel = () =>
                 bakaWorkBucketLabel(group().bucket) +
                 ' (' +
@@ -670,7 +642,7 @@ export function BakaWorkContent(props: {
               return (
                 <View>
                   <If
-                    when={isAccepted()}
+                    when={isDone()}
                     else={
                       <Text
                         role="header"

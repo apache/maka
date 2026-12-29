@@ -23,6 +23,20 @@ import { projectInlines } from './bodyExport.ts';
 
 export type GalleryTile = { label: string; source: ReplyImageSource };
 
+export type ReplyGalleryResult = {
+  document: TextViewDocument;
+  groups: GalleryTile[][];
+  sources: ReplyImageSource[];
+};
+
+export function replyMarkdownInput(
+  body: string,
+  gallery: ReplyGalleryResult | undefined,
+): { markdown: string | undefined; document: TextViewDocument | undefined } {
+  if (gallery) return { markdown: undefined, document: gallery.document };
+  return { markdown: body, document: undefined };
+}
+
 // Use the parsed nodes: code samples, link titles and hidden Markdown definitions are not images.
 export function collectReplyImages(
   document: TextViewDocument,

@@ -256,11 +256,17 @@ impl SourceTree {
             live_only: false,
         })
     }
-    pub async fn live(history: &SessionHistory, cut: &HistoryCut) -> Result<Self, StoreError> {
-        crate::recall::ensure_session_caught_up(
+    pub async fn live(
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
             &history.data,
             &history.namespace.owner,
             &history.namespace.session,
+            Some(cut.through_sequence),
+            stop,
         )
         .await?;
         history

@@ -19,7 +19,7 @@
 use super::notifications::{BackgroundGuard, NotificationAdmission};
 use super::*;
 use maka_agent_facts::{
-    durable::{FactId, RunId, Terminal, UnixMillis},
+    durable::{ExecutionIdentity, FactId, RunId, Terminal, UnixMillis},
     message::MessageOrigin,
 };
 use maka_agent_state::{
@@ -153,10 +153,7 @@ enum Notice {
     },
 }
 
-pub(super) fn finished_run_identity(session_id: &str, run: RunId) -> String {
-    let key = format!("session-completion/{session_id}/{run}");
-    hex::encode(Sha256::digest(key.as_bytes()))[..32].to_owned()
-}
+pub(super) use maka_agent_facts::message::finished_run_identity;
 
 fn claim_retract_command_id(recipient: &str, worker_session: &str, run: RunId) -> FactId {
     let mut hash = Sha256::new();
@@ -740,9 +737,10 @@ impl Owner {
     pub(super) async fn claim_completion_on_session_read(
         self: &Arc<Self>,
         worker_session: &str,
-        recipient: &str,
+        reader: &ExecutionIdentity,
         run: RunId,
     ) -> Result<(), String> {
+        let recipient = reader.session_id.as_str();
         if worker_session == recipient {
             return Ok(());
         }
@@ -787,18 +785,19 @@ impl Owner {
             .map_err(|error| error.to_string())?
             .is_some()
         {
-            self.retract_pending_completion(recipient, worker_session, run, &request)
+            self.retract_pending_completion(reader, worker_session, run, &request)
                 .await?;
         }
         Ok(())
     }
     async fn retract_pending_completion(
         &self,
-        recipient: &str,
+        reader: &ExecutionIdentity,
         worker_session: &str,
         run: RunId,
         request: &RequestId,
     ) -> Result<(), String> {
+        let recipient = reader.session_id.as_str();
         let queue = self.durable.queue();
         let command_id = claim_retract_command_id(recipient, worker_session, run);
         let _ordered = self.runs.ordered(recipient).await;
@@ -821,7 +820,8 @@ impl Owner {
                         id: command_id,
                         at: UnixMillis(now() as i64),
                         expected_revision: current.revision,
-                        edit: QueueEdit::Retract {
+                        edit: QueueEdit::ClaimCompletion {
+                            reader: reader.run_id,
                             request: request.clone(),
                         },
                     },

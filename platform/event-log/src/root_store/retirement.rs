@@ -22,7 +22,7 @@ use super::*;
 use crate::sessions::{RemovalPlan, RemoveFamilyResult, SessionMutation, SessionRetirement};
 
 mod prepared;
-pub use prepared::SessionArchive;
+pub use prepared::{SessionArchive, SessionRemoval};
 
 impl SessionStore {
     pub(super) async fn exclusive_metadata(&self, drain: bool) -> Result<EventLog, StoreError> {

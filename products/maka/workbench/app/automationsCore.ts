@@ -504,6 +504,7 @@ export function filterAutomations(
     const haystacks = [
       task.title,
       task.sessionTitle ?? '',
+      task.homeRoomTitle ?? '',
       workspaceLabel(task.workspacePath),
       task.schedule.kind === 'cron' ? task.schedule.expression : '',
     ];

@@ -68,6 +68,7 @@ import {
   type Output,
 } from './host';
 import { createAttachmentDraft } from './attachmentDraft';
+import { draftWriteQueue } from './draftWriteQueue';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
 import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
@@ -75,6 +76,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
@@ -141,6 +143,8 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  flushBackground(): void;
+  flushForLeave(): Promise<void>;
   hasUnsavedDraft(): boolean;
   mention(id: string): void;
   reply(message: AgentRoomMessage): void;
@@ -184,6 +188,7 @@ export function RoomComposer(props: {
   const guest = props.guest;
   const client = guest ? null : host.session(props.sessionId);
   const draftKey = guest && 'maka.room.draft.' + guest.membershipId;
+  const draftQueueKey = draftKey ?? props.sessionId;
   const text = signal('');
   // Manual explicit mentions in addition to inline [@Title](maka://session/<id>) tokens.
   const extraMentions = signal<string[]>([]);
@@ -203,6 +208,27 @@ export function RoomComposer(props: {
   const query = signal('');
   const choices = signal<AgentSession[]>([]);
   const roles = signal<RoleSummary[]>([]);
+  const inlineRoles = computed(() =>
+    text().includes('maka://role/') ? extractInlineRoleMentions(text()) : [],
+  );
+  const activeRoles = computed(
+    () =>
+      new Map(
+        props
+          .members()
+          .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
+          .map((member) => [member.roleSlug!, member] as const),
+      ),
+  );
+  const createsFullAccessAgent = computed(
+    () =>
+      !guest &&
+      inlineRoles().some((slug) => {
+        if (activeRoles().has(slug)) return false;
+        const role = roles().find((item) => !item.overridden && item.slug === slug);
+        return !role || role.permissions === 'inherit';
+      }),
+  );
   const choice = signal(0);
   const searching = signal(false);
   const selection = signal({ start: 0, end: 0 });
@@ -284,38 +310,79 @@ export function RoomComposer(props: {
     replyAutoMention: replyTo() ? replyAutoMention() : null,
   });
 
+  function enqueueCurrentDraft(onFailure?: (reason: unknown) => void): Promise<void> {
+    if (!ready() || !dirty) return draftWriteQueue.drain(host, draftQueueKey);
+    dirty = false;
+    const edit = draftSnapshot();
+    if (draftKey) {
+      const serialized =
+        edit.text || edit.replyTo || edit.mentions.length || edit.replyAutoMention
+          ? JSON.stringify(edit)
+          : null;
+      return draftWriteQueue
+        .enqueue(host, draftQueueKey, {
+          baseRevision: 0,
+          edit: serialized,
+          save: async (_rev, nextRaw) => {
+            if (nextRaw !== null) await Storage.setItem(draftKey, nextRaw);
+            else await Storage.removeItem(draftKey);
+            return nextRaw;
+          },
+          onError: (reason) => {
+            if (alive) dirty = true;
+            onFailure?.(reason);
+          },
+        })
+        .then(() => draftWriteQueue.drain(host, draftQueueKey));
+    }
+    const files = attachments!.snapshot();
+    const payload = { ...edit, ...files };
+    return draftWriteQueue
+      .enqueue(host, draftQueueKey, {
+        baseRevision: revision,
+        edit: payload,
+        save: (rev, nextEdit) => saveDraft(client!, rev, nextEdit),
+        savedRevision: (saved) => saved.revision,
+        onSaved: (saved) => {
+          revision = saved.revision;
+          if (!alive) return;
+          attachments!.saved(files);
+        },
+        onError: (reason) => {
+          if (alive) dirty = true;
+          onFailure?.(reason);
+        },
+      })
+      .then(() => draftWriteQueue.drain(host, draftQueueKey));
+  }
+
   function changed() {
     dirty = true;
-    if (ready())
-      void flush().catch((reason) => {
+    if (ready()) {
+      void enqueueCurrentDraft((reason) => {
         if (alive) error.set(describe(reason));
-      });
+      }).catch(() => {});
+    }
+  }
+
+  function flushBackground(): void {
+    if (!ready() || !dirty) return;
+    void enqueueCurrentDraft((reason) => {
+      if (alive) error.set(describe(reason));
+    }).catch(() => {});
   }
 
   function flush(): Promise<void> {
     if (saving) return saving;
-    if (!ready() || !dirty) return Promise.resolve();
-    saving = (async () => {
-      while (dirty) {
-        dirty = false;
-        const edit = draftSnapshot();
-        try {
-          if (draftKey) {
-            if (edit.text || edit.replyTo || edit.mentions.length || edit.replyAutoMention)
-              await Storage.setItem(draftKey, JSON.stringify(edit));
-            else await Storage.removeItem(draftKey);
-          } else {
-            const files = attachments!.snapshot();
-            const saved = await saveDraft(client!, revision, { ...edit, ...files });
-            revision = saved.revision;
-            attachments!.saved(files);
-          }
-        } catch (reason) {
-          dirty = true;
-          throw reason;
-        }
-      }
-    })().finally(() => {
+    if (!ready()) return Promise.resolve();
+    if (
+      !dirty &&
+      !draftWriteQueue.hasPending(host, draftQueueKey) &&
+      !draftWriteQueue.hasFailed(host, draftQueueKey)
+    ) {
+      return Promise.resolve();
+    }
+    saving = enqueueCurrentDraft().finally(() => {
       saving = null;
     });
     return saving;
@@ -341,27 +408,54 @@ export function RoomComposer(props: {
 
   const restore = async () => {
     if (draftKey) {
-      const raw = await Storage.getItem(draftKey);
+      const loaded = await draftWriteQueue.load<string | null, string | null>(
+        host,
+        draftQueueKey,
+        () => Storage.getItem(draftKey),
+      );
       if (!alive) return;
+      const raw =
+        loaded.kind === 'loaded' && loaded.failedEdit !== undefined
+          ? loaded.failedEdit
+          : loaded.saved;
       if (raw) applyText(JSON.parse(raw));
+      if (loaded.kind === 'loaded' && loaded.failedEdit !== undefined) {
+        dirty = true;
+        error.set(describe(loaded.failedError));
+      }
       ready.set(true);
     } else {
-      const [draft, operations] = await Promise.all([loadDraft(client!), pendingSends(client!)]);
+      const [loaded, operations] = await Promise.all([
+        draftWriteQueue.load<
+          Awaited<ReturnType<typeof loadDraft>>,
+          ReturnType<typeof draftSnapshot> & ReturnType<NonNullable<typeof attachments>['snapshot']>
+        >(host, draftQueueKey, () => loadDraft(client!)),
+        pendingSends(client!),
+      ]);
       if (!alive) return;
+      const draft = loaded.saved;
+      const restoredDraft =
+        loaded.kind === 'loaded' && loaded.failedEdit ? loaded.failedEdit : draft;
       batch(() => {
         applyDraft(draft);
+        if (loaded.kind === 'loaded' && loaded.failedEdit) {
+          applyText(loaded.failedEdit);
+          attachments!.restore(loaded.failedEdit.attachments);
+          dirty = true;
+          error.set(describe(loaded.failedError));
+        }
         pending.set(operations[0] ?? null);
         ready.set(true);
       });
       const pendingDraft = operations[0]?.correlation.draft;
       const restoredMentionIds = mergeRoomMentions({
-        text: draft.text,
+        text: restoredDraft.text,
         extraMentions: [
-          ...(draft.mentions ?? []),
+          ...(restoredDraft.mentions ?? []),
           ...(pendingDraft?.mentions ?? []),
           ...(pendingDraft?.replyAutoMention ? [pendingDraft.replyAutoMention] : []),
         ],
-        replyAutoMention: draft.replyAutoMention ?? null,
+        replyAutoMention: restoredDraft.replyAutoMention ?? null,
         selfSessionId: props.sessionId,
       });
       void props.resolveNames(restoredMentionIds).catch(() => {});
@@ -426,7 +520,19 @@ export function RoomComposer(props: {
 
   const handle: RoomComposerHandle = {
     flush: () => posting ?? flush(),
-    hasUnsavedDraft: () => dirty || saving !== null || posting !== null,
+    flushBackground: () => {
+      if (!posting) flushBackground();
+    },
+    flushForLeave: () => {
+      if (posting) return posting;
+      flushBackground();
+      return Promise.resolve();
+    },
+    hasUnsavedDraft: () =>
+      dirty ||
+      saving !== null ||
+      posting !== null ||
+      draftWriteQueue.hasFailed(host, draftQueueKey),
     mention(id) {
       if (!ready() || busy() || pending()) return;
       addExtraMention(id);
@@ -489,6 +595,7 @@ export function RoomComposer(props: {
         !hasExistingDraft &&
         fileList.length === 0 &&
         hasRecipientMention &&
+        !createsFullAccessAgent() &&
         canSend()
       ) {
         void send();
@@ -545,6 +652,7 @@ export function RoomComposer(props: {
 
   props.attach(handle);
   cleanup(() => {
+    if (!posting) flushBackground();
     alive = false;
     searchGeneration++;
     void roleWatch?.close().catch(() => {});
@@ -571,17 +679,23 @@ export function RoomComposer(props: {
     // Typing kept during a failed confirm must be saved before the reload reads the draft back.
     await flush();
     const draft = await loadDraft(client!);
+    draftWriteQueue.clear(host, draftQueueKey);
     if (alive) applyDraft(draft);
   };
 
-  const accept = async (reply: unknown, reload = true) => {
+  const accept = async (reply: unknown, reload = true, submittedGuestDraft?: string) => {
     const result = roomResult<AgentSendResult>(reply);
     if (result.kind !== 'posted')
       throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
     if (guest) {
-      batch(() => applyText({ text: '' }));
-      dirty = true;
-      await flush();
+      if (
+        submittedGuestDraft === undefined ||
+        JSON.stringify(draftSnapshot()) === submittedGuestDraft
+      ) {
+        batch(() => applyText({ text: '' }));
+        dirty = true;
+        await flush();
+      }
     } else if (reload) await reloadDraft();
     if (!alive) return;
     batch(() => {
@@ -595,7 +709,7 @@ export function RoomComposer(props: {
   const pendingRoleSessions = new Map<string, { id: string; title: string }>();
 
   const materializeRoleMentions = async () => {
-    const slugs = extractInlineRoleMentions(text());
+    const slugs = inlineRoles();
     if (slugs.length === 0) return;
     let nextText = text();
     const commitDraft = () => {
@@ -604,12 +718,7 @@ export function RoomComposer(props: {
         dirty = true;
       }
     };
-    const activeBySlug = new Map(
-      props
-        .members()
-        .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
-        .map((member) => [member.roleSlug!, member] as const),
-    );
+    const activeBySlug = activeRoles();
     const catalog = roles();
     for (const slug of slugs) {
       const existing = activeBySlug.get(slug);
@@ -644,6 +753,7 @@ export function RoomComposer(props: {
           (
             await host.control('create', {
               kind: 'agent',
+              homeRoom: { kind: 'local', roomSessionId: props.sessionId },
               title: role.name,
               labels: [],
               role: role.slug,
@@ -678,13 +788,14 @@ export function RoomComposer(props: {
 
   const postGuest = async () => {
     await flush();
+    const submittedDraft = JSON.stringify(draftSnapshot());
     const { reply } = await host.control('roomPost', {
       sessionId: props.sessionId,
       text: text(),
       mentions: effectiveMentions(),
       replyTo: replyTo(),
     });
-    await accept(reply);
+    await accept(reply, true, submittedDraft);
   };
 
   const send = async () => {
@@ -720,26 +831,33 @@ export function RoomComposer(props: {
         await posting;
         return;
       }
-      await materializeRoleMentions();
-      show();
-      await flush();
-      const stageContext = buildStageContextPayload(
-        props.activeStageContext?.(props.sessionId) ?? null,
-      );
-      const id = await reserveSend(client, revision, {
-        delivery: delivery(),
-        ...(stageContext ? { stageContext } : {}),
-      });
-      // Reserving consumed the saved draft, so the composer can clear and take the next
-      // message while the Host prepares delivery.
-      await reloadDraft();
-      if (!alive) return;
-      batch(() => {
-        confirming.set(true);
-        busy.set(false);
-      });
-      editor()?.focus();
-      await accept((await confirmSend(client, id)).reply, false);
+      const postHost = async () => {
+        await materializeRoleMentions();
+        show();
+        await flush();
+        const stageContext = buildStageContextPayload(
+          props.activeStageContext?.(props.sessionId) ?? null,
+        );
+        const id = await reserveSend(client, revision, {
+          delivery: delivery(),
+          ...(stageContext ? { stageContext } : {}),
+        });
+        // Reserving consumed the saved draft, so the composer can clear and take the next
+        // message while the Host prepares delivery.
+        await reloadDraft();
+        if (!alive) {
+          await confirmSend(client, id);
+          return;
+        }
+        batch(() => {
+          confirming.set(true);
+          busy.set(false);
+        });
+        editor()?.focus();
+        await accept((await confirmSend(client, id)).reply, false);
+      };
+      posting = postHost();
+      await posting;
     } catch (reason) {
       if (alive) error.set(describe(reason));
       await refreshPending();
@@ -799,6 +917,7 @@ export function RoomComposer(props: {
     try {
       await flush();
       const draft = await restoreSend(client, original.id, revision);
+      draftWriteQueue.clear(host, draftQueueKey);
       if (!alive) return;
       applyDraft(draft);
       await refreshPending();
@@ -909,7 +1028,7 @@ export function RoomComposer(props: {
       sessions: choices(),
       roles: roles(),
       alreadyMentioned: new Set(effectiveMentions()),
-      alreadyMentionedRoles: new Set(extractInlineRoleMentions(text())),
+      alreadyMentionedRoles: new Set(inlineRoles()),
       query: pickerQuery(),
       allLabel: tr('All room members'),
       allKeywords: tr('room.mention_all_keywords')
@@ -1122,6 +1241,8 @@ export function RoomComposer(props: {
   const hasFailure = () => Boolean(streamError() || error() || pending());
   const hasAttachmentWarning = () => Boolean(attachmentWarning());
   const hasWaiting = () => waiting().length > 0;
+  const showShelf = () =>
+    hasFailure() || hasAttachmentWarning() || hasWaiting() || createsFullAccessAgent();
   const failureMessage = () =>
     error() || (pending() ? tr('Could not send to the room.') : streamError());
   // The Host restores only sends it knows did not post.
@@ -1293,11 +1414,15 @@ export function RoomComposer(props: {
                   const cur = entry();
                   if (cur.kind === 'agent') return cur.roleName ?? null;
                   if (cur.kind !== 'role') return null;
-                  const parts: string[] = [];
+                  const parts = [roomRoleAccess(cur.permissions)];
                   if (cur.backendLabel) parts.push(cur.backendLabel);
-                  if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
                   if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
-                  return parts.join(' · ') || cur.description || null;
+                  if (parts.length === 1 && cur.description) parts.push(cur.description);
+                  return parts.join(' · ');
+                };
+                const homeRoomTitle = () => {
+                  const cur = entry();
+                  return cur.kind === 'agent' ? cur.homeRoomTitle : null;
                 };
                 const duplicateWorkspace = () => {
                   const cur = entry();
@@ -1334,6 +1459,7 @@ export function RoomComposer(props: {
                     </If>
                     <Button
                       accessibilityLabel={entry().title}
+                      accessibilityDescription={homeRoomTitle() ?? undefined}
                       onPress={() => void selectChoice(entry())}
                       style={{
                         flexDirection: 'row',
@@ -1436,6 +1562,7 @@ export function RoomComposer(props: {
                           </Text>
                         </If>
                       </View>
+                      <RoomHomeLabel title={homeRoomTitle} />
                       <If when={activity() !== 'idle'}>
                         <View
                           style={{
@@ -1463,13 +1590,19 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
-            ? composerTrayStyle(COMPOSER_CORNER)
-            : {}),
+          ...(showShelf() ? composerTrayStyle(COMPOSER_CORNER) : {}),
         }}
       >
-        <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
+        <If when={showShelf()}>
           <ComposerShelf inset={18}>
+            <If when={createsFullAccessAgent()}>
+              <ComposerShelfRow
+                tone="warning"
+                icon="sandboxOff"
+                message={tr('This agent will run with full access.')}
+                divided={hasFailure() || hasAttachmentWarning() || hasWaiting()}
+              />
+            </If>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1527,10 +1660,7 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...composerFieldStyle(
-              editorFocused(),
-              !(hasFailure() || hasAttachmentWarning() || hasWaiting()),
-            ),
+            ...composerFieldStyle(editorFocused(), !showShelf()),
             borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,

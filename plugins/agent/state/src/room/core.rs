@@ -111,7 +111,13 @@ pub(super) fn store_layout(
     )? > 0)
 }
 
-fn layout(db: &Connection, owner: &str, room: &str) -> Result<RoomLayout, StoreError> {
+pub fn strip_guest_layout(layout: &mut RoomLayout) {
+    for space in &mut layout.spaces {
+        space.config = serde_json::json!({});
+    }
+}
+
+pub(super) fn layout(db: &Connection, owner: &str, room: &str) -> Result<RoomLayout, StoreError> {
     let (primary, spaces, bindings): (String, String, String) = db
         .query_row("SELECT primary_space_id,spaces,service_bindings FROM agent_room_spaces WHERE owner=? AND room=?", params![owner, room], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))

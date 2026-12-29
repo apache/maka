@@ -150,7 +150,6 @@ import {
   canAdoptSession,
   groupBakaWorkItems,
   insertWorkMemberReferenceDraft,
-  isWorkActionDisabled,
   showManualBadge,
   sortWorkMembers,
   workMemberMenuId,
@@ -314,7 +313,7 @@ import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './sel
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
-import { watchRelatedSessions } from '../../state/sessions';
+import { moveToConversations, togglePinSession, watchRelatedSessions } from '../../state/sessions';
 import {
   bakaHistorySteps,
   currentWorkStatus,
@@ -855,6 +854,7 @@ export function ChatScreen(
         onShowChats: () => void;
         onStepChat: (step: -1 | 1) => void;
         onBakaRestarted: (item: ScopedSession) => void;
+        onHomeRoom: (session: AgentSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
@@ -878,6 +878,7 @@ export function ChatScreen(
         };
         mainChat?: never;
         onBakaRestarted?: never;
+        onHomeRoom?: never;
         onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
@@ -948,6 +949,7 @@ export function ChatScreen(
   let openedTranscript = false;
 
   const session = () => ctrl.observation()?.session ?? props.item.session;
+  const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
@@ -2087,6 +2089,7 @@ export function ChatScreen(
     generation,
     active: props.active,
     enabled: ctrl.isRoom,
+    roomState: ctrl.roomState,
     guest: false,
   });
   const tocOpen = signal(false);
@@ -2838,13 +2841,21 @@ export function ChatScreen(
     turn: DisplayTurn;
     onLocate: (target: SentTarget) => void;
   }) => {
-    const key = props.turn.key;
+    const key = () => props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
-    let row: ViewRef;
+    const rowNode = signal<ViewRef | null>(null);
     let mounted = true;
     cleanup(() => {
       mounted = false;
-      if (messageRows.get(key) === row) messageRows.delete(key);
+    });
+    effect(() => {
+      const node = rowNode();
+      const rowKey = key();
+      if (!node) return;
+      messageRows.set(rowKey, node);
+      cleanup(() => {
+        if (messageRows.get(rowKey) === node) messageRows.delete(rowKey);
+      });
     });
     const share = computed(() => {
       if (ctrl.isRoom() || editingLayout() || props.turn.role !== 'assistant') return;
@@ -2880,8 +2891,7 @@ export function ChatScreen(
     return (
       <View
         ref={(view) => {
-          row = view;
-          messageRows.set(key, view);
+          rowNode.set(view);
         }}
         style={{ flexDirection: 'row' }}
       >
@@ -2889,7 +2899,7 @@ export function ChatScreen(
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : assistantName()}
-              position={selection.index(key)! + 1}
+              position={selection.index(key())! + 1}
               overlay={!editingLayout()}
               selected={selection.selected(message())}
               disabled={selection.busy()}
@@ -3265,6 +3275,17 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(homeTitle()
+          ? [
+              {
+                id: 'move-to-conversations',
+                label: tr('Move to Conversations'),
+                icon: 'bubble.left',
+                disabled: !hostOnline(),
+              },
+              { id: 'pin', label: tr('Pin'), icon: 'pin', disabled: !hostOnline() },
+            ]
+          : []),
         ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
@@ -3356,6 +3377,14 @@ export function ChatScreen(
       searching.set(true);
       return;
     }
+    if ((id === 'move-to-conversations' || id === 'pin') && homeTitle()) {
+      const item = { ...props.item, session: session() };
+      const update = id === 'pin' ? togglePinSession(item) : moveToConversations(item);
+      void update.then((changed) => {
+        if (changed && props.active()) void ctrl.refreshAll();
+      });
+      return;
+    }
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-baka:')) return void restartBaka(id);
     if (id === 'baka-work') {
@@ -3379,7 +3408,7 @@ export function ChatScreen(
     if (workMenu().lookup.has(id)) {
       const match = workMatch();
       const action = workMenu().lookup.get(id)!;
-      if (!match || workActionBusy() || isWorkActionDisabled(action)) return;
+      if (!match || workActionBusy()) return;
       workActionBusy.set(true);
       void performBakaWorkAction(
         match.managerRootId,
@@ -3891,6 +3920,7 @@ export function ChatScreen(
         contextHeight: contextHeight(),
         searchHeight: searching() ? searchHeight() : undefined,
         roomHeader:
+          !!homeTitle() ||
           ctrl.jumping() ||
           !!ctrl.roomWindow() ||
           showRoomPins() ||
@@ -4788,6 +4818,17 @@ export function ChatScreen(
                 paddingRight: right(),
               }}
             >
+              <If when={homeTitle()}>
+                {(name) => (
+                  <ActionButton
+                    title={'← ' + tr('Back to {name}', { name: name() })}
+                    variant="glassQuiet"
+                    compact
+                    minHeight={44}
+                    onPress={() => props.onHomeRoom?.(session())}
+                  />
+                )}
+              </If>
               <If when={ctrl.jumping()}>
                 <Text
                   style={{ ...type.footnote, textAlign: 'center', color: token('glass-muted') }}
@@ -5176,68 +5217,77 @@ export function ChatScreen(
             </View>
           }
         >
-          {(item, index) => (
-            <Each of={[item()]} key={(row) => row.key}>
-              {(row) => (
-                <View testID={'chat-row:' + index() + ':' + row().key}>
-                  <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
-                    <View
-                      accessible
-                      accessibilityLabel={
-                        searchHit()?.rowKey === row().key
-                          ? matchLabel(searchHit(), hasMoreBefore())
-                          : tr('Original message')
-                      }
-                      accessibilityState={{ selected: true }}
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        top: -5,
-                        bottom: -5,
-                        left: -6,
-                        right: -6,
-                        borderColor: token('glass-accent'),
-                        borderRadius: spacing.groupRadius,
-                        borderWidth: 2,
-                        borderLeftWidth: 4,
-                      }}
-                    />
-                  </If>
-                  <If
-                    when={row().kind === 'room'}
-                    else={
-                      <If
-                        when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={
-                          <If
-                            when={(row() as DisplayTurn).bakaText}
-                            else={
-                              <AgentTranscriptItem
-                                turn={row() as DisplayTurn}
-                                onLocate={locateQuote}
-                              />
-                            }
-                          >
-                            {(text) => (
-                              <ReplyMarkdown
-                                body={text()}
-                                selectable
-                                options={{ preserveLineBreaks: true }}
-                                styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onShareFile={shareWorkspaceFile}
-                                media={imagesFor((row() as DisplayTurn).first)}
-                                onLink={onLink}
-                              />
-                            )}
-                          </If>
-                        }
-                      >
-                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                      </If>
+          {(row, index) => {
+            const roomRow = () => {
+              const current = row();
+              return current.kind === 'room' ? current : null;
+            };
+            const turnRow = () => {
+              const current = row();
+              return current.kind === 'room' ? null : current;
+            };
+            return (
+              <View testID={'chat-row:' + index() + ':' + row().key}>
+                <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
+                  <View
+                    accessible
+                    accessibilityLabel={
+                      searchHit()?.rowKey === row().key
+                        ? matchLabel(searchHit(), hasMoreBefore())
+                        : tr('Original message')
                     }
-                  >
+                    accessibilityState={{ selected: true }}
+                    style={{
+                      pointerEvents: 'none',
+                      position: 'absolute',
+                      top: -5,
+                      bottom: -5,
+                      left: -6,
+                      right: -6,
+                      borderColor: token('glass-accent'),
+                      borderRadius: spacing.groupRadius,
+                      borderWidth: 2,
+                      borderLeftWidth: 4,
+                    }}
+                  />
+                </If>
+                <If
+                  when={roomRow()}
+                  else={
+                    <If when={turnRow()}>
+                      {(turn) => (
+                        <If
+                          when={turn().goalObjective !== undefined}
+                          else={
+                            <If
+                              when={turn().bakaText}
+                              else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
+                            >
+                              {(text) => (
+                                <ReplyMarkdown
+                                  body={text()}
+                                  selectable
+                                  options={{ preserveLineBreaks: true }}
+                                  styles={{
+                                    paragraph: { ...type.body, color: token('foreground') },
+                                  }}
+                                  onShareFile={shareWorkspaceFile}
+                                  media={imagesFor(turn().first)}
+                                  onLink={onLink}
+                                />
+                              )}
+                            </If>
+                          }
+                        >
+                          <GoalContinuation objective={turn().goalObjective!} />
+                        </If>
+                      )}
+                    </If>
+                  }
+                >
+                  {(room) => (
                     <View>
-                      <If when={firstUnread() === row().key}>
+                      <If when={firstUnread() === room().key}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -5265,11 +5315,9 @@ export function ChatScreen(
                         </View>
                       </If>
                       <SwipeReply
-                        at={(row() as RoomTranscriptRow).message.at}
-                        canReply={
-                          !roomDisabled() && (row() as RoomTranscriptRow).message.deletedAt == null
-                        }
-                        onReply={() => startReply((row() as RoomTranscriptRow).message)}
+                        at={room().message.at}
+                        canReply={!roomDisabled() && room().message.deletedAt == null}
+                        onReply={() => startReply(room().message)}
                       >
                         <RoomTranscriptItem
                           rootId={rootId}
@@ -5277,33 +5325,31 @@ export function ChatScreen(
                           ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                           onLink={onLink}
                           onShareFile={shareWorkspaceFile}
-                          motionKey={sendMotionKey(rootId, sessionId, row().key)}
-                          details={detailsAction(row().key)}
-                          message={(row() as RoomTranscriptRow).message}
+                          motionKey={sendMotionKey(rootId, sessionId, room().key)}
+                          details={detailsAction(room().key)}
+                          message={room().message}
                           members={transcriptMembers()}
                           pinned={
-                            ctrl.roomState()
-                              ? pinIds().has(row().key)
-                              : !!(row() as RoomTranscriptRow).message.pinned
+                            ctrl.roomState() ? pinIds().has(room().key) : !!room().message.pinned
                           }
                           disabled={roomDisabled()}
-                          reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                          reply={replyFor(room().message.replyTo)}
                           replyName={replyName}
                           onJump={(id) => void jumpTo(id)}
                           onReply={startReply}
                           change={(action) => void ctrl.changeRoom(action)}
                           onPreview={openRemotePreview}
-                          expanded={expandedUserMessages().has(row().key)}
-                          onToggle={() => toggleUserMessage(row().key)}
+                          expanded={expandedUserMessages().has(room().key)}
+                          onToggle={() => toggleUserMessage(room().key)}
                         />
                       </SwipeReply>
                     </View>
-                  </If>
-                  <MessageCaption row={row()} />
-                </View>
-              )}
-            </Each>
-          )}
+                  )}
+                </If>
+                <MessageCaption row={row()} />
+              </View>
+            );
+          }}
         </List>
 
         <If when={searching()}>
@@ -6310,6 +6356,10 @@ export function ChatScreen(
             invitesOnly={detailsOpen() === 'invites'}
             onClose={() => detailsOpen.set(null)}
             onJump={(id) => void jumpTo(id)}
+            onOpenMember={(id) => {
+              detailsOpen.set(null);
+              props.onFamily?.({ kind: 'member', rootId, id });
+            }}
             onFiles={() => {
               detailsOpen.set(null);
               openFiles();

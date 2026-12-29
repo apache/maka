@@ -46,7 +46,7 @@ import {
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import {
   createHostSession,
-  hostSessions,
+  roomInviteCandidates,
   spawnRoomMember,
   manageRoom,
   listHostDirectoryRoots,
@@ -58,15 +58,76 @@ import type { RoleSummary } from '../../state/settings/roles';
 import { settingsRpc } from '../../state/settings/rpc';
 import { SettingChoice } from '../settings/SettingsForm';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, StatusDot } from '../../ui';
+import {
+  ActionButton,
+  BannerNotice,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  SearchField,
+  StatusDot,
+} from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
 import { ConversationSheet } from './ChatSheet';
 
-interface WorkspaceOption {
+export interface WorkspaceOption {
   id: string;
   label: string;
   subtitle: string;
   selection: AgentWorkspaceSelection;
+}
+
+export function buildNewChatWorkspaceOptions(
+  projects: readonly { reference: { id: string }; name: string; path: string }[],
+  roots: readonly { name: string; path: string }[],
+): WorkspaceOption[] {
+  const homeRoot = roots.find((root) => root.name === '~' && root.path.length > 0) ?? null;
+  const projectOptions: WorkspaceOption[] = projects.map((project) => ({
+    id: 'proj:' + project.reference.id,
+    label: project.name,
+    subtitle: project.path,
+    selection: { kind: 'project', projectId: project.reference.id, path: project.path },
+  }));
+  const opts: WorkspaceOption[] = [];
+  const seenPaths = new Set<string>();
+  if (homeRoot) {
+    const homeProject = projectOptions.find((option) => option.subtitle === homeRoot.path);
+    opts.push(
+      homeProject ?? {
+        id: 'dir:' + homeRoot.path,
+        label: homeRoot.name,
+        subtitle: homeRoot.path,
+        selection: { kind: 'directory', path: homeRoot.path },
+      },
+    );
+    seenPaths.add(homeRoot.path);
+  }
+  for (const option of projectOptions) {
+    if (!seenPaths.has(option.subtitle)) {
+      opts.push(option);
+      seenPaths.add(option.subtitle);
+    }
+  }
+  for (const root of roots) {
+    if (root.path.length > 0 && !seenPaths.has(root.path)) {
+      opts.push({
+        id: 'dir:' + root.path,
+        label: root.name,
+        subtitle: root.path,
+        selection: { kind: 'directory', path: root.path },
+      });
+      seenPaths.add(root.path);
+    }
+  }
+  return opts;
+}
+
+export async function workspaceOptions(rootId: string, current: () => boolean) {
+  const [projects, roots] = await Promise.all([
+    listHostProjects(rootId, current),
+    listHostDirectoryRoots(rootId),
+  ]);
+  return buildNewChatWorkspaceOptions(projects, roots);
 }
 
 type CreateInput = Omit<Parameters<typeof createHostSession>[0], 'generation' | 'operationId'>;
@@ -152,25 +213,9 @@ export function NewChatSheet(props: {
     loadingWorkspaces.set(true);
     readyGeneration.set(null);
     const current = () => !cancelled && generation === activeHostInfo(rootId)?.generation;
-    void Promise.all([listHostProjects(rootId, current), listHostDirectoryRoots(rootId)])
-      .then(([projects, roots]) => {
+    void workspaceOptions(rootId, current)
+      .then((opts) => {
         if (!current()) return;
-        const opts: WorkspaceOption[] = projects.map((project) => ({
-          id: 'proj:' + project.reference.id,
-          label: project.name,
-          subtitle: project.path,
-          selection: { kind: 'project', projectId: project.reference.id, path: project.path },
-        }));
-        const paths = new Set(opts.map((option) => option.subtitle));
-        for (const root of roots) {
-          if (!paths.has(root.path))
-            opts.push({
-              id: 'dir:' + root.path,
-              label: root.name,
-              subtitle: root.path,
-              selection: { kind: 'directory', path: root.path },
-            });
-        }
         workspaces.set(opts);
         selectedWorkspaceId.set(opts[0]?.id ?? '');
         readyGeneration.set(generation);
@@ -221,6 +266,9 @@ export function NewChatSheet(props: {
       singleSelection: true,
       disabled: !eligible(host.rootId),
     }));
+  const invite = roomInviteCandidates(() =>
+    props.open && modeIndex() === 1 ? targetRootId() : undefined,
+  );
   const candidates = computed(() => [
     ...roles().map((role) => ({
       id: 'role:' + role.slug,
@@ -234,19 +282,17 @@ export function NewChatSheet(props: {
             ? tr('Read-only')
             : role.permissions === 'workspace_write'
               ? tr('Workspace write')
-              : null,
+              : tr('This agent will run with full access.'),
           role.workspace === 'worktree' ? tr('Worktree') : null,
         ]
           .filter(Boolean)
           .join(' · ') || undefined,
     })),
-    ...hostSessions(targetRootId())
-      .filter(({ session }) => session.kind === 'agent' && !session.archived)
-      .map(({ session }) => ({
-        id: 'session:' + session.id,
-        title: session.title,
-        subtitle: session.appliedRole?.name ?? undefined,
-      })),
+    ...invite.agents().map((session) => ({
+      id: 'session:' + session.id,
+      title: session.title,
+      subtitle: [session.homeRoomTitle, session.appliedRole?.name].filter(Boolean).join(' · '),
+    })),
   ]);
   const clearForm = () => {
     batch(() => {
@@ -262,6 +308,7 @@ export function NewChatSheet(props: {
       selectedWorkspaceId.set('');
       roles.set([]);
       selectedRoleSlug.set('');
+      invite.query.set('');
       memberIds.set([]);
       readyGeneration.set(null);
       loadingWorkspaces.set(false);
@@ -654,6 +701,14 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
         <If when={modeIndex() === 1}>
+          <SearchField
+            placeholder={tr('Search chats')}
+            value={invite.query()}
+            onChange={invite.query.set}
+          />
+          <If when={invite.error()}>
+            <BannerNotice title={String(invite.error())} tone="destructive" />
+          </If>
           <InsetGroup elevated header={tr('Room members')}>
             <If when={loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
@@ -668,6 +723,7 @@ export function NewChatSheet(props: {
                   selected={memberIds().includes(item().id)}
                   title={item().title}
                   subtitle={item().subtitle}
+                  multiline
                   divider={index() < candidates().length - 1}
                   disabled={creating() || !!createdRoom()}
                   trailing={

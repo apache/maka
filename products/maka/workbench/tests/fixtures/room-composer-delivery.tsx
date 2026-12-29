@@ -115,6 +115,7 @@ const idleStream = () => ({
 });
 
 const GUEST_ROOM = {
+  activity: 'idle' as const,
   sessionId: 'joined_room_1',
   membershipId: 'm_guest_1',
   title: 'Shared Room',
@@ -236,6 +237,24 @@ function Fixture() {
           },
         };
       }
+      if (method === 'roomCore') {
+        return {
+          layout: {
+            primary: 'chat',
+            spaces: [
+              {
+                id: 'chat',
+                package: CHAT_PACKAGE,
+                entry: 'main',
+                config: {},
+                authority: 'home',
+              },
+            ],
+            bindings: [],
+          },
+          actors: [],
+        };
+      }
       if (method === 'observe') {
         return {
           session: {
@@ -249,26 +268,6 @@ function Fixture() {
       throw new Error(`Unexpected host query: ${method}`);
     },
     control: async (method: string, input: { action?: { kind?: string } }) => {
-      if (method === 'roomManage' && input?.action?.kind === 'read_core') {
-        return recorded({
-          kind: 'core',
-          core: {
-            layout: {
-              primary: 'chat',
-              spaces: [
-                {
-                  id: 'chat',
-                  package: CHAT_PACKAGE,
-                  entry: 'main',
-                  config: {},
-                  authority: 'home',
-                },
-              ],
-              bindings: [],
-            },
-          },
-        });
-      }
       if (method === 'markRead') return recorded({ kind: 'read' });
       throw new Error(`Unexpected host control: ${method}`);
     },

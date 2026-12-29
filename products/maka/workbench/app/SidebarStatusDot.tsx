@@ -21,14 +21,7 @@ import { platform, reduceMotion, View } from 'nsh';
 import { Icon } from './Icon';
 import { C } from './ui';
 
-export type SidebarStatusKind =
-  | 'working'
-  | 'waiting'
-  | 'to_review'
-  | 'done'
-  | 'failed'
-  | 'muted'
-  | 'unread';
+export type SidebarStatusKind = 'working' | 'waiting' | 'done' | 'failed' | 'muted' | 'unread';
 
 export const SIDEBAR_STATUS_DOT_SIZE = 6;
 export const SIDEBAR_STATUS_PULSE_MS = 2400;
@@ -40,8 +33,6 @@ function statusDotColor(kind: SidebarStatusKind): string {
       return C.accent;
     case 'waiting':
       return C.warning;
-    case 'to_review':
-      return C.success;
     case 'failed':
       return C.danger;
     case 'done':

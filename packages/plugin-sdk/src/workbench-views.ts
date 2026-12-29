@@ -21,6 +21,7 @@ import type {
   AgentSession,
   AgentSessionKind,
   AgentWorkspaceSelection,
+  HistoryRowAddress,
   InstanceId,
   ModelSelection,
   QuoteRef,
@@ -45,15 +46,35 @@ export interface RoomDirectory {
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;
   }>;
-  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  sessionMetadata(
+    rootId: string,
+    sessionIds: string[],
+  ): Promise<
+    {
+      id: string;
+      kind: 'agent' | 'room';
+      title: string;
+      workspacePath?: string | null;
+      parentSessionId?: string | null;
+      ancestorIds: string[];
+      archived: boolean;
+    }[]
+  >;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
   bakaSessionId?(rootId: string): string | null;
   openBaka?(rootId: string): Promise<string | null>;
 }
 
+export interface RecallAnchor {
+  messageId: string;
+  position: HistoryRowAddress;
+  through: number;
+}
+
 /** Routing and presentation operations owned by the selected workbench root. */
 export interface ConversationShell {
   roomDirectory?: RoomDirectory;
+  takeRecallAnchor?(sessionId: string): RecallAnchor | undefined;
   sessionId(): string | null;
   visible(): boolean;
   /** Pane visibility when the workbench can cover it without leaving the route. */
@@ -138,6 +159,8 @@ export interface ConversationSessionHandle {
   automationsOpen?(): boolean;
   /** Opens a pending conversation draft for workspace inside this Root's surface. */
   openDraft?(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
+  /** Starts a generic new conversation using this Root's default workspace rules. */
+  newConversation?(options?: { fromDraft?: boolean }): Promise<void>;
   /** True while a pending conversation draft is open inside this Root's surface. */
   draftOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */
@@ -472,11 +495,13 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
+  /** Evict a hidden room from the hot pool before a split pane mounts it. */
+  evictRoom?(sessionId: string): void;
   flush(): Promise<void>;
   leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
-  openBeside?(id: string): void;
+  openBeside?(id: string, anchor?: RecallAnchor): void;
   sidePane?(): {
     sessionId(): string | null;
     handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
@@ -500,6 +525,8 @@ export interface RoomWorkspaceInput<Element = unknown> {
   openSettings(model?: ModelSelection, page?: string): void;
   openRoom(id: string): void;
   openRoomBeside?(id: string): void;
+  /** Room ids currently hosted in split panes on this root, excluded from the main hot pool. */
+  besideRoomIds?(): readonly string[];
   attach(handle: RoomWorkspaceHandle<Element>): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   sessionRemoved?(sessionId: string): Promise<boolean>;

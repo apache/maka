@@ -217,12 +217,8 @@ export type AgentBakaOutboxOutput_AttachmentKind =
   | 'code'
   | 'other';
 export type AgentBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
-export type AgentBakaWorkItemsOutput_AgentWorkBucket =
-  | 'needs_you'
-  | 'in_progress'
-  | 'to_review'
-  | 'accepted';
-export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked' | 'accepted';
+export type AgentBakaWorkItemsOutput_AgentWorkBucket = 'needs_you' | 'in_progress' | 'done';
+export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked';
 /**
  * Selection cardinality for an inline Baka decision prompt.
  */
@@ -529,6 +525,15 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
+export type AgentCreateInput_AgentHomeRoomRef =
+  | {
+      kind: 'local';
+      roomSessionId: string;
+    }
+  | {
+      kind: 'joined';
+      membershipId: string;
+    };
 export type AgentCreateInput_AgentSessionKind = 'agent' | 'room';
 export type AgentCreateInput_AgentWorkMode = 'delegated' | 'direct';
 export type AgentCreateInput_SpaceId = string;
@@ -708,6 +713,11 @@ export type AgentDeliverRootOperationInput_Action =
       binding: AgentDeliverRootOperationInput_WorkBinding;
     }
   | {
+      kind: 'check_work_archive';
+      workerSessionId: string;
+      archiveId: string;
+    }
+  | {
       kind: 'work_update';
       update: AgentDeliverRootOperationInput_WorkUpdate;
     }
@@ -814,6 +824,7 @@ export type AgentDeliverRootOperationInput_WorkBinding =
   | {
       kind: 'archive';
       bindingId: string;
+      run: AgentDeliverRootOperationInput_RunId;
     };
 export type AgentDeliverRootOperationInput_RunId = string;
 export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
@@ -1211,6 +1222,7 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'missing'
   | 'effective'
   | 'pendingHost';
+export type AgentJoinedRoomsOutput_AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
 export type AgentJoinedRoomsOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
 export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
@@ -1480,6 +1492,7 @@ export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
 export type AgentLoadedMemoriesOutput_LoadedMemoryKind = 'pinned' | 'active';
 export type AgentManageMemoryInput_ManageMemoryAction = 'add' | 'update' | 'delete' | 'list';
 export type AgentManageMemoryOutput_MemorySource = 'user' | 'baka';
+export type AgentManageMemoryListOutput_MemorySource = 'user' | 'baka';
 /**
  * Who dismissed an open Baka choice card without submitting a choice.
  */
@@ -2274,10 +2287,23 @@ export type AgentRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type AgentRoomCoreOutput_SpaceId = string;
+export type AgentRoomCoreOutput_PackageRef = string;
+export type AgentRoomCoreOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomCoreOutput_ProviderRef;
+    };
+export type AgentRoomCoreOutput_ProviderRef = string;
+export type AgentRoomCoreOutput_MemberId = string;
+export type AgentRoomCoreOutput_ActorId = string;
 export type AgentRoomInvitesOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'read_core';
+    }
+  | {
+      kind: 'preview_removal';
     }
   | {
       kind: 'set_layout';
@@ -2674,6 +2700,138 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       sessionId: string;
       reason: string;
     };
+export type AgentRoomStateOutput_AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
+export type AgentRoomStateOutput_AgentRoomAuthor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      execution: AgentRoomStateOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
+      ownerName?: string | null;
+    };
+export type AgentRoomStateOutput_RunId = string;
+export type AgentRoomStateOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
+export type AgentRoomStateOutput_RoomDelivery =
+  | {
+      kind: 'accepted';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
+    };
+export type AgentRoomStateOutput_AgentRoomActor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+    };
+/**
+ * Derived execution outcome for a Room mention delivery.
+ */
+export type AgentRoomStateOutput_AgentRoomDeliveryState =
+  | {
+      kind: 'queued';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'working';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'waiting';
+      sessionId: string;
+      messageId: string;
+      pendingCount: number;
+    }
+  | {
+      kind: 'replied';
+      sessionId: string;
+      messageId: string;
+      replyMessageId: string;
+    }
+  | {
+      kind: 'reacted';
+      sessionId: string;
+      messageId: string;
+      emoji: string;
+    }
+  | {
+      kind: 'silent';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'failed';
+      sessionId: string;
+      messageId: string;
+      reason?: string | null;
+    }
+  | {
+      kind: 'stopped';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    };
+export type AgentRoomStateOutput_SpaceId = string;
+export type AgentRoomStateOutput_PackageRef = string;
+export type AgentRoomStateOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomStateOutput_ProviderRef;
+    };
+export type AgentRoomStateOutput_ProviderRef = string;
 export type AgentSampleInput_AgentSampleRole = 'user' | 'assistant';
 export type AgentSampleInput_AgentSampleThinking =
   | ('off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')
@@ -3403,6 +3561,11 @@ export type AgentSessionManageOutput_AgentContinuationRejection =
   | 'safety_check_failed';
 export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
+      kind: 'removal_preview';
+      exclusiveSessionIds: string[];
+      externalHumanCount: number;
+    }
+  | {
       kind: 'core';
       core: AgentSessionManageOutput_RoomCore;
     }
@@ -3421,6 +3584,8 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
       kind: 'members_removed';
       removed: string[];
+      archived: string[];
+      promoted: string[];
     }
   | {
       kind: 'reaction_updated';
@@ -4214,15 +4379,8 @@ export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'code'
   | 'other';
 export type AgentWatchBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
-export type AgentWatchBakaWorkItemsOutput_AgentWorkBucket =
-  | 'needs_you'
-  | 'in_progress'
-  | 'to_review'
-  | 'accepted';
-export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride =
-  | 'proposed'
-  | 'blocked'
-  | 'accepted';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkBucket = 'needs_you' | 'in_progress' | 'done';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked';
 /**
  * Selection cardinality for an inline Baka decision prompt.
  */
@@ -5397,10 +5555,6 @@ export interface ServiceMethods {
             mode: Runtime.AgentWorkMode;
           }
         | {
-            kind: 'accept';
-            id: string;
-          }
-        | {
             kind: 'mute_needs_you';
             id: string;
             muted: boolean;
@@ -5641,6 +5795,8 @@ export interface ServiceMethods {
     create: {
       mode: 'mutation';
       input: {
+        homeRoom?: AgentCreateInput_AgentHomeRoomRef | null;
+        guestAgent?: boolean;
         hostCapabilities?: AgentCreateInput_HostCapabilities;
         /**
          * Immutable memory privacy boundary; descendants inherit it.
@@ -6296,6 +6452,7 @@ export interface ServiceMethods {
     joinRoom: {
       mode: 'mutation';
       input: {
+        newAgent?: boolean;
         uri: string;
         name: string;
         sessionId?: string | null;
@@ -6317,6 +6474,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         sessionId: string;
+        archiveAgent?: boolean;
       };
       output: boolean;
     };
@@ -6509,6 +6667,22 @@ export interface ServiceMethods {
         expiresAt?: number | null;
         counts: AgentManageMemoryOutput_MemoryCounts;
         entries?: AgentManageMemoryOutput_ManageMemoryListItem[] | null;
+      };
+    };
+    manageMemoryList: {
+      mode: 'query';
+      input: {
+        pinnedOnly?: boolean;
+        query?: string | null;
+        limit?: number | null;
+      };
+      output: {
+        ok: boolean;
+        id?: string | null;
+        pinned?: boolean | null;
+        expiresAt?: number | null;
+        counts: AgentManageMemoryListOutput_MemoryCounts;
+        entries?: AgentManageMemoryListOutput_ManageMemoryListItem[] | null;
       };
     };
     markBakaRead: {
@@ -7216,6 +7390,17 @@ export interface ServiceMethods {
         writableLocations: AgentRolesOutput_RoleLocation[];
       };
     };
+    roomCore: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+      };
+      output: {
+        layout: AgentRoomCoreOutput_RoomLayout;
+        actors: AgentRoomCoreOutput_ActorProfile[];
+        [k: string]: unknown | undefined;
+      };
+    };
     roomInvites: {
       mode: 'query';
       input: {
@@ -7233,6 +7418,11 @@ export interface ServiceMethods {
         action: AgentRoomManageInput_AgentRoomManageAction;
       };
       output:
+        | {
+            kind: 'removal_preview';
+            exclusiveSessionIds: string[];
+            externalHumanCount: number;
+          }
         | {
             kind: 'core';
             core: AgentRoomManageOutput_RoomCore;
@@ -7252,6 +7442,8 @@ export interface ServiceMethods {
         | {
             kind: 'members_removed';
             removed: string[];
+            archived: string[];
+            promoted: string[];
           }
         | {
             kind: 'reaction_updated';
@@ -7428,8 +7620,9 @@ export interface ServiceMethods {
         topic: string;
         ownerDisplayName?: string | null;
         ownerAvatarId?: string | null;
-        members: Runtime.AgentRoomMember[];
-        pinned: Runtime.AgentRoomMessage[];
+        members: AgentRoomStateOutput_AgentRoomMember[];
+        pinned: AgentRoomStateOutput_AgentRoomMessage[];
+        layout?: AgentRoomStateOutput_RoomLayout | null;
       };
     };
     sample: {
@@ -7563,7 +7756,7 @@ export interface ServiceMethods {
       output: Runtime.AgentMetadataResult;
     };
     selectWorkspace: {
-      mode: 'mutation';
+      mode: 'query';
       /**
        * A directory on the Host: an absolute path, `~` standing for the home
        * directory, outside Maka's private state.
@@ -11446,6 +11639,8 @@ export interface AgentHostPermissionsOutput_HostGrantState {
   state: AgentHostPermissionsOutput_HostPermissionState;
 }
 export interface AgentJoinedRoomsOutput_AgentJoinedRoomSummary {
+  canArchiveAgent?: boolean;
+  activity: AgentJoinedRoomsOutput_AgentRoomParticipantActivity;
   sessionId: string;
   membershipId: string;
   title: string;
@@ -11587,6 +11782,20 @@ export interface AgentManageMemoryOutput_ManageMemoryListItem {
   content: string;
   pinned: boolean;
   source: AgentManageMemoryOutput_MemorySource;
+  createdAt: number;
+  expiresAt?: number | null;
+}
+export interface AgentManageMemoryListOutput_MemoryCounts {
+  pinned: number;
+  maxPinned: number;
+  hot: number;
+  total: number;
+}
+export interface AgentManageMemoryListOutput_ManageMemoryListItem {
+  id: string;
+  content: string;
+  pinned: boolean;
+  source: AgentManageMemoryListOutput_MemorySource;
   createdAt: number;
   expiresAt?: number | null;
 }
@@ -12099,6 +12308,37 @@ export interface AgentRolesOutput_RoleBackendDisplay {
   serviceTier?: string | null;
   backend?: AgentRolesOutput_AgentBackendPreference | null;
 }
+export interface AgentRoomCoreOutput_RoomLayout {
+  primary: AgentRoomCoreOutput_SpaceId;
+  spaces: AgentRoomCoreOutput_SpaceBinding[];
+  bindings: AgentRoomCoreOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomCoreOutput_SpaceBinding {
+  id: AgentRoomCoreOutput_SpaceId;
+  package: AgentRoomCoreOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomCoreOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomCoreOutput_ServiceBinding {
+  consumer: AgentRoomCoreOutput_SpaceId;
+  service: string;
+  provider: AgentRoomCoreOutput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomCoreOutput_ActorProfile {
+  principal: AgentRoomCoreOutput_Principal;
+  name: string;
+  avatarId?: string | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomCoreOutput_Principal {
+  member: AgentRoomCoreOutput_MemberId;
+  actor: AgentRoomCoreOutput_ActorId;
+  [k: string]: unknown | undefined;
+}
 export interface AgentRoomInvitesOutput_AgentActiveRoomInvite {
   inviteId: string;
   mode: AgentRoomInvitesOutput_AgentRoomInviteMode;
@@ -12247,6 +12487,89 @@ export interface AgentRoomSearchOutput_AgentPublishedRoomEvidence {
 export interface AgentRoomSearchOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentRoomSearchOutput_AgentRoomActor[];
+}
+export interface AgentRoomStateOutput_AgentRoomMember {
+  rootId?: string | null;
+  rootName?: string | null;
+  sessionId: string;
+  title: string;
+  ownerName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
+  backendLabel?: string | null;
+  sharedRooms?: AgentRoomStateOutput_AgentRoomSharedRoom[];
+  workspacePath: string;
+  activity: AgentRoomStateOutput_AgentRoomParticipantActivity;
+  pendingInteractions?: number;
+  archived?: boolean;
+  unavailable?: boolean;
+  addedAt?: number | null;
+  avatarId?: string | null;
+}
+export interface AgentRoomStateOutput_AgentRoomSharedRoom {
+  sessionId: string;
+  title: string;
+}
+export interface AgentRoomStateOutput_AgentRoomMessage {
+  id: string;
+  sequence: number;
+  at: number;
+  author: AgentRoomStateOutput_AgentRoomAuthor;
+  content: AgentRoomStateOutput_AgentRoomContent;
+  replyTo?: string | null;
+  mentions: string[];
+  deliveries: AgentRoomStateOutput_RoomDelivery[];
+  publishedEvidence?: AgentRoomStateOutput_AgentPublishedRoomEvidence[];
+  editedAt?: number | null;
+  deletedAt?: number | null;
+  reactions?: AgentRoomStateOutput_AgentRoomReaction[];
+  pinned?: boolean;
+  deliveryStates?: AgentRoomStateOutput_AgentRoomDeliveryState[];
+}
+export interface AgentRoomStateOutput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentRoomStateOutput_RunId;
+}
+export interface AgentRoomStateOutput_AgentRoomContent {
+  text: string;
+  attachments: AgentRoomStateOutput_AgentHistoryAttachment[];
+}
+export interface AgentRoomStateOutput_AgentHistoryAttachment {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentRoomStateOutput_AttachmentKind;
+}
+export interface AgentRoomStateOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
+export interface AgentRoomStateOutput_AgentRoomReaction {
+  emoji: string;
+  actors: AgentRoomStateOutput_AgentRoomActor[];
+}
+export interface AgentRoomStateOutput_RoomLayout {
+  primary: AgentRoomStateOutput_SpaceId;
+  spaces: AgentRoomStateOutput_SpaceBinding[];
+  bindings: AgentRoomStateOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomStateOutput_SpaceBinding {
+  id: AgentRoomStateOutput_SpaceId;
+  package: AgentRoomStateOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomStateOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomStateOutput_ServiceBinding {
+  consumer: AgentRoomStateOutput_SpaceId;
+  service: string;
+  provider: AgentRoomStateOutput_SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentSampleInput_AgentSampleMessage {
   role: AgentSampleInput_AgentSampleRole;

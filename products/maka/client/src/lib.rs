@@ -165,7 +165,6 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             && matches!(
                 method,
                 "updateGlobalInstructions"
-                    | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
                     | "saveRole"

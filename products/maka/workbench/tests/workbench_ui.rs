@@ -28,6 +28,8 @@ mod baka_root_quick_terminal;
 mod baka_workbench;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
+#[path = "workbench_ui/compact_stage_image_preview.rs"]
+mod compact_stage_image_preview;
 #[path = "workbench_ui/composer_paste.rs"]
 mod composer_paste;
 #[path = "workbench_ui/composer_selection.rs"]
@@ -42,6 +44,8 @@ mod desktop_restart_menus;
 mod dictation_settings_page;
 #[path = "workbench_ui/docx_document_viewer.rs"]
 mod docx_document_viewer;
+#[path = "workbench_ui/frontend_list_parse.rs"]
+mod frontend_list_parse;
 #[path = "workbench_ui/gpu_canvas_e2e.rs"]
 mod gpu_canvas_e2e;
 #[path = "workbench_ui/hold_dictation.rs"]
@@ -60,6 +64,8 @@ mod memory_tool_cards;
 mod model_share_ui;
 #[path = "workbench_ui/notes_plugin_bundle_load.rs"]
 mod notes_plugin_bundle_load;
+#[path = "workbench_ui/panel_toggle_symmetry.rs"]
+mod panel_toggle_symmetry;
 #[path = "workbench_ui/pdf_viewer.rs"]
 mod pdf_viewer;
 #[path = "workbench_ui/permission_settings_copy_path.rs"]
@@ -80,10 +86,14 @@ mod role_scheduled_tool_cards;
 mod room_composer_delivery;
 #[path = "workbench_ui/room_join.rs"]
 mod room_join;
+#[path = "workbench_ui/room_non_first_page.rs"]
+mod room_non_first_page;
 #[path = "workbench_ui/room_plugin_surface.rs"]
 mod room_plugin_surface;
 #[path = "workbench_ui/room_space_escape.rs"]
 mod room_space_escape;
+#[path = "workbench_ui/room_switch_perf.rs"]
+mod room_switch_perf;
 #[path = "workbench_ui/session_inspector_changes.rs"]
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]

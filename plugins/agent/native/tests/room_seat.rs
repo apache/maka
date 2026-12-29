@@ -302,6 +302,7 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
     };
     local
         .write(update(Change::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         }))
@@ -329,6 +330,7 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
             .unwrap();
         let visible = local
             .query(ActiveRooms {
+                owner: owner(),
                 local_session: Some(session.into()),
             })
             .await
@@ -539,7 +541,8 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
     assert!(
         local
             .query(ActiveRooms {
-                local_session: Some("b".into())
+                owner: owner(),
+                local_session: Some("b".into()),
             })
             .await
             .unwrap()

@@ -339,7 +339,7 @@ impl TestHarness {
             .capture_at(through)
             .await
             .map_err(|error| error.to_string())?;
-        let tree = SourceTree::live(&history, &cut)
+        let tree = SourceTree::live(&history, &cut, None)
             .await
             .map_err(|error| error.to_string())?;
         let item = tree
