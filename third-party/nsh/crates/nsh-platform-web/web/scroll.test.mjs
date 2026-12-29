@@ -1143,7 +1143,10 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
 });
 
 test('browser touch sends intent after drag start only when pulling past a clamped edge', () => {
-  for (const [top, dy, expected] of [[0, 16, -16], [600, -12, 12], [0, -16, null], [200, 12, null]]) {
+  for (const [top, dy, expected] of [
+    [0, 16, -16], [600, -12, 12], [0, -16, null], [200, 12, null],
+    [0.5, 16, -16], [599.5, -12, 12], [0.6, 16, null], [599.4, -12, null],
+  ]) {
     const { p, el } = scroller();
     el._events = new Set(['onScrollDragStart', 'onScrollIntent']);
     el.scrollHeight = 800;

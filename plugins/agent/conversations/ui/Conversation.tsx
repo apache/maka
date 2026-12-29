@@ -50,7 +50,7 @@ import {
   workingRowActive,
 } from './sendReceipt';
 import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
-import { createHistoryEnd, historyEndTolerance } from './historyEnd';
+import { createHistoryEnd, historyEndTolerance, historyScrollMovement } from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -11334,11 +11334,16 @@ export function Conversation(props: ConversationProps) {
             }
           }}
           onScroll={(event) => {
-            const movement = event.delta.y;
             const scrolled = historyScrollInput !== 'idle';
             historyEnd.offset = event.offset.y;
             historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
-            if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
+            const movement = historyScrollMovement(
+              event.offset.y,
+              event.delta.y,
+              historyEnd.maxOffset,
+            );
+            if (event.delta.y !== 0 && historyScrollInput === 'pending')
+              historyScrollInput = 'idle';
             // Until the visit has settled, scrolling up means the user has picked a place.
             if (scrolled && movement < 0) {
               pausedAtUnread = false;
@@ -11846,17 +11851,18 @@ export function Conversation(props: ConversationProps) {
               style={{ flex: 1, minHeight: 0 }}
               onScroll={(event) => {
                 const offset = event.offset.y;
-                const movement = event.delta.y;
                 // Programmatic jumps and native prepend corrections must not
                 // change whether the reader is following the live tail.
                 const scrolled = historyScrollInput !== 'idle';
                 if (event.size.height > 0) historyLayoutMeasured = true;
                 const distance = historyEnd.onScroll(event);
+                const movement = historyScrollMovement(offset, event.delta.y, historyEnd.maxOffset);
                 historyAbove.set(offset > 1);
                 if (untracked(bakaOpenChoices).length > 0) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }
-                if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
+                if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                  historyScrollInput = 'idle';
                 if (scrolled && movement !== 0)
                   historyDirection = movement > 0 ? 'after' : 'before';
                 if (scrolled && movement < 0) {

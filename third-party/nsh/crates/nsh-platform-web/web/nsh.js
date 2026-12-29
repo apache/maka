@@ -18810,7 +18810,7 @@ class Player {
       const delta = horizontal ? (el._mirrored ? -dx : dx) : dy;
       const at = horizontal ? this.offsetX(el) : el.scrollTop;
       const max = horizontal ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
-      if ((delta < 0 && at <= 0) || (delta > 0 && at >= max)) {
+      if ((delta < 0 && at <= 0.5) || (delta > 0 && at >= max - 0.5)) {
         this.event(el._id, "onScrollIntent", { intent: "scroll", delta });
       }
     }

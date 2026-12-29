@@ -19,7 +19,19 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHistoryEnd } from '../../../../plugins/agent/conversations/ui/historyEnd.ts';
+import {
+  createHistoryEnd,
+  historyScrollMovement,
+} from '../../../../plugins/agent/conversations/ui/historyEnd.ts';
+
+test('an elastic pull signals its edge without reversing direction on rebound', () => {
+  const movements = (offsets) =>
+    offsets.slice(1).map((y, i) => historyScrollMovement(y, y - offsets[i], 600));
+  assert.deepEqual(movements([0, -16, -8, 0, 10]), [-16, 0, 0, 10]);
+  assert.deepEqual(movements([600, 616, 608, 600, 590]), [16, 0, 0, -10]);
+  assert.deepEqual(movements([-16, 4]), [4]);
+  assert.deepEqual(movements([616, 596]), [-4]);
+});
 
 function conversation() {
   return createHistoryEnd({

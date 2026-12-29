@@ -22,6 +22,15 @@ import { historyEndZone } from '../../../../products/maka/workbench/app/turnNavi
 
 export const historyEndTolerance = 1;
 
+export function historyScrollMovement(offset: number, delta: number, maxOffset: number) {
+  // UIKit and Safari report elastic offsets. A pull from the edge can be the
+  // only direction signal, but its rebound isn't a new gesture.
+  const previous = offset - delta;
+  if (previous < 0) return Math.max(0, offset);
+  if (previous > maxOffset) return Math.min(0, offset - maxOffset);
+  return delta;
+}
+
 export function createHistoryEnd({
   signal,
   untracked,
