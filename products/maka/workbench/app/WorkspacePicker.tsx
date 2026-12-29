@@ -671,7 +671,7 @@ export function WorkspacePicker(props: {
                   if (owns(read)) viewportHeight.set(frame.size.height);
                 }}
                 onLoadMore={() => {
-                  void load(read);
+                  if (!query().trim()) void load(read);
                 }}
                 accessibilityLabel={tr('Workspace folders')}
                 style={{ flex: 1, minHeight: 32 }}
