@@ -63,6 +63,7 @@ impl ManagementTarget {
 pub(super) struct ReadSnapshot {
     pub(super) source: DeploymentRef,
     pub(super) plan: maka_plugin_core::plan::Plan,
+    ui_catalog: tokio::sync::OnceCell<Value>,
     presentations: BTreeMap<PackageRef, maka_plugin_core::package::PackagePresentation>,
     versions: BTreeMap<PackageRef, String>,
     removable_roots: std::collections::BTreeSet<String>,
@@ -181,6 +182,7 @@ impl Manager {
         let entry = Arc::new(ReadSnapshot {
             source: source.clone(),
             plan,
+            ui_catalog: tokio::sync::OnceCell::new(),
             presentations,
             versions,
             removable_roots,
@@ -1030,6 +1032,7 @@ mod tests {
         assert!(!instance_id.is_null());
         let ui = manager.read_ui(json!({ "source": rev1 })).await.unwrap();
         assert_eq!(ui["source"], json!(rev1));
+        assert_eq!(manager.read_ui(json!({})).await.unwrap(), ui);
         let settings = manager
             .read_settings(json!({
                 "source": rev1,
