@@ -21,6 +21,7 @@ import type {
   AgentSession,
   AgentSessionKind,
   AgentWorkspaceSelection,
+  HistoryRowAddress,
   InstanceId,
   ModelSelection,
   QuoteRef,
@@ -51,9 +52,16 @@ export interface RoomDirectory {
   openBaka?(rootId: string): Promise<string | null>;
 }
 
+export interface RecallAnchor {
+  messageId: string;
+  position: HistoryRowAddress;
+  through: number;
+}
+
 /** Routing and presentation operations owned by the selected workbench root. */
 export interface ConversationShell {
   roomDirectory?: RoomDirectory;
+  takeRecallAnchor?(sessionId: string): RecallAnchor | undefined;
   sessionId(): string | null;
   visible(): boolean;
   /** Pane visibility when the workbench can cover it without leaving the route. */
@@ -449,8 +457,17 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
   'maka.conversations.preview',
 );
 
+export interface RoomNavigationLayout {
+  contentHeight?: () => number | undefined;
+  contentStyle?: () => Record<string, unknown> | undefined;
+  scrollbarInset?: () => { left?: number; right?: number } | undefined;
+  listMarginEnd?: number;
+}
+
 export interface RoomWorkspaceHandle<Element = unknown> {
-  navigation(): Element;
+  navigation(layout?: RoomNavigationLayout): Element;
+  navigationExpanded?(): boolean;
+  navigationContentHeight?(): number;
   sides(): readonly { render(): Element }[];
   closeSide(): void;
   preferredSide(): number;
@@ -467,7 +484,7 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
-  openBeside?(id: string): void;
+  openBeside?(id: string, anchor?: RecallAnchor): void;
   sidePane?(): {
     sessionId(): string | null;
     handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;

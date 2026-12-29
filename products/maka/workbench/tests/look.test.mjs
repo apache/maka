@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
   PILL,
   contrast,
@@ -172,6 +173,48 @@ function compositeOver(rgbaHex, background) {
   };
   return `#${blend(0)}${blend(2)}${blend(4)}`;
 }
+
+test('Baka capsule single-layer glass tint stays readable across all preset looks', () => {
+  for (const id of lookIds) {
+    const look = presetLooks[id];
+    for (const mode of ['light', 'dark']) {
+      const dark = mode === 'dark';
+      const tokens = lookTokens(look.cssVars[mode], look);
+      const colors = bakaCapsuleColors(dark);
+      assert.equal('labelBackground' in colors, false, 'no inner label pill background');
+      const states = [
+        ['rest', colors.tint],
+        ['hover', colors.hoverTint],
+        ['active', colors.activeTint],
+      ];
+      for (const [state, tint] of states) {
+        for (const [layer, underlying] of [
+          ['background', tokens.background],
+          ['surface', tokens.surface],
+          ['blurredText', compositeOver(`${tokens.text}80`, tokens.background)],
+        ]) {
+          const glass = compositeOver(tint, underlying);
+          const ratio = contrast(compositeOver(colors.text, glass), glass);
+          assert.ok(
+            ratio >= 4.5,
+            `${id} ${mode} ${state} over ${layer} (${underlying}) has contrast ${ratio.toFixed(2)}`,
+          );
+        }
+        for (const [layer, underlying] of [
+          ['text', tokens.text],
+          ['extreme', dark ? '#ffffff' : '#000000'],
+        ]) {
+          const overWorst = compositeOver(tint, underlying);
+          const ratio = contrast(compositeOver(colors.text, overWorst), overWorst);
+          assert.ok(
+            ratio >= 4.5,
+            `${id} ${mode} ${state} over ${layer} (${underlying}) has contrast ${ratio.toFixed(2)}`,
+          );
+        }
+      }
+    }
+  }
+});
 
 test('sideMarkPalette preserves composited contrast across all preset looks and avoids yellow link collisions', () => {
   for (const id of lookIds) {

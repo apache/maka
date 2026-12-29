@@ -71,7 +71,7 @@ export type WorkspaceBrowserFleet = {
   catalog: RootCatalog;
   computerFilter(): string | null;
   setComputerFilter(rootId: string | null): void;
-  openSession(ref: ScopedSessionRef): void;
+  openSession(ref: ScopedSessionRef, homeRoomSessionId?: string | null): void;
   newConversationOn(rootId: string, checkout?: ProjectCheckout): void;
   newConversationMulti(): void;
   activateWsl(distro: string): void;
@@ -90,7 +90,11 @@ export type WorkspaceBrowserFleet = {
   recall?: {
     search(): void;
     resolveHost(rootId: string): Promise<Host>;
-    open(ref: ScopedSessionRef, anchor?: RecallAnchor): Promise<boolean>;
+    open(
+      ref: ScopedSessionRef,
+      anchor?: RecallAnchor,
+      homeRoomSessionId?: string | null,
+    ): Promise<boolean>;
     takeAnchor(rootId: string, sessionId: string): RecallAnchor | undefined;
   };
   searchAcrossComputers?(): void;

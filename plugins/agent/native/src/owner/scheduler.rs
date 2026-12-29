@@ -398,24 +398,27 @@ impl Owner {
             .collect()
     }
 
-    async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) {
-        let mut titles: std::collections::HashMap<String, Option<String>> =
-            std::collections::HashMap::new();
-        for task in tasks.iter() {
-            if !titles.contains_key(&task.session_id) {
-                let title = self
-                    .session(&task.session_id)
-                    .await
-                    .ok()
-                    .map(|session| session.configuration.title);
-                titles.insert(task.session_id.clone(), title);
+    async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) -> Result<(), String> {
+        let mut ids: Vec<_> = tasks.iter().map(|task| task.session_id.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let sessions = self
+            .canonical_catalog()?
+            .metadata_batch(ids)
+            .await
+            .map_err(|error| error.to_string())?;
+        let by_id: std::collections::HashMap<_, _> =
+            sessions.iter().map(|row| (&row.id, row)).collect();
+        for task in tasks {
+            if let Some(session) = by_id.get(&task.session_id) {
+                task.session_title = Some(session.title.clone());
+                if let Some(room) = &session.home_room {
+                    task.home_room_title = Some(room.title.clone());
+                    task.home_room_session_id = Some(room.session_id.clone());
+                }
             }
         }
-        for task in tasks.iter_mut() {
-            if let Some(Some(title)) = titles.get(&task.session_id) {
-                task.session_title = Some(title.clone());
-            }
-        }
+        Ok(())
     }
 
     pub fn schedule_changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -580,7 +583,7 @@ impl Owner {
                     paginate_sorted_plans(entries, cursor.as_deref(), LIST_PAGE_SIZE);
                 drop(catalog);
                 drop(_gate);
-                self.hydrate_summary_sessions(&mut tasks).await;
+                self.hydrate_summary_sessions(&mut tasks).await?;
                 Ok(Schedules::Page {
                     revision,
                     tasks,

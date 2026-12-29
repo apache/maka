@@ -131,6 +131,10 @@ enum Link {
     Normal,
     LoseReceiptAfter(&'static [u8]),
     UnbindAndCompletion,
+    HoldArchive(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
 }
 
 enum Exchange {
@@ -188,10 +192,15 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
     )
     .unwrap();
     tokio::spawn(async move {
+        let mut hold = None;
         let (request, mut reverse) = match link {
             Link::Normal => {
                 tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
                 return;
+            }
+            Link::HoldArchive(arrived, release) => {
+                hold = Some((arrived, release));
+                (br#""kind":"archive""#.as_slice(), Exchange::Done)
             }
             Link::LoseReceiptAfter(request) => (request, Exchange::Done),
             Link::UnbindAndCompletion => (
@@ -210,6 +219,15 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
             assert!(!bytes.is_empty(), "link closed before receipt");
             forward.observe(bytes, from_caller);
             reverse.observe(bytes, !from_caller);
+            if matches!(forward, Exchange::Receipt(_))
+                && let Some((arrived, release)) = hold.take()
+            {
+                arrived.send(()).unwrap();
+                release.await.unwrap();
+                writer.write_all(bytes).await.unwrap();
+                tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
+                return;
+            }
             if matches!((&forward, &reverse), (Exchange::Done, Exchange::Done)) {
                 return;
             }
@@ -688,6 +706,38 @@ async fn archiving_baka_offline_unbinds_remote_work_on_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_handoff_invalidates_an_archive_already_in_flight() {
+    with_sites(async |a, b, manager| {
+        let (arrived, pending) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let link = connect(a, b, Link::HoldArchive(arrived, resume)).await;
+        let worker = manager.create(b, "delegated").await;
+        let next = manager.create(b, "delegated").await;
+        b.run(&worker, "first stage").await;
+        pending.await.unwrap();
+        assert_eq!(
+            item(&a.items().await, b.root(), &worker)["bucket"],
+            "in_progress"
+        );
+        a.call(
+            CHANGE,
+            json!({"kind":"set_mode","id":b.uri(&worker),"mode":"direct"}),
+        )
+        .await;
+        release.send(()).unwrap();
+
+        // The per-root outbox delivers this archive after the delayed request.
+        b.run(&next, "second stage").await;
+        wait_member(a, b, &next, |m| m["archived"] == true).await;
+        assert!(!b.archived(&worker).await);
+        assert_eq!(item(&a.items().await, b.root(), &worker)["mode"], "direct");
+        b.run(&worker, "continue by hand").await;
+        disconnect(link, a, b).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_root_baka_work_survives_lost_receipts() {
     with_sites(scenario).await;
 }
@@ -787,6 +837,8 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
 
     lose_completion_receipt(b, a).await;
     let link = connect(a, b, Link::Normal).await;
+    wait_member(a, b, &direct, |member| member["archived"] == true).await;
+    assert!(b.archived(&direct).await);
     assert_eq!(a.items().await.len(), 3);
     a.call(
         CHANGE,
@@ -831,44 +883,14 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
     let wakes = manager.wakes().await;
     assert_eq!(wakes.len(), 1, "{wakes:?}");
 
-    disconnect(link, a, b).await;
-    let accept = json!({"kind":"accept","id":group_id});
-    let lost = connect(a, b, Link::LoseReceiptAfter(br#""kind":"archive""#)).await;
-    let failure = agent_call(&a.client, CHANGE, accept.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        failure.contains(&b.uri(&direct)) && failure.contains(&b.uri(&delegated)),
-        "{failure}"
-    );
-    lost.await.unwrap();
-    disconnected(a, b).await;
-    let delegated_archived = b.archived(&delegated).await;
-    assert_ne!(delegated_archived, b.archived(&direct).await);
-    let archived = if delegated_archived {
-        &delegated
-    } else {
-        &direct
-    };
+    let completed = a.items().await;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["id"], group_id);
+    assert_eq!(completed[0]["members"].as_array().unwrap().len(), 4);
+    assert_eq!(completed[0]["bucket"], "done", "{completed:?}");
     assert!(!a.archived(&local).await);
-    assert!(!b.archived(adopted).await);
-    let partial = a.items().await;
-    assert_eq!(partial.len(), 1);
-    assert_eq!(partial[0]["id"], group_id);
-    assert_ne!(partial[0]["bucket"], "accepted");
-    assert_eq!(partial[0]["members"].as_array().unwrap().len(), 4);
-
-    let link = connect(a, b, Link::Normal).await;
-    wait_member(a, b, archived, |member| member["archived"] == true).await;
-    a.call(CHANGE, accept).await;
-    let accepted = a.items().await;
-    assert_eq!(accepted.len(), 1);
-    assert_eq!(accepted[0]["id"], group_id);
-    assert_eq!(accepted[0]["members"].as_array().unwrap().len(), 4);
-    assert_eq!(accepted[0]["bucket"], "accepted", "{accepted:?}");
-    assert!(a.archived(&local).await);
     assert!(b.archived(&direct).await);
-    assert!(b.archived(&delegated).await);
+    assert!(!b.archived(&delegated).await);
     assert!(!b.archived(adopted).await);
     assert_eq!(manager.wakes().await, wakes);
     disconnect(link, a, b).await;

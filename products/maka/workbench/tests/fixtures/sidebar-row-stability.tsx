@@ -77,6 +77,7 @@ function Fixture() {
     makeSession('s-alpha', 'Alpha review', baseNow - 120_000),
     makeSession('s-beta', 'Beta review', baseNow - 180_000),
     makeSession('s-working', 'Working review', baseNow - 240_000, 'working'),
+    { ...makeSession('s-unread', 'Unread review', baseNow - 300_000), hasUnread: true },
   ]);
 
   nshHost.on('catalog-tick', (value: unknown) => {

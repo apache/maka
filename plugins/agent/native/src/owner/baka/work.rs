@@ -19,7 +19,7 @@
 
 mod remote;
 
-use super::wake::{WATCH_PREFIX, Watch, watch_key};
+use super::wake::{Report, WATCH_PREFIX, Watch, watch_key};
 use super::*;
 use crate::owner::{cross_root as roots, send::NativeMutation};
 use maka_agent_api::contract::cross_root::{WorkSnapshot, WorkUpdate};
@@ -85,7 +85,6 @@ struct WorkItemRecord {
     pub title: Option<String>,
     mode: WorkMode,
     status_override: Option<WorkItemOverride>,
-    accepted_at_seq: Option<u64>,
     members: BTreeSet<WorkMemberRef>,
     choice_ids: BTreeMap<String, ChoiceRef>,
     muted_needs_you: bool,
@@ -100,34 +99,21 @@ struct ChoiceRef {
 }
 
 impl WorkItemRecord {
-    fn status(&self, sequence: u64) -> Option<WorkItemOverride> {
-        self.status_override.filter(|status| {
-            *status != WorkItemOverride::Accepted
-                || self.accepted_at_seq.is_some_and(|at| sequence <= at)
-        })
-    }
-
     fn project(
         self,
         members: Vec<WorkMember>,
-        sequence: u64,
+        pending: bool,
         open_choices: Vec<BakaOpenChoice>,
     ) -> WorkItem {
-        let status_override = self.status(sequence);
         let needs_you = members.iter().any(|m| m.waiting || m.failed)
             || !open_choices.is_empty()
-            || matches!(
-                status_override,
-                Some(WorkItemOverride::Proposed | WorkItemOverride::Blocked)
-            );
+            || self.status_override.is_some();
         let bucket = if needs_you && !self.muted_needs_you {
             WorkBucket::NeedsYou
-        } else if members.iter().any(|m| m.working) {
+        } else if pending || members.iter().any(|m| m.working) {
             WorkBucket::InProgress
-        } else if status_override == Some(WorkItemOverride::Accepted) {
-            WorkBucket::Accepted
         } else {
-            WorkBucket::ToReview
+            WorkBucket::Done
         };
         let updated_at = members
             .iter()
@@ -139,7 +125,7 @@ impl WorkItemRecord {
             mode: self.mode,
             bucket,
             members,
-            status_override,
+            status_override: self.status_override,
             open_choices,
             muted_needs_you: self.muted_needs_you,
             updated_at,
@@ -254,6 +240,62 @@ impl Owner {
             .collect())
     }
 
+    pub(super) async fn settle_worker(
+        self: &Arc<Self>,
+        manager: &str,
+        worker: &str,
+        revision: Option<u64>,
+        mut watch: Watch,
+        run: RunId,
+        archive: bool,
+    ) -> Result<(), String> {
+        let mut write = self.work_write()?;
+        if !archive || watch.adopted {
+            watch.report = Report::Idle;
+        } else if let Some(remote) = &watch.remote {
+            let operation = self.archive_remote_worker(
+                &self.work_member(None, worker)?,
+                manager,
+                remote.binding_id,
+                run,
+            )?;
+            watch.report = Report::Archiving(operation.op_id);
+            write.outgoing.push(operation);
+        } else {
+            let progress = self.work_session(worker).await?;
+            if progress.queued || progress.held || progress.record.status.working {
+                return Ok(());
+            }
+            watch.report = Report::Archived;
+            write.put(watch_key(worker), revision, &watch)?;
+            let input = ChangeSession {
+                confirmed_member_ids: Vec::new(),
+                session_id: worker.to_owned(),
+                expected_revision: progress.record.metadata.revision,
+                action: SessionAction::Archive,
+            };
+            return match self.archive_reported_worker(input, run, write).await? {
+                NativeMutation::Returned(
+                    SessionChanged::Changed { .. }
+                    | SessionChanged::RevisionConflict { .. }
+                    | SessionChanged::Rejected {
+                        reason: Rejection::Busy,
+                    },
+                ) => Ok(()),
+                NativeMutation::Returned(rejection) => {
+                    Err(serde_json::to_string(&rejection).map_err(|e| e.to_string())?)
+                }
+                _ => unreachable!(),
+            };
+        }
+        write.put(watch_key(worker), revision, &watch)?;
+        match write.writer.clone().write(write).await {
+            Ok(()) => Ok(()),
+            Err(error) if crate::owner::lifecycle::worker_archive_conflict(&error) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     pub(super) async fn forget_work(
         &self,
         worker: &str,
@@ -300,11 +342,11 @@ impl Owner {
             .into_iter()
             .map(|p| (p.record.metadata.id.clone(), p))
             .collect();
-        let mut members = BTreeMap::<String, (u64, Vec<WorkMember>)>::new();
+        let mut members = BTreeMap::<String, (bool, Vec<WorkMember>)>::new();
         for (reference, (_, watch)) in &watches {
-            let (sequence, member) = if let Some(remote) = &watch.remote {
+            let (finished, member) = if let Some(remote) = &watch.remote {
                 (
-                    remote.snapshot.output_sequence,
+                    remote.snapshot.terminal.as_ref().and(remote.snapshot.run),
                     remote.snapshot.member.clone(),
                 )
             } else {
@@ -315,9 +357,14 @@ impl Owner {
                 let waiting =
                     record.status.blocked || record.status.pending_interaction_since.is_some();
                 let preview = record.last_message.as_ref().and_then(|m| m.preview.clone());
+                let finished = record
+                    .status
+                    .latest
+                    .as_ref()
+                    .and_then(|r| r.terminal.as_ref().map(|_| r.run));
                 let session = crate::service::summary(self, record)?;
                 (
-                    progress.output_sequence,
+                    finished,
                     WorkMember {
                         root_id: reference.root_id.clone(),
                         session_id: session.id,
@@ -349,8 +396,16 @@ impl Owner {
                     ),
                 );
             }
-            let (seq, group) = members.entry(id).or_default();
-            *seq = seq.saturating_add(sequence);
+            let (pending, group) = members.entry(id).or_default();
+            *pending |= watch.mode == WorkMode::Delegated
+                && !member.archived
+                && match finished {
+                    Some(run) => {
+                        watch.notified != Some(run)
+                            || matches!(watch.report, Report::Pending | Report::Archiving(_))
+                    }
+                    None => !watch.adopted,
+                };
             group.push(member);
         }
 
@@ -382,11 +437,11 @@ impl Owner {
         }
         let mut items = Vec::new();
         for (id, (_, record)) in records {
-            let (seq, group) = members.remove(&id).unwrap_or_default();
+            let (pending, group) = members.remove(&id).unwrap_or_default();
             if group.is_empty() && !record.members.is_empty() {
                 continue;
             }
-            items.push(record.project(group, seq, choices.remove(&id).unwrap_or_default()));
+            items.push(record.project(group, pending, choices.remove(&id).unwrap_or_default()));
         }
         items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
         Ok(BakaWorkItems { session_id, items })
@@ -557,6 +612,10 @@ impl Owner {
                                     .map_err(RootError::InvalidTransition)?;
                                 self.stage_unbind(&mut write, manager, &worker, &watch)
                                     .map_err(RootError::InvalidTransition)?;
+                            } else if !watch.adopted && watch.mode == WorkMode::Delegated {
+                                maka_agent_state::session_catalog::mark_archived_worker_read_in_tx(
+                                    db, id,
+                                )?;
                             }
                         } else if prefix == remote::ADOPTIONS {
                             let intent = serde_json::from_value::<remote::BindingIntent>(value)?;
@@ -727,6 +786,9 @@ impl Owner {
             watch.work_item_id = ids.contains(worker).then(|| item.id.clone());
             if watch.work_item_id.is_some() {
                 watch.mode = item.mode;
+                if watch.mode == WorkMode::Direct {
+                    watch.report = Report::Idle;
+                }
             }
             write.put(watch_key(&self.member_key(worker)), rev, &watch)?;
         }
@@ -755,7 +817,6 @@ impl Owner {
         } else {
             None
         };
-        item.accepted_at_seq = None;
         item.updated_at = now();
         write.put(format!("{ITEMS}{}", item.id), revision, &item)?;
         Ok((item.id, write))
@@ -776,7 +837,6 @@ impl Owner {
     ) -> Result<NativeMutation<BakaWorkChanged>, String> {
         let manager = self.require_work_baka().await?;
         let mut write = self.work_write()?;
-        let mut archive = Vec::new();
         let id = match change {
             BakaWorkChange::Adopt {
                 root_id,
@@ -853,96 +913,6 @@ impl Owner {
                 self.detach_item(&manager, &id, &mut write).await?;
                 id
             }
-            BakaWorkChange::Accept { id } => {
-                let id = self.work_id(&id)?;
-                let mut selection = self.work_record(&id).await?;
-                let members = selection.item.members.clone();
-                let local: Vec<_> = members
-                    .iter()
-                    .filter(|m| m.root_id == self.data_source.state_domain)
-                    .map(|m| m.session_id.clone())
-                    .collect();
-                let count = local.len();
-                let progress = self
-                    .canonical_catalog()?
-                    .progress(local)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if progress.len() != count {
-                    return Err("agent_session_unavailable".into());
-                }
-                let mut through = 0u64;
-                for session in progress {
-                    if session.queued || session.record.status.working {
-                        return Err("baka_work_accept_busy".into());
-                    }
-                    through = through.saturating_add(session.output_sequence);
-                    let meta = session.record.metadata;
-                    let member = self.work_member(None, &meta.id)?;
-                    let (revision, mut watch) =
-                        self.selected_watch(&member, &mut selection).await?;
-                    if !watch.adopted && !meta.archived {
-                        archive.push((meta.id.clone(), meta.revision));
-                    }
-                    watch.work_item_id = Some(id.clone());
-                    watch.notified = session.record.status.latest.map(|r| r.run);
-                    write.put(watch_key(&meta.id), revision, &watch)?;
-                }
-                let mut failed = vec![];
-                for member in members
-                    .iter()
-                    .filter(|m| m.root_id != self.data_source.state_domain)
-                {
-                    let (_, watch) = self.selected_watch(member, &mut selection).await?;
-                    let remote = watch.remote.ok_or("baka_worker_not_managed")?;
-                    if remote.snapshot.member.working {
-                        failed.push(format!("{}: busy", member.qualified_id()));
-                        continue;
-                    }
-                    if !watch.adopted
-                        && !remote.snapshot.member.archived
-                        && let Err(reason) = self
-                            .archive_remote_worker(member, &manager, remote.binding_id)
-                            .await
-                    {
-                        failed.push(format!("{}: {reason}", member.qualified_id()));
-                        continue;
-                    }
-                    let (rev, mut latest) = self.work_watch(member).await?;
-                    let current = latest.remote.as_ref().ok_or("baka_worker_not_managed")?;
-                    if current.binding_id != remote.binding_id
-                        || latest.work_item_id != watch.work_item_id
-                        || current.snapshot.member.working
-                        || current.snapshot.output_sequence != remote.snapshot.output_sequence
-                    {
-                        failed.push(format!(
-                            "{}: changed during acceptance",
-                            member.qualified_id()
-                        ));
-                        continue;
-                    }
-                    through = through.saturating_add(current.snapshot.output_sequence);
-                    latest.notified = current.snapshot.run;
-                    latest.work_item_id = Some(id.clone());
-                    write.put(watch_key(&self.member_key(member)), rev, &latest)?;
-                }
-                if !failed.is_empty() {
-                    return Err(format!(
-                        "Could not complete remote members: {}",
-                        failed.join(", ")
-                    ));
-                }
-                let WorkSelection {
-                    mut item,
-                    revision: rev,
-                    ..
-                } = selection;
-                item.status_override = Some(WorkItemOverride::Accepted);
-                item.accepted_at_seq = Some(through);
-                item.updated_at = now();
-                write.put(format!("{ITEMS}{id}"), rev, &item)?;
-                id
-            }
             BakaWorkChange::SetMode { id, mode } => {
                 let id = self.work_id(&id)?;
                 let mut selection = self.work_record(&id).await?;
@@ -964,6 +934,9 @@ impl Owner {
                         {
                             watch.notified = cursor.finished;
                         }
+                    }
+                    if mode == WorkMode::Direct {
+                        watch.report = Report::Idle;
                     }
                     watch.mode = mode;
                     write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
@@ -1003,33 +976,7 @@ impl Owner {
             }
         };
         let value = BakaWorkChanged { id };
-        let change = if let Some((session_id, expected_revision)) = archive.pop() {
-            let input = ChangeSession {
-                session_id,
-                expected_revision,
-                action: SessionAction::Archive,
-            };
-            match self
-                .prepare_session_change(
-                    input,
-                    archive.into_iter().map(|(id, _)| id).collect(),
-                    Some(write),
-                )
-                .await?
-            {
-                NativeMutation::Commit { change, .. } => change,
-                NativeMutation::Returned(SessionChanged::Rejected {
-                    reason: Rejection::Busy,
-                }) => return Err("baka_work_accept_busy".into()),
-                NativeMutation::Returned(SessionChanged::RevisionConflict { .. }) => {
-                    return Err("baka_work_conflict".into());
-                }
-                NativeMutation::Returned(_) => return Err("baka_work_accept_unavailable".into()),
-                NativeMutation::Computed { .. } => unreachable!(),
-            }
-        } else {
-            write.writer.clone().prepare(write)
-        };
+        let change = write.writer.clone().prepare(write);
         Ok(NativeMutation::Commit { value, change })
     }
 }
@@ -1077,10 +1024,6 @@ async fn work_items_follow_session_renames_until_group_work_names_them() {
     )
     .await;
     rename("review", "review").await;
-    fx.mutate(change, json!({"kind":"accept","id":session}))
-        .await;
-    rename("reviewed", "reviewed").await;
-
     let writer = fx.owner.store.data_writer().unwrap();
     let group = async |id, member_session_ids| {
         let (id, write) = fx
@@ -1298,17 +1241,7 @@ impl Owner {
             .updates(after)
             .await
             .map_err(|e| e.to_string())?;
-        let mut latest = BTreeMap::<&str, u64>::new();
-        for (worker, (_, watch)) in &watches {
-            if let Some(id) = watch.work_item_id.as_deref() {
-                let seq = latest.entry(id).or_default();
-                *seq = seq.saturating_add(match &watch.remote {
-                    Some(remote) => remote.snapshot.output_sequence,
-                    None => updates[&worker.session_id].output_sequence,
-                });
-            }
-        }
-        let records = if latest.is_empty() {
+        let records = if watches.values().all(|(_, w)| w.work_item_id.is_none()) {
             BTreeMap::new()
         } else {
             self.baka.records::<WorkItemRecord>(ITEMS).await?
@@ -1334,7 +1267,8 @@ impl Owner {
                         (None, Some(remote)) => remote.snapshot.member.title.clone(),
                         (None, None) => self.session(&worker.session_id).await?.configuration.title,
                     };
-                    delta["item"] = json!({"id":item.id,"title":title,"status":item.status(latest[item.id.as_str()])});
+                    delta["item"] =
+                        json!({"id":item.id,"title":title,"status":item.status_override});
                 }
             }
             if let Some(remote) = &watch.remote {

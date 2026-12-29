@@ -406,6 +406,11 @@ fn failure(error: StoreError) -> String {
         "History checkpoint operation failed"
     );
     match error.underlying() {
+        StoreError::CheckpointGitNotRequested => "agent_checkpoint_git_not_requested",
+        StoreError::CheckpointGitMissing => "agent_checkpoint_git_missing",
+        StoreError::CheckpointGitAttributesUnsupported => {
+            "agent_checkpoint_git_attributes_unsupported"
+        }
         StoreError::SessionBusy => "agent_history_checkpoint_busy",
         StoreError::SessionNotFound | StoreError::SessionRetired => "agent_session_unavailable",
         StoreError::ConnectionClosed => "agent_work_closed",

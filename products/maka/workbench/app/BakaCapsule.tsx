@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { computed, type JSX, Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Popover } from 'nsh/base';
+import { computed, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
+import { Popover, Presence } from 'nsh/base';
 import { type BakaSessionSnapshot, visualState, workbenchAvatar } from './bakaAvatarState';
+import { bakaCapsuleColors, bakaCapsuleLayout } from './bakaCapsuleLayout';
 import { BakaAppearancePanel } from './BakaAppearancePanel';
 import { BakaRestartDialog } from './BakaRestart';
 import { BakaAvatarView } from './BakaSidebarAvatar';
@@ -28,6 +29,7 @@ import { standbyWsl, WslComputerRow, type WorkspaceBrowserFleet } from './Comput
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import { DialogHeader, ModalDialog } from './ModalDialog';
+import { headerInsets } from './chrome';
 import { formatCount } from './numberFormat';
 import {
   Button,
@@ -36,44 +38,25 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
+  headerControlStyle,
   isDark,
   lineWidth,
   menuRowStyle,
+  motion,
   selectedRowStyle,
+  readingMotion,
   singleLineText,
   textTooltip,
   useBakaNavigation,
 } from './ui';
 
-const capsuleTop = 12;
-const avatarSize = 38;
-
-export function bakaCapsuleLayout(work: BakaWorkbench, rootId: string) {
-  const computers = work.computers();
-  const multi = computers.length > 1;
-  const showAvatar = work.appearance(rootId).showCapsuleAvatar;
-  const bodyHeight = multi ? 42 : 32;
-  const overlap = multi ? 8 : 6;
-  const height = bodyHeight + (showAvatar ? avatarSize - overlap : 0);
-  return {
-    computers,
-    multi,
-    showAvatar,
-    bodyHeight,
-    overlap,
-    height,
-    inset: capsuleTop + height + 6,
-  };
-}
+export { bakaCapsuleLayout };
 
 export type BakaChatActions = {
   empty(): boolean;
-  model(): string;
-  chooseModel(): void;
-  discovery(close: () => void): JSX.Element;
+  reading(): 'chat' | 'trajectory';
   trajectory(): void;
-  toggleInspector(): void;
-  role(): { name: string; open(): void } | undefined;
+  backToChat(): void;
 };
 
 function OnlineDot(props: { online: boolean }) {
@@ -89,9 +72,18 @@ function OnlineDot(props: { online: boolean }) {
   );
 }
 
-function Shortcut(props: { icon: IconName; label: string; onPress(): void }) {
+function Divider() {
+  return <View style={{ height: lineWidth(), backgroundColor: C.lineSoft, marginVertical: 4 }} />;
+}
+
+function Shortcut(props: { icon: IconName; label: string; disabled?: boolean; onPress(): void }) {
   return (
-    <Button accessibilityLabel={props.label} style={menuRowStyle()} onPress={props.onPress}>
+    <Button
+      accessibilityLabel={props.label}
+      disabled={props.disabled}
+      style={menuRowStyle()}
+      onPress={props.onPress}
+    >
       <Icon name={props.icon} size={16} color={C.secondary} />
       <Text
         style={{ ...singleLineText, flexShrink: 1, color: C.text, fontSize: fontSizes.secondary }}
@@ -110,6 +102,7 @@ export function BakaCapsule(props: {
   fleet: WorkspaceBrowserFleet;
   rootId: string;
   inspectorInset?: number;
+  sidebarDocked?: boolean;
   chat: BakaChatActions;
   memory(): void;
   notes?: () => void;
@@ -117,8 +110,15 @@ export function BakaCapsule(props: {
 }) {
   const { work, rootId } = props;
   const navigation = useBakaNavigation()!;
-  const panel = signal<'menu' | 'appearance' | 'discovery' | 'restart' | null>(null);
+  const panel = signal<'menu' | 'appearance' | 'restart' | null>(null);
   const popoverOpen = () => panel() === 'menu';
+  const hovered = signal(false);
+  const pressed = signal(false);
+  const active = () => pressed() || popoverOpen();
+  const glassTransition = () =>
+    platform.idiom === 'terminal'
+      ? undefined
+      : `colors ${active() ? motion.press : hovered() ? motion.hoverIn : motion.hoverOut}ms ${motion.easeOut}`;
   const close = () => panel.set(null);
   const run = (action: () => void) => {
     close();
@@ -126,9 +126,17 @@ export function BakaCapsule(props: {
   };
   const boardWidth = signal(0);
   const width = signal(0);
-  const centeredWidth = () => width() - 2 * (boardWidth() + 16);
-  const minimumWidth = () =>
-    Math.min(activity() ? 176 : 68, Math.max(0, width() - boardWidth() - 24));
+  const insets = computed(() => headerInsets(props.sidebarDocked === false, false, 12, 12));
+  const startOffset = () => insets().marginLeft ?? insets().marginRight ?? 0;
+  const backLabelWidth = 120;
+  const backSpace = (capsule: number) => (width() - capsule) / 2 - 16 - startOffset();
+  const capsuleWidth = () => {
+    const back = Math.max(32, Math.min(backLabelWidth, backSpace(80)));
+    const side = Math.max(boardWidth(), startOffset() + back);
+    return Math.min(224, Math.max(0, width() - 2 * (side + 16)));
+  };
+  const backWidth = () => Math.max(0, backSpace(capsuleWidth()));
+  const colors = computed(() => bakaCapsuleColors(isDark()));
   const multi = () => props.layout.multi;
   const state = computed(() =>
     multi()
@@ -143,25 +151,18 @@ export function BakaCapsule(props: {
     return null;
   });
   const name = () => work.appearance(rootId).displayName || tr('Baka');
+  const backLabel = () => tr('Back to {name}', { name: name() });
+  const backParts = computed(() => {
+    const [prefix, suffix] = tr('Back to {name}', { name: '{name}' }).split('{name}');
+    return { prefix: prefix!.trimEnd(), gap: prefix!.endsWith(' ') ? 4 : 0, suffix };
+  });
+  const backText = () => ({ fontSize: fontSizes.secondary, color: C.text, flexShrink: 0 });
   const label = () =>
     multi()
       ? tr('{title} on {computer}', { title: name(), computer: work.computerName(rootId) })
       : activity()
         ? `${name()} · ${activity()!.label}`
         : name();
-  const status = () => {
-    if (!work.online(rootId)) return tr('Offline');
-    switch (state()) {
-      case 'idle':
-        return tr('Idle');
-      case 'working':
-        return tr('Working');
-      case 'waiting':
-        return tr('Your call');
-      case 'error':
-        return tr('Error');
-    }
-  };
   const menu = () => {
     const standby = () => standbyWsl(props.fleet.roots(), props.fleet.wslEnvs());
     const wsl = computed(
@@ -176,61 +177,7 @@ export function BakaCapsule(props: {
     const start = (distro: string) => run(() => props.fleet.activateWslForBaka!(distro));
     return (
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} fadingEdgeLength={10}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            gap: 6,
-          }}
-        >
-          <Text
-            style={{
-              ...singleLineText,
-              flex: 1,
-              fontSize: fontSizes.body,
-              fontWeight: fontWeights.semibold,
-              color: C.text,
-            }}
-          >
-            {name()}
-          </Text>
-          <Text
-            style={{
-              fontSize: fontSizes.small,
-              color: state() === 'error' ? C.danger : C.secondary,
-            }}
-          >
-            {status()}
-          </Text>
-        </View>
-        <Button
-          style={menuRowStyle()}
-          accessibilityLabel={props.chat.model()}
-          tooltip={textTooltip(props.chat.model)}
-          onPress={() => run(props.chat.chooseModel)}
-        >
-          <Icon name="cpu" size={16} color={C.secondary} />
-          <Text
-            style={{
-              ...singleLineText,
-              flex: 1,
-              color: C.secondary,
-              fontSize: fontSizes.small,
-            }}
-          >
-            {props.chat.model()}
-          </Text>
-          <Icon name="right" size={14} color={C.muted} />
-        </Button>
-        <View
-          style={{
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
-            paddingVertical: 4,
-          }}
-        >
+        <If when={multi()}>
           <Each of={props.layout.computers} key={(computer) => computer.rootId}>
             {(computer) => {
               const id = computer().rootId;
@@ -285,6 +232,11 @@ export function BakaCapsule(props: {
                     {computer().name}
                   </Text>
                   <OnlineDot online={computer().online} />
+                  <If when={!computer().online}>
+                    <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
+                      {tr('Offline')}
+                    </Text>
+                  </If>
                   <If when={pending() > 0}>
                     <Text
                       style={{
@@ -315,43 +267,22 @@ export function BakaCapsule(props: {
               />
             )}
           </Each>
-        </View>
-        <View style={{ borderTopWidth: lineWidth(), borderTopColor: C.lineSoft, paddingTop: 4 }}>
-          <Shortcut icon="edit" label={tr('Appearance')} onPress={() => panel.set('appearance')} />
-          <Shortcut icon="thinking" label={tr('Memory')} onPress={() => run(props.memory)} />
-          <If when={props.notes}>
-            <Shortcut icon="note" label={tr('Notes')} onPress={() => run(props.notes!)} />
-          </If>
-          <Shortcut
-            icon="activity"
-            label={tr('Proactive discovery')}
-            onPress={() => panel.set('discovery')}
-          />
-          <If when={props.chat.role()}>
-            <Shortcut
-              icon="user"
-              label={props.chat.role()!.name}
-              onPress={() => run(props.chat.role()!.open)}
-            />
-          </If>
-          <If when={!props.chat.empty()}>
-            <Shortcut
-              icon="queue"
-              label={tr('Trajectory')}
-              onPress={() => run(props.chat.trajectory)}
-            />
-            <Shortcut
-              icon="inspector"
-              label={tr('Toggle session details')}
-              onPress={() => run(props.chat.toggleInspector)}
-            />
-          </If>
-          <Shortcut
-            icon="refresh"
-            label={tr('Start Baka over')}
-            onPress={() => panel.set('restart')}
-          />
-        </View>
+          <Divider />
+        </If>
+        <Shortcut
+          icon="queue"
+          label={tr('Trajectory')}
+          disabled={props.chat.empty() || props.chat.reading() === 'trajectory'}
+          onPress={() => run(props.chat.trajectory)}
+        />
+        <Divider />
+        <Shortcut icon="thinking" label={tr('Memory')} onPress={() => run(props.memory)} />
+        <If when={props.notes}>
+          <Shortcut icon="note" label={tr('Notes')} onPress={() => run(props.notes!)} />
+        </If>
+        <Shortcut icon="edit" label={tr('Appearance…')} onPress={() => panel.set('appearance')} />
+        <Divider />
+        <Shortcut icon="refresh" label={tr('Start over…')} onPress={() => panel.set('restart')} />
       </Scroll>
     );
   };
@@ -360,7 +291,7 @@ export function BakaCapsule(props: {
       onLayout={({ bounds }) => width.set(bounds.size.width)}
       style={{
         position: 'absolute',
-        top: capsuleTop,
+        top: props.layout.top,
         left: 0,
         right: props.inspectorInset ?? 0,
         height: props.layout.height,
@@ -372,13 +303,57 @@ export function BakaCapsule(props: {
       <View
         style={{
           position: 'absolute',
+          start: 12,
           end: 12,
-          top: (props.layout.bodyHeight - 28) / 2,
+          ...insets(),
+          height: props.layout.bodyHeight,
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
           pointerEvents: 'box-none',
         }}
-        onLayout={({ bounds }) => boardWidth.set(bounds.size.width)}
       >
-        {navigation.board()}
+        <View
+          style={{
+            maxWidth: backWidth(),
+            pointerEvents: 'box-none',
+          }}
+        >
+          <Presence when={props.chat.reading() === 'trajectory'} {...readingMotion}>
+            <Button
+              accessibilityLabel={backLabel()}
+              tooltip={textTooltip(backLabel, 'bottom')}
+              onPress={props.chat.backToChat}
+              style={{
+                ...headerControlStyle(),
+                maxWidth: '100%',
+                flexDirection: 'row',
+                alignItems: 'center',
+              }}
+            >
+              <Text style={backText()}>←</Text>
+              <View style={{ flexDirection: 'row', flexShrink: 1, minWidth: 0, marginStart: 4 }}>
+                <If when={backParts().prefix}>
+                  <Text style={{ ...backText(), marginEnd: backParts().gap }}>
+                    {backParts().prefix}
+                  </Text>
+                </If>
+                <Text style={{ ...backText(), ...singleLineText, flexShrink: 1, minWidth: 0 }}>
+                  {name()}
+                </Text>
+                <If when={backParts().suffix}>
+                  <Text style={backText()}>{backParts().suffix}</Text>
+                </If>
+              </View>
+            </Button>
+          </Presence>
+        </View>
+        <View
+          style={{ flexDirection: 'row', alignItems: 'center', pointerEvents: 'box-none' }}
+          onLayout={({ bounds }) => boardWidth.set(bounds.size.width)}
+        >
+          {navigation.board()}
+        </View>
       </View>
       <Popover
         open={popoverOpen()}
@@ -389,19 +364,26 @@ export function BakaCapsule(props: {
         margin={8}
         {...dropdownMotionProps('bottom', 'center')}
         style={{
-          maxWidth: Math.min(224, Math.max(minimumWidth(), centeredWidth())),
-          marginEnd: Math.max(0, minimumWidth() - centeredWidth()),
+          maxWidth: capsuleWidth(),
         }}
         popupStyle={{
           ...floatingStyle(),
-          width: 336,
+          width: multi() ? 300 : 216,
           maxHeight: Math.min(496, windowSize().height - 96),
         }}
         trigger={
           <Button
             testID="baka-capsule"
             accessibilityLabel={label()}
+            surface="bare"
             selected={popoverOpen()}
+            onMouseEnter={() => hovered.set(true)}
+            onMouseLeave={() => {
+              hovered.set(false);
+              pressed.set(false);
+            }}
+            onPressDown={() => pressed.set(true)}
+            onPressUp={() => pressed.set(false)}
             style={{
               maxWidth: '100%',
               alignItems: 'center',
@@ -416,40 +398,62 @@ export function BakaCapsule(props: {
                 <BakaAvatarView
                   appearance={work.appearance(rootId)}
                   state={state()}
-                  size={avatarSize}
+                  size={props.layout.avatarSize}
+                  hideBadge
                 />
               </View>
             </If>
             <View
               testID="baka-capsule-body"
-              macos={{
-                backdrop: {
-                  material: isDark() ? 'hudWindow' : 'headerView',
-                  blending: 'withinWindow',
-                },
-              }}
-              ios={{ backdropMaterial: isDark() ? 'thin' : 'ultraThin' }}
               style={{
+                position: 'relative',
                 maxWidth: '100%',
                 height: props.layout.bodyHeight,
                 flexDirection: 'row',
                 borderRadius: props.layout.bodyHeight / 2,
-                borderWidth: lineWidth(),
-                borderColor: isDark() ? '#ffffff1f' : '#14182014',
-                backdropFilter: isDark()
-                  ? 'blur(20px) saturate(160%) brightness(0.92)'
-                  : 'blur(20px) saturate(180%) brightness(1.06)',
-                backgroundColor: isDark() ? '#1418204d' : '#ffffff30',
-                boxShadow: isDark()
-                  ? 'inset 0 1px 0 #ffffff24, 0 6px 20px #00000059'
-                  : 'inset 0 1px 0 #ffffffb3, 0 4px 16px #0c121c14',
-                paddingHorizontal: centeredWidth() < 96 ? 8 : 14,
+                boxShadow: isDark() ? '0 4px 14px #00000038' : '0 3px 12px #0c121c14',
+                paddingHorizontal: capsuleWidth() < 96 ? 8 : 12,
                 justifyContent: 'center',
                 alignItems: 'center',
                 pointerEvents: 'none',
               }}
             >
-              <View style={{ flexShrink: 1, minWidth: 0, alignItems: 'center', gap: 1 }}>
+              <View
+                testID="baka-capsule-glass"
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  borderRadius: props.layout.bodyHeight / 2,
+                  overflow: 'hidden',
+                  // A mask selects radius-exact PlainBlur instead of the system material on macOS.
+                  maskImage: 'linear-gradient(to bottom, black 0%, black 100%)',
+                  backdropFilter: 'blur(4px)',
+                  backgroundColor: active()
+                    ? colors().activeTint
+                    : hovered()
+                      ? colors().hoverTint
+                      : colors().tint,
+                  borderWidth: lineWidth(),
+                  borderColor: active()
+                    ? colors().activeBorder
+                    : hovered()
+                      ? colors().hoverBorder
+                      : colors().border,
+                  boxShadow: `inset 0 1px 0 ${colors().highlight}`,
+                  transition: glassTransition(),
+                }}
+              />
+              <View
+                style={{
+                  flexShrink: 1,
+                  minWidth: 0,
+                  alignItems: 'center',
+                  gap: 1,
+                }}
+              >
                 <View
                   style={{ flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 3 }}
                 >
@@ -460,7 +464,7 @@ export function BakaCapsule(props: {
                       fontSize: fontSizes.secondary,
                       lineHeight: 16,
                       fontWeight: fontWeights.semibold,
-                      color: C.text,
+                      color: colors().text,
                     }}
                   >
                     {name()}
@@ -473,24 +477,23 @@ export function BakaCapsule(props: {
                           alignItems: 'center',
                           gap: 4,
                           marginStart: 3,
-                          flexShrink: 1,
-                          minWidth: 0,
+                          flexShrink: 0,
                         }}
                       >
                         <View
                           style={{
                             width: 5,
                             height: 5,
+                            flexShrink: 0,
                             borderRadius: 3,
                             backgroundColor: active().color,
                           }}
                         />
                         <Text
                           style={{
-                            ...singleLineText,
-                            flexShrink: 1,
+                            flexShrink: 0,
                             fontSize: fontSizes.small,
-                            color: C.secondary,
+                            color: colors().text,
                           }}
                         >
                           {active().label}
@@ -498,7 +501,7 @@ export function BakaCapsule(props: {
                       </View>
                     )}
                   </If>
-                  <Icon name="down" color={C.secondary} size={13} />
+                  <Icon name="down" color={colors().text} size={13} />
                 </View>
                 <If when={multi()}>
                   <View
@@ -511,7 +514,7 @@ export function BakaCapsule(props: {
                         flexShrink: 1,
                         fontSize: fontSizes.micro,
                         lineHeight: 12,
-                        color: C.secondary,
+                        color: colors().text,
                       }}
                     >
                       {work.computerName(rootId)}
@@ -533,7 +536,6 @@ export function BakaCapsule(props: {
           </Scroll>
         </ModalDialog>
       </If>
-      <If when={panel() === 'discovery'}>{props.chat.discovery(close)}</If>
       <BakaRestartDialog open={panel() === 'restart'} close={close} restart={props.restart} />
     </View>
   );

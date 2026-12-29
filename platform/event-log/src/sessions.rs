@@ -29,7 +29,10 @@ mod processes;
 pub(crate) mod removal;
 pub use metadata::SessionMutation;
 pub use origin::PluginSession;
-pub use removal::{RemovalPlan, RemoveFamilyResult, SessionRemovalResult, SessionRetirement};
+pub use removal::{
+    RemovalPlan, RemoveFamilyResult, SessionRemovalResult, SessionRetirement,
+    bump_rooms_containing_member,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -476,10 +479,7 @@ fn probe<T: DeserializeOwned>(
     read(connection, id)
 }
 
-pub(crate) fn advance_revision(
-    connection: &rusqlite::Connection,
-    id: &str,
-) -> Result<(), StoreError> {
+pub fn advance_revision(connection: &rusqlite::Connection, id: &str) -> Result<(), StoreError> {
     if crate::workspace_bindings::current_session_revision(connection, id)?
         .is_some_and(|revision| revision >= MAX_SAFE_INTEGER)
     {

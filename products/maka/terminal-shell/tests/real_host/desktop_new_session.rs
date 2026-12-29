@@ -829,7 +829,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Task board").await;
+    desktop.control("Toggle right panel").await;
     let baka = desktop.baka_session().await;
     assert_ne!(baka, fixture.session);
     sqlx::query("UPDATE recent_workspaces SET value=?")
@@ -883,7 +883,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Task board").await;
+    desktop.control("Toggle right panel").await;
     desktop.new_draft().await;
     desktop.type_text("SAME_FOLDER_AFTER_SESSION_REMOVAL").await;
     desktop.control("Send message").await;
@@ -4118,7 +4118,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Task board").await;
+    desktop.control("Toggle right panel").await;
     let baka = desktop.baka_session().await;
     desktop.new_draft().await;
     desktop.type_text("HOME_MODEL_REMEMBERED").await;
@@ -4167,7 +4167,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Task board").await;
+    desktop.control("Toggle right panel").await;
     desktop.new_draft().await;
     desktop.type_text("STALE_SPEED_TIER_NORMALIZED").await;
     desktop.submit().await;
@@ -4205,7 +4205,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Task board").await;
+    desktop.control("Toggle right panel").await;
     desktop.new_draft().await;
     desktop.type_text("UNAVAILABLE_HOME_MODEL").await;
     desktop
@@ -5520,6 +5520,122 @@ async fn desktop_composer_and_selection_bar_stay_horizontally_centered() {
     .await;
 }
 
+async fn desktop_baka_panel_guards_unsaved_discovery_navigation() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client.close().await.unwrap();
+    let app = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    app.press("Toggle right panel").await;
+    app.press("Proactive discovery").await;
+    let schedule = app
+        .until("Check schedule did not paint", || {
+            let [button] = app.controls("Check schedule")[..] else {
+                return None;
+            };
+            app.draws_in(button).then_some(button)
+        })
+        .await;
+    app.press_at(schedule.center());
+    app.press("Fixed interval").await;
+    app.press("Open settings").await;
+    app.press("Keep editing").await;
+    for item in ["Memory", "Notes"] {
+        app.press("Baka").await;
+        app.press(item).await;
+        app.press("Keep editing").await;
+    }
+    app.press("Stage").await;
+    app.press("Discard changes").await;
+    app.control("Quick terminal").await;
+    app.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_baka_panel_defers_read_until_the_message_is_revealed() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    // An offscreen AppKit window is never key. Exercise receipt delivery with
+    // NSH's focused virtual window and the same live Host as the native cases.
+    let runtime = tokio::runtime::Handle::current();
+    let bindings = Bindings::new(fixture.client().await, runtime.clone());
+    let mut config =
+        maka_workbench::configuration(bindings.registry(Some(fixture.session.clone())), runtime);
+    config.assets = Some(bindings.assets());
+    config.chunk_loader = Some(bindings.chunk_loader());
+    config.viewport = size(px(804.), px(820.));
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
+    let (_active, receiver) = watch::channel(true);
+    config.context = config
+        .context
+        .with(bindings.reload())
+        .with(maka_workbench::Foreground(receiver));
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let toggle = "id:baka-panel-toggle";
+    app.wait_for(toggle).unwrap();
+    app.press(toggle).unwrap();
+    app.wait_for("id:baka-panel-details").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("role:tab[Links]").unwrap();
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session,
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]},
+        "message":"Link the report."
+    })).await;
+    fixture.next_request().await.tool_call("SendUser", json!({
+        "messageId":"panel-report","messages":[{"text":"[Release report](https://example.org/report)"}]
+    })).await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let link = "role:link[Release report, Web page, Assistant]";
+    app.wait_for(link).unwrap();
+    let head = || {
+        client.query(
+            "agent",
+            "bakaOutbox",
+            json!({"limit":0,"sessionId":fixture.session}),
+        )
+    };
+    app.hover(link).unwrap();
+    let jump = "role:button[Jump to message · Release report]";
+    app.wait_for(jump).unwrap();
+    let unseen = head().await.unwrap();
+    assert_eq!(unseen["through"], 1);
+    assert_eq!(unseen["readThrough"], 0);
+    app.press(jump).unwrap();
+    app.wait_for_gone("id:baka-panel-details", Duration::from_secs(2))
+        .unwrap();
+    tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
+        while head().await.unwrap()["readThrough"] != 1 {
+            app.run_for(Duration::from_millis(16)).unwrap();
+        }
+    })
+    .await
+    .expect("revealed reply stayed unread");
+    drop(app);
+    bindings.close().await.unwrap();
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
 /// Native cases run on the process main thread, required by AppKit.
 async fn desktop_undocked_sidebar_task_and_room_creation() {
     let mut fixture = Fixture::open().await;
@@ -5541,13 +5657,18 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
         json!({"kind":"adopt","sessionId":fixture.session}),
     )
     .await;
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session, "message":"Check the plan",
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]}
+    })).await;
+    let mut worker = fixture.next_request().await;
     fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     client.close().await.unwrap();
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let task = "NSH real Agent, To review";
+    let task = "NSH real Agent, In progress";
     let row = desktop.control(task).await;
-    desktop.press("Task board").await;
+    desktop.press("Toggle right panel").await;
     desktop.press("Expand session browser").await;
     let drawer_row = desktop
         .until("task did not appear in the sidebar drawer", || {
@@ -5588,6 +5709,8 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     desktop.control("Focus message composer").await;
     assert!(desktop.controls("Mention a session").is_empty());
     desktop.close().await;
+    worker.delta("Checked").await;
+    worker.finish().await;
     fixture.finish().await;
 }
 
@@ -5611,9 +5734,22 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
     client.close().await.unwrap();
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    desktop.press("Task board").await;
-    desktop.press("New task").await;
-    desktop.control("Back to Baka").await;
+    let open_task = || async {
+        desktop.press("Toggle right panel").await;
+        let new_task = desktop
+            .until("New task did not paint", || {
+                let [button] = desktop.controls("New task")[..] else {
+                    return None;
+                };
+                // Native bounds are clipped while the panel slides in from the right.
+                (button.size.width >= button.size.height && desktop.draws_in(button))
+                    .then_some(button)
+            })
+            .await;
+        desktop.press_at(new_task.center());
+        desktop.control("Back to Baka").await;
+    };
+    open_task().await;
     desktop.press("Focus message composer").await;
     desktop.type_text("UNSENT_DIRECT_TASK").await;
     desktop.press("New conversation").await;
@@ -5627,9 +5763,7 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
     desktop.type_text("UNSENT_CHAT").await;
 
     desktop.press("Baka · Ready").await;
-    desktop.press("Task board").await;
-    desktop.press("New task").await;
-    desktop.control("Back to Baka").await;
+    open_task().await;
     desktop.expect_text("UNSENT_DIRECT_TASK").await;
     desktop.key("n", true);
     desktop.expect_text("UNSENT_CHAT").await;
@@ -5640,6 +5774,8 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
 }
 
 pub(crate) const CASES: &[&str] = &[
+    "desktop_baka_panel_guards_unsaved_discovery_navigation",
+    "desktop_baka_panel_defers_read_until_the_message_is_revealed",
     "desktop_new_conversation_leaves_the_direct_draft",
     "desktop_undocked_sidebar_task_and_room_creation",
     "desktop_external_agent_satisfies_new_session_connection_prompt",
@@ -5691,6 +5827,12 @@ pub(crate) fn run(name: &str) {
         .build()
         .unwrap();
     match name {
+        "desktop_baka_panel_guards_unsaved_discovery_navigation" => {
+            runtime.block_on(desktop_baka_panel_guards_unsaved_discovery_navigation())
+        }
+        "desktop_baka_panel_defers_read_until_the_message_is_revealed" => {
+            runtime.block_on(desktop_baka_panel_defers_read_until_the_message_is_revealed())
+        }
         "desktop_new_conversation_leaves_the_direct_draft" => {
             runtime.block_on(desktop_new_conversation_leaves_the_direct_draft())
         }

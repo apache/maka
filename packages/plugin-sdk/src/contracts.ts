@@ -551,6 +551,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -740,6 +756,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -3280,11 +3328,11 @@ export const contracts: {
               },
               AgentWorkBucket: {
                 type: 'string',
-                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+                enum: ['needs_you', 'in_progress', 'done'],
               },
               AgentWorkItemOverride: {
                 type: 'string',
-                enum: ['proposed', 'blocked', 'accepted'],
+                enum: ['proposed', 'blocked'],
               },
               AgentWorkMember: {
                 type: 'object',
@@ -3737,6 +3785,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -3926,6 +3990,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -4564,20 +4660,6 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'accept',
-                  },
-                  id: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
                     const: 'mute_needs_you',
                   },
                   id: {
@@ -5204,6 +5286,13 @@ export const contracts: {
             title: 'AgentChangeSession',
             type: 'object',
             properties: {
+              confirmedMemberIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
               sessionId: {
                 type: 'string',
               },
@@ -5221,7 +5310,7 @@ export const contracts: {
             $defs: {
               AgentSessionAction: {
                 type: 'string',
-                enum: ['archive', 'restore', 'remove'],
+                enum: ['archive', 'restore', 'remove', 'remove_keep_members'],
               },
             },
           },
@@ -5297,6 +5386,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -5486,6 +5591,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -6593,6 +6730,11 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  includeGit: {
+                    description:
+                      'Explicitly include repository history and staged content in the workspace.',
+                    type: 'boolean',
                   },
                 },
                 additionalProperties: false,
@@ -10291,6 +10433,20 @@ export const contracts: {
             title: 'AgentCreate',
             type: 'object',
             properties: {
+              homeRoom: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentHomeRoomRef',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              guestAgent: {
+                type: 'boolean',
+                default: false,
+              },
               hostCapabilities: {
                 $ref: '#/$defs/HostCapabilities',
                 default: {
@@ -10401,6 +10557,38 @@ export const contracts: {
             additionalProperties: false,
             required: ['title', 'labels', 'workspace'],
             $defs: {
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
+                ],
+              },
               HostCapabilities: {
                 type: 'object',
                 properties: {
@@ -10733,6 +10921,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -10922,6 +11126,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -12421,6 +12657,24 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'check_work_archive',
+                      },
+                      workerSessionId: {
+                        type: 'string',
+                      },
+                      archiveId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'workerSessionId', 'archiveId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -12974,11 +13228,18 @@ export const contracts: {
                         type: 'string',
                         format: 'uuid',
                       },
+                      run: {
+                        $ref: '#/$defs/RunId',
+                      },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'bindingId'],
+                    required: ['kind', 'bindingId', 'run'],
                   },
                 ],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
               },
               WorkUpdate: {
                 type: 'object',
@@ -13101,10 +13362,6 @@ export const contracts: {
                   'failed',
                   'updatedAt',
                 ],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               Terminal: {
                 type: 'string',
@@ -16460,6 +16717,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -16649,6 +16922,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -17366,6 +17671,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -17555,6 +17876,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -27412,6 +27765,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -27601,6 +27970,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -28793,6 +29194,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -28982,6 +29399,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -30837,6 +31286,10 @@ export const contracts: {
             title: 'AgentJoinRoom',
             type: 'object',
             properties: {
+              newAgent: {
+                type: 'boolean',
+                default: false,
+              },
               uri: {
                 type: 'string',
                 minLength: 1,
@@ -30898,6 +31351,12 @@ export const contracts: {
               AgentJoinedRoomSummary: {
                 type: 'object',
                 properties: {
+                  canArchiveAgent: {
+                    type: 'boolean',
+                  },
+                  activity: {
+                    $ref: '#/$defs/AgentRoomParticipantActivity',
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -30928,6 +31387,7 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: [
+                  'activity',
                   'sessionId',
                   'membershipId',
                   'title',
@@ -30937,6 +31397,10 @@ export const contracts: {
                   'mode',
                   'name',
                 ],
+              },
+              AgentRoomParticipantActivity: {
+                type: 'string',
+                enum: ['idle', 'working', 'waiting'],
               },
               AgentRoomInviteMode: {
                 type: 'string',
@@ -30950,12 +31414,16 @@ export const contracts: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentRoomStateRead',
+            title: 'AgentLeaveRoom',
             type: 'object',
             properties: {
               sessionId: {
                 type: 'string',
                 minLength: 1,
+              },
+              archiveAgent: {
+                type: 'boolean',
+                default: false,
               },
             },
             additionalProperties: false,
@@ -31227,6 +31695,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -31416,6 +31900,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -38284,6 +38800,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -38473,6 +39005,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -39441,6 +40005,10 @@ export const contracts: {
                 ],
                 default: null,
               },
+              moveToConversations: {
+                type: 'boolean',
+                default: false,
+              },
               pinned: {
                 description: "Omission preserves the conversation's position in the catalog.",
                 type: ['boolean', 'null'],
@@ -39587,6 +40155,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -39776,6 +40360,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -41104,6 +41720,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -41293,6 +41925,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -42301,6 +42965,11 @@ export const contracts: {
               },
               parent: {
                 type: 'string',
+              },
+              includeGit: {
+                description:
+                  'Permit materializing the repository history and index at this destination.',
+                type: 'boolean',
               },
             },
             additionalProperties: false,
@@ -43646,6 +44315,11 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+              },
+              includeGit: {
+                description:
+                  'Explicitly include repository history and staged content in the workspace.',
+                type: 'boolean',
               },
             },
             additionalProperties: false,
@@ -47364,6 +48038,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -47553,6 +48243,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -50279,6 +51001,10 @@ export const contracts: {
               'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
             type: 'object',
             properties: {
+              includeGit: {
+                type: 'boolean',
+                default: false,
+              },
               checkpoint: {
                 $ref: '#/$defs/AgentHistoryCheckpointRead',
               },
@@ -51744,6 +52470,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'preview_removal',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'set_layout',
                       },
                       layout: {
@@ -52220,6 +52957,28 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'removal_preview',
+                  },
+                  exclusiveSessionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  externalHumanCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'exclusiveSessionIds', 'externalHumanCount'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'core',
                   },
                   core: {
@@ -52287,9 +53046,21 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  archived: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  promoted: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'removed'],
+                required: ['kind', 'removed', 'archived', 'promoted'],
               },
               {
                 type: 'object',
@@ -57959,6 +58730,12 @@ export const contracts: {
                   sessionTitle: {
                     type: ['string', 'null'],
                   },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -59408,6 +60185,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -59597,6 +60390,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -61247,6 +62072,10 @@ export const contracts: {
                   'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
                 type: 'object',
                 properties: {
+                  includeGit: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   checkpoint: {
                     $ref: '#/$defs/AgentHistoryCheckpointRead',
                   },
@@ -62274,6 +63103,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -62463,6 +63308,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -65152,6 +66029,28 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'removal_preview',
+                      },
+                      exclusiveSessionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      externalHumanCount: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'exclusiveSessionIds', 'externalHumanCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'core',
                       },
                       core: {
@@ -65219,9 +66118,21 @@ export const contracts: {
                           type: 'string',
                         },
                       },
+                      archived: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      promoted: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'removed'],
+                    required: ['kind', 'removed', 'archived', 'promoted'],
                   },
                   {
                     type: 'object',
@@ -69821,6 +70732,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -70010,6 +70937,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -70774,6 +71733,22 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  homeRoom: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHomeRoomRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
+                    type: ['string', 'null'],
+                  },
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
                     default: {
@@ -70963,6 +71938,38 @@ export const contracts: {
                   'hasUnread',
                   'tailMessageId',
                   'activity',
+                ],
+              },
+              AgentHomeRoomRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'local',
+                      },
+                      roomSessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomSessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'joined',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
               HostCapabilities: {
@@ -75960,11 +76967,11 @@ export const contracts: {
               },
               AgentWorkBucket: {
                 type: 'string',
-                enum: ['needs_you', 'in_progress', 'to_review', 'accepted'],
+                enum: ['needs_you', 'in_progress', 'done'],
               },
               AgentWorkItemOverride: {
                 type: 'string',
-                enum: ['proposed', 'blocked', 'accepted'],
+                enum: ['proposed', 'blocked'],
               },
               AgentWorkMember: {
                 type: 'object',
@@ -78155,6 +79162,12 @@ export const contracts: {
                     type: 'string',
                   },
                   sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomTitle: {
+                    type: ['string', 'null'],
+                  },
+                  homeRoomSessionId: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {

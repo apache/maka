@@ -459,20 +459,32 @@ impl Handler for Agent {
                 encode(owner.joined_rooms(context.scope()).await?)
             }),
             "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: JoinRoom = decode(input)?;
+                let new_agent = input.new_agent;
                 encode(
                     owner
                         .join_room(
-                            decode(input)?,
-                            crate::RoomJoinSource::JoinRoom,
+                            input,
+                            crate::RoomJoinSource::JoinRoom { new_agent },
                             context.scope(),
                         )
                         .await?,
                 )
             }),
-            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
-                let RoomStateRead { session_id } = decode(input)?;
-                owner.leave_room(&session_id, context.scope()).await?;
-                encode(true)
+            "leaveRoom" => handler_rpc(&mut args, |owner, input, context| async move {
+                let LeaveRoom {
+                    session_id,
+                    archive_agent,
+                } = decode(input)?;
+                if archive_agent {
+                    owner
+                        .leave_and_archive(&session_id, context.scope())
+                        .await?
+                        .complete(&context)
+                } else {
+                    owner.leave_room(&session_id, context.scope()).await?;
+                    encode(true).map(HandlerValue::Json)
+                }
             }),
             "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;

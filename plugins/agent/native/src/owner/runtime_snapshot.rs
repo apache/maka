@@ -326,10 +326,10 @@ pub(crate) struct WorkItemCounts {
     pub total: usize,
     pub needs_you: usize,
     pub blocked: usize,
-    pub to_review: usize,
+    pub recently_done: usize,
     pub failed: usize,
     pub in_progress: usize,
-    pub accepted: usize,
+    pub done: usize,
     pub returned: usize,
     pub omitted: usize,
 }
@@ -665,15 +665,23 @@ fn work_item_is_failed(item: &WorkItem) -> bool {
     item.bucket == WorkBucket::NeedsYou && item.members.iter().any(|m| m.failed)
 }
 
+fn work_item_is_recently_done(item: &WorkItem, captured_at_ms: i64) -> bool {
+    item.bucket == WorkBucket::Done
+        && i64::try_from(item.updated_at).is_ok_and(|at| {
+            let age = captured_at_ms.saturating_sub(at);
+            (0..=RECENT_DELIVERY_WINDOW_MS).contains(&age)
+        })
+}
+
 /// Reporting order over authoritative WorkItem buckets:
-/// blocked > newly delivered (ToReview) > failed > running (InProgress).
-fn work_item_priority(item: &WorkItem) -> u8 {
+/// blocked > newly delivered (recent Done) > failed > running (InProgress).
+fn work_item_priority(item: &WorkItem, captured_at_ms: i64) -> u8 {
     match item.bucket {
         WorkBucket::NeedsYou if work_item_is_blocked(item) => 0,
-        WorkBucket::ToReview => 1,
+        WorkBucket::Done if work_item_is_recently_done(item, captured_at_ms) => 1,
         WorkBucket::NeedsYou => 2,
         WorkBucket::InProgress => 3,
-        WorkBucket::Accepted => 4,
+        WorkBucket::Done => 4,
     }
 }
 
@@ -731,14 +739,14 @@ fn build_snapshot(
     mut room_mentions: Vec<RoomMentionSnapshot>,
     room_scan_truncated: bool,
 ) -> RuntimeSnapshot {
-    // 1. Authoritative WorkItems: count every bucket, surface non-Accepted ordered
-    //    blocked > newly delivered (ToReview) > failed > running (InProgress).
+    // 1. Authoritative WorkItems: count every bucket, surface active and recently
+    //    delivered items ordered blocked > newly delivered (recent Done) > failed > running.
     let mut needs_you_count = 0usize;
     let mut blocked_count = 0usize;
-    let mut to_review_count = 0usize;
+    let mut recently_done_count = 0usize;
     let mut failed_count = 0usize;
     let mut in_progress_count = 0usize;
-    let mut accepted_count = 0usize;
+    let mut done_count = 0usize;
 
     let mut surfaced_work: Vec<WorkItem> = Vec::new();
     for item in work_items {
@@ -753,22 +761,22 @@ fn build_snapshot(
                 }
                 surfaced_work.push(item);
             }
-            WorkBucket::ToReview => {
-                to_review_count += 1;
-                surfaced_work.push(item);
-            }
             WorkBucket::InProgress => {
                 in_progress_count += 1;
                 surfaced_work.push(item);
             }
-            WorkBucket::Accepted => {
-                accepted_count += 1;
+            WorkBucket::Done => {
+                done_count += 1;
+                if work_item_is_recently_done(&item, captured_at_ms) {
+                    recently_done_count += 1;
+                    surfaced_work.push(item);
+                }
             }
         }
     }
     surfaced_work.sort_by(|a, b| {
-        work_item_priority(a)
-            .cmp(&work_item_priority(b))
+        work_item_priority(a, captured_at_ms)
+            .cmp(&work_item_priority(b, captured_at_ms))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1116,10 +1124,10 @@ fn build_snapshot(
                 total: total_active_work,
                 needs_you: needs_you_count,
                 blocked: blocked_count,
-                to_review: to_review_count,
+                recently_done: recently_done_count,
                 failed: failed_count,
                 in_progress: in_progress_count,
-                accepted: accepted_count,
+                done: done_count,
                 returned: returned_work,
                 omitted: omitted_work,
             },
@@ -1578,6 +1586,8 @@ mod tests {
             title: title.to_owned(),
             session_id: "baka-1".to_owned(),
             session_title: None,
+            home_room_session_id: None,
+            home_room_title: None,
             workspace_path: "/tmp".to_owned(),
             schedule: ScheduleSummary::Script { every_seconds: 300 },
             timezone: "UTC".to_owned(),
@@ -1670,14 +1680,14 @@ mod tests {
         let now_ms = 1_700_000_000_000i64;
         let work_items = vec![
             sample_work_item(
-                "w-accepted",
-                "Already accepted",
-                WorkBucket::Accepted,
-                Some(WorkItemOverride::Accepted),
+                "w-stale-done",
+                "Settled last week",
+                WorkBucket::Done,
+                None,
                 false,
                 false,
                 false,
-                900,
+                (now_ms - 500_000_000) as u64,
             ),
             sample_work_item(
                 "w-running",
@@ -1687,7 +1697,7 @@ mod tests {
                 false,
                 false,
                 true,
-                800,
+                (now_ms - 80_000) as u64,
             ),
             sample_work_item(
                 "w-failed",
@@ -1697,17 +1707,17 @@ mod tests {
                 false,
                 true,
                 false,
-                700,
+                (now_ms - 70_000) as u64,
             ),
             sample_work_item(
                 "w-delivered",
                 "PR ready for review",
-                WorkBucket::ToReview,
+                WorkBucket::Done,
                 None,
                 false,
                 false,
                 false,
-                600,
+                (now_ms - 30_000) as u64,
             ),
             sample_work_item(
                 "w-blocked",
@@ -1717,7 +1727,7 @@ mod tests {
                 true,
                 false,
                 false,
-                500,
+                (now_ms - 50_000) as u64,
             ),
         ];
         let choices = vec![
@@ -1876,10 +1886,10 @@ mod tests {
         assert_eq!(snap.counts.work_items.total, 4);
         assert_eq!(snap.counts.work_items.needs_you, 2);
         assert_eq!(snap.counts.work_items.blocked, 1);
-        assert_eq!(snap.counts.work_items.to_review, 1);
+        assert_eq!(snap.counts.work_items.recently_done, 1);
         assert_eq!(snap.counts.work_items.failed, 1);
         assert_eq!(snap.counts.work_items.in_progress, 1);
-        assert_eq!(snap.counts.work_items.accepted, 1);
+        assert_eq!(snap.counts.work_items.done, 2);
         assert_eq!(snap.counts.work_items.returned, 3);
         assert_eq!(snap.counts.work_items.omitted, 1);
 

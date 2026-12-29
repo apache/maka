@@ -164,7 +164,8 @@ const stubSources: Record<string, string> = {
     'export const hapticNotification = (kind) => globalThis.__newChatTest.hapticNotification?.(kind); export const hapticSelection = () => {};',
   '../../state/sessions': [
     'export const createHostSession = (input) => globalThis.__newChatTest.createHostSession(input);',
-    'export const hostSessions = () => [];',
+    "import { signal } from 'nsh';",
+    "export const roomInviteCandidates = () => ({ query: signal(''), agents: () => [], error: () => undefined });",
     'export const spawnRoomMember = (...args) => globalThis.__newChatTest.spawnRoomMember(...args);',
     'export const manageRoom = (...args) => globalThis.__newChatTest.manageRoom(...args);',
     'export const listHostDirectoryRoots = (rootId) => globalThis.__newChatTest.listHostDirectoryRoots(rootId);',
@@ -176,7 +177,7 @@ const stubSources: Record<string, string> = {
   '../../theme/tokens':
     'export const spacing = { pageX: 16, rowMinHeight: 44 }; export const type = { body: {}, subheadlineMedium: {} };',
   '../../ui':
-    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot';",
+    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot'; export const SearchField = 'SearchField';",
   '../../ui/SheetHeader':
     "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader';",
 };

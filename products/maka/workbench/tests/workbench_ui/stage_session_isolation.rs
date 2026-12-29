@@ -74,7 +74,7 @@ fn stage_isolation_app() -> nsh_testing::Headless {
     session_app("stage-session-isolation.tsx")
 }
 
-fn session_app(fixture: &str) -> nsh_testing::Headless {
+pub(super) fn session_app(fixture: &str) -> nsh_testing::Headless {
     session_app_with_clock(fixture, Clock::system())
 }
 

@@ -222,6 +222,18 @@ pub(super) async fn check_stale(
     address: &Path,
     input: &Value,
 ) {
+    assert_eq!(
+        rejected_restore(sandbox, host, address, input).await,
+        "agent_history_checkpoint_unavailable"
+    );
+}
+
+async fn rejected_restore(
+    sandbox: &Sandbox,
+    host: &HostClient,
+    address: &Path,
+    input: &Value,
+) -> String {
     let client = journal_client(sandbox, host, address).await;
     let mutation = client
         .mutation(
@@ -237,7 +249,7 @@ pub(super) async fn check_stale(
         .unwrap();
     mutation.prepare().await.unwrap();
     let reply = mutation.confirm().await.unwrap();
-    match reply.receipt {
+    let rejection = match reply.receipt {
         Receipt::Recorded {
             outcome:
                 OperationOutcome::Unknown { diagnostic }
@@ -245,8 +257,144 @@ pub(super) async fn check_stale(
                     result: OperationResult::Failure { diagnostic },
                 },
             ..
-        } => assert_eq!(diagnostic, "agent_history_checkpoint_unavailable"),
-        other => panic!("stale restore did not report its original rejection: {other:?}"),
-    }
+        } => diagnostic,
+        other => panic!("expected restore rejection: {other:?}"),
+    };
     client.close().await.unwrap();
+    rejection
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_restore_checks_git_consent_before_pack_reads_and_history_import() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (mut client, address) = host.ready().await.unwrap();
+    let settings = call(
+        &client,
+        "settings",
+        "connections",
+        json!({"kind":"start"}),
+        Default::default(),
+    )
+    .await;
+    let connection = call(&client, "settings", "create", json!({
+        "expectedCatalogRevision":settings["revision"],"connection":{
+            "slug":"restore","name":"Restore","provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"openai-compatible"},
+            "configuration":{"baseUrl":"http://127.0.0.1:9/v1"},"enabled":true,"enabledModelIds":["gpt-4.1"]
+        }}), Default::default()).await;
+    assert_eq!(connection["kind"], "committed", "{connection}");
+    let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"gpt-4.1","thinkingLevel":null});
+    let created = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title":"Git restore","automaticTitle":false,"labels":[],"tools":[],
+            "workspace":{"kind":"directory","path":sandbox.workspace},
+            "backend":backend
+        }),
+        Default::default(),
+    )
+    .await;
+    let session = created["session"]["id"].as_str().expect("created session");
+    std::fs::write(sandbox.workspace.join("proof"), "original").unwrap();
+    let plain = super::publish_workspace_checkpoint(&client, session, Value::Null).await;
+    let parent = tempfile::tempdir_in(&sandbox.home).unwrap();
+    let mut input = json!({
+        "checkpoint":{"sessionId":session,"revision":plain["revision"]},
+        "parent":parent.path(),"backend":backend,"includeGit":true,
+        "permissions":{"access":"workspace_write","requestPermissions":true},
+        "acceptExternalWritersRisk":true
+    });
+    let untouched = || {
+        let db = Connection::open(sandbox.root.join(maka_event_log::root::ROOT_DATABASE)).unwrap();
+        let imports: i64 = db
+            .query_row(
+                "SELECT count(*) FROM agent_history_snapshot_imports WHERE session=?",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(imports, 0);
+        assert!(std::fs::read_dir(parent.path()).unwrap().next().is_none());
+    };
+    let rejection = rejected_restore(&sandbox, &client, &address, &input).await;
+    untouched();
+    assert_eq!(rejection, "agent_checkpoint_git_missing");
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &["add", "proof"],
+        &["commit", "-m", "local"],
+    ] {
+        let git = std::process::Command::new("git")
+            .current_dir(&sandbox.workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.org",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{git:?}");
+    }
+    let preview = call(
+        &client,
+        "agent",
+        "previewHistoryCheckpoint",
+        json!({"sessionId":session}),
+        Default::default(),
+    )
+    .await;
+    let published = call(
+        &client,
+        "agent",
+        "publishCheckpoint",
+        json!({
+            "sessionId":session, "expectedRevision":plain["revision"],
+            "confirmedSubtreeDigest":preview["subtreeDigest"],
+            "workspaceConsistency":"caller_confirmed_quiescent", "includeGit":true
+        }),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(published["state"]["kind"], "published", "{published}");
+    let head = &published["state"]["head"];
+    input["checkpoint"]["revision"] = head["revision"].clone();
+    input.as_object_mut().unwrap().remove("includeGit");
+    let objects = sandbox.root.join("history-checkpoints/objects");
+    let object = |reference: &Value| objects.join(reference["digest"].as_str().unwrap());
+    let read = |reference: &Value| {
+        serde_json::from_slice::<Value>(&std::fs::read(object(reference)).unwrap()).unwrap()
+    };
+    let manifest = read(&head["manifest"]);
+    let inventory = read(&manifest["workspace"]["inventory"]);
+    let pack = object(&inventory["git"]["packs"][0]["pack"]);
+    let held = sandbox.home.join("withheld.pack");
+    for missing in [false, true] {
+        if missing {
+            std::fs::rename(&pack, &held).unwrap();
+        }
+        let rejection = rejected_restore(&sandbox, &client, &address, &input).await;
+        untouched();
+        assert_eq!(rejection, "agent_checkpoint_git_not_requested");
+    }
+    std::fs::rename(held, pack).unwrap();
+    input["includeGit"] = json!(true);
+    let restored = call(
+        &client,
+        "agent",
+        "restoreSessionCheckpoint",
+        input,
+        Default::default(),
+    )
+    .await;
+    let path = Path::new(restored["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(path.join("proof")).unwrap(), b"original");
+    assert!(path.join(".git/HEAD").is_file());
+    host.quit(&mut client).await.unwrap();
 }

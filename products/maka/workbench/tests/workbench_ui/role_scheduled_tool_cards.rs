@@ -82,6 +82,22 @@ fn wait_for_text_containing(app: &mut nsh_testing::Headless, needle: &str) {
 }
 
 #[test]
+fn group_work_card_shows_the_task_members_and_choices_without_raw_json() {
+    let mut app = start_cards(Idiom::Desktop);
+    let title = "text:Group tasks · Release (2)";
+    app.wait_for(title).unwrap();
+    assert!(!app.screen().matches("text:publish").unwrap());
+    app.press(title).unwrap();
+    app.wait_for("text:Release").unwrap();
+    wait_for_text_containing(&mut app, "Build release\nreviewer");
+    app.wait_for("text:Linked choices").unwrap();
+    app.wait_for("text:publish").unwrap();
+    app.wait_for("text:Waiting on you").unwrap();
+    let text = app.screen().texts().join(" ");
+    assert!(!text.contains("memberSessionIds") && !text.contains("work_release"));
+}
+
+#[test]
 fn agent_role_and_scheduled_task_cards_render_all_modes_folding_and_errors() {
     let mut app = start_cards(Idiom::Desktop);
     let gone = Duration::from_secs(2);

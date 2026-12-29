@@ -31,6 +31,14 @@ pub struct SessionArchive<'a> {
     pub now: u64,
 }
 
+pub struct SessionRemoval<'a> {
+    pub id: &'a str,
+    pub expected: u64,
+    pub additional: &'a [String],
+    pub restore: &'a [String],
+    pub now: u64,
+}
+
 impl RootStore {
     /// Return a guarded response choice, not visible metadata or a receipt.
     /// The original provider commits it with the concrete domain statement.
@@ -67,6 +75,28 @@ impl RootStore {
         writer: &DataWriter,
         statement: S,
     ) -> Result<(SessionRecord<T>, DataChange), StoreError>
+    where
+        T: DeserializeOwned + Send + 'static,
+        S: Statement,
+    {
+        let (record, change) = self
+            .sessions_archive_statement(request, writer, statement)
+            .await?;
+        Ok((record, writer.prepare(change)))
+    }
+
+    pub async fn sessions_archive_statement<T, S>(
+        &self,
+        request: SessionArchive<'_>,
+        writer: &DataWriter,
+        statement: S,
+    ) -> Result<
+        (
+            SessionRecord<T>,
+            impl Statement<Output = S::Output> + use<T, S>,
+        ),
+        StoreError,
+    >
     where
         T: DeserializeOwned + Send + 'static,
         S: Statement,
@@ -122,7 +152,7 @@ impl RootStore {
             .await?;
         let configuration: T = serde_json::from_value(preview.configuration.clone())?;
         let record = (*preview).clone().map_configuration(|_| configuration);
-        let change = writer.prepare(RetirementChange {
+        let change = RetirementChange {
             choice: Choice::Archive {
                 preview,
                 expected,
@@ -132,23 +162,55 @@ impl RootStore {
             },
             statement,
             custody,
-        });
+        };
         Ok((record, change))
+    }
+
+    pub async fn prepare_archive_result<S: Statement>(
+        &self,
+        sessions: Vec<String>,
+        now: u64,
+        writer: &DataWriter,
+        statement: S,
+    ) -> Result<DataChange, StoreError>
+    where
+        S::Value: Serialize,
+    {
+        self.validate_data_writer(writer)?;
+        crate::sessions::validate_time(now)?;
+        let Some((first, rest)) = sessions.split_first() else {
+            return writer.prepare_result(|_| Ok(statement));
+        };
+        let custody = Arc::new(self.exclusive_metadata_many(first, rest).await?);
+        writer.prepare_result(|_| {
+            Ok(RetirementChange {
+                choice: Choice::ArchiveOnly { sessions, now },
+                statement,
+                custody,
+            })
+        })
     }
 
     pub async fn prepare_session_removal<S: Statement>(
         &self,
-        id: &str,
-        expected: u64,
+        request: SessionRemoval<'_>,
         writer: &DataWriter,
         statement: S,
     ) -> Result<(SessionRetirement, DataChange), StoreError> {
         if !self.data_writer()?.same_root(writer) {
             return Err(invalid("foreign Root data writer"));
         }
+        let SessionRemoval {
+            id,
+            expected,
+            additional,
+            restore,
+            now,
+        } = request;
         validate_expected(expected)?;
-        let selected = self.session(id).await?;
-        let custody = Arc::new(selected.exclusive_metadata(false).await?);
+        crate::sessions::validate_time(now)?;
+        let others: Vec<_> = additional.iter().chain(restore).cloned().collect();
+        let custody = Arc::new(self.exclusive_metadata_many(id, &others).await?);
         let session = id.to_owned();
         let preview = custody
             .connection
@@ -166,6 +228,9 @@ impl RootStore {
                 session: id.to_owned(),
                 expected,
                 preview,
+                additional: additional.to_vec(),
+                restore: restore.to_vec(),
+                now,
             },
             statement,
             custody,
@@ -193,7 +258,14 @@ enum Choice {
         archived: bool,
         now: u64,
     },
+    ArchiveOnly {
+        sessions: Vec<String>,
+        now: u64,
+    },
     Remove {
+        additional: Vec<String>,
+        restore: Vec<String>,
+        now: u64,
         session: String,
         expected: u64,
         preview: SessionRetirement,
@@ -262,24 +334,18 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         notify(&room, false);
                     }
                 }
-                for extra in additional {
-                    if catalog::session_visible(connection, extra)? {
-                        let (_, extra_changed) = metadata::apply_archived::<Value>(
-                            connection, extra, None, *archived, *now,
-                        )?;
-                        if extra_changed {
-                            notify(extra, *archived);
-                            for room in removal::bump_rooms_containing_member(connection, extra)? {
-                                notify(&room, false);
-                            }
-                        }
-                    }
-                }
+                apply_archives(connection, additional, *archived, *now, &mut notify)?;
+            }
+            Choice::ArchiveOnly { sessions, now } => {
+                apply_archives(connection, sessions, true, *now, &mut notify)?;
             }
             Choice::Remove {
                 session,
                 expected,
                 preview,
+                additional,
+                restore,
+                now,
             } => {
                 let (outcome, changed) = removal::apply_removal(connection, session, *expected)?;
                 match outcome {
@@ -292,6 +358,16 @@ impl<S: Statement> Statement for RetirementChange<S> {
                     }
                 }
                 if changed {
+                    for extra in additional {
+                        let revision =
+                            crate::workspace_bindings::current_session_revision(connection, extra)?
+                                .ok_or(StoreError::SessionNotFound)?;
+                        if !removal::apply_removal(connection, extra, revision)?.1 {
+                            return Err(StoreError::SessionRetired);
+                        }
+                        notify(extra, true);
+                    }
+                    apply_archives(connection, restore, false, *now, &mut notify)?;
                     notify(session, true);
                     for room in removal::rooms_containing_member(connection, session)? {
                         notify(&room, false);
@@ -326,4 +402,24 @@ impl<S: Statement> Statement for RetirementChange<S> {
                     | StoreError::InvalidTransition(_)
             )
     }
+}
+
+fn apply_archives(
+    connection: &SqliteConnection,
+    sessions: &[String],
+    archived: bool,
+    now: u64,
+    notify: &mut impl FnMut(&str, bool),
+) -> Result<(), StoreError> {
+    for session in sessions {
+        if catalog::session_visible(connection, session)?
+            && metadata::apply_archived::<Value>(connection, session, None, archived, now)?.1
+        {
+            notify(session, archived);
+            for room in removal::bump_rooms_containing_member(connection, session)? {
+                notify(&room, false);
+            }
+        }
+    }
+    Ok(())
 }

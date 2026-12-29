@@ -73,6 +73,7 @@ type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
 
 export function JoinedRoomScreen(props: {
   room: JoinedRoom;
+  onOpenMember(id: string): void;
   computer: RoomComputer;
   active(): boolean;
   back(): void;
@@ -533,6 +534,10 @@ export function JoinedRoomScreen(props: {
               avatarScope={props.computer.scope}
               link={link}
               onClose={() => info.set(false)}
+              onOpenMember={(id) => {
+                info.set(false);
+                props.onOpenMember(id);
+              }}
               onLeave={() => {
                 setDraft(rootId, draftSessionId, '');
                 props.back();

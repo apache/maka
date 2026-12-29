@@ -27,6 +27,7 @@ import {
 import { Icon, type IconName } from './Icon';
 import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
+import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { SettingsAnchor } from './SettingsAnchor';
 import {
   SettingsBody,
@@ -1515,9 +1516,30 @@ function StorageConfirmDialog(props: {
   request: StorageConfirmRequest;
   error: string;
   busy: boolean;
-  onConfirm(): void;
+  onConfirm(removal?: RoomRemoval): void;
   onCancel(): void;
 }) {
+  const request = props.request;
+  if (
+    request.kind === 'delete_sessions' &&
+    request.items.length === 1 &&
+    request.items[0]!.kind === 'room'
+  ) {
+    const room = request.items[0]!;
+    return (
+      <RoomRemovalDialog
+        sessionId={room.sessionId}
+        title={room.title}
+        busy={props.busy}
+        error={props.error}
+        onConfirm={props.onConfirm}
+        onCancel={props.onCancel}
+      />
+    );
+  }
+  const mayDeleteRooms =
+    request.kind === 'delete_archived' ||
+    (request.kind === 'delete_sessions' && request.items.some((item) => item.kind === 'room'));
   const copy = () => {
     const req = props.request;
     switch (req.kind) {
@@ -1623,11 +1645,12 @@ function StorageConfirmDialog(props: {
     <SettingsConfirm
       title={c().title}
       body={c().body}
+      note={mayDeleteRooms ? tr('Deleting rooms keeps agents outside this selection.') : undefined}
       error={props.error}
       confirm={c().confirm}
       destructive
       disabled={props.busy}
-      onConfirm={props.onConfirm}
+      onConfirm={() => props.onConfirm()}
       onCancel={props.onCancel}
     />
   );

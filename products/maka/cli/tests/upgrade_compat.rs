@@ -1237,6 +1237,8 @@ struct CapsuleManifest {
     #[serde(default)]
     forwarded_draft: Option<Value>,
     room_id: String,
+    #[serde(default)]
+    room_agent_id: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -4634,6 +4636,18 @@ async fn produce_capsule(
         )
         .await;
         assert_eq!(group_assigned["kind"], "session_updated", "{group_assigned}");
+        let agent = call(&client, "agent", "create", json!({
+            "title": "Compat room agent", "labels": [],
+            "homeRoom": {"kind":"local","roomSessionId":room_id},
+            "workspace": {"kind":"session","sessionId":primary_session_id}
+        }), Attachments::new()).await;
+        assert_eq!(agent["kind"], "created", "{agent}");
+        let room_agent_id = agent["session"]["id"].as_str().unwrap().to_owned();
+        let added = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
+        }), Attachments::new()).await;
+        assert_eq!(added["kind"], "members_added", "{added}");
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4734,6 +4748,7 @@ async fn produce_capsule(
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
+            room_agent_id: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5522,6 +5537,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && prefs["imageGenerationChoices"].is_array(),
             "assistantPreferences missing imageGeneration policy after upgrade: {prefs}"
         );
+
+        if let Some(id) = &manifest.room_agent_id {
+            let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
+            assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
+            assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let page = call(&client, "agent", "list", json!({
+                "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
+            }), Attachments::new()).await;
+            let roots = page["sessions"].as_array().unwrap();
+            assert!(roots.iter().any(|s| s["id"] == manifest.primary_session_id));
+            assert!(!roots.iter().any(|s| s["id"] == *id));
+        }
 
         // Sessions & full history deserialization.
         for session_id in [
@@ -7798,6 +7825,16 @@ async fn start_baka_choices_compat_mock(
                 .messages
                 .last()
                 .is_some_and(|m| m.role == maka_mock_ai::NormalizedRole::Tool);
+            if latest.contains("compat group worker") && !has_tool_result {
+                assert!(request.tools.iter().any(|tool| tool.name == "GroupWork"));
+                return TurnPlan::new()
+                    .push_tool_call(
+                        format!("compat-group-{n}"), "GroupWork",
+                        json!({"title":"Review","memberSessionIds":[handoff_session.get().unwrap()]}),
+                    )
+                    .with_usage(Usage::new(16, 8))
+                    .finish(FinishReason::ToolCalls);
+            }
             if has_tool_result {
                 return TurnPlan::new()
                     .push_tool_call(format!("compat-sleep-{n}"), "sleep", json!({}))
@@ -8255,44 +8292,276 @@ async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Cl
     (seed_host, client, connection_id)
 }
 
+fn revert_room_agent_migration(db: &Connection) {
+    db.execute_batch(
+        "DROP INDEX agent_session_home_room;
+         DROP INDEX agent_joined_room_actors_session;
+         ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
+         DELETE FROM _sqlx_migrations WHERE version=119;",
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
+    let bin = maka_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
+    dirs.prepare();
+    let server = start_baka_choices_compat_mock(Arc::new(std::sync::OnceLock::new())).await;
+    let (mut host, client, connection) = seed_baka_host(&bin, &dirs, &server.base_url()).await;
+    let agent = async |method: &str, input: Value| {
+        call(&client, "agent", method, input, Attachments::new()).await
+    };
+    let opened = agent("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let (prefix, _) = manager.rsplit_once('_').unwrap();
+    let created = agent("create", json!({
+        "workspace":{"kind":"directory","path":dirs.workspace}, "title":"Read by Baka", "labels":[]
+    })).await;
+    let worker = created["session"]["id"].as_str().unwrap();
+    let sent = agent(
+        "send",
+        json!({
+            "sessionId":worker,"message":"finish this task",
+            "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"}
+        }),
+    )
+    .await;
+    let run = wait_run_completed(&client, worker, sent["messageId"].as_str().unwrap()).await;
+    drop(client);
+    host.cleanup().await.unwrap();
+    remove_fixture_control(&dirs.root).await;
+    {
+        let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+        maka_event_log::content::register_sql_functions(&db).unwrap();
+        revert_room_agent_migration(&db);
+        assert_eq!(
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=120", [])
+                .unwrap(),
+            1
+        );
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json)
+             VALUES('maka.baka','profile',?1,1,?2)",
+            params![
+                format!("{prefix}_watch/{worker}"),
+                json!({
+                    "mode":"delegated","adopted":false,"notified":run
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        let request = maka_agent_facts::message::finished_run_identity(
+            worker,
+            serde_json::from_value(run.clone()).unwrap(),
+        );
+        // v118 SessionRead retracted the completion without recording the reader.
+        let inserted = db.execute(
+            "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,accepted_run,entry_json)
+             SELECT ?1,?2,'m_'||?2,owner,1,'followup','cancelled',NULL,'{}' FROM agent_runs WHERE run=?3",
+            params![manager,request,run.as_str().unwrap()],
+        ).unwrap();
+        assert_eq!(inserted, 1);
+    }
+    let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let board = call(
+        &client,
+        "agent",
+        "bakaWorkItems",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    drop(client);
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+    assert_eq!(board["sessionId"], manager);
+    assert_eq!(board["items"][0]["members"][0]["sessionId"], worker);
+    assert_eq!(board["items"][0]["bucket"], "done", "{board}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
     let bin = maka_binary();
-    for projected in [false, true] {
+    for version in [115, 116, 117] {
+        let projected = version >= 116;
         let tmp = tempfile::tempdir().unwrap();
         let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
         dirs.prepare();
-        let server = start_baka_choices_compat_mock(Arc::default()).await;
+        let group_worker = Arc::new(std::sync::OnceLock::new());
+        let server = start_baka_choices_compat_mock(group_worker.clone()).await;
         let (mut host, client, connection) = seed_baka_host(&bin, &dirs, &server.base_url()).await;
-        let opened = call(&client, "agent", "openBaka", json!({}), Attachments::new()).await;
-        let manager = opened["sessionId"].as_str().unwrap();
-        let (prefix, _) = manager.rsplit_once('_').unwrap();
-        let backend = json!({"kind":"model", "connectionId":connection, "modelId":"gpt-4.1"});
-        let mut workers = Vec::new();
-        for title in ["Already reported", "Still pending"] {
-            let created = call(&client, "agent", "create", json!({
-                "workspace":{"kind":"directory","path":dirs.workspace}, "title":title, "labels":[]
-            }), Attachments::new()).await;
-            let id = created["session"]["id"].as_str().unwrap().to_owned();
-            let sent = call(
-                &client,
+        let agent = async |method: &str, input: Value| {
+            call(&client, "agent", method, input, Attachments::new()).await
+        };
+        let change = async |client: &Client, id: &str, action: &str| {
+            let before = call(
+                client,
                 "agent",
+                "observe",
+                json!({"sessionId":id}),
+                Attachments::new(),
+            )
+            .await;
+            let changed = call(client, "agent", "changeSession", json!({
+                "sessionId":id, "action":action, "expectedRevision":before["session"]["revision"]
+            }), Attachments::new()).await;
+            assert_eq!(changed["kind"], "changed", "{changed}");
+        };
+        let recovered = agent("openBaka", json!({})).await;
+        let recovered = recovered["sessionId"].as_str().unwrap();
+        change(&client, recovered, "archive").await;
+        let previous = agent("openBaka", json!({})).await;
+        let previous = previous["sessionId"].as_str().unwrap();
+        let backend = json!({"kind":"model", "connectionId":connection, "modelId":"gpt-4.1"});
+        let finish = async |title: &str| {
+            let created = agent("create", json!({
+                "workspace":{"kind":"directory","path":dirs.workspace}, "title":title, "labels":[]
+            })).await;
+            let id = created["session"]["id"].as_str().unwrap().to_owned();
+            let sent = agent(
                 "send",
                 json!({
                     "sessionId":id, "message":"finish this task", "backend":backend
                 }),
-                Attachments::new(),
             )
             .await;
             let run = wait_run_completed(&client, &id, sent["messageId"].as_str().unwrap()).await;
-            workers.push((id, run));
+            (id, run)
+        };
+        let sent = agent(
+            "send",
+            json!({"sessionId":previous,"message":"before reset","backend":backend}),
+        )
+        .await;
+        wait_run_completed(&client, previous, sent["messageId"].as_str().unwrap()).await;
+        let (former, former_run) = &finish("Former worker").await;
+        let (taken, _) = &finish("Taken over and detached").await;
+        let (grouped, _) = &finish("Moved group member").await;
+        change(&client, previous, "archive").await;
+        let opened = agent("openBaka", json!({})).await;
+        let manager = opened["sessionId"].as_str().unwrap();
+        let (prefix, _) = manager.rsplit_once('_').unwrap();
+        change(&client, recovered, "restore").await;
+        let (new_child, _) = &finish("Ordinary child after restore").await;
+        let (old, reported) = &finish("Already reported").await;
+        let (pending, latest) = &finish("Still pending").await;
+        let (ordinary, _) = &finish("Ordinary").await;
+        let (detached, _) = &finish("Detached").await;
+        let (restored, _) = &finish("Restored").await;
+        let (grandchild, _) = &finish("Finished descendant").await;
+        let (parent, _) = &finish("Parent of pending task").await;
+        let (pinned, _) = &finish("Pinned worker").await;
+        let (empty, _) = &finish("Failed before first message").await;
+        drop(client);
+        host.cleanup().await.unwrap();
+        remove_fixture_control(&dirs.root).await;
+        {
+            let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+            for (child, parent) in [
+                (former, previous),
+                (taken, previous),
+                (grouped, previous),
+                (new_child, recovered),
+            ] {
+                db.execute(
+                    "UPDATE session_control SET configuration=json_set(configuration,'$.parentSessionId',?1) WHERE id=?2",
+                    params![parent, child],
+                ).unwrap();
+            }
         }
+        let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
+        let (client, _) = host.ready().await.unwrap();
+        let agent = async |method: &str, input: Value| {
+            call(&client, "agent", method, input, Attachments::new()).await
+        };
+        if version == 117 {
+            change(&client, recovered, "archive").await;
+        }
+        let room = agent(
+            "create",
+            json!({
+                "kind":"room", "title":"Review room", "labels":[],
+                "workspace":{"kind":"session","sessionId":ordinary}
+            }),
+        )
+        .await;
+        let room = room["session"]["id"].as_str().unwrap();
+        let added = agent(
+            "roomManage",
+            json!({
+                "sessionId":room, "action":{"kind":"add_members","memberSessionIds":[former]}
+            }),
+        )
+        .await;
+        assert_eq!(added["kind"], "members_added");
+        let handoff = agent(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":taken,"mode":"direct"}),
+        )
+        .await;
+        let single = agent(
+            "changeBakaWorkItem",
+            json!({"kind":"detach","sessionId":taken}),
+        )
+        .await;
+        assert_eq!(single["id"], handoff["id"]);
+        let adopted = agent(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":detached,"mode":"direct"}),
+        )
+        .await;
+        let moved = agent(
+            "changeBakaWorkItem",
+            json!({"kind":"detach_item","id":adopted["id"]}),
+        )
+        .await;
+        assert_eq!(moved["id"], adopted["id"]);
+        if version == 117 {
+            group_worker.set(grouped.clone()).unwrap();
+            agent(
+                "changeBakaWorkItem",
+                json!({"kind":"adopt","sessionId":grouped,"mode":"direct"}),
+            )
+            .await;
+            let turn = async |message: &str| {
+                let sent = agent(
+                    "send",
+                    json!({
+                        "sessionId":manager,"message":message,"backend":backend
+                    }),
+                )
+                .await;
+                wait_run_completed(&client, manager, sent["messageId"].as_str().unwrap()).await;
+            };
+            turn("compat group worker").await;
+            let board = agent("bakaWorkItems", json!({})).await;
+            let id = board["items"][0]["id"].as_str().unwrap();
+            assert!(id.starts_with("work_"), "{board}");
+            let moved = agent("changeBakaWorkItem", json!({"kind":"detach_item","id":id})).await;
+            assert_eq!(moved["id"], id);
+            turn("consume detached member").await;
+        }
+        change(&client, restored, "archive").await;
+        change(&client, restored, "restore").await;
         drop(client);
         host.cleanup().await.unwrap();
         remove_fixture_control(&dirs.root).await;
 
-        let (old, reported) = &workers[0];
-        let (pending, latest) = &workers[1];
+        let room_revision = || {
+            Connection::open(dirs.root.join("runtime-rust.sqlite"))
+                .unwrap()
+                .query_row(
+                    "SELECT revision FROM agent_rooms WHERE session=?1",
+                    [room],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let before = room_revision();
         {
             let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
             let root = maka_event_log::root::resolve(&dirs.root).unwrap();
@@ -8304,6 +8573,53 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 )
                 .unwrap();
             };
+            use maka_agent_state::cold_archive::{FreezeOutcome, freeze_session_sync};
+            maka_event_log::content::register_sql_functions(&db).unwrap();
+            let (owner, at): (String,u64) = db.query_row(
+                "SELECT r.owner,s.updated_at FROM session_control s JOIN agent_runs r ON r.session=s.id
+                 WHERE s.id=?1 AND s.archived=1", [previous],|r| Ok((r.get(0)?,r.get(1)?))
+            ).unwrap();
+            let frozen = freeze_session_sync(&db, &owner, previous, at).unwrap();
+            assert!(matches!(frozen, FreezeOutcome::Frozen { .. }), "{frozen:?}");
+            put(format!("watch/{former}"), json!({"notified":former_run}));
+            for (child, parent) in [
+                (old, manager),
+                (parent, if projected { manager } else { ordinary }),
+                (pending, parent),
+                (grandchild, old),
+                (empty, manager),
+                (pinned, manager),
+                (detached, manager),
+                (restored, manager),
+            ] {
+                db.execute(
+                    "UPDATE session_control SET configuration=json_set(configuration,'$.parentSessionId',?1) WHERE id=?2",
+                    params![parent, child],
+                ).unwrap();
+            }
+            db.execute("UPDATE session_control SET configuration=json_set(configuration,'$.pinned',json('true')) WHERE id=?1",[pinned]).unwrap();
+            db.execute(
+                "DELETE FROM agent_catalog_messages WHERE session=?1",
+                [empty],
+            )
+            .unwrap();
+            for table in ["agent_runs", "agent_catalog_runs"] {
+                db.execute(
+                    &format!("UPDATE {table} SET terminal=json_quote('failed') WHERE session=?1"),
+                    [empty],
+                )
+                .unwrap();
+            }
+            if version != 117 {
+                for item in [&adopted, &handoff] {
+                    db.execute(
+                        "UPDATE plugin_data SET value_json=NULL,revision=revision+1
+                         WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1",
+                        [format!("{prefix}_cursor/{}", item["id"].as_str().unwrap())],
+                    )
+                    .unwrap();
+                }
+            }
             put(format!("watch/{old}"), json!({"notified":reported}));
             if projected {
                 put(
@@ -8315,6 +8631,17 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                     json!({"mode":"delegated","adopted":false,"notified":latest}),
                 );
                 put(
+                    format!("watch/{ordinary}"),
+                    json!({"mode":"direct","adopted":true,"workItemId":"work_legacy"}),
+                );
+                put(
+                    "work_item/work_legacy".into(),
+                    json!({"id":"work_legacy","mode":"direct","title":"Previously accepted",
+                        "statusOverride":"accepted","acceptedAtSeq":12,"choiceIds":{},
+                        "mutedNeedsYou":false,"updatedAt":1,
+                        "members":[{"rootId":root.root_id(),"sessionId":ordinary}]}),
+                );
+                put(
                     format!("cursor/maka://root/{}/session/{pending}", root.root_id()),
                     json!({"mode":"delegated","queueRevision":0,"finished":null,"item":null}),
                 );
@@ -8324,35 +8651,100 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
-            db.execute("DELETE FROM _sqlx_migrations WHERE version=117", [])
-                .unwrap();
+            revert_room_agent_migration(&db);
+            db.execute(
+                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120)",
+                [],
+            )
+            .unwrap();
+            if version == 117 {
+                let mut migrations = maka_product_native::root_migrations();
+                migrations.retain(|m| m.version <= 117);
+                maka_event_log::migration::run(&db, &migrations).unwrap();
+            }
         }
 
         let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
         let (client, _) = host.ready().await.unwrap();
-        let work = call(
-            &client,
-            "agent",
-            "bakaWorkItems",
-            json!({}),
-            Attachments::new(),
-        )
-        .await;
+        let agent = async |method: &str, input: Value| {
+            call(&client, "agent", method, input, Attachments::new()).await
+        };
+        assert_eq!(room_revision(), before + 1);
+        let work = agent("bakaWorkItems", json!({})).await;
         assert_eq!(work["sessionId"], manager);
         let items = work["items"].as_array().unwrap();
-        assert_eq!(items.len(), usize::from(projected), "{work}");
+        assert_eq!(items.len(), if projected { 2 } else { 0 }, "{work}");
         if projected {
-            assert_eq!(items[0]["bucket"], "to_review");
-            assert_eq!(items[0]["members"][0]["sessionId"], *pending);
+            let item = |id: &str| {
+                items
+                    .iter()
+                    .find(|item| item["members"][0]["sessionId"] == id)
+                    .unwrap()
+            };
+            assert_eq!(item(pending)["bucket"], "done");
+            let legacy = item(ordinary);
+            assert_eq!(legacy["bucket"], "done");
+            assert_eq!(legacy["title"], "Previously accepted");
+            assert_eq!(legacy["statusOverride"], Value::Null);
         }
-        let sent = call(
-            &client,
-            "agent",
+        let children = agent(
+            "list",
+            json!({"kind":"agent","filter":"all","rootsOnly":false,"position":{"kind":"start"},
+                   "scope":{"kind":"children","sessionId":manager}}),
+        )
+        .await;
+        let children = children["sessions"].as_array().unwrap();
+        assert!(children.iter().all(|s| s["id"] != *old));
+        assert!(children.iter().any(|s| s["id"] == *detached));
+        assert!(children.iter().any(|s| s["id"] == *restored));
+        let roots = agent(
+            "list",
+            json!({
+                "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
+            }),
+        )
+        .await;
+        let roots = roots["sessions"].as_array().unwrap();
+        assert!(
+            roots
+                .iter()
+                .all(|s| s["id"] != *grandchild && s["id"] != *former)
+        );
+        assert!(roots.iter().any(|s| s["id"] == *ordinary));
+        assert!(roots.iter().any(|s| s["id"] == *pinned));
+        assert!(roots.iter().any(|s| s["id"] == *taken));
+        if version == 117 {
+            for id in [grouped, new_child] {
+                assert!(roots.iter().any(|s| s["id"] == *id), "{id}");
+            }
+        }
+        for filter in ["all", "active_or_unread", "archived"] {
+            let page = agent("list", json!({"filter":filter,"position":{"kind":"start"}})).await;
+            let rows = page["sessions"].as_array().unwrap();
+            let has = |id: &String| rows.iter().any(|s| s["id"] == *id);
+            for id in [old, former, grandchild, empty] {
+                assert_eq!(has(id), filter == "archived", "v{version} {filter} {id}");
+                if filter == "archived" {
+                    let row = rows.iter().find(|s| s["id"] == *id).unwrap();
+                    assert_eq!(row["hasUnread"], false);
+                    assert_eq!(row["lastReadMessageId"], row["tailMessageId"]);
+                    if id == empty {
+                        assert_eq!(row["lastRunTerminal"], "failed");
+                        assert_eq!(row["tailMessageId"], Value::Null);
+                    }
+                }
+            }
+            for id in [
+                ordinary, detached, restored, pending, parent, pinned, new_child, grouped, taken,
+            ] {
+                assert_eq!(has(id), filter != "archived", "v{version} {filter} {id}");
+            }
+        }
+        let sent = agent(
             "send",
             json!({
                 "sessionId":manager, "message":"after upgrade", "backend":backend
             }),
-            Attachments::new(),
         )
         .await;
         wait_run_completed(&client, manager, sent["messageId"].as_str().unwrap()).await;
@@ -8948,9 +9340,10 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         )
         .unwrap();
 
+        revert_room_agent_migration(&conn);
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120)",
             [],
         )
         .unwrap();

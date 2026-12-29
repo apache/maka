@@ -681,7 +681,13 @@ export function createTerminals(
   effect(() => {
     const session = options.sessionId();
     const humanOnly = isHumanOnly();
-    untracked(() => syncSession(session, humanOnly));
+    const observing = observe();
+    untracked(() => {
+      syncSession(session, humanOnly);
+      if (session && observing) {
+        if (!watch) follow(session);
+      } else stopList();
+    });
   });
 
   // Keep personal shells live across Stage tab switches (zero unmount, zero flicker).
@@ -723,22 +729,6 @@ export function createTerminals(
           void ref;
         }
       }
-    });
-  });
-
-  effect(() => {
-    const selectedSession = options.sessionId();
-    const humanOnly = isHumanOnly();
-    const observing = observe();
-    untracked(() => {
-      if (
-        selectedSession &&
-        selectedSession === scope?.sessionId &&
-        humanOnly === scopeHumanOnly &&
-        observing
-      ) {
-        if (!watch) follow(selectedSession);
-      } else stopList();
     });
   });
 

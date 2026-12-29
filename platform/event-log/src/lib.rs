@@ -92,6 +92,14 @@ pub enum StoreError {
         #[source]
         cause: Arc<StoreError>,
     },
+    #[error("Git checkpoint requires explicit target consent")]
+    CheckpointGitNotRequested,
+    #[error("checkpoint has no Git workspace")]
+    CheckpointGitMissing,
+    #[error(
+        "unsupported local Git attributes override (.git/info/attributes or core.attributesFile)"
+    )]
+    CheckpointGitAttributesUnsupported,
     #[error("invalid event transition: {0}")]
     InvalidTransition(String),
     #[error("event log mutex poisoned")]

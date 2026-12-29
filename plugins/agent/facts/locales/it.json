@@ -133,6 +133,9 @@
     "native_omitted_with_search": "usa lo strumento {search_tool} per cercare per attività, nome o descrizione e ottenere una nuova revisione."
   },
   "tool_title": {
+    "group_work": "Raggruppa attività",
+    "update_task": "Aggiorna attività",
+    "propose_task": "Proponi attività",
     "find_tools": "Trova strumenti · {query}",
     "run_script": "Esegui script",
     "stop_script": "Interrompi script",

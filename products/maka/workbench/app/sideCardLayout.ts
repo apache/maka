@@ -466,17 +466,6 @@ export function createSideCardDragController(options: SideCardDragControllerOpti
   };
 }
 
-export async function leaveSidePanes(
-  panes: readonly { handle(): { leave(current: () => boolean): Promise<boolean> } | null }[],
-  current: () => boolean,
-) {
-  if (!current()) return false;
-  const owners = panes.map((pane) => pane.handle());
-  const valid = () => current() && panes.every((pane, index) => pane.handle() === owners[index]);
-  const left = await Promise.all(owners.map((owner) => owner?.leave(valid)));
-  return valid() && !left.includes(false);
-}
-
 type SidebarVisibility = { shown(): boolean; set(open: boolean): void };
 
 export function selectSidebarControl(

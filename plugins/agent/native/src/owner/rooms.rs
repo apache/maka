@@ -31,9 +31,14 @@ use maka_agent_facts::{
     room::{PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage},
 };
 use maka_agent_state::{
+    SessionQuiescenceGuard,
     artifacts::{ArtifactStore, CopyArtifact, CopySource, PreparedUpload, SessionScope},
     cross_root::Outgoing,
-    room::{Post, RemoteMemberStatement, RoomContextSnapshot, RoomStore},
+    room::{
+        Post, RemoteMemberStatement, RemoveMembersStatement, RoomContextSnapshot, RoomStore,
+        lifecycle::RoomHomes,
+    },
+    session_catalog::promote_to_conversations,
 };
 use maka_event_log::{
     StoreError,
@@ -127,7 +132,7 @@ impl Owner {
             return self.manage_joined(input, scope, map).await;
         }
         let session = self.scoped_session(scope, &input.session_id).await?;
-        if session.archived {
+        if session.archived && !matches!(input.action, RoomManageAction::PreviewRemoval) {
             return Err("agent_session_unavailable".into());
         }
         if !self
@@ -205,12 +210,37 @@ impl Owner {
                             map(if add_remote {
                                 RoomManageResult::MembersAdded { added: members }
                             } else {
-                                RoomManageResult::MembersRemoved { removed: members }
+                                RoomManageResult::MembersRemoved {
+                                    removed: members,
+                                    archived: Vec::new(),
+                                    promoted: Vec::new(),
+                                }
                             })
                         }))
                     })
                     .map_err(|e| e.to_string())?;
                 Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::PreviewRemoval => {
+                let homes = room
+                    .homes(&input.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let external_human_count = room
+                    .active_guest_count(&input.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::RemovalPreview {
+                        exclusive_session_ids: homes
+                            .members
+                            .into_iter()
+                            .filter(|member| !member.shared)
+                            .map(|member| member.session)
+                            .collect(),
+                        external_human_count,
+                    },
+                )))
             }
             RoomManageAction::ReadCore => {
                 let core = room
@@ -271,13 +301,51 @@ impl Owner {
                     .into_iter()
                     .filter(|id| seen.insert(id.clone()))
                     .collect();
-                let statement = room.remove_members_statement(input.session_id, deduped);
-                let change = writer
-                    .prepare_result(move |_| {
-                        Ok(MapStmt(statement, move |removed| {
-                            map(RoomManageResult::MembersRemoved { removed })
-                        }))
-                    })
+                let mut homes = room
+                    .homes(&input.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut archived = Vec::new();
+                let mut ordered = Vec::new();
+                let mut guards = Vec::new();
+                for member in &mut homes.members {
+                    if !seen.contains(&member.session) || member.shared || member.archived {
+                        continue;
+                    }
+                    let id = &member.session;
+                    ordered.push(Arc::new(self.runs.ordered(id).await));
+                    if self.runs.state().await.busy(id) || self.mcp_projects.has_any_client(id) {
+                        return Err("agent_session_busy".into());
+                    }
+                    let guard = self
+                        .durable
+                        .quiescence_guard(self.run_owner(), id.clone())
+                        .map_err(|error| error.to_string())?;
+                    if !self
+                        .observe_quiescence_with_repair(&guard)
+                        .await?
+                        .is_quiescent()
+                    {
+                        return Err("agent_session_busy".into());
+                    }
+                    self.titles
+                        .cancel_and_wait(id)
+                        .await
+                        .map_err(|()| "agent_session_change_unknown".to_owned())?;
+                    guards.push(guard);
+                    archived.push(id.clone());
+                    member.archived = true;
+                }
+                let statement = DetachMembers {
+                    remove: room.remove_members_statement(input.session_id, deduped),
+                    homes,
+                    ordered,
+                    guards,
+                };
+                let change = self
+                    .store
+                    .prepare_archive_result(archived, now(), &writer, MapStmt(statement, map))
+                    .await
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
@@ -1657,6 +1725,74 @@ fn format_compact_post(
         out.push_str(&format!(" [Attachments: {att_str}]"));
     }
     out.push('\n');
+}
+
+struct DetachMembers {
+    remove: RemoveMembersStatement,
+    homes: RoomHomes,
+    ordered: Vec<Arc<runs::Ordered>>,
+    guards: Vec<SessionQuiescenceGuard>,
+}
+
+impl Statement for DetachMembers {
+    type Value = RoomManageResult;
+    type Output = RoomManageResult;
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        self.ordered
+            .iter()
+            .cloned()
+            .map(|guard| guard as Arc<dyn std::marker::Send + Sync>)
+            .collect()
+    }
+
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        self.homes.validate(c)?;
+        for guard in &self.guards {
+            guard.validate(c)?;
+        }
+        let Prepared {
+            value: removed,
+            changed,
+            notification,
+        } = self.remove.execute(c)?;
+        let archived = self
+            .guards
+            .iter()
+            .map(|guard| guard.session().to_owned())
+            .collect();
+        let mut promoted = Vec::new();
+        for id in &removed {
+            if let Ok(index) = self
+                .homes
+                .members
+                .binary_search_by(|member| member.session.cmp(id))
+            {
+                let member = &self.homes.members[index];
+                if promote_to_conversations(c, id, None)? && !member.archived {
+                    promoted.push(id.clone());
+                }
+            }
+        }
+        Ok(Prepared {
+            value: RoomManageResult::MembersRemoved {
+                removed,
+                archived,
+                promoted,
+            },
+            changed,
+            notification,
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(error, StoreError::SessionBusy)
+            || RemoveMembersStatement::isolated_rejection(error)
+    }
 }
 
 struct MapStmt<S, F>(S, F);

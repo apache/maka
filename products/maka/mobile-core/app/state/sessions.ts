@@ -24,7 +24,27 @@ import {
   type BakaHead,
   type ChoiceResult,
 } from './bakaChoices';
-import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
+import {
+  activeBakaWorkError,
+  applyBakaWorkError,
+  applyBakaWorkSnapshot,
+  indexManagedWorkItems,
+  workMemberKey,
+  type BakaWorkChangeInput,
+  type BakaWorkHostState,
+  type BakaWorkItemsSnapshot,
+  type BakaWorkSessionMatch,
+} from './bakaWorkItems';
+import {
+  cleanup,
+  computed,
+  effect,
+  lifecycle,
+  resource,
+  signal,
+  untracked,
+  type Signal,
+} from 'nsh';
 import {
   hasAgentEndpoint,
   takeSessionHead,
@@ -55,6 +75,7 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
+import { agentLookupInput, type RemovalChoice } from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
 import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
@@ -99,6 +120,87 @@ type SessionWindow =
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 const bakasByHost = signal<Record<string, BakaHead>>({});
+const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
+const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
+
+export function rememberHostBakaSession(rootId: string, sessionId: string | null | undefined) {
+  if (!sessionId) return;
+  if (untracked(knownBakaSessionsByHost)[rootId]?.has(sessionId)) return;
+  knownBakaSessionsByHost.update((prev) => {
+    const next = new Set(prev[rootId]);
+    next.add(sessionId);
+    return { ...prev, [rootId]: next };
+  });
+}
+
+function recordBakaWorkSnapshot(
+  rootId: string,
+  generation: number,
+  snapshot: BakaWorkItemsSnapshot,
+  source: 'query' | 'watch',
+) {
+  rememberHostBakaSession(rootId, snapshot.sessionId);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkSnapshot(prev[rootId], generation, snapshot, source),
+  }));
+}
+
+function recordBakaWorkError(
+  rootId: string,
+  generation: number,
+  cause: unknown,
+  source: 'query' | 'watch',
+) {
+  const message = errorMessage(cause);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkError(prev[rootId], generation, message, source),
+  }));
+}
+
+export function hostBakaWorkItems(rootId: string): BakaWorkItemsSnapshot | undefined {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return undefined;
+  return entry.snapshot;
+}
+
+export function hostBakaWorkError(rootId: string): string | null {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return null;
+  return activeBakaWorkError(entry);
+}
+
+export function retryHostBakaWorkItems(rootId: string) {
+  const host = hostById(rootId);
+  if (!host) return;
+  void refreshHostSessions(rootId, host.hostName, 'retry');
+}
+
+const managedWorkBySession = computed(() => {
+  const entries = bakaWorkItemsByHost();
+  const snapshots: { managerRootId: string; items: BakaWorkItemsSnapshot['items'] }[] = [];
+  for (const [managerRootId, entry] of Object.entries(entries)) {
+    if (!entry.snapshot || entry.generation !== activeHostInfo(managerRootId)?.generation) continue;
+    snapshots.push({ managerRootId, items: entry.snapshot.items });
+  }
+  return indexManagedWorkItems(snapshots, (rootId) => hasAgentEndpoint(activeHostInfo(rootId)));
+});
+
+export function hostBakaWorkItemForSession(
+  rootId: string,
+  sessionId: string,
+): BakaWorkSessionMatch | undefined {
+  return managedWorkBySession().get(workMemberKey(rootId, sessionId));
+}
+
+export async function changeHostBakaWorkItem(
+  rootId: string,
+  input: BakaWorkChangeInput,
+  generation = activeHostInfo(rootId)?.generation,
+): Promise<{ id: string }> {
+  return hostMutate<{ id: string }>('agent', 'changeBakaWorkItem', input, { rootId, generation });
+}
 
 export function bakaChoices(rootId: string, sessionId: string) {
   return activeChoices(bakasByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
@@ -154,6 +256,12 @@ export async function settleBakaChoice(
 
 export function isHostBakaSession(rootId: string, sessionId: string): boolean {
   return bakasByHost()[rootId]?.sessionId === sessionId;
+}
+
+export function isKnownHostBakaSession(rootId: string, sessionId: string): boolean {
+  return (
+    isHostBakaSession(rootId, sessionId) || !!knownBakaSessionsByHost()[rootId]?.has(sessionId)
+  );
 }
 
 // A missing live head is unknown; a live head without an active session needs an explicit open.
@@ -237,6 +345,7 @@ async function requestHostBaka(
   );
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
+  rememberHostBakaSession(rootId, result.sessionId);
   const observed = await hostQuery<{ session: AgentSession }>(
     'agent',
     'observe',
@@ -282,6 +391,7 @@ export async function restartHostBaka(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
+  rememberHostBakaSession(rootId, sessionId);
   const sub = activeSubscriptions.get(rootId);
   // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
   const opening = Promise.resolve().then(async () => {
@@ -308,8 +418,10 @@ interface SessionSubscription {
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
   stopBaka: HostWatch;
+  stopBakaWork: HostWatch;
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
+  bakaWorkRequest?: object;
   restartingBaka?: Promise<ScopedSession>;
   roomsRequest?: { computer: RoomComputer };
 }
@@ -458,6 +570,51 @@ export const runningChats = computed(() => {
     })
     .sort(compareSessionHeads);
 });
+
+export async function findRoomAgents(rootId: string, title: string, generation: number) {
+  const page = await hostQuery<AgentSessionPage>(
+    'agent',
+    'list',
+    agentLookupInput(title),
+    rootId,
+    generation,
+  );
+  return page.sessions.filter((session) => session.homeRoom);
+}
+
+export function roomInviteCandidates(rootId: () => string | undefined) {
+  const query = signal('');
+  const page = resource(
+    () => {
+      const root = rootId();
+      if (!root) return;
+      const generation = activeHostInfo(root)?.generation;
+      if (generation !== undefined) return { root, generation, title: query().trim() };
+    },
+    ({ root, generation, title }) => findRoomAgents(root, title, generation),
+  );
+  const agents = computed(() => {
+    const root = rootId();
+    if (!root) return [];
+    const title = query().trim().toLowerCase();
+    const visible = hostSessions(root)
+      .map(({ session }) => session)
+      .filter(
+        (session) =>
+          session.kind === 'agent' &&
+          !session.archived &&
+          session.title.toLowerCase().includes(title),
+      );
+    const merged = new Map(visible.map((session) => [session.id, session]));
+    if (page.state() === 'ready') {
+      for (const session of page()!) {
+        if (!merged.has(session.id)) merged.set(session.id, session);
+      }
+    }
+    return [...merged.values()];
+  });
+  return { query, agents, error: page.error };
+}
 
 export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
   const q = searchQuery().trim().toLowerCase();
@@ -790,6 +947,8 @@ const liveHeads = new Map<string, number>();
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
   liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
+  const revision = pendingHeads()[rootId]?.page.revision ?? window?.snapshot?.catalog.revision;
+  if (revision !== undefined && revision !== head.page.revision) void refreshJoinedRooms(rootId);
   if (
     holdsCatalog(rootId) &&
     window?.snapshot &&
@@ -852,11 +1011,13 @@ export async function refreshHostSessions(
   const retry = reason === 'retry';
   if (retry) {
     sub.stopCatalog?.retry();
+    sub.stopBakaWork.retry();
     void refreshJoinedRooms(rootId);
   }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.bakaRequest = request;
+  sub.bakaWorkRequest = request;
   const current = () =>
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
@@ -910,14 +1071,31 @@ export async function refreshHostSessions(
       }),
     hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
-        if (current() && sub.bakaRequest === request)
+        if (current() && sub.bakaRequest === request) {
+          rememberHostBakaSession(rootId, outbox.sessionId);
+          rememberHostBakaSession(rootId, outbox.activeSessionId);
           bakasByHost.update((prev) => ({
             ...prev,
             [rootId]: bakaHead(prev[rootId], outbox, sub.connectionGeneration),
           }));
+        }
       })
       .catch((cause) => {
         if (current()) console.warn('Baka outbox unavailable', cause);
+      }),
+    hostQuery<BakaWorkItemsSnapshot>('agent', 'bakaWorkItems', {}, rootId)
+      .then((snapshot) => {
+        if (current() && sub.bakaWorkRequest === request) {
+          recordBakaWorkSnapshot(rootId, sub.connectionGeneration, snapshot, 'query');
+        }
+      })
+      .catch((cause) => {
+        if (current()) {
+          if (sub.bakaWorkRequest === request) {
+            recordBakaWorkError(rootId, sub.connectionGeneration, cause, 'query');
+          }
+          console.warn('Baka work items unavailable', cause);
+        }
       }),
   ]);
 }
@@ -975,7 +1153,18 @@ export async function changeSessionArchive(
   await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
-export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+export function togglePinSession(item: ScopedSession) {
+  return updatePlacement(item, { pinned: !item.session.pinned });
+}
+
+export function moveToConversations(item: ScopedSession) {
+  return updatePlacement(item, { pinned: item.session.pinned, moveToConversations: true });
+}
+
+async function updatePlacement(
+  item: ScopedSession,
+  placement: Pick<ServiceMethods['agent']['metadata']['input'], 'pinned' | 'moveToConversations'>,
+): Promise<boolean> {
   const { rootId } = item;
   const generation = activeHostInfo(rootId)?.generation;
   try {
@@ -987,7 +1176,7 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
         expectedRevision: item.session.revision,
         title: item.session.title,
         labels: item.session.labels ?? [],
-        pinned: !item.session.pinned,
+        ...placement,
       },
       { rootId, generation },
     );
@@ -1075,7 +1264,7 @@ function changeRejection(
 
 export async function deleteSession(
   item: ScopedSession,
-  confirm: (title: string, computer: string) => Promise<boolean>,
+  confirm: (title: string, computer: string, generation: number) => Promise<RemovalChoice>,
 ) {
   const { rootId, hostName } = item;
   const generation = activeHostInfo(rootId)?.generation;
@@ -1085,14 +1274,15 @@ export async function deleteSession(
   }
   const { id, title, revision } =
     pendingHeads()[rootId]?.page.sessions.find((s) => s.id === item.session.id) ?? item.session;
-  if (!(await confirm(title, hostName))) return;
+  const remove = await confirm(title, hostName, generation);
+  if (!remove) return;
 
   let res: SessionChange['output'] | undefined;
   try {
     res = await submitSessionChange(rootId, generation, {
       sessionId: id,
       expectedRevision: revision,
-      action: 'remove',
+      ...remove(item.key),
     });
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
@@ -1127,7 +1317,7 @@ export async function editCatalogSession(
     generation: number;
     session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
   },
-  action: SessionChange['input']['action'] | { path: string },
+  change: Omit<SessionChange['input'], 'sessionId' | 'expectedRevision'> | { path: string },
 ): Promise<'changed' | 'unchanged'> {
   const sessionId = session.id;
   const expectedRevision = session.revision;
@@ -1143,7 +1333,7 @@ export async function editCatalogSession(
     if (head.sessionId === sessionId) throw new Error(tr('Baka can’t be edited in bulk.'));
   }
   // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
-  if (typeof action !== 'string' && session.workspace.path === action.path) {
+  if ('path' in change && session.workspace.path === change.path) {
     const { session: live } = await hostQuery<{ session: AgentSession }>(
       'agent',
       'observe',
@@ -1151,18 +1341,19 @@ export async function editCatalogSession(
       rootId,
       generation,
     );
-    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+    if (live.revision !== expectedRevision || live.workspace.path !== change.path)
       throw new Error(tr('Refresh and try again.'));
     return 'unchanged';
   }
-  const deleting = action === 'remove';
+  const action = 'action' in change ? change.action : undefined;
+  const deleting = action === 'remove' || action === 'remove_keep_members';
   let result: SessionChange['output'] | WorkspaceChange['output'];
   try {
-    if (typeof action === 'string') {
+    if ('action' in change) {
       const lifecycle = await submitSessionChange(rootId, generation, {
         sessionId,
         expectedRevision,
-        action,
+        ...change,
       });
       if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
         return 'changed';
@@ -1178,7 +1369,7 @@ export async function editCatalogSession(
       result = await hostMutate<WorkspaceChange['output']>(
         'agent',
         'changeSessionWorkspace',
-        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { sessionId, expectedRevision, path: change.path } satisfies WorkspaceChange['input'],
         { rootId, generation },
       );
       if (result.kind === 'changed') return 'changed';
@@ -1281,6 +1472,14 @@ export const scopedJoinedRooms = computed(() =>
   }),
 );
 
+export function joinedRoomForMember(rootId: string, membershipId: string) {
+  const group = joinedByHost()[rootId];
+  if (!group || !('rooms' in group) || activeHostInfo(rootId)?.generation !== group.generation)
+    return;
+  const room = group.rooms.find((r) => r.membershipId === membershipId);
+  if (room) return { room: { rootId, ...room }, computer: group.computer };
+}
+
 export async function refreshJoinedRooms(rootId: string) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
@@ -1370,6 +1569,7 @@ export async function spawnRoomMember(
   const path = room.session.workspace?.path;
   try {
     const created = await createHostSession({
+      homeRoom: { kind: 'local', roomSessionId: room.session.id },
       rootId: room.rootId,
       generation,
       operationId,
@@ -1413,6 +1613,8 @@ export async function createHostSession(params: {
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
   role?: string | null;
+  homeRoom?: ServiceMethods['agent']['create']['input']['homeRoom'];
+  guestAgent?: boolean;
   roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
   backend?: AgentBackendPreference | null;
 }): Promise<ScopedSession> {
@@ -1422,6 +1624,8 @@ export async function createHostSession(params: {
     {
       incognito: false,
       kind: params.kind,
+      ...(params.homeRoom && { homeRoom: params.homeRoom }),
+      ...(params.guestAgent && { guestAgent: true }),
       role: params.role ?? null,
       roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
@@ -1507,6 +1711,7 @@ export function startSessionsStore() {
     for (const sub of activeSubscriptions.values()) {
       sub.stopCatalog?.setAvailable(available);
       sub.stopBaka.setAvailable(available);
+      sub.stopBakaWork.setAvailable(available);
     }
   });
 
@@ -1520,6 +1725,7 @@ export function startSessionsStore() {
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
       sub.stopBaka();
+      sub.stopBakaWork();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -1535,6 +1741,8 @@ export function startSessionsStore() {
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(bakasByHost, saved);
+    pruneForgottenHosts(bakaWorkItemsByHost, saved);
+    pruneForgottenHosts(knownBakaSessionsByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
       host,
@@ -1558,12 +1766,29 @@ export function startSessionsStore() {
           { limit: 0 },
           (outbox) => {
             sub.bakaRequest = undefined;
+            rememberHostBakaSession(rootId, outbox.sessionId);
+            rememberHostBakaSession(rootId, outbox.activeSessionId);
             bakasByHost.update((prev) => ({
               ...prev,
               [rootId]: bakaHead(prev[rootId], outbox, generation),
             }));
           },
           (cause) => console.warn('Could not watch Baka outbox', cause),
+        ),
+        stopBakaWork: watchHost<BakaWorkItemsSnapshot>(
+          rootId,
+          generation,
+          'bakaWork:' + rootId + ':' + ++subSeq,
+          'watchBakaWorkItems',
+          {},
+          (snapshot) => {
+            sub.bakaWorkRequest = undefined;
+            recordBakaWorkSnapshot(rootId, generation, snapshot, 'watch');
+          },
+          (cause) => {
+            recordBakaWorkError(rootId, generation, cause, 'watch');
+            console.warn('Could not watch Baka work items', cause);
+          },
         ),
       };
       activeSubscriptions.set(rootId, sub);

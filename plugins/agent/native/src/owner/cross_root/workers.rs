@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use maka_agent_facts::durable::RunId;
 use maka_agent_state::{
     cross_root::{PublishWork, WorkRoute, WorkRoutes, WorkTarget},
     session_catalog::SessionProgress,
@@ -90,24 +91,19 @@ impl Owner {
         )?)
     }
 
-    pub(in crate::owner) async fn archive_remote_worker(
+    pub(in crate::owner) fn archive_remote_worker(
         &self,
         member: &WorkMemberRef,
         manager: &str,
         binding_id: Uuid,
-    ) -> Result<(), String> {
-        let request = Uuid::new_v4();
-        self.call_root(
-            request,
-            self.work_operation(
-                member,
-                manager,
-                request,
-                WorkBinding::Archive { binding_id },
-            )?,
-        )
-        .await
-        .map_err(|e| e.to_string())?
+        run: RunId,
+    ) -> Result<Outgoing, String> {
+        outgoing(self.work_operation(
+            member,
+            manager,
+            Uuid::new_v4(),
+            WorkBinding::Archive { binding_id, run },
+        )?)
     }
 
     pub(super) async fn receive_work_binding(
@@ -128,7 +124,7 @@ impl Owner {
             root: inbox.source_root.clone(),
             binding_id: match binding {
                 WorkBinding::Bind => inbox.op_id,
-                WorkBinding::Archive { binding_id } | WorkBinding::Unbind { binding_id } => {
+                WorkBinding::Archive { binding_id, .. } | WorkBinding::Unbind { binding_id } => {
                     binding_id
                 }
             },
@@ -160,8 +156,25 @@ impl Owner {
                 }
                 None
             }
-            WorkBinding::Archive { .. } => {
+            WorkBinding::Archive { run, .. } => {
                 let target = writer.query(target).await.map_err(|e| e.to_string())?;
+                let check = Operation {
+                    op_id: Uuid::new_v4(),
+                    source_root: self.data_source.state_domain.clone(),
+                    target_root: inbox.source_root.clone(),
+                    hop_count: 0,
+                    action: Action::CheckWorkArchive {
+                        worker_session_id: target.session.clone(),
+                        archive_id: inbox.op_id,
+                    },
+                };
+                if !self
+                    .call_root::<bool>(Uuid::new_v4(), check)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(NativeMutation::Returned(Value::Null));
+                }
                 let record = self
                     .canonical_catalog()?
                     .record(&target.session)
@@ -169,14 +182,12 @@ impl Owner {
                     .map_err(|e| e.to_string())?
                     .ok_or("agent_session_unavailable")?;
                 let input = ChangeSession {
+                    confirmed_member_ids: Vec::new(),
                     session_id: target.session.clone(),
                     expected_revision: record.metadata.revision,
                     action: SessionAction::Archive,
                 };
-                let archive = WorkArchive {
-                    target,
-                    inbox: inbox.clone(),
-                };
+                let archive = WorkArchive { run, target, inbox };
                 return match self.prepare_work_archive(input, archive).await? {
                     NativeMutation::Commit {
                         value: SessionChanged::Changed { session },
@@ -185,9 +196,8 @@ impl Owner {
                         value: archive_receipt(),
                         change,
                     }),
-                    NativeMutation::Returned(value) => {
-                        let reason = serde_json::to_string(&value).map_err(|e| e.to_string())?;
-                        settle(&writer, inbox, &Err::<(), _>(reason), None, None)
+                    NativeMutation::Returned(rejection) => {
+                        Err(serde_json::to_string(&rejection).map_err(|e| e.to_string())?)
                     }
                     _ => Err("cross_root_worker_archive_failed".into()),
                 };
@@ -213,6 +223,7 @@ fn archive_receipt() -> Value {
 }
 
 pub(in crate::owner) struct WorkArchive {
+    pub(in crate::owner) run: RunId,
     target: WorkTarget,
     inbox: Inbox,
 }

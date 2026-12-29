@@ -1028,6 +1028,7 @@ impl Owner {
                     &StoredSessionConfiguration {
                         incognito: source.configuration.incognito,
                         parent_session_id: Some(job.baka.clone()),
+                        home_room: None,
                         backend: Some(BackendPreference::model(
                             job.approval.model.clone(),
                             job.approval.thinking_level,

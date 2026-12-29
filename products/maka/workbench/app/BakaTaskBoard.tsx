@@ -17,18 +17,28 @@
  * under the License.
  */
 
-import { computed, type JSX, List, platform, reduceMotion, Scroll, signal, Text, View } from 'nsh';
+import { computed, List, platform, reduceMotion, signal, Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
-import { LoadingIndicator } from './Loading';
-import { BakaComputer, handoffLabel } from './BakaTaskHeader';
+import { handoffLabel } from './BakaTaskHeader';
 import type { BakaWorkbench, WorkItem } from './bakaWorkbench';
 import {
-  type Attention,
-  attentionItems,
+  BOARD_WORK_BUCKETS,
+  buildWorkListModel,
   canHandOff,
+  groupWorkItems,
   sameSession,
+  SIDEBAR_WORK_BUCKETS,
+  type WorkBucket,
+  type WorkBucketGroups,
+  type WorkListModel,
+  distinctWorkItemPreview,
+  type WorkListRow,
+  workItemPreview,
+  workItemTooltip,
   workRef,
 } from './bakaWorkbenchCore';
+import { SidebarStatusDot, type SidebarStatusKind } from './SidebarStatusDot';
+import { sidebarRowHeight } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { CARD_GAP, CONTROL_RADIUS } from './sideCardLayout';
@@ -40,8 +50,7 @@ import {
   DisclosureChevron,
   floatingStyle,
   fontSizes,
-  fontWeights,
-  IconButton,
+  isTouchIdiom,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -50,27 +59,25 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sectionHeaderTextStyle,
   sidebarLabelStyle,
   sidebarSelectedRowStyle,
-  sectionHeaderTextStyle,
   singleLineText,
+  stateLayer,
   textTooltip,
-  ViewSegment,
-  ViewSegmentGroup,
 } from './ui';
 import { ContextMenu } from './Workbench';
 
 const sections = {
-  needs_you: { label: () => tr('Needs you'), color: () => C.warning },
-  in_progress: { label: () => tr('In progress'), color: () => C.accent },
-  to_review: { label: () => tr('To review'), color: () => C.success },
-  accepted: { label: () => tr('Done'), color: () => C.muted },
-} satisfies Record<WorkItem['bucket'], { label(): string; color(): string }>;
-const buckets = Object.keys(sections) as WorkItem['bucket'][];
+  needs_you: { label: () => tr('Needs you') },
+  in_progress: { label: () => tr('In progress') },
+  done: { label: () => tr('Done') },
+} satisfies Record<WorkBucket, { label(): string }>;
+
 const boardRowHeight = 36;
-const compactRowHeight = 32;
-const headerHeight = 32;
-const emptyRowStyle = { height: compactRowHeight, pointerEvents: 'none' } as const;
+const boardSubtitleRowHeight = 44;
+const boardHeaderHeight = 32;
+const compactSubtitleExtra = 12;
 const rowStyle = () => ({
   flexDirection: 'row' as const,
   alignItems: 'center' as const,
@@ -78,6 +85,52 @@ const rowStyle = () => ({
   gap: 8,
   borderRadius: radius(CONTROL_RADIUS),
 });
+
+function hasExternalComputers(work: BakaWorkbench, item: WorkItem): boolean {
+  const manager = work.managerRootId();
+  const managerOnline = work.online(manager);
+  for (const member of item.members) {
+    if (!managerOnline || member.rootId !== manager) return true;
+  }
+  return false;
+}
+
+function hasBoardSubtitle(work: BakaWorkbench, item: WorkItem): boolean {
+  return (
+    hasExternalComputers(work, item) ||
+    Boolean(distinctWorkItemPreview(item.title, workItemPreview(item)))
+  );
+}
+
+function sidebarItemHeight(work: BakaWorkbench, item: WorkItem): number {
+  const base = sidebarRowHeight();
+  return hasExternalComputers(work, item) ? base + compactSubtitleExtra : base;
+}
+
+function bucketHeaderKind(bucket: WorkBucket): SidebarStatusKind {
+  switch (bucket) {
+    case 'in_progress':
+      return 'working';
+    case 'needs_you':
+      return 'waiting';
+    case 'done':
+      return 'muted';
+  }
+}
+
+export function estimateSidebarWorkContentHeight(
+  rows: readonly WorkListRow[],
+  work: BakaWorkbench,
+): number {
+  const header = sidebarRowHeight();
+  let height = 0;
+  for (const row of rows) {
+    if (row.kind === 'header') height += header;
+    else if (row.kind === 'placeholder') height += sidebarItemHeight(work, row.previous);
+    else height += sidebarItemHeight(work, row.item);
+  }
+  return height;
+}
 
 function Action(props: {
   icon: Parameters<typeof Icon>[0]['name'];
@@ -103,9 +156,16 @@ function Action(props: {
   );
 }
 
-function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boolean }) {
+function TaskRow(props: {
+  work: BakaWorkbench;
+  item(): WorkItem;
+  compact?: boolean;
+  visible?: () => boolean;
+}) {
   const { work, item } = props;
+  const titleLines = props.compact ? 1 : 2;
   const clipped = signal(false);
+  const computerClipped = signal(false);
   const selected = computed(
     () =>
       work.active() &&
@@ -138,14 +198,19 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
   const hasActiveMember = computed(() => item().members.some((member) => !member.archived));
   const membersAvailable = computed(() => canHandOff(item(), work.online));
   const handoff = () => work.enabled() && membersAvailable();
-  const canAccept = () => item().bucket === 'to_review';
-  const canMute = () => item().bucket === 'needs_you' || item().mutedNeedsYou;
-  const canManage = () =>
-    work.enabled() && canOpen() && (hasActiveMember() || canAccept() || canMute());
+  const canMute = () => item().bucket === 'needs_you' && work.enabled();
+  const canManage = () => canMute() || hasActiveMember() || membersAvailable() || handoff();
+  const failed = () => item().members.some((member) => member.failed);
   const status = () => sections[item().bucket];
-  const failed = computed(
-    () => item().bucket === 'needs_you' && item().members.some((member) => member.failed),
-  );
+  const preview = computed(() => workItemPreview(item()));
+  const distinctPreview = () => distinctWorkItemPreview(item().title, preview());
+  const boardPreview = () => (!props.compact && !computers() ? distinctPreview() : undefined);
+  const statusKind = (): SidebarStatusKind => {
+    if (item().bucket === 'done') return 'done';
+    if (failed()) return 'failed';
+    return bucketHeaderKind(item().bucket);
+  };
+
   return (
     <ContextMenu
       disabled={!canManage() && beside() === null}
@@ -159,7 +224,15 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
           focusable
           accessibilityLabel={`${rowTitle()}, ${status().label()}`}
           accessibilityState={{ selected: selected() }}
-          tooltip={textTooltip(() => (clipped() || computers() ? rowTitle() : undefined))}
+          tooltip={textTooltip(() =>
+            workItemTooltip({
+              title: item().title,
+              rowTitle: rowTitle(),
+              clipped: clipped() || (Boolean(computers()) && computerClipped()),
+              hasComputers: Boolean(computers()),
+              preview: preview(),
+            }),
+          )}
           onPress={({ modifiers }) => {
             if (modifiers.alt) openBeside();
             else work.openItem(item());
@@ -169,7 +242,10 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
           activeStyle={quietActiveStyle()}
           style={{
             ...rowStyle(),
-            height: props.compact ? compactRowHeight : boardRowHeight,
+            paddingStart: props.compact ? 14 : 8,
+            ...(props.compact
+              ? { height: sidebarItemHeight(work, item()) }
+              : { minHeight: boardRowHeight, paddingVertical: 6 }),
             ...(selected()
               ? props.compact
                 ? sidebarSelectedRowStyle()
@@ -178,78 +254,57 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
           }}
         >
           <View accessibilityElementsHidden style={{ width: 15, alignItems: 'center' }}>
-            <If
-              when={item().bucket === 'accepted'}
-              else={
-                <If
-                  when={item().bucket === 'in_progress' && !reduceMotion()}
-                  else={
-                    <View
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: 4,
-                        backgroundColor: status().color(),
-                      }}
-                    />
-                  }
-                >
-                  <LoadingIndicator size={13} label={status().label()} color={status().color()} />
-                </If>
-              }
-            >
-              <Icon name="check" size={14} color={C.muted} />
-            </If>
+            <SidebarStatusDot
+              testID={`${props.compact ? 'sidebar' : 'board'}-task-status-${item().id}`}
+              kind={statusKind}
+              pulse={() => item().bucket === 'in_progress'}
+              visible={props.visible}
+            />
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text
               onTextLayout={({ lines }) =>
                 clipped.set(
-                  lines.length > 1 ||
-                    (lines.length === 1 && lines[0].text.trimEnd() !== item().title.trimEnd()),
+                  lines.length > titleLines ||
+                    lines
+                      .map((line) => line.text)
+                      .join('')
+                      .replace(/\s/g, '') !== item().title.replace(/\s/g, ''),
                 )
               }
               style={{
                 ...sidebarLabelStyle,
-                ...singleLineText,
+                numberOfLines: titleLines,
+                textOverflow: 'ellipsis',
                 color: !canOpen()
                   ? C.muted
-                  : !props.compact && failed()
+                  : failed()
                     ? C.danger
-                    : item().bucket === 'accepted'
+                    : item().bucket === 'done'
                       ? C.secondary
                       : C.text,
               }}
             >
               {item().title}
             </Text>
-            <If when={!!computers()}>
+            <If when={!!computers() || !!boardPreview()}>
               <Text
+                onTextLayout={({ lines }) =>
+                  computerClipped.set(
+                    lines.length > 1 || lines[0]?.text.trimEnd() !== computers().trimEnd(),
+                  )
+                }
                 style={{
                   ...singleLineText,
                   lineHeight: 14,
                   fontSize: fontSizes.caption,
-                  color: canOpen() ? C.secondary : C.warning,
+                  color: computers() ? (canOpen() ? C.secondary : C.warning) : C.muted,
                 }}
               >
-                {computers()}
+                {computers() || boardPreview()}
               </Text>
             </If>
           </View>
-          <If when={props.compact}>
-            <Text
-              style={{
-                ...singleLineText,
-                maxWidth: 68,
-                flexShrink: 1,
-                textAlign: 'right',
-                fontSize: fontSizes.small,
-                color: failed() ? C.danger : status().color(),
-              }}
-            >
-              {status().label()}
-            </Text>
-          </If>
           <If when={!props.compact && item().members.length > 1}>
             <Text
               style={{ fontSize: fontSizes.small, fontVariant: ['tabular-nums'], color: C.muted }}
@@ -286,9 +341,6 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
       <If when={(beside() !== null || handoff()) && canManage()}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
-      <If when={canAccept()}>
-        <Action icon="check" label={tr('Mark as done')} select={() => work.accept(item())} />
-      </If>
       <If when={hasActiveMember()}>
         <Action
           icon="conversation"
@@ -312,281 +364,322 @@ function TaskRow(props: { work: BakaWorkbench; item(): WorkItem; compact?: boole
 }
 
 function GroupHeader(props: {
+  bucket: WorkBucket;
   label: string;
   count: number;
-  color?: string;
-  open?: boolean;
-  toggle?(): void;
+  open: boolean;
+  compact?: boolean;
+  visible?: () => boolean;
+  surface: 'chrome' | 'card';
+  toggle(): void;
 }) {
+  const rowHeight = () => (props.compact ? sidebarRowHeight() : boardHeaderHeight);
+  const chevronSize = () => (props.compact ? 11 : 12);
+  const headerLabel = () => tr('{label} ({count})', { label: props.label, count: props.count });
   return (
     <View
-      role={props.toggle ? 'button' : 'header'}
-      focusable={!!props.toggle}
-      accessibilityLabel={`${props.label} (${props.count})`}
-      accessibilityState={props.toggle ? { expanded: props.open } : undefined}
-      onPress={props.toggle}
-      focusStyle={quietFocusStyle()}
-      hoverStyle={props.toggle ? quietHoverStyle() : undefined}
-      style={{ ...rowStyle(), gap: 6, height: headerHeight }}
+      style={{
+        height: rowHeight(),
+        backgroundColor: props.surface === 'chrome' ? C.chrome : C.card,
+        justifyContent: 'center',
+      }}
     >
-      <View style={{ width: 12, alignItems: 'center' }}>
-        <If
-          when={!!props.toggle}
-          else={
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: props.color }} />
-          }
-        >
+      <Button
+        accessibilityLabel={headerLabel()}
+        expanded={props.open}
+        onPress={props.toggle}
+        surface={props.surface === 'chrome' ? 'subtle' : 'quiet'}
+        focusStyle={quietFocusStyle()}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: rowHeight(),
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingStart: props.compact ? 14 : 8,
+          paddingEnd: 6,
+          gap: 6,
+          borderRadius: radius(CONTROL_RADIUS),
+        }}
+      >
+        <View accessibilityElementsHidden style={{ width: 12, alignItems: 'center' }}>
           <If
             when={reduceMotion()}
-            else={<DisclosureChevron open={!!props.open} size={12} color={C.muted} />}
+            else={<DisclosureChevron open={props.open} size={chevronSize()} color={C.muted} />}
           >
-            <Icon name={props.open ? 'down' : 'right'} size={12} color={C.muted} />
+            <Icon name={props.open ? 'down' : 'right'} size={chevronSize()} color={C.muted} />
           </If>
-        </If>
-      </View>
-      <Text
-        style={{
-          ...sectionHeaderTextStyle(),
-          ...singleLineText,
-          flex: 1,
-        }}
-      >
-        {props.label}
-      </Text>
-      <Text style={{ fontSize: fontSizes.small, fontVariant: ['tabular-nums'], color: C.muted }}>
-        {String(props.count)}
-      </Text>
-    </View>
-  );
-}
-
-export function BakaTaskBoard(props: {
-  work: BakaWorkbench;
-  close(): void;
-  discoveries(): JSX.Element;
-  newDiscovery?(): boolean;
-  canLeave?(): boolean;
-}) {
-  const { work } = props;
-  const name = () => work.appearance().displayName || tr('Baka');
-  const discovery = signal(false);
-  const doneOpen = signal(false);
-  const toggleDone = () => {
-    animateDisclosure();
-    doneOpen.set(!doneOpen());
-  };
-  const groups = computed(() => {
-    const result: Record<WorkItem['bucket'], WorkItem[]> = {
-      needs_you: [],
-      in_progress: [],
-      to_review: [],
-      accepted: [],
-    };
-    for (const item of work.items()) result[item.bucket].push(item);
-    return result;
-  });
-  const segment = { height: 28, flex: 1, minWidth: 0, alignItems: 'center' } as const;
-  const segmentText = {
-    ...singleLineText,
-    fontSize: fontSizes.small,
-    fontWeight: fontWeights.medium,
-  };
-  return (
-    <View style={{ flex: 1, minHeight: 0 }}>
-      <View
-        style={{
-          flexDirection: 'row',
-          paddingHorizontal: CARD_GAP,
-          paddingTop: CARD_GAP,
-          gap: CARD_GAP,
-          alignItems: 'center',
-        }}
-      >
-        <Icon name="queue" size={15} color={C.secondary} />
+        </View>
+        <SidebarStatusDot
+          testID={`${props.compact ? 'sidebar' : 'board'}-bucket-status-${props.bucket}`}
+          kind={() => bucketHeaderKind(props.bucket)}
+          pulse={() => props.bucket === 'in_progress' && !props.open && props.count > 0}
+          visible={props.visible}
+        />
         <Text
-          tooltip={textTooltip(name)}
+          role="header"
           style={{
-            ...sidebarLabelStyle,
+            ...sectionHeaderTextStyle(),
             ...singleLineText,
+            flex: 1,
             minWidth: 0,
-            flexShrink: 1,
-            color: C.text,
-            fontWeight: fontWeights.semibold,
           }}
         >
-          {name()}
+          {props.label}
         </Text>
-        <BakaComputer work={work} rootId={work.managerRootId()} />
-        <View style={{ flex: 1 }} />
-        <If when={!discovery()}>
-          <IconButton
-            icon="plus"
-            label={tr('New task')}
-            disabled={!work.canNewTask()}
-            onPress={work.newTask}
-          />
-        </If>
-        <IconButton icon="close" label={tr('Close')} onPress={props.close} />
-      </View>
-      <View style={{ padding: CARD_GAP }}>
-        <ViewSegmentGroup accessibilityLabel={tr('Tasks and discovery')}>
-          <ViewSegment
-            label={tr('Tasks')}
-            style={segment}
-            textStyle={segmentText}
-            selected={!discovery()}
-            onPress={() => {
-              if (discovery() && props.canLeave?.() !== false) discovery.set(false);
-            }}
-          />
-          <ViewSegment
-            label={tr('Discovery')}
-            style={segment}
-            textStyle={segmentText}
-            selected={discovery()}
-            onPress={() => discovery.set(true)}
-          />
-          <If when={props.newDiscovery?.()}>
-            <View
-              style={{
-                position: 'absolute',
-                end: 10,
-                top: 7,
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: C.accent,
-                pointerEvents: 'none',
-              }}
-            />
-          </If>
-        </ViewSegmentGroup>
-      </View>
-      <If when={!discovery()} else={props.discoveries()}>
-        <Scroll
-          style={{ flex: 1, minHeight: 0 }}
-          contentStyle={{ paddingHorizontal: CARD_GAP, paddingBottom: CARD_GAP, gap: CARD_GAP }}
-          fadingEdgeLength={12}
+        <Text
+          style={{
+            fontSize: fontSizes.small,
+            fontVariant: ['tabular-nums'],
+            color: C.muted,
+          }}
         >
-          <If when={!work.items().length}>
-            <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
-              {tr('Tasks {name} is tracking appear here.', { name: name() })}
-            </Text>
-          </If>
-          <Each of={buckets} key={(bucket) => bucket}>
-            {(bucket) => {
-              const done = bucket() === 'accepted';
-              const section = sections[bucket()];
-              const items = () => groups()[bucket()];
-              return (
-                <If when={items().length > 0}>
-                  <View>
-                    <GroupHeader
-                      label={section.label()}
-                      color={section.color()}
-                      count={items().length}
-                      open={doneOpen()}
-                      toggle={done ? toggleDone : undefined}
-                    />
-                    <If when={!done || doneOpen()}>
-                      <List
-                        viewport="parent"
-                        each={items()}
-                        keyExtractor={(item) => item.id}
-                        estimatedItemSize={boardRowHeight}
-                      >
-                        {(item) => (
-                          <Each of={[item()]} key={(row) => row.id}>
-                            {(row) => <TaskRow work={work} item={row} />}
-                          </Each>
-                        )}
-                      </List>
-                    </If>
-                  </View>
-                </If>
-              );
-            }}
-          </Each>
-        </Scroll>
-      </If>
+          {String(props.count)}
+        </Text>
+      </Button>
     </View>
   );
 }
 
-function BoardLink(props: { label: string; open(): void }) {
+function WorkBucketList(props: {
+  work: BakaWorkbench;
+  model(): WorkListModel;
+  collapsed(): ReadonlySet<WorkBucket>;
+  toggleBucket(bucket: WorkBucket): void;
+  compact?: boolean;
+  visible?: () => boolean;
+  surface: 'chrome' | 'card';
+  style?: Record<string, unknown>;
+  contentStyle?: Record<string, unknown>;
+  scrollbarInset?: { left?: number; right?: number };
+}) {
   return (
-    <Button
-      accessibilityLabel={props.label}
-      onPress={props.open}
-      surface="subtle"
-      style={{ ...rowStyle(), height: compactRowHeight }}
+    <List
+      each={props.model().rows}
+      keyExtractor={(row) => row.key}
+      stickyHeaderIndices={props.model().stickyHeaderIndices}
+      estimatedItemSize={props.compact ? sidebarRowHeight() : boardRowHeight}
+      style={props.style}
+      contentStyle={props.contentStyle}
+      scrollbarInset={props.scrollbarInset}
+      fadingEdgeLength={{ end: 12 }}
     >
-      <Text
-        style={{
-          ...sidebarLabelStyle,
-          ...singleLineText,
-          flex: 1,
-          color: C.secondary,
-          fontVariant: ['tabular-nums'],
-        }}
-      >
-        {props.label}
-      </Text>
-      <Icon name="right" size={12} color={C.muted} />
-    </Button>
+      {(row) => (
+        <Each of={[row()]} key={(entry) => entry.key}>
+          {(entry) => {
+            const kind = entry().kind;
+            if (kind === 'header') {
+              const bucket = (entry() as Extract<WorkListRow, { kind: 'header' }>).bucket;
+              const section = sections[bucket];
+              const count = () => {
+                const current = entry();
+                return current.kind === 'header' ? current.count : 0;
+              };
+              const open = () => !props.collapsed().has(bucket);
+              return (
+                <GroupHeader
+                  bucket={bucket}
+                  label={section.label()}
+                  count={count()}
+                  open={open()}
+                  compact={props.compact}
+                  visible={props.visible}
+                  surface={props.surface}
+                  toggle={() => props.toggleBucket(bucket)}
+                />
+              );
+            }
+            if (kind === 'placeholder') {
+              const previous = () =>
+                (entry() as Extract<WorkListRow, { kind: 'placeholder' }>).previous;
+              const placeholderHeight = () =>
+                props.compact
+                  ? sidebarItemHeight(props.work, previous())
+                  : hasBoardSubtitle(props.work, previous())
+                    ? boardSubtitleRowHeight
+                    : boardRowHeight;
+              return <View style={{ height: placeholderHeight(), pointerEvents: 'none' }} />;
+            }
+            const itemBucket = () => (entry() as Extract<WorkListRow, { kind: 'item' }>).bucket;
+            return (
+              <TaskRow
+                work={props.work}
+                item={() => (entry() as Extract<WorkListRow, { kind: 'item' }>).item}
+                compact={props.compact}
+                visible={() => (props.visible?.() ?? true) && !props.collapsed().has(itemBucket())}
+              />
+            );
+          }}
+        </Each>
+      )}
+    </List>
   );
 }
 
-export function BakaAttention(props: { work: BakaWorkbench; hovered(): boolean }) {
+export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => boolean }) {
   const { work } = props;
-  const attention = computed<Attention>((previous) =>
-    attentionItems(work.items(), props.hovered() ? previous : undefined),
-  );
-  const open = signal(true);
-  const toggle = () => {
+  const name = () => work.appearance().displayName || tr('Baka');
+  const toggleBucket = (bucket: WorkBucket) => {
     animateDisclosure();
-    open.set(!open());
+    work.toggleBoardBucket(bucket);
   };
+  const groups = computed(() => groupWorkItems(work.items()));
+  const model = computed(() =>
+    buildWorkListModel(groups(), BOARD_WORK_BUCKETS, work.boardCollapsedBuckets()),
+  );
   return (
-    <If when={attention().items.length || attention().links.length}>
-      <View style={{ marginTop: 8 }}>
-        <If
-          when={attention().count}
-          else={<View style={{ height: headerHeight, pointerEvents: 'none' }} />}
+    <If
+      when={model().rows.length > 0}
+      else={
+        <View style={{ flex: 1, minHeight: 0, paddingHorizontal: CARD_GAP }}>
+          <Text style={{ ...captionTextStyle, padding: CARD_GAP, color: C.muted }}>
+            {tr('Tasks {name} is tracking appear here.', { name: name() })}
+          </Text>
+        </View>
+      }
+    >
+      <WorkBucketList
+        work={work}
+        model={model}
+        collapsed={work.boardCollapsedBuckets}
+        toggleBucket={toggleBucket}
+        visible={props.visible}
+        surface="card"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingHorizontal: CARD_GAP, paddingBottom: CARD_GAP }}
+      />
+    </If>
+  );
+}
+
+export function createSidebarWorkSection(
+  work: BakaWorkbench,
+  hovered: () => boolean,
+  sidebarVisible: () => boolean = () => true,
+) {
+  const groups = computed(
+    (previous?: WorkBucketGroups & { collapsed: ReadonlySet<WorkBucket> }) => {
+      const collapsed = work.sidebarCollapsedBuckets();
+      const held = hovered() && previous?.collapsed === collapsed ? previous : undefined;
+      return { ...groupWorkItems(work.items(), held), collapsed };
+    },
+  );
+  const model = computed(() =>
+    buildWorkListModel(groups(), SIDEBAR_WORK_BUCKETS, work.sidebarCollapsedBuckets()),
+  );
+  const visible = () => model().rows.length > 0;
+  const expanded = () => !work.sidebarTasksCollapsed();
+  const headerHeight = () => sidebarRowHeight();
+  const contentHeight = () => estimateSidebarWorkContentHeight(model().rows, work);
+  const toggleSection = () => {
+    animateDisclosure();
+    work.toggleSidebarTasks();
+  };
+  const boardOpen = () =>
+    work.active() && work.isBakaSelected() && work.panel.current() === 'tasks';
+  const boardLabel = () => (boardOpen() ? tr('Close task board') : tr('Open task board'));
+  const toggleBucket = (bucket: WorkBucket) => {
+    animateDisclosure();
+    work.toggleSidebarBucket(bucket);
+  };
+  const render = (options: {
+    contentHeight(): number;
+    contentStyle?: () => Record<string, unknown> | undefined;
+    scrollbarInset?: () => { left?: number; right?: number } | undefined;
+    listMarginEnd?: number;
+  }) => (
+    <If when={visible()}>
+      <View testID="sidebar-tasks-section" style={{ flexShrink: 0, minHeight: 0 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            height: headerHeight(),
+            gap: 2,
+          }}
         >
-          <GroupHeader
-            label={tr('Tasks')}
-            count={attention().count}
-            open={open()}
-            toggle={toggle}
-          />
-        </If>
-        <If when={open()}>
-          <Each of={attention().items} key={(item, index) => item?.id ?? index}>
-            {(item) => (
-              <If when={item()} else={<View style={emptyRowStyle} />}>
-                {(row) => <TaskRow work={work} item={row} compact />}
-              </If>
-            )}
-          </Each>
-          <Each of={attention().links} key="index">
-            {(link) => (
-              <If when={link()} else={<View style={emptyRowStyle} />}>
-                {(row) => (
-                  <BoardLink
-                    label={
-                      row().kind === 'more'
-                        ? tr('{count} more', { count: row().count })
-                        : tr('In progress ({count})', { count: row().count })
-                    }
-                    open={work.openBoard}
-                  />
-                )}
-              </If>
-            )}
-          </Each>
+          <Button
+            accessibilityLabel={tr('Tasks')}
+            expanded={expanded()}
+            onPress={toggleSection}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: headerHeight(),
+              flexDirection: 'row',
+              alignItems: 'center',
+              paddingHorizontal: 8,
+              gap: 6,
+              borderRadius: radius(CONTROL_RADIUS),
+            }}
+            surface="subtle"
+            focusStyle={quietFocusStyle()}
+          >
+            <DisclosureChevron open={expanded()} size={12} color={C.muted} />
+            <Text
+              role="header"
+              style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
+            >
+              {tr('Tasks')}
+            </Text>
+          </Button>
+          <Button
+            pressScale="icon"
+            accessibilityLabel={boardLabel()}
+            tooltip={textTooltip(boardLabel)}
+            selected={boardOpen()}
+            expanded={boardOpen()}
+            onPress={work.openBoard}
+            style={{
+              width: isTouchIdiom() ? headerHeight() : 26,
+              height: isTouchIdiom() ? headerHeight() : 26,
+              borderRadius: radius(CONTROL_RADIUS),
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+              backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
+            }}
+            hoverStyle={
+              boardOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+            }
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon
+              name="inspector"
+              size={14}
+              color={boardOpen() ? C.accentText : C.muted}
+              filled={boardOpen()}
+            />
+          </Button>
+        </View>
+        <If when={expanded() && model().rows.length > 0}>
+          <View
+            testID="sidebar-tasks-list"
+            style={{ height: options.contentHeight(), minHeight: 0 }}
+          >
+            <WorkBucketList
+              work={work}
+              model={model}
+              collapsed={work.sidebarCollapsedBuckets}
+              toggleBucket={toggleBucket}
+              compact
+              visible={() => sidebarVisible() && expanded()}
+              surface="chrome"
+              style={{ flex: 1, minHeight: 0, marginEnd: options.listMarginEnd ?? 0 }}
+              contentStyle={options.contentStyle?.()}
+              scrollbarInset={options.scrollbarInset?.()}
+            />
+          </View>
         </If>
       </View>
     </If>
   );
+  return {
+    visible,
+    expanded,
+    headerHeight,
+    contentHeight,
+    render,
+  };
 }

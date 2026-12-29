@@ -34,6 +34,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Popover, Tab } from 'nsh/base';
+import { RoomHomeLabel } from './RoomAgentLabels';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
@@ -135,7 +136,7 @@ export type AutomationsProps = {
   browserHeader(): BrowserHeader;
   titleSlot?(): JSX.Element | undefined;
   commands(): void;
-  openConversation(id: string): void;
+  openConversation(id: string, homeRoomSessionId?: string | null): void;
   registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
 };
 
@@ -508,6 +509,7 @@ function SessionPicker(props: {
     return choices().filter(
       (s) =>
         s.title.toLowerCase().includes(needle) ||
+        s.homeRoomTitle?.toLowerCase().includes(needle) ||
         workspaceLabel(s.workspace.path).toLowerCase().includes(needle),
     );
   });
@@ -588,7 +590,8 @@ function SessionPicker(props: {
               >
                 {current()?.title || tr('Choose a target conversation')}
               </Text>
-              <If when={current()?.workspace.path}>
+              <RoomHomeLabel title={() => current()?.homeRoomTitle} />
+              <If when={current()?.workspace.path && !current()?.homeRoomTitle}>
                 <Text
                   style={[
                     { ...captionTextStyle, color: C.muted, flexShrink: 0 },
@@ -668,6 +671,7 @@ function SessionPicker(props: {
                       {workspaceLabel(item().workspace.path)}
                     </Text>
                   </View>
+                  <RoomHomeLabel title={() => item().homeRoomTitle} />
                   <If when={selected()}>
                     <Icon name="check" color={C.accentText} size={14} />
                   </If>
@@ -2201,6 +2205,7 @@ function AutomationDetailPane(props: {
                 <Text style={{ ...bodyTextStyle, color: C.text }}>
                   {summary().sessionTitle || summary().sessionId}
                 </Text>
+                <RoomHomeLabel title={() => summary().homeRoomTitle} />
                 <If when={summary().workspacePath}>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
                     · {workspaceLabel(summary().workspacePath)}
@@ -2811,6 +2816,7 @@ export function Automations(props: AutomationsProps) {
     try {
       const result = await host.query('agent', 'list', {
         filter: 'all',
+        rootsOnly: false,
         position: afterCursor ? { kind: 'after', cursor: afterCursor } : { kind: 'start' },
       });
       if (!alive) return;
@@ -3539,6 +3545,7 @@ export function Automations(props: AutomationsProps) {
                           >
                             {item().title}
                           </Text>
+                          <RoomHomeLabel title={() => item().homeRoomTitle} />
                         </View>
                         <Text
                           style={[
@@ -3676,7 +3683,11 @@ export function Automations(props: AutomationsProps) {
                   onDuplicate={() => void openEditor('duplicate', current().id)}
                   onDelete={() => void handleDelete(current())}
                   onClearHistory={() => void handleClearHistory(current())}
-                  onOpenConversation={(id) => guardDirty(() => props.openConversation(id))}
+                  onOpenConversation={(id) => {
+                    const target = current();
+                    const home = id === target.sessionId ? target.homeRoomSessionId : undefined;
+                    guardDirty(() => props.openConversation(id, home));
+                  }}
                   onTestScript={(sid, src, tid) => void handleTestScript(sid, src, tid)}
                 />
               )}

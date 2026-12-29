@@ -1148,7 +1148,7 @@ impl Owner {
                 })
             )
         {
-            self.claim_completion_on_session_read(&session_id, &caller.session_id, run)
+            self.claim_completion_on_session_read(&session_id, caller, run)
                 .await
                 .map_err(humanize_agent_error)?;
         }
@@ -1643,6 +1643,8 @@ impl Owner {
         self.create_for_session_tool(
             Create {
                 layout: None,
+                home_room: None,
+                guest_agent: false,
                 baka_work_mode: input.work_mode,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
@@ -1800,6 +1802,7 @@ impl Owner {
             } = self
                 .join_room(
                     JoinRoom {
+                        new_agent: false,
                         uri,
                         name,
                         session_id: input.session_id,
@@ -1874,6 +1877,7 @@ impl Owner {
                     .metadata(
                         Metadata {
                             session_id,
+                            move_to_conversations: false,
                             expected_revision: rev,
                             title: new_title,
                             labels: new_labels,
@@ -1957,6 +1961,7 @@ impl Owner {
                 let res = self
                     .change_session(
                         ChangeSession {
+                            confirmed_member_ids: Vec::new(),
                             session_id,
                             expected_revision: rev,
                             action,

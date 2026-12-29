@@ -33,6 +33,14 @@ import {
   type Target,
 } from '../app/screens/chats/chatListSelection.ts';
 
+import {
+  agentLookupInput,
+  chatTabMembership,
+  catalogInput,
+  includeRoomAgents,
+  roomRemovalPlan,
+} from '../app/state/sessionCatalogCore.ts';
+
 function row(rootId: string, id: string, fields: Partial<Target['session']> = {}) {
   return {
     key: rootId + '::' + id,
@@ -62,6 +70,80 @@ const room = row('a', 'room', { kind: 'room' });
 const side = row('a', 'side', { branch: { side: true } });
 const child = row('a', 'child', { parentSessionId: 'shared' });
 const archived = row('b', 'archived', { archived: true });
+
+test('waiting is shown on the room in All and on the dedicated member in Pending', () => {
+  const member = { kind: 'agent', activity: 'waiting', archived: false, hasUnread: true } as const;
+  for (const homeRoom of [
+    { kind: 'local', roomSessionId: 'room' },
+    { kind: 'joined', membershipId: 'guest' },
+  ] as const) {
+    const agent = { ...member, homeRoom };
+    assert.deepEqual(chatTabMembership(agent, false), {
+      all: false,
+      attention: true,
+      unread: false,
+      room: false,
+    });
+    assert.equal(chatTabMembership(agent, true).all, true);
+  }
+  assert.deepEqual(chatTabMembership({ ...member, kind: 'room', hasUnread: false }, false), {
+    all: true,
+    attention: false,
+    unread: false,
+    room: true,
+  });
+  assert.deepEqual(chatTabMembership(member, false), {
+    all: true,
+    attention: true,
+    unread: true,
+    room: false,
+  });
+});
+
+test('an individually archived room agent remains visible for restore without a search', () => {
+  const member = {
+    kind: 'agent',
+    activity: 'idle',
+    homeRoom: { kind: 'local', roomSessionId: 'room' },
+    archived: true,
+    hasUnread: false,
+  } as const;
+  assert.equal(chatTabMembership(member, false).all, true);
+  assert.equal(chatTabMembership({ ...member, archived: false }, false).all, false);
+});
+
+test('search and Pending can surface a room agent without duplicating an already promoted chat', () => {
+  const promoted = row('a', 'agent');
+  const waiting = row('b', 'agent', { activity: 'waiting' });
+  const roots = [room, promoted];
+  assert.equal(catalogInput('all').rootsOnly, true);
+  assert.equal(catalogInput('needs_you').rootsOnly, false);
+  assert.equal(agentLookupInput('Agent').rootsOnly, false);
+  assert.equal(agentLookupInput('Agent').titleQuery, 'Agent');
+  const matches = includeRoomAgents(roots, [row('a', 'agent', { activity: 'waiting' }), waiting]);
+  assert.deepEqual(matches, [room, promoted, waiting]);
+  assert.deepEqual(roots, [room, promoted]);
+});
+
+test('a delete confirmation only authorizes the previewed agents of each room on each computer', () => {
+  const second = row('b', 'room', { kind: 'room' });
+  const plan = roomRemovalPlan([
+    { key: room.key, exclusiveSessionIds: ['first'], externalHumanCount: 2 },
+    { key: second.key, exclusiveSessionIds: ['second', 'third'], externalHumanCount: 1 },
+  ]);
+  assert.equal(plan.count, 3);
+  assert.equal(plan.people, 3);
+  const remove = plan.confirm(false);
+  assert.deepEqual(remove(room.key), { action: 'remove', confirmedMemberIds: ['first'] });
+  assert.deepEqual(remove(second.key), {
+    action: 'remove',
+    confirmedMemberIds: ['second', 'third'],
+  });
+  assert.deepEqual(remove(chat.key), { action: 'remove' });
+  const keep = plan.confirm(true);
+  assert.deepEqual(keep(room.key), { action: 'remove_keep_members' });
+  assert.deepEqual(keep(chat.key), { action: 'remove' });
+});
 
 test('an idle parent becomes ineligible while a child is active', () => {
   const selected = selectableChats([chat], hosts, false);

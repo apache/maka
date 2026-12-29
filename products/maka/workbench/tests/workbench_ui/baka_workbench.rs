@@ -46,16 +46,131 @@ fn workbench_on(os: Os) -> nsh_testing::Headless {
 }
 
 const BAKA: &str = "role:button[Baka · Waiting for you]";
-const BOARD: &str = "role:button[Task board]";
+const BOARD: &str = "role:button[Toggle right panel]";
 const CHAT: &str = "role:button[Open conversation Main task]";
 const WAITING: &str = "id:navigation >> role:button[Deploy staging, Needs you]";
-const REVIEW: &str = "id:navigation >> role:button[Release notes, To review]";
+const NOTES: &str = "id:navigation >> role:button[Release notes, In progress]";
 const BACK: &str = "role:button[Back to Baka]";
 const INBOX: &str = "id:main >> text:Baka inbox";
 const TAKE: &str = "id:main >> role:button[Take over]";
 const HAND_BACK: &str = "id:main >> role:button[Hand back to Baka]";
 const DEPLOY: &str = "id:main >> role:button[Record for Deploy staging · Waiting]";
 const PREP: &str = "id:main >> role:button[Record for staging setup · Working]";
+
+#[test]
+fn reading_keeps_the_capsule_and_panel_toggle_in_place() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-capsule").unwrap();
+    let chrome = |app: &nsh_testing::Headless| {
+        ["id:baka-capsule", BOARD].map(|selector| {
+            (
+                app.screen().id(selector).unwrap(),
+                app.screen().layout(selector).unwrap().unwrap().bounds,
+            )
+        })
+    };
+    let start = chrome(&app);
+    app.press("id:baka-capsule").unwrap();
+    app.press("role:button[Trajectory]").unwrap();
+    app.wait_for(BACK).unwrap();
+    assert_eq!(chrome(&app), start);
+    let back = app.screen().layout(BACK).unwrap().unwrap().bounds;
+    assert!(back.right() < start[0].1.left());
+    assert!((back.center().y.0 - start[1].1.center().y.0).abs() < 1.);
+    app.press(BACK).unwrap();
+    app.wait_for_gone(BACK, Duration::from_secs(1)).unwrap();
+    assert_eq!(chrome(&app), start);
+}
+
+#[test]
+fn floating_panel_clears_the_sidebar_and_leaves_the_conversation_in_place() {
+    let mut app = workbench();
+    app.set_viewport(Size::new(px(804.), px(820.))).unwrap();
+    app.wait_for(BOARD).unwrap();
+    let conversation =
+        |app: &nsh_testing::Headless| app.screen().layout("id:main").unwrap().unwrap().bounds;
+    let before = conversation(&app);
+    app.press(BOARD).unwrap();
+    app.wait_for("id:baka-panel-tasks").unwrap();
+    let panel = app.screen().layout("id:board").unwrap().unwrap().bounds;
+    assert!(panel.left() > before.left());
+    assert_eq!(panel.right(), before.right());
+    assert!((px(318.)..=px(320.)).contains(&panel.size.width));
+    app.press("id:board >> role:button[Close]").unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(conversation(&app), before);
+}
+
+#[test]
+fn opening_tasks_from_fullscreen_restores_the_conversation_and_navigation() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.press("id:baka-panel-stage").unwrap();
+    app.press("role:button[Enter fullscreen]").unwrap();
+    app.wait_for_gone("id:baka-panel-tasks", Duration::from_secs(1))
+        .unwrap();
+    assert!(app.shows("Stage content"));
+    app.press("id:navigation >> role:button[Open task board]")
+        .unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+}
+
+#[test]
+fn reversing_panel_exit_keeps_the_page_and_reduced_motion_closes_immediately() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.), px(800.)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: false,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    let nav = |app: &nsh_testing::Headless| {
+        ["tasks", "discovery", "stage", "details"].map(|id| {
+            let selector = format!("id:baka-panel-{id}");
+            let bounds = app.screen().layout(&selector).unwrap().unwrap().bounds;
+            assert_eq!(bounds.size, Size::new(px(28.), px(28.)));
+            (app.screen().id(&selector).unwrap(), bounds.origin)
+        })
+    };
+    let first = nav(&app);
+    app.pause_clock().unwrap();
+    app.press("id:baka-panel-stage").unwrap();
+    app.wait_for("text:Stage content").unwrap();
+    let stage = app.screen().id("id:fixture-stage").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    assert_eq!(nav(&app), first);
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(48)).unwrap();
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    assert_eq!(nav(&app), first);
+    assert!(app.shows("Session assets"));
+    app.press("id:baka-panel-stage").unwrap();
+    assert_eq!(app.screen().id("id:fixture-stage").unwrap(), stage);
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    app.press(BOARD).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    app.press(BOARD).unwrap();
+    assert!(app.shows("Stage content"));
+    assert_ne!(app.screen().id("id:fixture-stage").unwrap(), stage);
+}
 
 #[test]
 fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
@@ -88,8 +203,9 @@ fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
             );
         }
         app.press("id:baka-capsule").unwrap();
-        app.wait_for("text:Fixture Runtime").unwrap();
-        app.press("role:button[Appearance]").unwrap();
+        app.wait_for("role:button[Appearance…]").unwrap();
+        assert!(!app.screen().matches("text:Fixture Runtime").unwrap());
+        app.press("role:button[Appearance…]").unwrap();
         app.wait_for("role:button[Cat]").unwrap();
         assert_eq!(
             app.screen().accessibility_state(toggle).unwrap().checked,
@@ -138,8 +254,9 @@ fn baka_and_conversations_share_one_sidebar() {
     );
     assert!(!app.screen().matches(BACK).unwrap());
     assert!(!app.screen().matches("text:/^Record for/").unwrap());
+    let running = "id:navigation >> role:button[Build package, In progress]";
     assert!(!app.shows("Publish docs"));
-    assert!(!app.shows("Build package"));
+    app.wait_for(running).unwrap();
 
     app.wait_for("role:button[Release room]").unwrap();
     let navigation = app.screen().id("id:navigation").unwrap();
@@ -149,8 +266,9 @@ fn baka_and_conversations_share_one_sidebar() {
     let room = "role:button[Release room]";
     assert!(bounds(search).origin.y < bounds(BAKA).origin.y);
     assert!(bounds(BAKA).origin.y < bounds(WAITING).origin.y);
-    assert!(bounds(WAITING).origin.y < bounds(REVIEW).origin.y);
-    assert!(bounds(REVIEW).origin.y < bounds(room).origin.y);
+    assert!(bounds(WAITING).origin.y < bounds(NOTES).origin.y);
+    assert!(bounds(NOTES).origin.y < bounds(running).origin.y);
+    assert!(bounds(running).origin.y < bounds(room).origin.y);
     assert!(bounds(room).origin.y < bounds(CHAT).origin.y);
     assert!(bounds(CHAT).origin.y < bounds("role:button[Automations]").origin.y);
     assert!(bounds(CHAT).origin.y < bounds("role:button[Open settings]").origin.y);
@@ -171,18 +289,14 @@ fn baka_and_conversations_share_one_sidebar() {
     assert_eq!(app.screen().id("id:navigation").unwrap(), navigation);
     app.wait_for(CHAT).unwrap();
 
-    app.press("role:button[Tasks (2)]").unwrap();
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
     app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
-    assert!(!app.screen().matches(REVIEW).unwrap());
-    assert!(
-        !app.screen()
-            .matches("role:button[In progress (1)]")
-            .unwrap()
-    );
+    assert!(!app.screen().matches(NOTES).unwrap());
+    assert!(!app.screen().matches(running).unwrap());
     app.wait_for(CHAT).unwrap();
-    app.press("role:button[Tasks (2)]").unwrap();
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
     app.wait_for(WAITING).unwrap();
-    app.wait_for("role:button[In progress (1)]").unwrap();
+    app.wait_for(running).unwrap();
     app.press("role:button[Automations]").unwrap();
     app.wait_for("text:Opened automations").unwrap();
 }
@@ -253,6 +367,7 @@ fn conversation_header_collapses_and_opens_the_archive_without_hiding_rooms() {
 fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
     let mut app = workbench();
     app.wait_for(BOARD).unwrap();
+    app.wait_for("id:baka-panel-dot").unwrap();
     let sidebar = app
         .screen()
         .layout("id:navigation")
@@ -261,6 +376,12 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
         .bounds;
     app.press(BOARD).unwrap();
     app.wait_for("role:tab[Tasks]").unwrap();
+    assert!(!app.screen().matches("id:baka-panel-dot").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:baka-panel-tasks >> text:1")
+            .unwrap()
+    );
     let card = app.screen().layout("id:board").unwrap().unwrap().bounds;
     let main = app.screen().layout("id:main").unwrap().unwrap().bounds;
     assert!(card.origin.x >= main.origin.x + main.size.width);
@@ -275,20 +396,310 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
         sidebar
     );
     assert!(app.screen().selected("role:tab[Tasks]").unwrap());
-    app.press("role:tab[Discovery]").unwrap();
+    app.press("role:tab[Proactive discovery]").unwrap();
     app.wait_for("id:board >> text:Discovery plans").unwrap();
+    assert!(app.screen().matches("id:baka-panel-dot").unwrap());
     assert!(!app.screen().matches("role:button[New task]").unwrap());
-    assert!(app.screen().selected("role:tab[Discovery]").unwrap());
+    assert!(
+        app.screen()
+            .selected("role:tab[Proactive discovery]")
+            .unwrap()
+    );
     app.press("role:tab[Tasks]").unwrap();
     app.wait_for("id:board >> role:button[Done (1)]").unwrap();
-    app.press("id:board >> role:button[Close]").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:board >> role:button[Close]")
+            .unwrap()
+    );
+    app.press(BOARD).unwrap();
     app.wait_for_gone("id:board", Duration::from_secs(2))
         .unwrap();
     app.wait_for(INBOX).unwrap();
-    app.press("id:navigation >> role:button[In progress (1)]")
+    app.press("id:navigation >> role:button[Open task board]")
         .unwrap();
     app.wait_for("id:board >> role:button[Build package, In progress]")
         .unwrap();
+}
+
+#[test]
+fn long_task_titles_wrap_only_on_the_board() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    let heights = |app: &mut nsh_testing::Headless, title: &str| {
+        ["navigation", "board"].map(|pane| {
+            let selector = format!("id:{pane} >> text:{title}");
+            app.wait_for(&selector).unwrap();
+            app.screen()
+                .layout(&selector)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .height
+        })
+    };
+    let [sidebar, board] = heights(&mut app, "Build package");
+    let title = "Check the release package and signing permissions on all staging computers before publishing the next application build";
+    app.send_host_event("task-title", serde_json::json!(title))
+        .unwrap();
+    let [compact, expanded] = heights(&mut app, title);
+    assert_eq!(compact, sidebar);
+    assert!(
+        (expanded.0 - 2.0 * board.0).abs() <= 1.0,
+        "{expanded:?} vs {board:?}"
+    );
+}
+
+#[test]
+fn task_board_sections_collapse_and_expand_independently() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+
+    let needs_you_header = "id:board >> role:button[Needs you (1)]";
+    let in_progress_header = "id:board >> role:button[In progress (2)]";
+    let done_header = "id:board >> role:button[Done (1)]";
+
+    let needs_you_row = "id:board >> role:button[Deploy staging, Needs you]";
+    let in_progress_row = "id:board >> role:button[Build package, In progress]";
+    let done_row = "id:board >> role:button[Publish docs, Done]";
+
+    app.wait_for(needs_you_header).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    app.wait_for(in_progress_row).unwrap();
+    assert!(!app.screen().matches(done_row).unwrap());
+
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(in_progress_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(done_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+
+    let in_progress_before = app
+        .screen()
+        .layout(in_progress_header)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for_gone(needs_you_row, Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(needs_you_header).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(app.screen().matches(in_progress_row).unwrap());
+    let in_progress_after = app
+        .screen()
+        .layout(in_progress_header)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+    assert!(in_progress_after < in_progress_before);
+
+    app.press(done_header).unwrap();
+    app.wait_for(done_row).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(done_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(!app.screen().matches(needs_you_row).unwrap());
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(app.screen().matches(done_row).unwrap());
+
+    app.press("role:tab[Proactive discovery]").unwrap();
+    app.wait_for("id:board >> text:Discovery plans").unwrap();
+    app.press("role:tab[Tasks]").unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert!(app.screen().matches(done_row).unwrap());
+
+    app.press(BOARD).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert!(app.screen().matches(done_row).unwrap());
+}
+
+#[test]
+fn sidebar_bucket_headers_collapse_in_place_remember_state() {
+    let mut app = workbench();
+    let needs_you_header = "id:navigation >> role:button[Needs you (1)]";
+    let in_progress_header = "id:navigation >> role:button[In progress (2)]";
+    let running_row = "id:navigation >> role:button[Build package, In progress]";
+
+    app.wait_for(needs_you_header).unwrap();
+    app.wait_for(in_progress_header).unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.wait_for(running_row).unwrap();
+
+    let y = |selector| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    assert!(y(needs_you_header) < y(in_progress_header));
+    assert!(
+        !app.screen()
+            .matches("id:navigation >> role:button[Deploy staging, Needs you] >> text:Needs you")
+            .unwrap()
+    );
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(app.screen().matches(NOTES).unwrap());
+    assert!(app.screen().matches(running_row).unwrap());
+
+    app.hover(in_progress_header).unwrap();
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    let updated = "id:navigation >> role:button[In progress (3)]";
+    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
+    app.wait_for(updated).unwrap();
+    assert!(!app.screen().matches(remote).unwrap());
+    app.press(updated).unwrap();
+    app.wait_for_gone(running_row, Duration::from_secs(2))
+        .unwrap();
+    app.press(updated).unwrap();
+    app.wait_for(remote).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().matches(WAITING).unwrap());
+
+    app.press("id:navigation >> role:button[Open task board]")
+        .unwrap();
+    app.wait_for("id:board >> role:button[Deploy staging, Needs you]")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:board >> role:button[Needs you (1)]")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    app.press(BOARD).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+
+    app.send_host_event("work-finished", serde_json::json!(true))
+        .unwrap();
+    app.wait_for_gone("id:sidebar-tasks-section", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn room_view_plugin_wires_navigation_height_into_sidebar() {
+    let mut app = super::stage_session_isolation::session_app("room-sidebar-wiring.tsx");
+    let room_row = "id:navigation >> role:button[Production room]";
+    app.wait_for(room_row).unwrap();
+    let row_height = app
+        .screen()
+        .layout(room_row)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert!(
+        row_height > px(0.0),
+        "Production RoomView row must be visible with non-zero height"
+    );
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for_gone(room_row, Duration::from_secs(2)).unwrap();
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for(room_row).unwrap();
+}
+
+#[test]
+fn sidebar_tasks_expand_to_fill_height_when_rooms_and_chats_collapse() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event("many-tasks", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Needs you (9)]")
+        .unwrap();
+
+    let height = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    let sections_height = height(&app, "id:sidebar-sections");
+    let before = height(&app, "id:sidebar-tasks-list");
+    assert!(height(&app, "id:sidebar-chats-section") >= px(120.0));
+
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for_gone("role:button[Release room]", Duration::from_secs(2))
+        .unwrap();
+    app.press("role:button[Collapse Conversations]").unwrap();
+    app.wait_for_gone(CHAT, Duration::from_secs(2)).unwrap();
+
+    let after = height(&app, "id:sidebar-tasks-list");
+    assert!(after > before + px(120.0));
+    let expected_max = sections_height - px(32.0 * 3.0 + 16.0);
+    assert!((after.0 - expected_max.0).abs() <= 2.0);
 }
 
 #[test]
@@ -299,7 +710,6 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
     for (heading, title) in [
         ("Needs you", "Deploy staging"),
         ("In progress", "Build package"),
-        ("To review", "Release notes"),
         ("Done", "Publish docs"),
     ] {
         app.wait_for(BOARD).unwrap();
@@ -349,7 +759,7 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
             assert!(!app.screen().matches(TAKE).unwrap());
             assert!(!app.screen().matches(HAND_BACK).unwrap());
         }
-        if matches!(heading, "Needs you" | "To review") {
+        if matches!(heading, "Needs you" | "In progress") {
             assert!(
                 app.screen()
                     .selected(&format!("id:navigation >> role:button[{title}, {heading}]"))
@@ -394,9 +804,7 @@ fn task_header_switches_members_and_hides_the_strip_for_a_single_chat() {
     assert!(app.screen().selected(DEPLOY).unwrap());
     assert!(!app.screen().selected(PREP).unwrap());
 
-    app.press("id:navigation >> role:button[In progress (1)]")
-        .unwrap();
-    let build = "id:board >> role:button[Build package, In progress]";
+    let build = "id:navigation >> role:button[Build package, In progress]";
     app.wait_for(build).unwrap();
     app.press(build).unwrap();
     app.wait_for("id:record >> text:Record for Build package")
@@ -410,55 +818,25 @@ fn task_header_switches_members_and_hides_the_strip_for_a_single_chat() {
 }
 
 #[test]
-fn header_hands_control_back_and_the_review_menu_moves_work_to_done() {
+fn header_hands_control_back() {
     let mut app = workbench();
-    let record = "id:record >> text:Record for Release notes";
-    let done = "role:menuitem[Mark as done]";
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for(TAKE).unwrap();
     assert!(
         !app.screen()
             .matches("id:main >> role:button[Done]")
             .unwrap()
     );
-    assert!(
-        !app.screen()
-            .matches("id:main >> role:button[Mark as done]")
-            .unwrap()
-    );
     app.press(TAKE).unwrap();
     app.wait_for(HAND_BACK).unwrap();
     assert!(app.screen().matches("id:main >> text:Manual").unwrap());
     assert!(!app.screen().matches(TAKE).unwrap());
-    assert!(app.screen().selected(REVIEW).unwrap());
+    assert!(app.screen().selected(NOTES).unwrap());
     app.press(HAND_BACK).unwrap();
     app.wait_for(TAKE).unwrap();
     assert!(!app.screen().matches(HAND_BACK).unwrap());
     assert!(!app.shows("Manual"));
-
-    app.right_click(REVIEW).unwrap();
-    app.wait_for(done).unwrap();
-    app.press(done).unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
-    assert!(!app.screen().matches(done).unwrap());
-    assert!(app.screen().matches(record).unwrap());
-    app.press(BACK).unwrap();
-    app.wait_for(BOARD).unwrap();
-    app.press(BOARD).unwrap();
-    let group = "id:board >> role:button[Done (2)]";
-    let completed = "id:board >> role:button[Release notes, Done]";
-    app.wait_for(group).unwrap();
-    assert!(!app.screen().matches(completed).unwrap());
-    app.press(group).unwrap();
-    app.wait_for(completed).unwrap();
-    app.right_click(completed).unwrap();
-    app.wait_for("role:menuitem[Archive]").unwrap();
-    assert!(!app.screen().matches(done).unwrap());
-    app.press_key("escape").unwrap();
-    app.press(completed).unwrap();
-    app.wait_for(record).unwrap();
-    app.wait_for(BACK).unwrap();
 }
 
 #[test]
@@ -510,6 +888,17 @@ fn handoff_card_opens_the_named_member_in_place_or_beside_the_inbox() {
     assert!(side.origin.x >= main.origin.x + main.size.width);
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().matches(split).unwrap());
+    app.set_viewport(Size::new(px(1600.), px(800.))).unwrap();
+    let record = app.screen().id(prep).unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for("id:baka-panel-tasks").unwrap();
+    assert_eq!(app.screen().id(prep).unwrap(), record);
+    app.press("id:baka-panel-details").unwrap();
+    app.press(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    assert_eq!(app.screen().id(prep).unwrap(), record);
+    app.press(BOARD).unwrap();
     app.press("id:side >> role:button[Close side pane]")
         .unwrap();
     app.wait_for(split).unwrap();
@@ -538,7 +927,7 @@ fn handoff_and_member_strip_distinguish_same_id_on_another_computer() {
     app.wait_for(WAITING).unwrap();
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
-    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, To review]")
+    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, In progress]")
         .unwrap();
     app.send_host_event("baka-handoff", serde_json::json!("remote"))
         .unwrap();
@@ -599,7 +988,7 @@ fn new_task_from_the_board_returns_to_baka_unlike_a_regular_draft() {
 fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     let mut app = workbench();
     let handoff = "role:menuitem[Hand to Baka]";
-    let task = "id:navigation >> role:button[Main task, To review]";
+    let task = "id:navigation >> role:button[Main task, In progress]";
     app.wait_for(WAITING).unwrap();
     app.wait_for(CHAT).unwrap();
     app.hover(CHAT).unwrap();
@@ -607,7 +996,9 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     app.wait_for(handoff).unwrap();
     app.press(handoff).unwrap();
     app.wait_for_gone(handoff, Duration::from_secs(2)).unwrap();
-    app.wait_for("role:button[3 Baka tasks need you]").unwrap();
+    app.wait_for("id:navigation >> role:button[In progress (3)]")
+        .unwrap();
+    app.wait_for("role:button[1 Baka task needs you]").unwrap();
     assert!(!app.screen().matches(task).unwrap());
     app.hover("id:main").unwrap();
     app.wait_for(task).unwrap();
@@ -623,26 +1014,26 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
 #[test]
 fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin() {
     let mut app = workbench();
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for(BACK).unwrap();
     app.hover("id:main").unwrap();
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
-    let offline = "id:navigation >> role:button[Check build on Studio · Offline, To review]";
+    let offline = "id:navigation >> role:button[Check build on Studio · Offline, In progress]";
     app.wait_for(offline).unwrap();
     assert!(!app.screen().enabled(offline).unwrap());
     assert!(!app.screen().selected(offline).unwrap());
-    assert!(app.screen().selected(REVIEW).unwrap());
+    assert!(app.screen().selected(NOTES).unwrap());
     app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
-    let remote = "id:navigation >> role:button[Check build on Studio, To review]";
+    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
     app.wait_for(remote).unwrap();
     assert!(app.screen().enabled(remote).unwrap());
     app.press(remote).unwrap();
     app.wait_for("id:main >> text:Studio conversation").unwrap();
     assert!(app.screen().selected(remote).unwrap());
-    assert!(!app.screen().selected(REVIEW).unwrap());
+    assert!(!app.screen().selected(NOTES).unwrap());
     app.press(BACK).unwrap();
     app.wait_for("id:main >> text:Baka inbox").unwrap();
     app.right_click(remote).unwrap();
@@ -651,16 +1042,16 @@ fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin(
         "text:Record for Check build on Studio This conversation action is no longer current.",
     )
     .unwrap();
-    assert!(app.screen().matches(REVIEW).unwrap());
+    assert!(app.screen().matches(NOTES).unwrap());
     assert!(!app.screen().matches("role:button[Undo]").unwrap());
 }
 
 #[test]
 fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
     let mut app = workbench();
-    let chat = "role:button[Open conversation Record for Release notes]";
-    let task = "id:board >> role:button[Release notes, To review]";
-    app.wait_for(REVIEW).unwrap();
+    let chat = "role:button[Open conversation Record for Release notes · Working]";
+    let task = "id:board >> role:button[Release notes, In progress]";
+    app.wait_for(NOTES).unwrap();
     app.wait_for(CHAT).unwrap();
     assert!(!app.screen().matches(chat).unwrap());
     app.press(BOARD).unwrap();
@@ -674,7 +1065,7 @@ fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
     );
     app.press("role:menuitem[Move to Chats]").unwrap();
     app.wait_for_gone(task, Duration::from_secs(2)).unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(NOTES, Duration::from_secs(2)).unwrap();
     app.wait_for(chat).unwrap();
     app.press(chat).unwrap();
     app.wait_for("id:main >> text:Record for Release notes")
@@ -683,13 +1074,12 @@ fn detaching_a_native_worker_returns_it_to_chats_with_its_parent_intact() {
 }
 
 #[test]
-fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
+fn right_clicking_a_running_task_offers_all_actions_without_opening_the_task() {
     let mut app = workbench();
-    app.wait_for(REVIEW).unwrap();
-    app.right_click(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.right_click(NOTES).unwrap();
     app.wait_for("role:menuitem[Move to Chats]").unwrap();
     assert!(app.screen().matches("role:menuitem[Open beside]").unwrap());
-    assert!(app.screen().matches("role:menuitem[Mark as done]").unwrap());
     assert!(
         !app.screen()
             .matches("role:menuitem[Mute reminder]")
@@ -698,12 +1088,12 @@ fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
     app.press("role:menuitem[Archive]").unwrap();
     app.wait_for("text:Archived Record for Release notes")
         .unwrap();
-    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(NOTES, Duration::from_secs(2)).unwrap();
     app.wait_for("role:button[Undo]").unwrap();
     app.press("role:button[Undo]").unwrap();
     app.wait_for("text:Restored Record for Release notes")
         .unwrap();
-    app.wait_for(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
     app.wait_for(INBOX).unwrap();
 }
 
@@ -711,12 +1101,12 @@ fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
 fn work_rows_only_offer_valid_comparisons_and_reminders() {
     let mut app = workbench();
     let compare = "role:menuitem[Open beside]";
-    app.wait_for(REVIEW).unwrap();
-    app.press(REVIEW).unwrap();
+    app.wait_for(NOTES).unwrap();
+    app.press(NOTES).unwrap();
     app.wait_for("id:record >> text:Record for Release notes")
         .unwrap();
-    app.right_click(REVIEW).unwrap();
-    app.wait_for("role:menuitem[Mark as done]").unwrap();
+    app.right_click(NOTES).unwrap();
+    app.wait_for("role:menuitem[Move to Chats]").unwrap();
     assert!(!app.screen().matches(compare).unwrap());
     app.press_key("escape").unwrap();
     app.press(WAITING).unwrap();
@@ -724,7 +1114,6 @@ fn work_rows_only_offer_valid_comparisons_and_reminders() {
         .unwrap();
     app.right_click(WAITING).unwrap();
     app.wait_for("role:menuitem[Mute reminder]").unwrap();
-    assert!(!app.screen().matches("role:menuitem[Mark as done]").unwrap());
     app.press(compare).unwrap();
     app.wait_for("id:side >> text:Record for staging setup")
         .unwrap();
@@ -950,4 +1339,406 @@ fn single_computer_capsule_only_names_live_work_or_pending_decisions() {
             px(64.0)
         );
     }
+}
+
+#[test]
+fn baka_capsule_hover_styles_glass_body_without_trigger_fill() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-capsule-glass").unwrap();
+
+    let style_of = |app: &nsh_testing::Headless, selector: &str| {
+        let style = app.screen().view_style(selector).unwrap().unwrap();
+        (style.background_color, style.border_colors)
+    };
+
+    let (trigger_rest_bg, _) = style_of(&app, "id:baka-capsule");
+    let (glass_rest_bg, glass_rest_border) = style_of(&app, "id:baka-capsule-glass");
+
+    app.hover("id:baka-capsule").unwrap();
+    let (trigger_hover_bg, _) = style_of(&app, "id:baka-capsule");
+    let (glass_hover_bg, glass_hover_border) = style_of(&app, "id:baka-capsule-glass");
+    assert_eq!(
+        trigger_hover_bg, trigger_rest_bg,
+        "outer capsule trigger must stay bare on hover so the avatar area stays unpainted"
+    );
+    assert_ne!(glass_hover_bg, glass_rest_bg);
+    assert_ne!(glass_hover_border, glass_rest_border);
+
+    app.hover("id:main").unwrap();
+    let (glass_after_bg, glass_after_border) = style_of(&app, "id:baka-capsule-glass");
+    assert_eq!(glass_after_bg, glass_rest_bg);
+    assert_eq!(glass_after_border, glass_rest_border);
+}
+
+#[test]
+fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_preview_tooltip() {
+    use nsh_core::{Keyframes, MountItem, NodeId};
+    use std::collections::HashSet;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: false,
+            ..Environment::default()
+        },
+        true,
+    );
+
+    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let pulsing_obs = pulsing.clone();
+    let saw_spin = Arc::new(AtomicBool::new(false));
+    let spin_obs = saw_spin.clone();
+    app.observe(move |_, batch| {
+        let mut set = pulsing_obs.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { style, .. }
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
+                {
+                    spin_obs.store(true, Ordering::Release);
+                }
+                MountItem::ViewStyle { id, style } => {
+                    if style.animation.is_some_and(|a| {
+                        a.keyframes == Keyframes::Pulse && (2200.0..=2600.0).contains(&a.duration)
+                    }) {
+                        set.insert(*id);
+                    } else {
+                        set.remove(id);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    set.remove(id);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    app.wait_for("id:navigation >> role:button[Build package, In progress]")
+        .unwrap();
+    app.send_host_event("status-dot-scenario", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
+        .unwrap();
+
+    let build_dot_id = app.screen().id("id:sidebar-task-status-build").unwrap();
+    let deploy_dot_id = app.screen().id("id:sidebar-task-status-deploy").unwrap();
+    let failed_dot_id = app.screen().id("id:sidebar-task-status-broken").unwrap();
+    let header_dot_id = app
+        .screen()
+        .id("id:sidebar-bucket-status-in_progress")
+        .unwrap();
+
+    let is_pulsing = |id: NodeId| pulsing.lock().unwrap().contains(&id);
+    assert!(is_pulsing(build_dot_id));
+    assert!(!is_pulsing(deploy_dot_id));
+    assert!(!is_pulsing(failed_dot_id));
+    assert!(!is_pulsing(header_dot_id));
+
+    let working_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-build")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    let waiting_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-deploy")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    let failed_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-broken")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    assert_ne!(working_color, waiting_color);
+    assert_ne!(working_color, failed_color);
+    assert_ne!(waiting_color, failed_color);
+
+    // Compact sidebar row shows preview in tooltip without inflating row height.
+    let build_row = "id:navigation >> role:button[Build package, In progress]";
+    let deploy_row = "id:navigation >> role:button[Deploy staging, Needs you]";
+    assert_eq!(
+        app.screen()
+            .layout(build_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        app.screen()
+            .layout(deploy_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+    );
+    app.hover(build_row).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:Running cargo test --workspace").unwrap();
+
+    // Collapsing In progress transfers the calm pulse to the group header dot.
+    app.press("id:navigation >> role:button[In progress (2)]")
+        .unwrap();
+    app.wait_for_gone(build_row, Duration::from_secs(1))
+        .unwrap();
+    let collapsed_header_dot_id = app
+        .screen()
+        .id("id:sidebar-bucket-status-in_progress")
+        .unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+    assert!(!is_pulsing(build_dot_id));
+
+    // Hiding the sidebar or enabling Reduce Motion stops all pulses immediately.
+    app.send_host_event("sidebar-visible", false.into())
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    app.send_host_event("sidebar-visible", true.into()).unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    app.set_environment("restore motion", |env| env.reduce_motion = false)
+        .unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+
+    // Right task board displays the restrained preview subtitle, skips duplicate title previews, and stops pulsing when closed.
+    app.press(BOARD).unwrap();
+    app.wait_for("id:board >> text:Running cargo test --workspace")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .layout("id:board >> role:button[Release notes, In progress]")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        px(36.0),
+    );
+    assert_eq!(
+        app.screen()
+            .layout("id:board >> role:button[Build package, In progress]")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        px(44.0),
+    );
+    let board_build_dot = app.screen().id("id:board-task-status-build").unwrap();
+    assert!(is_pulsing(board_build_dot));
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(1))
+        .unwrap();
+    assert!(!is_pulsing(board_build_dot));
+
+    // Collapsing the whole Tasks section unmounts the list and leaves no pulsing dots.
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
+    app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(1))
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    assert!(!saw_spin.load(Ordering::Acquire));
+}
+
+#[test]
+fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
+    use nsh_core::{Keyframes, MountItem, NodeId};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    let mut app = super::stage_session_isolation::session_app("sidebar-surface-visibility.tsx");
+    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let pulsing_obs = pulsing.clone();
+    app.observe(move |_, batch| {
+        let mut set = pulsing_obs.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { id, style } => {
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Pulse)
+                    {
+                        set.insert(*id);
+                    } else {
+                        set.remove(id);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    set.remove(id);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    app.wait_for("id:navigation >> text:Active build chat")
+        .unwrap();
+    app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
+    let working_dot = app
+        .screen()
+        .id("id:sidebar-session-status-chat-working")
+        .unwrap();
+    let is_pulsing = || pulsing.lock().unwrap().contains(&working_dot);
+    assert!(is_pulsing());
+
+    // Switching to Rooms hides the conversation surface, while the shared sidebar keeps
+    // BakaSidebarAvatar mounted and its breathing status dot running.
+    app.send_host_event("surface", serde_json::json!("rooms"))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=false convVisible=false")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:baka-sidebar-avatar-canvas")
+            .unwrap()
+    );
+    assert!(is_pulsing());
+
+    // Opening Settings hides the shared sidebar, pausing the pulse and unmounting the avatar canvas.
+    app.send_host_event("settings", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=true convVisible=false")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:baka-sidebar-avatar-canvas")
+            .unwrap()
+    );
+    assert!(!is_pulsing());
+
+    // Closing Settings while still in Rooms restores both the avatar canvas and the breathing dot.
+    app.send_host_event("settings", serde_json::json!(false))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=false convVisible=false")
+        .unwrap();
+    app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
+    assert!(is_pulsing());
+}
+
+#[test]
+fn task_board_and_pending_badge_toggle_symmetry() {
+    let mut app = workbench();
+    let open_board = "id:navigation >> role:button[Open task board]";
+    let close_board = "id:navigation >> role:button[Close task board]";
+    let pending_badge = "id:navigation >> role:button[1 Baka task needs you]";
+
+    app.wait_for(open_board).unwrap();
+    app.wait_for(pending_badge).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(open_board)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
+    let close_rest_bg = app
+        .screen()
+        .view_style(close_board)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(close_board).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(close_board)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        close_rest_bg,
+        "hovering selected task board toggle must keep selected background"
+    );
+    let badge_rest_bg = app
+        .screen()
+        .view_style(pending_badge)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.hover(pending_badge).unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style(pending_badge)
+            .unwrap()
+            .unwrap()
+            .background_color,
+        badge_rest_bg,
+        "hovering selected pending badge must keep selected background"
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(close_board)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(pending_badge)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+
+    app.press(close_board).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    assert!(app.screen().selected(pending_badge).unwrap());
+    assert!(app.screen().selected(close_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    assert!(!app.screen().selected(pending_badge).unwrap());
+    assert!(!app.screen().selected(open_board).unwrap());
+
+    app.press(pending_badge).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    app.wait_for(open_board).unwrap();
+    assert!(!app.screen().selected(open_board).unwrap());
+    assert!(!app.screen().selected(pending_badge).unwrap());
+
+    app.press(open_board).unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(close_board).unwrap();
+    assert!(app.screen().selected(close_board).unwrap());
 }

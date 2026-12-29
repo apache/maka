@@ -18,16 +18,21 @@
  */
 
 import { cleanup, computed, effect, signal, type Signal } from 'nsh';
+import type { ConversationPreviewHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { defaultBakaAppearance, type BakaAppearance, type BakaVisualState } from './bakaAppearance';
 import type { BakaAvatarState } from './bakaAvatarState';
 import type { Host, Input, Output } from './host';
 import { sessionKey, type RootInfo, type ScopedSessionRef } from './scopedRoots';
 import { tr } from './locale';
 import {
+  defaultCollapsedBoardWorkBuckets,
+  defaultCollapsedSidebarWorkBuckets,
   indexWorkMembers,
   observeBakaStream,
+  toggleWorkBucket,
   workItemsOn,
   workRef,
+  type WorkBucket,
   type WorkItem,
 } from './bakaWorkbenchCore';
 import {
@@ -43,7 +48,51 @@ import { errorText, renderText, UiError } from './text';
 import { toast } from './toastStore';
 
 export type { WorkItem };
+export type BakaDestination = 'tasks' | 'discovery' | 'stage' | 'details';
+
+export function createBakaPanel(
+  stage: () => Pick<ConversationPreviewHandle, 'stageShown' | 'hide' | 'setFullscreen'> | undefined,
+  docked: () => boolean,
+) {
+  const state = signal<{ open: boolean; page: BakaDestination }>({ open: false, page: 'tasks' });
+  const current = () => (state().open ? state().page : null);
+  let leave: ((proceed?: () => void) => boolean) | undefined;
+  const navigate = (proceed: () => void) => {
+    if (current() === 'discovery' && leave) leave(proceed);
+    else proceed();
+  };
+  const select = (page: BakaDestination) => {
+    if (current() === page) return;
+    navigate(() => {
+      if (current() === 'stage') stage()?.setFullscreen?.(false);
+      state.set({ open: true, page });
+    });
+  };
+  const dismiss = () => {
+    if (!state().open) return;
+    state.set({ ...state(), open: false });
+    const preview = stage();
+    if (preview?.stageShown?.()) preview.hide?.();
+  };
+  const close = () => navigate(dismiss);
+  return {
+    current,
+    floating: () => state().open && !docked(),
+    page: () => state().page,
+    select,
+    close,
+    dismiss,
+    navigate,
+    toggle: () => (state().open ? close() : select(state().page)),
+    canLeave: () => current() !== 'discovery' || !leave || leave(),
+    guard(check?: typeof leave) {
+      leave = check;
+    },
+  };
+}
+
 export type BakaWorkbench = {
+  panel: ReturnType<typeof createBakaPanel>;
   active(): boolean;
   enabled(rootId?: string): boolean;
   items(): readonly WorkItem[];
@@ -75,7 +124,12 @@ export type BakaWorkbench = {
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;
   nativeWorkers(rootId: string): ReadonlySet<string> | undefined;
-  accept(item: WorkItem): void;
+  sidebarTasksCollapsed(): boolean;
+  toggleSidebarTasks(): void;
+  sidebarCollapsedBuckets(): ReadonlySet<WorkBucket>;
+  toggleSidebarBucket(bucket: WorkBucket): void;
+  boardCollapsedBuckets(): ReadonlySet<WorkBucket>;
+  toggleBoardBucket(bucket: WorkBucket): void;
   mute(item: WorkItem): void;
   detach(item: WorkItem): void;
   adopt(ref: ScopedSessionRef): void;
@@ -113,7 +167,9 @@ function boardItem(item: WorkItem): WorkItem | undefined {
   if (!item.members.some((member) => member.archived)) return item;
   const members = item.members.filter((member) => !member.archived);
   if (members.length) return { ...item, members };
-  return item.bucket === 'accepted' ? item : undefined;
+  return item.bucket === 'done' || item.statusOverride || item.openChoices.length
+    ? item
+    : undefined;
 }
 
 function boardItems(snapshot: WorkSnapshot): WorkItem[] {
@@ -139,14 +195,18 @@ export function createBakaWorkCatalog(options: {
   type Appearance = Pick<Output<'settings', 'assistantPreferences'>, 'revision' | 'bakaAppearance'>;
   const appearances = signal(new Map<string, Appearance>());
   const sources = new Map<string, { admission: string; stop(): void }>();
-  const publish = (root: string, snapshot: WorkSnapshot | null) =>
+  const publish = (root: string, snapshot: WorkSnapshot | null) => {
+    const nextItems = snapshot ? boardItems(snapshot) : null;
     snapshots.update((old) => {
       const next = new Map(old);
-      if (snapshot)
-        next.set(root, { ...snapshot, items: boardItems(snapshot), ...indexWorkMembers(snapshot) });
-      else next.delete(root);
+      if (snapshot && nextItems) {
+        next.set(root, { ...snapshot, items: nextItems, ...indexWorkMembers(snapshot) });
+      } else {
+        next.delete(root);
+      }
       return next;
     });
+  };
   const capabilities = signal(new Map<string, boolean>());
   const report = (error: unknown) =>
     toast.show({
@@ -255,6 +315,11 @@ export function createBakaWorkCatalog(options: {
   const mutate = (input: Change) => {
     void change(options.managerRootId(), input).catch(reportChange);
   };
+  const sidebarTasksCollapsed = signal(false);
+  const sidebarCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(
+    defaultCollapsedSidebarWorkBuckets(),
+  );
+  const boardCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(defaultCollapsedBoardWorkBuckets());
   type Archived = SessionActionTarget & { rootId: string };
   const archive = async (item: WorkItem) => {
     const archived: Archived[] = [];
@@ -343,15 +408,11 @@ export function createBakaWorkCatalog(options: {
     pendingCount: (root = options.managerRootId()) =>
       snapshots()
         .get(root)
-        ?.items.filter((item) => item.bucket === 'needs_you' || item.bucket === 'to_review')
-        .length ?? 0,
+        ?.items.filter((item) => item.bucket === 'needs_you').length ?? 0,
     items,
     online,
     computerName,
-    attentionCount: computed(
-      () =>
-        items().filter((item) => item.bucket === 'needs_you' || item.bucket === 'to_review').length,
-    ),
+    attentionCount: computed(() => items().filter((item) => item.bucket === 'needs_you').length),
     available: (root = options.managerRootId()) => capabilities().get(root),
     managed: (ref: ScopedSessionRef) =>
       ref.kind === 'agent' && (snapshot()?.managed.has(sessionKey(ref)) ?? false),
@@ -374,7 +435,14 @@ export function createBakaWorkCatalog(options: {
     },
     setMode: (item: WorkItem, mode: WorkItem['mode']) =>
       mutate({ kind: 'set_mode', id: item.id, mode }),
-    accept: (item: WorkItem) => mutate({ kind: 'accept', id: item.id }),
+    sidebarTasksCollapsed: () => sidebarTasksCollapsed(),
+    toggleSidebarTasks: () => sidebarTasksCollapsed.set(!sidebarTasksCollapsed()),
+    sidebarCollapsedBuckets: () => sidebarCollapsedBuckets(),
+    toggleSidebarBucket: (bucket: WorkBucket) =>
+      sidebarCollapsedBuckets.set(toggleWorkBucket(sidebarCollapsedBuckets(), bucket)),
+    boardCollapsedBuckets: () => boardCollapsedBuckets(),
+    toggleBoardBucket: (bucket: WorkBucket) =>
+      boardCollapsedBuckets.set(toggleWorkBucket(boardCollapsedBuckets(), bucket)),
     archive: (item: WorkItem) => void archive(item).catch(reportChange),
     mute: (item: WorkItem) =>
       mutate({ kind: 'mute_needs_you', id: item.id, muted: !item.mutedNeedsYou }),

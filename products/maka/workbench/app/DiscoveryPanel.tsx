@@ -18,6 +18,7 @@
  */
 import { BrandIcon } from './BrandIcon';
 import {
+  type JSX,
   cleanup,
   computed,
   effect,
@@ -84,6 +85,7 @@ import {
   ModalDialog,
 } from './ModalDialog';
 import { type BackendIdentity, nativeModelSelection } from './modelSelection';
+import { COMPACT_HEADER_BUTTON_RADIUS, COMPACT_HEADER_BUTTON_SIZE } from './chrome';
 import { CARD_GAP } from './sideCardLayout';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -91,6 +93,7 @@ import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
   Button,
+  IconButton,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -125,7 +128,8 @@ type Props = {
 
 type WorkspaceProps = Omit<Props, 'selection'> & {
   close(): void;
-  attach?(canLeave: () => boolean): void;
+  attach(leave?: (proceed?: () => void) => boolean): void;
+  header(action: JSX.Element): JSX.Element;
 };
 
 const formRow = {
@@ -931,7 +935,6 @@ export function DiscoveryDialog(
         label={tr('New discovery plan')}
         icon="plus"
         tone="quiet"
-        style={props.workspace ? { alignSelf: 'flex-start' } : undefined}
         disabled={busy() || deleting()}
         onPress={() => void edit(true)}
       />
@@ -1072,7 +1075,6 @@ export function DiscoveryDialog(
             </Each>
           </View>
         </If>
-        <If when={props.workspace}>{newPlan()}</If>
         <If when={!editing() && tasks().some((task) => task.backgroundFollowup)}>
           {action(
             showFollowups() ? 'Hide background follow-ups' : 'View background follow-ups',
@@ -1439,6 +1441,7 @@ export function DiscoveryDialog(
             {action('Keep editing', cancel)}
             <SettingsButton
               label={tr('Discard changes')}
+              fill={C.panel}
               tone="danger"
               onPress={() => {
                 const proceed = exit();
@@ -1520,28 +1523,52 @@ export function DiscoveryDialog(
   );
   if (props.workspace) {
     const attach = props.attach;
-    attach?.(() => leave());
-    cleanup(() => attach?.(() => true));
+    attach(leave);
+    cleanup(() => attach());
     const focused = signal(false);
     effect(() => {
       if (focused() && !hasOpenModalSurface())
         return keymap.bind('escape', cancel, { when: 'always' });
     });
     return (
-      <View
-        onFocusIn={() => focused.set(true)}
-        onFocusOut={() => focused.set(false)}
-        style={{
-          flex: 1,
-          minWidth: 0,
-          minHeight: 0,
-          paddingHorizontal: CARD_GAP,
-          paddingBottom: 2 * CARD_GAP,
-          gap: 12,
-        }}
-      >
-        {content()}
-      </View>
+      <>
+        {props.header(
+          <If when={!editing() && tasks().length > 0}>
+            <Button
+              pressScale="icon"
+              accessibilityLabel={tr('New discovery plan')}
+              tooltip={textTooltip(() => tr('New discovery plan'), 'bottom')}
+              disabled={busy() || deleting()}
+              onPress={() => void edit(true)}
+              style={{
+                width: COMPACT_HEADER_BUTTON_SIZE,
+                height: COMPACT_HEADER_BUTTON_SIZE,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="plus" size={16} color={C.secondary} />
+            </Button>
+          </If>,
+        )}
+        <View
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            paddingHorizontal: CARD_GAP,
+            paddingTop: CARD_GAP,
+            paddingBottom: 2 * CARD_GAP,
+            gap: 12,
+          }}
+        >
+          {content()}
+        </View>
+      </>
     );
   }
   return (

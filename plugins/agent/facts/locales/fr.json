@@ -133,6 +133,9 @@
     "native_omitted_with_search": "utilisez l'outil {search_tool} pour rechercher par tâche, nom ou description et obtenir une nouvelle révision."
   },
   "tool_title": {
+    "group_work": "Regrouper les tâches",
+    "update_task": "Mettre à jour la tâche",
+    "propose_task": "Proposer une tâche",
     "find_tools": "Rechercher des outils · {query}",
     "run_script": "Exécuter le script",
     "stop_script": "Arrêter le script",

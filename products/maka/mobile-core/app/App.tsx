@@ -145,6 +145,7 @@ import {
   clearPendingDeepLink,
   currentPendingTicket,
   currentToastMessage,
+  toastUndo,
   dismissToast,
   hasPairedHosts,
   hasOfflineMirror,
@@ -179,12 +180,14 @@ import {
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
+  joinedRoomForMember,
   startSessionsStore,
   type JoinedRoom,
   type ScopedSession,
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
-import { BannerNotice, ScreenHeader } from './ui';
+import { replaceMemberRoutes } from './state/bakaWorkItems';
+import { ActionButton, BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
   | { name: 'welcome' }
@@ -201,7 +204,13 @@ type ChatsRoute =
   | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
-  | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
+  | {
+      name: 'chat';
+      item: ScopedSession;
+      main?: ScopedSession;
+      syntheticMain?: boolean;
+      zoomSource?: string;
+    }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
@@ -536,6 +545,7 @@ function MainTabShell() {
       fromCatalogRoot,
       afterClose,
       stillSelected,
+      replace,
       replaceMirror,
       link,
     }: {
@@ -543,6 +553,7 @@ function MainTabShell() {
       fromCatalogRoot?: boolean;
       afterClose?: Promise<void>;
       stillSelected?: () => boolean;
+      replace?: boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
     } = {},
@@ -586,7 +597,7 @@ function MainTabShell() {
       const parentRoutes =
         (pending && !inHome) || fromCatalogRoot || (link && !link.sourceRoot)
           ? routes.slice(0, 1)
-          : replaceMirror
+          : replace || replaceMirror
             ? routes.slice(0, -1)
             : routes;
       if (generation == null && hasOfflineMirror(hostById(rootId))) {
@@ -612,13 +623,26 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       const destination: ChatsRoute = { name: 'chat', item, main };
-      if (parentRoutes === routes && !main) nav.push(destination);
-      else
+      if (replace && !pending && !fromCatalogRoot && !link && !replaceMirror) {
+        nav.setRoutes(
+          replaceMemberRoutes(routes, item, main, (chatItem, opts) => ({
+            name: 'chat',
+            item: chatItem,
+            ...(opts?.main ? { main: opts.main } : {}),
+            ...(opts?.syntheticMain ? { syntheticMain: true } : {}),
+          })),
+        );
+      } else if (parentRoutes === routes && !main) {
+        nav.push(destination);
+      } else {
         nav.setRoutes([
           ...parentRoutes,
-          ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
+          ...(main && !replaceMirror
+            ? [{ name: 'chat', item: main, syntheticMain: true } as const]
+            : []),
           destination,
         ]);
+      }
       selectTab(inHome ? homeTab : chatsTab);
     })()
       .catch((cause) => {
@@ -951,6 +975,10 @@ function MainTabShell() {
         <JoinedRoomScreen
           room={route.room}
           computer={route.computer}
+          onOpenMember={(id) => {
+            const { rootId } = route.room;
+            openConversation(rootId, id, hostById(rootId)!.hostName, undefined);
+          }}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           back={() => nav.remove(route)}
         />
@@ -1034,11 +1062,61 @@ function MainTabShell() {
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
+          onHomeRoom={({ homeRoom, homeRoomSessionId }) => {
+            if (!homeRoom || !homeRoomSessionId) return;
+            const { rootId, hostName } = route.item;
+            const previous = nav.routes().at(-2);
+            if (homeRoom.kind === 'local') {
+              if (
+                previous?.name === 'chat' &&
+                previous.item.rootId === rootId &&
+                previous.item.session.id === homeRoomSessionId
+              )
+                return nav.pop();
+              openConversation(
+                rootId,
+                homeRoomSessionId,
+                hostName,
+                findScopedSession(rootId, homeRoomSessionId),
+                { replace: true },
+              );
+              return;
+            }
+            const joined = joinedRoomForMember(rootId, homeRoom.membershipId);
+            if (!joined) return showToast(tr('Unavailable'));
+            if (
+              previous?.name === 'joinedRoom' &&
+              previous.room.rootId === rootId &&
+              previous.room.membershipId === homeRoom.membershipId &&
+              previous.computer.scope === joined.computer.scope
+            )
+              return nav.pop();
+            const destination = joinedRoomRoute(joined.room, joined.computer);
+            if (destination) nav.replace(destination);
+          }}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
-            if (target.kind === 'parent')
-              openConversation(rootId, target.id, hostName, findScopedSession(rootId, target.id));
-            else
+            if (target.kind === 'parent' || target.kind === 'member') {
+              const targetRootId = target.kind === 'member' ? target.rootId : rootId;
+              let targetHostName = hostName;
+              if (targetRootId !== rootId) {
+                const targetHost = hostById(targetRootId);
+                if (!targetHost) {
+                  showToast(tr('Unavailable'));
+                  return;
+                }
+                targetHostName = targetHost.hostName;
+              }
+              openConversation(
+                targetRootId,
+                target.id,
+                targetHostName,
+                findScopedSession(targetRootId, target.id),
+                {
+                  replace: target.kind === 'member' && target.replace,
+                },
+              );
+            } else
               nav.push({
                 name: 'chat',
                 item: scoped(rootId, hostName, target.session),
@@ -1804,6 +1882,21 @@ function ToastOverlay() {
                 {currentToastMessage()}
               </Text>
             </View>
+            <If when={toastUndo()}>
+              {(undo) => (
+                <ActionButton
+                  title={tr('Undo')}
+                  variant="glassQuiet"
+                  compact
+                  minHeight={44}
+                  onPress={() => {
+                    const restore = undo();
+                    dismissToast();
+                    restore();
+                  }}
+                />
+              )}
+            </If>
           </Toast>
         </If>
       </ToastStack>

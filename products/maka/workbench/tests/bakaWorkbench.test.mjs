@@ -18,6 +18,7 @@
  */
 
 import test from 'node:test';
+import { bakaCapsuleLayout } from '../app/bakaCapsuleLayout.ts';
 import { workbenchAvatar, bakaAvatarStatusKey } from '../app/bakaAvatarState.ts';
 import {
   browserOrder,
@@ -29,15 +30,56 @@ import { mergeCatalogHeads, sessionKey } from '../app/scopedRoots.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
 import assert from 'node:assert/strict';
 import {
-  attentionItems,
+  allocateSidebarSectionHeights,
+  BOARD_WORK_BUCKETS,
+  buildWorkListModel,
   canHandOff,
-  shouldOpenBaka,
-  workMember,
-  workItemsOn,
-  sameSession,
-  observeBakaStream,
+  defaultCollapsedBoardWorkBuckets,
+  defaultCollapsedSidebarWorkBuckets,
+  groupWorkItems,
   indexWorkMembers,
+  observeBakaStream,
+  sameSession,
+  selectedBakaRoot,
+  shouldOpenBaka,
+  SIDEBAR_WORK_BUCKETS,
+  toggleWorkBucket,
+  distinctWorkItemPreview,
+  workItemPreview,
+  workItemsOn,
+  workItemTooltip,
+  workMember,
 } from '../app/bakaWorkbenchCore.ts';
+
+test('a notification selects the Baka on its own computer once its catalog arrives', () => {
+  const sessions = new Map([['desk', 'inbox']]);
+  const sessionOn = (root) => sessions.get(root) ?? null;
+  const target = { rootId: 'lab', sessionId: 'inbox', kind: 'agent' };
+  assert.equal(selectedBakaRoot(target, sessionOn), null);
+  sessions.set('lab', 'inbox');
+  assert.equal(selectedBakaRoot(target, sessionOn), 'lab');
+  assert.equal(selectedBakaRoot({ ...target, sessionId: 'worker' }, sessionOn), null);
+  assert.equal(selectedBakaRoot({ ...target, kind: 'room' }, sessionOn), null);
+  assert.equal(selectedBakaRoot(null, sessionOn), null);
+});
+
+test('Baka reserves the whole capsule for reading targets on the selected computer', () => {
+  const computers = [{ rootId: 'desk', name: 'Desktop', online: true }];
+  const work = {
+    computers: () => computers,
+    appearance: (rootId) => ({ showCapsuleAvatar: rootId === 'desk' }),
+  };
+  const bounds = (rootId) => {
+    const layout = bakaCapsuleLayout(work, rootId);
+    return [layout.top + layout.height, layout.inset];
+  };
+  assert.deepEqual(bounds('desk'), [76, 82]);
+  computers.push({ rootId: 'lab', name: 'Laptop', online: false });
+  assert.deepEqual(bounds('desk'), [84, 90]);
+  assert.deepEqual(bounds('lab'), [54, 60]);
+  computers.shift();
+  assert.deepEqual(bounds('lab'), [44, 50]);
+});
 
 test('desktop startup respects session targets, explicit restores and WSL launches', () => {
   assert.equal(shouldOpenBaka(true, undefined, null, null), true);
@@ -107,56 +149,139 @@ test('a computer filter keeps a mixed task intact and never opens its offline tw
   assert.deepEqual([...index.native.get('box')], ['same']);
 });
 
-test('sidebar hover keeps missing and moved tasks blank until the pointer leaves', () => {
+test('sidebar and board share the bucket list model without a five-item cap and hold slots stably on hover', () => {
   const first = { id: 'a', bucket: 'needs_you' };
   const middle = { id: 'b', bucket: 'needs_you' };
-  const last = { id: 'c', bucket: 'to_review' };
-  const initial = attentionItems([first, middle, last]);
-  const incoming = { id: 'd', bucket: 'needs_you' };
-  const updated = { ...last, title: 'Ready' };
-  const running = { ...first, bucket: 'in_progress' };
-  const held = attentionItems([updated, running, incoming], initial);
-  assert.deepEqual(held, { items: [null, null, updated], links: [], count: 2 });
+  const running = { id: 'd', bucket: 'in_progress' };
+  const done = { id: 'e', bucket: 'done' };
+  const initial = groupWorkItems([first, middle, running, done]);
+  assert.deepEqual(initial.counts, { needs_you: 2, in_progress: 1, done: 1 });
 
-  const latest = [updated, middle, running, incoming];
-  assert.deepEqual(attentionItems(latest, held), {
-    items: [null, null, updated],
-    links: [],
-    count: 3,
-  });
-  assert.deepEqual(attentionItems(latest), {
-    items: [middle, incoming, updated],
-    links: [{ kind: 'running', count: 1 }],
-    count: 3,
-  });
+  const sidebarModel = buildWorkListModel(
+    initial,
+    SIDEBAR_WORK_BUCKETS,
+    defaultCollapsedSidebarWorkBuckets(),
+  );
+  assert.deepEqual(
+    sidebarModel.rows.map((row) => row.key),
+    [
+      'header:needs_you',
+      'item:needs_you:a',
+      'item:needs_you:b',
+      'header:in_progress',
+      'item:in_progress:d',
+    ],
+  );
+  assert.deepEqual(sidebarModel.stickyHeaderIndices, [0, 3]);
+
+  const movedFirst = { ...first, bucket: 'in_progress' };
+  const incoming = { id: 'f', bucket: 'needs_you' };
+  const held = groupWorkItems([movedFirst, running, incoming, done], initial);
+  assert.deepEqual(held.slots.needs_you, [
+    { kind: 'placeholder', previous: first },
+    { kind: 'placeholder', previous: middle },
+  ]);
+  assert.deepEqual(held.slots.in_progress, [{ kind: 'item', item: running }]);
+  assert.deepEqual(held.counts, { needs_you: 1, in_progress: 2, done: 1 });
+
+  const heldModel = buildWorkListModel(held, SIDEBAR_WORK_BUCKETS, new Set());
+  assert.deepEqual(
+    heldModel.rows.map((row) => row.key),
+    ['header:in_progress', 'item:in_progress:d'],
+  );
+  const cleared = groupWorkItems([done], held);
+  const board = buildWorkListModel(cleared, BOARD_WORK_BUCKETS, defaultCollapsedBoardWorkBuckets());
+  assert.deepEqual(
+    board.rows.map((row) => row.key),
+    ['header:done'],
+  );
+  assert.deepEqual(board.stickyHeaderIndices, [0]);
+  assert.deepEqual(buildWorkListModel(cleared, SIDEBAR_WORK_BUCKETS, new Set()).rows, []);
+
+  const released = groupWorkItems([movedFirst, running, incoming, done]);
+  assert.deepEqual(
+    released.slots.needs_you.map((slot) => (slot.kind === 'item' ? slot.item.id : null)),
+    ['f'],
+  );
+  assert.deepEqual(
+    released.slots.in_progress.map((slot) => (slot.kind === 'item' ? slot.item.id : null)),
+    ['a', 'd'],
+  );
+
+  const many = Array.from({ length: 1200 }, (_, i) => ({ id: `t-${i}`, bucket: 'in_progress' }));
+  const manyInitial = groupWorkItems(many);
+  const manyHeld = groupWorkItems(many.slice(1), manyInitial);
+  assert.deepEqual(manyHeld.slots.in_progress[0], { kind: 'placeholder', previous: many[0] });
+  assert.equal(
+    manyHeld.slots.in_progress[1199]?.kind === 'item' && manyHeld.slots.in_progress[1199].item.id,
+    't-1199',
+  );
+  assert.equal(manyHeld.counts.in_progress, 1199);
+
+  assert.equal(
+    buildWorkListModel(manyHeld, SIDEBAR_WORK_BUCKETS, new Set()).rows[1].kind,
+    'placeholder',
+  );
 });
 
-test('hover keeps the last task and board links in place even when the group empties', () => {
-  const tasks = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => ({ id, bucket: 'to_review' }));
-  const running = { id: 'g', bucket: 'in_progress' };
-  const initial = attentionItems([...tasks, running]);
-  const remaining = tasks.slice(1);
-  const held = attentionItems([...remaining, running], initial);
-  assert.deepEqual(held, {
-    items: [null, ...tasks.slice(1, 5)],
-    links: [
-      { kind: 'more', count: 1 },
-      { kind: 'running', count: 1 },
-    ],
-    count: 5,
+test('sidebar section allocator shrinks short sections, preserves chats viewport, and lets tasks fill height when others collapse', () => {
+  const tasksOnly = allocateSidebarSectionHeights({
+    availableHeight: 600,
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 2000 },
+    rooms: { visible: true, expanded: false, headerHeight: 32, contentHeight: 200 },
+    chats: { visible: true, expanded: false, headerHeight: 32, contentHeight: 2000 },
   });
-  const done = [{ ...tasks[4], bucket: 'accepted' }];
-  assert.deepEqual(attentionItems(done, held), {
-    items: [null, null, null, null, null],
-    links: [null, null],
-    count: 0,
+  assert.deepEqual(tasksOnly, { tasks: 488, rooms: 0, chats: 0 });
+
+  const shortTasksAndRooms = allocateSidebarSectionHeights({
+    availableHeight: 600,
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 96 },
+    rooms: { visible: true, expanded: true, headerHeight: 32, contentHeight: 32 },
+    chats: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1600 },
   });
-  assert.deepEqual(attentionItems(done), { items: [], links: [], count: 0 });
+  assert.deepEqual(shortTasksAndRooms, { tasks: 96, rooms: 32, chats: 360 });
+
+  const competingLong = allocateSidebarSectionHeights({
+    availableHeight: 600,
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+    rooms: { visible: true, expanded: true, headerHeight: 32, contentHeight: 600 },
+    chats: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+  });
+  assert.equal(competingLong.tasks + competingLong.rooms + competingLong.chats, 488);
+  assert.ok(competingLong.chats >= 200);
+  assert.ok(competingLong.tasks >= 150);
+  assert.ok(competingLong.rooms >= 80);
+
+  const shortViewport = allocateSidebarSectionHeights({
+    availableHeight: 352,
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+    rooms: { visible: true, expanded: true, headerHeight: 32, contentHeight: 600 },
+    chats: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+  });
+  assert.equal(shortViewport.tasks + shortViewport.rooms + shortViewport.chats, 240);
+  assert.ok(shortViewport.chats >= 120);
+
+  // Compact 480pt-class window: proportional chat floor must not starve tasks or rooms.
+  const compactWindow = allocateSidebarSectionHeights({
+    availableHeight: 232,
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+    rooms: { visible: true, expanded: true, headerHeight: 32, contentHeight: 600 },
+    chats: { visible: true, expanded: true, headerHeight: 32, contentHeight: 1500 },
+  });
+  assert.equal(compactWindow.tasks + compactWindow.rooms + compactWindow.chats, 120);
+  assert.equal(compactWindow.chats, 60);
+  assert.ok(compactWindow.tasks >= 38);
+  assert.ok(compactWindow.rooms >= 20);
 });
 
 test('the host snapshot replaces previous buckets and late frames cannot cross a root switch', async () => {
   const frames = [
-    { sessionId: 'root', items: [{ id: 'a', bucket: 'accepted' }] },
+    { sessionId: 'root', items: [{ id: 'a', bucket: 'done' }] },
     { sessionId: 'root', items: [] },
   ];
   const output = [];
@@ -294,7 +419,7 @@ test('short-lived initial snapshots back off to 10 seconds and a healthy watch r
   assert.equal(opens, 9);
 });
 
-test('an idle native child absent from root pages returns after detach, including grouped and keyboard views', () => {
+test('an idle native child absent from root pages returns on handoff or detach, including grouped and keyboard views', () => {
   const row = (id, parentSessionId, updatedAt) => ({
     id,
     parentSessionId,
@@ -313,9 +438,18 @@ test('an idle native child absent from root pages returns after detach, includin
       },
     ],
   });
+  const direct = indexWorkMembers({
+    items: [
+      {
+        mode: 'direct',
+        members: [adopted, { rootId: 'local', sessionId: 'child', adopted: false }],
+      },
+    ],
+  });
   const after = indexWorkMembers({ items: [{ members: [adopted] }] });
   for (const [ownership, expected] of [
     [before, ['main']],
+    [direct, ['child', 'main']],
     [after, ['child', 'main']],
   ]) {
     const native = ownership.native.get('local') ?? new Set();
@@ -358,7 +492,7 @@ test('only current work buckets and Baka itself drive the tab status', () => {
   assert.equal(workbenchAvatar([adopted('in_progress')], idle, true), 'thinking');
   const waiting = workbenchAvatar([adopted('in_progress'), adopted('needs_you')], idle, false);
   assert.equal(bakaAvatarStatusKey(waiting), 'Baka · Waiting for you');
-  assert.equal(workbenchAvatar([adopted('accepted'), adopted('to_review')], idle, false), 'idle');
+  assert.equal(workbenchAvatar([adopted('done')], idle, false), 'idle');
 });
 
 test('fleet merging respects each root watch even for matching child ids', () => {
@@ -398,4 +532,88 @@ test('fleet merging respects each root watch even for matching child ids', () =>
     ['remote'],
   );
   assert.equal(merged.rows.filter((row) => row.ref.sessionId === 'ordinary').length, 2);
+});
+
+test('task board and sidebar bucket defaults and collapse toggles stay independent', () => {
+  assert.deepEqual(SIDEBAR_WORK_BUCKETS, ['needs_you', 'in_progress']);
+  assert.deepEqual(BOARD_WORK_BUCKETS, ['needs_you', 'in_progress', 'done']);
+
+  const sidebarInitial = defaultCollapsedSidebarWorkBuckets();
+  assert.equal(sidebarInitial.size, 0);
+
+  const boardInitial = defaultCollapsedBoardWorkBuckets();
+  assert.equal(boardInitial.has('needs_you'), false);
+  assert.equal(boardInitial.has('in_progress'), false);
+  assert.equal(boardInitial.has('done'), true);
+
+  const afterCollapseNeedsYou = toggleWorkBucket(boardInitial, 'needs_you');
+  assert.equal(afterCollapseNeedsYou.has('needs_you'), true);
+  assert.equal(afterCollapseNeedsYou.has('in_progress'), false);
+  assert.equal(afterCollapseNeedsYou.has('done'), true);
+  assert.equal(boardInitial.has('needs_you'), false);
+
+  const afterExpandDone = toggleWorkBucket(afterCollapseNeedsYou, 'done');
+  assert.equal(afterExpandDone.has('needs_you'), true);
+  assert.equal(afterExpandDone.has('done'), false);
+});
+
+test('workItemPreview picks the highest-priority non-empty member preview and normalizes whitespace', () => {
+  const item = {
+    members: [
+      { updatedAt: 400, preview: '   ' },
+      { updatedAt: 300, working: true, preview: 'Running\n  cargo   test' },
+      { updatedAt: 100, waiting: true, preview: 'Approve staging deploy?' },
+      { updatedAt: 50, failed: true, preview: 'Build failed with exit 101' },
+    ],
+  };
+  assert.equal(workItemPreview(item), 'Build failed with exit 101');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 3) }), 'Approve staging deploy?');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 2) }), 'Running cargo test');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 1) }), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', 'Build package'), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', '  Build package  '), undefined);
+  assert.equal(
+    distinctWorkItemPreview('Build package', 'Running cargo test'),
+    'Running cargo test',
+  );
+
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Running cargo test',
+    }),
+    'Running cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+    }),
+    undefined,
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+      preview: 'Running cargo test',
+    }),
+    'Build package on Studio\nRunning cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Build package',
+    }),
+    undefined,
+  );
 });

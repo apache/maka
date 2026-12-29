@@ -524,8 +524,15 @@ impl GuestRooms {
         agent_display_name: Option<String>,
     ) -> Result<String> {
         let invite = RoomInvite::parse(uri, now_ms())?;
-        self.join_invite(invite, uri, name, local_session_id, agent_display_name)
-            .await
+        self.join_invite(
+            invite,
+            uri,
+            name,
+            local_session_id,
+            agent_display_name,
+            false,
+        )
+        .await
     }
 
     async fn join_invite(
@@ -535,6 +542,7 @@ impl GuestRooms {
         name: &str,
         local_session_id: Option<String>,
         agent_display_name: Option<String>,
+        new_agent: bool,
     ) -> Result<String> {
         let local_session_id = local_session_id
             .as_deref()
@@ -766,6 +774,7 @@ impl GuestRooms {
                 .update(
                     &response.membership_id,
                     Change::Activate {
+                        new_agent,
                         join_id: join.join_id,
                         routes_json,
                     },
@@ -2373,7 +2382,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
     ) -> BoxFuture<'a, StdResult<RoomJoined, String>> {
         Box::pin(async move {
             let invite = RoomInvite::parse(uri, now_ms()).map_err(|e| e.to_string())?;
-            if matches!(source, RoomJoinSource::JoinRoom)
+            if matches!(source, RoomJoinSource::JoinRoom { .. })
                 && invite.mode == RoomMode::ChatOnly
                 && session.is_some()
             {
@@ -2381,7 +2390,14 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             }
             let session_id = room_uri(&invite.home_root_id, &invite.room_id);
             let membership_id = self
-                .join_invite(invite, uri, name, session, agent_display_name)
+                .join_invite(
+                    invite,
+                    uri,
+                    name,
+                    session,
+                    agent_display_name,
+                    matches!(source, RoomJoinSource::JoinRoom { new_agent: true }),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(RoomJoined {
@@ -2390,12 +2406,8 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             })
         })
     }
-    fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, StdResult<(), String>> {
-        Box::pin(async move {
-            self.begin_leave(id).await.map_err(|e| e.to_string())?;
-            self.subscribe(id.to_owned());
-            Ok(())
-        })
+    fn leave_committed(&self, id: &str) {
+        self.guest.notify_binding(id);
     }
     fn issue<'a>(
         &'a self,
@@ -3399,6 +3411,7 @@ mod tests {
         data.write(Update {
             membership_id: "m_rebind".into(),
             change: Change::Activate {
+                new_agent: false,
                 join_id: join.join_id,
                 routes_json: None,
             },
@@ -3579,6 +3592,7 @@ mod tests {
             .write(Update {
                 membership_id: membership_id.clone(),
                 change: Change::Activate {
+                    new_agent: false,
                     join_id: join.join_id,
                     routes_json: None,
                 },

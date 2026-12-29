@@ -135,6 +135,7 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
   countSelectedExportables,
@@ -324,13 +325,14 @@ export function createRoomWorkspace(options: {
   inspecting?(): string | null;
   closeNavigation(): void;
   openAgent(id: string): void;
+  toggleAgent?(id: string): void;
   openRoom(id: string): void;
   openBeside?(id: string): void;
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const host = options.host;
-  const browser = createBrowsing(host, 'room');
+  const browser = createBrowsing(host, 'room', { onRevision: () => loadJoined() });
   const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
@@ -339,7 +341,6 @@ export function createRoomWorkspace(options: {
   const joined = signal(new Map<string, JoinedRoom>());
   const joinedError = signal('');
   const leaving = signal<JoinedRoom | null>(null);
-  const archiveTarget = signal<AgentSession | null>(null);
   const archive = signal(false);
   const info = signal<RoomRow | null>(null);
   const expanded = signal(true);
@@ -405,7 +406,7 @@ export function createRoomWorkspace(options: {
   effect(() => {
     const id = currentRoomId();
     if (id) expanded.set(true);
-    if (joinedRevision === 0 || (id && qualifiedRoomSession(id) && !untracked(joined).has(id)))
+    if (joinedRevision > 0 && id && qualifiedRoomSession(id) && !untracked(joined).has(id))
       loadJoined();
   });
 
@@ -659,7 +660,7 @@ export function createRoomWorkspace(options: {
     remember([result.session]);
   };
 
-  const remove = async () => {
+  const remove = async (removal: RoomRemoval) => {
     const session = removing();
     if (!session || createBusy()) return;
     createBusy.set(true);
@@ -671,7 +672,7 @@ export function createRoomWorkspace(options: {
           await host.control('changeSession', {
             sessionId: session.id,
             expectedRevision: session.revision,
-            action: 'remove',
+            ...removal,
           })
         ).reply,
       );
@@ -689,35 +690,29 @@ export function createRoomWorkspace(options: {
     }
   };
 
-  const askLeave = async (room: JoinedRoom) => {
+  const askLeave = (room: JoinedRoom) => {
     options.closeNavigation();
     error.set('');
     archive.set(false);
-    archiveTarget.set(null);
     leaving.set(room);
-    const id = room.localSessionId;
-    if (!id) return;
-    try {
-      const [{ session }, { isBaka }] = await Promise.all([
-        host.query('agent', 'observe', { sessionId: id }),
-        host.query('agent', 'bakaOutbox', { sessionId: id, limit: 0 }),
-      ]);
-      if (alive && leaving() === room && !isBaka && !session.archived) archiveTarget.set(session);
-    } catch (reason) {
-      if (alive && leaving() === room) error.set(reasonText(reason));
-    }
   };
 
   const leave = async () => {
     const room = leaving();
     if (!room || createBusy()) return;
     const { sessionId, membershipId } = room;
-    const target = archive() ? archiveTarget() : null;
     createBusy.set(true);
     error.set('');
     try {
       if (currentRoomId() === sessionId) await composer?.flush();
-      roomResult((await host.control('leaveRoom', { sessionId })).reply);
+      roomResult(
+        (
+          await host.control('leaveRoom', {
+            sessionId,
+            ...(archive() ? { archiveAgent: true } : {}),
+          })
+        ).reply,
+      );
       joinedRevision++;
       if (alive && currentRoomId() === sessionId) options.selectRoom(null);
       const remaining = new Map(joined());
@@ -728,7 +723,6 @@ export function createRoomWorkspace(options: {
       await Promise.all([
         Storage.removeItem('maka.room.read.' + membershipId),
         Storage.removeItem('maka.room.draft.' + membershipId),
-        target && archiveSession(target),
       ]);
     } catch (reason) {
       if (leaving()) error.set(reasonText(reason));
@@ -739,10 +733,13 @@ export function createRoomWorkspace(options: {
   };
 
   const leaveAction = (room: JoinedRoom) => (
-    <RoomMenuItem label={tr('Leave room')} danger select={() => void askLeave(room)} />
+    <RoomMenuItem label={tr('Leave room')} danger select={() => askLeave(room)} />
   );
 
   const sharedRooms = computed(() => [...joined().values()]);
+  const hasWaitingRoom = () =>
+    browser.sessions().some((room) => room.activity === 'waiting') ||
+    sharedRooms().some((room) => room.activity === 'waiting');
 
   const roomActions = (session: AgentSession, extra?: JSX.Element) => (
     <>
@@ -828,18 +825,21 @@ export function createRoomWorkspace(options: {
 
   const roomRow = (room: () => RoomRow) => {
     const active = () => currentRoomId() === roomId(room());
+    const waiting = () => room().activity === 'waiting';
     const unread = () => {
       const item = room();
       return 'hasUnread' in item && item.hasUnread && !active();
     };
     const label = () => {
       const item = room();
-      return 'hostName' in item
-        ? tr('{title} on {computer}', {
-            title: item.title,
-            computer: item.hostName,
-          })
-        : item.title;
+      const title =
+        'hostName' in item
+          ? tr('{title} on {computer}', {
+              title: item.title,
+              computer: item.hostName,
+            })
+          : item.title;
+      return waiting() ? `${title} · ${tr('Waiting for you')}` : title;
     };
     const glyph = () => {
       const item = room();
@@ -909,7 +909,7 @@ export function createRoomWorkspace(options: {
                 width: 6,
                 height: 6,
                 borderRadius: 3,
-                backgroundColor: unread() ? C.accent : 'transparent',
+                backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
               }}
             />
           </View>
@@ -949,13 +949,33 @@ export function createRoomWorkspace(options: {
       const id = currentRoomId();
       return list.filter(
         (item, index) =>
-          index < ROOM_LIMIT || roomId(item) === id || ('pinned' in item && item.pinned),
+          index < ROOM_LIMIT ||
+          roomId(item) === id ||
+          item.activity === 'waiting' ||
+          ('pinned' in item && item.pinned),
       );
     });
     const hidden = () => items().length - limited().length;
     const toggleLabel = () =>
       all() ? tr('Show less') : tr('Show {count} more rooms', { count: hidden() });
-    return () => (
+    const visibleItems = () => (all() ? items() : limited());
+    const height = () => {
+      const count = visibleItems().length;
+      if (count === 0) return 0;
+      const row = sidebarRowHeight();
+      const hasSubheader = sharedRooms().length > 0 && browser.sessions().length > 0;
+      const hasToggle = hidden() > 0;
+      const hasMore = Boolean(more?.() && (all() || !hidden()));
+      const blocks = count + (hasSubheader ? 1 : 0) + (hasToggle ? 1 : 0) + (hasMore ? 1 : 0);
+      return (
+        count * row +
+        (hasSubheader ? 22 : 0) +
+        (hasToggle ? row : 0) +
+        (hasMore ? row : 0) +
+        Math.max(0, blocks - 1) * 2
+      );
+    };
+    const render = () => (
       <If when={items().length > 0}>
         <View style={{ gap: 2 }}>
           <If when={sharedRooms().length > 0 && browser.sessions().length > 0}>
@@ -971,7 +991,7 @@ export function createRoomWorkspace(options: {
               {title()}
             </Text>
           </If>
-          <Each of={all() ? items() : limited()} key={roomId}>
+          <Each of={visibleItems()} key={roomId}>
             {(room) => roomRow(room)}
           </Each>
           <If when={hidden() > 0}>
@@ -998,92 +1018,44 @@ export function createRoomWorkspace(options: {
         </View>
       </If>
     );
+    return { render, height };
   };
 
   const sharedGroup = createRoomGroup(() => tr('Shared'), sharedRooms);
   const localGroup = createRoomGroup(() => tr('This computer'), browser.sessions, browser.hasMore);
 
-  const navigationView = () => (
-    <HostProvider value={host}>
-      <View style={{ gap: 2 }}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            height: sidebarRowHeight(),
-            marginTop: 8,
-            gap: 2,
-          }}
-        >
-          <Button
-            accessibilityLabel={tr('Rooms')}
-            expanded={expanded()}
-            onPress={() => expanded.set(!expanded())}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: sidebarRowHeight(),
-              flexDirection: 'row',
-              alignItems: 'center',
-              paddingHorizontal: 8,
-              gap: 6,
-              borderRadius: radius(CONTROL_RADIUS),
+  const browserErrorHeight = signal(88);
+  const joinedErrorHeight = signal(88);
+  const navigationContentHeight = () => {
+    if (!expanded()) return 0;
+    const parts: number[] = [];
+    if (!appUpdater.isInstalling() && Boolean(browser.error())) parts.push(browserErrorHeight());
+    if (Boolean(joinedError())) parts.push(joinedErrorHeight());
+    const shared = sharedGroup.height();
+    if (shared > 0) parts.push(shared);
+    const local = localGroup.height();
+    if (local > 0) parts.push(local);
+    if (showRoomsLoading()) parts.push(sidebarRowHeight());
+    if (parts.length === 0) return 0;
+    return parts.reduce((sum, item) => sum + item, 0) + (parts.length - 1) * 2;
+  };
+
+  const navigationView = (layout?: {
+    contentHeight?: () => number | undefined;
+    contentStyle?: () => Record<string, unknown> | undefined;
+    scrollbarInset?: () => { left?: number; right?: number } | undefined;
+    listMarginEnd?: number;
+  }) => {
+    const body = () => (
+      <>
+        <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
+          <View
+            onLayout={({ bounds }) => {
+              const measured = Math.ceil(bounds.size.height);
+              if (measured > 0 && measured !== browserErrorHeight())
+                browserErrorHeight.set(measured);
             }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
           >
-            <DisclosureChevron open={expanded()} size={12} color={C.muted} />
-            <Text
-              role="header"
-              style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
-            >
-              {tr('Rooms')}
-            </Text>
-            <If
-              when={
-                !expanded() &&
-                browser.sessions().some((room) => room.hasUnread && room.id !== currentRoomId())
-              }
-            >
-              <Icon name="unread" color={C.accentText} />
-            </If>
-          </Button>
-          <Menu
-            align="end"
-            offset={4}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={floatingStyle()}
-            trigger={
-              <Button
-                pressScale="icon"
-                accessibilityLabel={tr('Create or join a room')}
-                tooltip={textTooltip(() => tr('Create or join a room'))}
-                style={{
-                  width: isTouchIdiom() ? sidebarRowHeight() : 26,
-                  height: isTouchIdiom() ? sidebarRowHeight() : 26,
-                  borderRadius: radius(CONTROL_RADIUS),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="plus" size={14} color={C.muted} />
-              </Button>
-            }
-          >
-            <RoomMenuItem label={tr('New room')} select={newRoom} />
-            <RoomMenuItem
-              label={tr('Join room')}
-              select={() => {
-                options.closeNavigation();
-                openRoomJoin();
-              }}
-            />
-          </Menu>
-        </View>
-        <If when={expanded()}>
-          <If when={!appUpdater.isInstalling() && Boolean(browser.error())}>
             <InlineCallout
               surface="chrome"
               tone="danger"
@@ -1093,26 +1065,138 @@ export function createRoomWorkspace(options: {
                 onPress: () => void browser.refresh(),
               }}
             />
-          </If>
-          <If when={Boolean(joinedError())}>
+          </View>
+        </If>
+        <If when={Boolean(joinedError())}>
+          <View
+            onLayout={({ bounds }) => {
+              const measured = Math.ceil(bounds.size.height);
+              if (measured > 0 && measured !== joinedErrorHeight()) joinedErrorHeight.set(measured);
+            }}
+          >
             <InlineCallout
               surface="chrome"
               tone="danger"
               message={joinedError()}
               action={{ label: tr('Retry'), onPress: loadJoined }}
             />
-          </If>
-          {sharedGroup()}
-          {localGroup()}
-          <If when={showRoomsLoading()}>
-            <View style={{ height: sidebarRowHeight(), justifyContent: 'center' }}>
-              <LoadingIndicator />
-            </View>
-          </If>
+          </View>
         </If>
-      </View>
-    </HostProvider>
-  );
+        {sharedGroup.render()}
+        {localGroup.render()}
+        <If when={showRoomsLoading()}>
+          <View style={{ height: sidebarRowHeight(), justifyContent: 'center' }}>
+            <LoadingIndicator />
+          </View>
+        </If>
+      </>
+    );
+    const cappedHeight = () => {
+      const limit = layout?.contentHeight?.();
+      if (limit === undefined) return undefined;
+      return navigationContentHeight() > limit ? limit : undefined;
+    };
+    return (
+      <HostProvider value={host}>
+        <View testID="sidebar-rooms-section" style={{ flexShrink: 0, minHeight: 0 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              height: sidebarRowHeight(),
+              gap: 2,
+            }}
+          >
+            <Button
+              accessibilityLabel={tr('Rooms')}
+              expanded={expanded()}
+              onPress={() => expanded.set(!expanded())}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                height: sidebarRowHeight(),
+                flexDirection: 'row',
+                alignItems: 'center',
+                paddingHorizontal: 8,
+                gap: 6,
+                borderRadius: radius(CONTROL_RADIUS),
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+            >
+              <DisclosureChevron open={expanded()} size={12} color={C.muted} />
+              <Text
+                role="header"
+                style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
+              >
+                {tr('Rooms')}
+              </Text>
+              <If
+                when={
+                  !expanded() &&
+                  (hasWaitingRoom() ||
+                    browser
+                      .sessions()
+                      .some((room) => room.hasUnread && room.id !== currentRoomId()))
+                }
+              >
+                <Icon name="unread" color={hasWaitingRoom() ? C.warning : C.accentText} />
+              </If>
+            </Button>
+            <Menu
+              align="end"
+              offset={4}
+              {...dropdownMotionProps('bottom', 'end')}
+              popupStyle={floatingStyle()}
+              trigger={
+                <Button
+                  pressScale="icon"
+                  accessibilityLabel={tr('Create or join a room')}
+                  tooltip={textTooltip(() => tr('Create or join a room'))}
+                  style={{
+                    width: isTouchIdiom() ? sidebarRowHeight() : 26,
+                    height: isTouchIdiom() ? sidebarRowHeight() : 26,
+                    borderRadius: radius(CONTROL_RADIUS),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="plus" size={14} color={C.muted} />
+                </Button>
+              }
+            >
+              <RoomMenuItem label={tr('New room')} select={newRoom} />
+              <RoomMenuItem
+                label={tr('Join room')}
+                select={() => {
+                  options.closeNavigation();
+                  openRoomJoin();
+                }}
+              />
+            </Menu>
+          </View>
+          <If when={expanded()}>
+            <If when={cappedHeight() !== undefined} else={<View style={{ gap: 2 }}>{body()}</View>}>
+              <Scroll
+                style={{
+                  height: cappedHeight()!,
+                  minHeight: 0,
+                  marginEnd: layout?.listMarginEnd ?? 0,
+                }}
+                contentStyle={{ gap: 2, ...(layout?.contentStyle?.() ?? {}) }}
+                scrollbarInset={layout?.scrollbarInset?.()}
+                fadingEdgeLength={12}
+              >
+                {body()}
+              </Scroll>
+            </If>
+          </If>
+        </View>
+      </HostProvider>
+    );
+  };
 
   const selectedRooms = computed(() => {
     const id = options.active() ? selected() : null;
@@ -1179,6 +1263,7 @@ export function createRoomWorkspace(options: {
                 rememberParticipants={rememberParticipants}
                 searchSessions={searchSessions}
                 openAgent={options.openAgent}
+                toggleAgent={options.toggleAgent}
                 openLink={(target, restoreFocus) => options.openLink(id, target, restoreFocus)}
                 openAttachment={guest ? undefined : options.openAttachment}
                 attach={(handle) => {
@@ -1372,9 +1457,9 @@ export function createRoomWorkspace(options: {
           }}
         >
           <DialogHeader title={tr('Leave “{title}”?', { title: leaving()!.title })} wrapTitle />
-          <If when={archiveTarget()}>
+          <If when={leaving()?.canArchiveAgent}>
             <Checkbox
-              accessibilityLabel={tr('Archive conversation')}
+              accessibilityLabel={tr('Also archive this agent')}
               checked={archive()}
               disabled={createBusy()}
               indicator={
@@ -1384,7 +1469,7 @@ export function createRoomWorkspace(options: {
               style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
             >
               <Text style={{ ...bodyTextStyle, flex: 1, color: C.text }}>
-                {tr('Archive conversation')} · {archiveTarget()!.title}
+                {tr('Also archive this agent')}
               </Text>
             </Checkbox>
           </If>
@@ -1410,38 +1495,14 @@ export function createRoomWorkspace(options: {
       </If>
 
       <If when={removing()}>
-        <ModalDialog
-          size="alert"
-          role="alertdialog"
-          accessibilityLabel={tr('Delete room')}
-          onCancel={() => {
-            if (!createBusy()) removing.set(null);
-          }}
-        >
-          <DialogHeader
-            title={tr('Delete “{title}” and its messages?', { title: removing()!.title })}
-            wrapTitle
-          />
-          <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-          </If>
-          <DialogFooter>
-            <ActionButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              onPress={() => removing.set(null)}
-              disabled={createBusy()}
-            />
-            <ActionButton
-              label={tr('Delete')}
-              accessibilityLabel={tr('Confirm delete room')}
-              tone="danger"
-              onPress={() => void remove()}
-              disabled={createBusy()}
-            />
-          </DialogFooter>
-        </ModalDialog>
+        <RoomRemovalDialog
+          sessionId={removing()!.id}
+          title={removing()!.title}
+          busy={createBusy()}
+          error={error()}
+          onCancel={() => removing.set(null)}
+          onConfirm={(removal) => void remove(removal)}
+        />
       </If>
     </HostProvider>
   );
@@ -1458,6 +1519,8 @@ export function createRoomWorkspace(options: {
     title,
     open,
     navigation: navigationView,
+    navigationExpanded: () => expanded(),
+    navigationContentHeight,
     overlays,
     content,
     flush: () => composer?.flush() ?? Promise.resolve(),
@@ -1532,6 +1595,7 @@ export function RoomTimeline(props: {
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
   searchSessions(query: string): Promise<AgentSession[]>;
   openAgent(id: string): void;
+  toggleAgent?(id: string): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
@@ -1544,10 +1608,27 @@ export function RoomTimeline(props: {
     own: own(message),
   });
 
-  const openAgent = (id: string) => {
-    if (guest && id === `guest_agent_${guest.membershipId}`) {
+  const guestOwnMemberId = guest ? `guest_agent_${guest.membershipId}` : null;
+  const resolveLocalMemberSession = (id: string): string | null => {
+    if (guest) return id === guestOwnMemberId ? (props.guestLocalSessionId?.() ?? null) : null;
+    if (guestMember(id) || qualifiedRoomSession(id)) return null;
+    return id;
+  };
+  const inspectedMemberId = (): string | null => {
+    const current = props.inspecting?.() ?? null;
+    if (!current) return null;
+    if (guest) {
       const local = props.guestLocalSessionId?.();
-      if (local) return props.openAgent(local);
+      return local && current === local ? guestOwnMemberId : null;
+    }
+    return current;
+  };
+  const activateAgent = (id: string, toggle: boolean) => {
+    const local = resolveLocalMemberSession(id);
+    if (local) {
+      if (toggle && props.toggleAgent) props.toggleAgent(local);
+      else props.openAgent(local);
+      return;
     }
     if (guest || guestMember(id)) {
       if (membersById().has(id)) composer?.mention(id);
@@ -1555,8 +1636,9 @@ export function RoomTimeline(props: {
     }
     const remote = qualifiedRoomSession(id);
     if (remote) void props.directory?.openAgent(remote.rootId, remote.sessionId);
-    else props.openAgent(id);
   };
+  const openAgent = (id: string) => activateAgent(id, false);
+  const toggleAgent = (id: string) => activateAgent(id, true);
   const openLink = async (target: string, restoreFocus: () => boolean) => {
     const sessionId = qualifiedRoomSession(target) ? target : sessionIdFromLink(target);
     if (sessionId) openAgent(sessionId);
@@ -2809,6 +2891,7 @@ export function RoomTimeline(props: {
                 Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
               }
               inspectorOpen={showInspector}
+              connectionOpen={() => showInspector() && inspectorTab() === 'connection'}
               onToggleInspector={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => setInspectorOpen(!inspectorOpen())
@@ -2817,6 +2900,10 @@ export function RoomTimeline(props: {
               onOpenConnection={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => {
+                      if (showInspector() && inspectorTab() === 'connection') {
+                        setInspectorOpen(false);
+                        return;
+                      }
                       inspectorTab.set('connection');
                       setInspectorOpen(true);
                     }
@@ -2826,14 +2913,14 @@ export function RoomTimeline(props: {
               host={props.host}
               members={members}
               pinned={pinnedMessages}
-              inspecting={() => props.inspecting?.() ?? null}
+              inspecting={inspectedMemberId}
               name={name}
               spaceLabel={activeSpaceTitle}
               spacePluginActive={pluginSpaceActive}
               returnToSpaceLabel={() => (escapedFromPlugin() ? primarySpaceTitle() : null)}
               onReturnToSpace={() => localEscapedToChat.set(false)}
               onOpenSpaces={openSpaces}
-              onOpenAgent={openAgent}
+              onOpenAgent={toggleAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
               onUnpin={(id) => togglePin(id, false)}
@@ -3139,7 +3226,7 @@ export function RoomTimeline(props: {
                         isSavingEdit={savingEdit}
                         editDraft={editDraft}
                         setEditDraft={(v) => editDraft.set(v)}
-                        inspecting={() => props.inspecting?.() ?? null}
+                        inspecting={inspectedMemberId}
                         repliedMessage={() =>
                           message().replyTo ? map().get(message().replyTo!) : undefined
                         }
@@ -3444,9 +3531,9 @@ export function RoomTimeline(props: {
                 sessionId={props.sessionId}
                 members={members}
                 pinned={pinnedMessages}
-                inspecting={() => props.inspecting?.() ?? null}
+                inspecting={inspectedMemberId}
                 name={name}
-                onOpenAgent={openAgent}
+                onOpenAgent={toggleAgent}
                 onOpenMembers={() => membersOpen.set(true)}
                 onJump={(id) => void focusMessage(id)}
                 onUnpin={(id) => togglePin(id, false)}

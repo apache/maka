@@ -39,6 +39,57 @@ export function catalogInput(
   } satisfies List;
 }
 
+export function agentLookupInput(titleQuery: string) {
+  return { ...catalogInput('all'), kind: 'agent', rootsOnly: false, titleQuery } satisfies List;
+}
+
+export function chatTabMembership(
+  session: Pick<AgentSession, 'kind' | 'activity' | 'archived' | 'homeRoom' | 'hasUnread'>,
+  searching: boolean,
+) {
+  const hidden = !session.archived && !!session.homeRoom;
+  return {
+    all: searching || !hidden,
+    attention: session.kind === 'agent' && session.activity === 'waiting',
+    unread: !hidden && session.hasUnread,
+    room: session.kind === 'room',
+  };
+}
+
+export function includeRoomAgents<T extends { key: string }>(rows: T[], agents: T[]) {
+  if (!agents.length) return rows;
+  const keys = new Set(rows.map(({ key }) => key));
+  return rows.concat(agents.filter(({ key }) => !keys.has(key)));
+}
+
+type Removal =
+  | { action: 'remove'; confirmedMemberIds?: string[] }
+  | { action: 'remove_keep_members' };
+export type RemovalChoice = ((key: string) => Removal) | undefined;
+
+export function roomRemovalPlan(
+  previews: {
+    key: string;
+    exclusiveSessionIds: string[];
+    externalHumanCount: number;
+  }[],
+) {
+  const rooms = new Map(previews.map((preview) => [preview.key, preview.exclusiveSessionIds]));
+  return {
+    count: previews.reduce((sum, room) => sum + room.exclusiveSessionIds.length, 0),
+    people: previews.reduce((sum, room) => sum + room.externalHumanCount, 0),
+    confirm:
+      (keepMembers: boolean) =>
+      (key: string): Removal => {
+        const confirmedMemberIds = rooms.get(key);
+        if (!confirmedMemberIds) return { action: 'remove' };
+        return keepMembers
+          ? { action: 'remove_keep_members' }
+          : { action: 'remove', confirmedMemberIds };
+      },
+  };
+}
+
 function pageCursor(
   page: Pick<AgentSessionPage, 'after' | 'sessions'>,
   seen: ReadonlySet<string>,

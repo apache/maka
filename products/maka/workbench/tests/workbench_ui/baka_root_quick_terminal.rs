@@ -83,6 +83,33 @@ fn quick_terminal_app(locale: &str, color_scheme: ColorScheme) -> nsh_testing::H
 }
 
 #[test]
+fn changing_destination_preserves_the_same_terminal_without_a_second_shell_strip() {
+    let mut app = quick_terminal_app("en", ColorScheme::Dark);
+    app.wait_for("role:button[Quick terminal]").unwrap();
+    app.press("role:button[Quick terminal]").unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let surface = app.screen().id("id:terminal-surface").unwrap();
+    assert!(!app.screen().matches("id:shell-strip").unwrap());
+    app.press("role:button[Switch destination]").unwrap();
+    app.press_key("enter").unwrap();
+    assert!(!app.shows("control:user-pty-1:human=true:<CR>"));
+    assert!(app.shows("watch-open:1"));
+    app.press("role:button[Switch destination]").unwrap();
+    app.wait_for("id:terminal-surface").unwrap();
+    assert_eq!(app.screen().id("id:terminal-surface").unwrap(), surface);
+    app.drag_and_hold(
+        "id:terminal-canvas",
+        nsh_core::prelude::point(px(0.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    app.drop_held().unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:control:user-pty-1:human=true:<CR>")
+        .unwrap();
+}
+
+#[test]
 fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal() {
     let mut app = quick_terminal_app("en", ColorScheme::Light);
 

@@ -36,11 +36,22 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { BakaTaskBoard } from './BakaTaskBoard';
+import { BakaPanelToggle } from './BakaPanel';
 import { visualState, workbenchAvatar } from './bakaAvatarState';
-import { sameSession, shouldOpenBaka, workMember, workRef } from './bakaWorkbenchCore';
-import { createBakaWorkCatalog, type BakaWorkbench, type WorkItem } from './bakaWorkbench';
-import { DiscoveryWorkspace } from './DiscoveryPanel';
+import {
+  sameSession,
+  selectedBakaRoot,
+  shouldOpenBaka,
+  workMember,
+  workRef,
+} from './bakaWorkbenchCore';
+import {
+  createBakaPanel,
+  createBakaWorkCatalog,
+  workForRoot,
+  type BakaWorkbench,
+  type WorkItem,
+} from './bakaWorkbench';
 import { host as nativeHost } from 'maka/host';
 import type {
   AgentWorkspaceSelection,
@@ -105,12 +116,7 @@ import {
   sidebarShortcut,
   windowTitle,
 } from './chrome';
-import {
-  CONTROL_RADIUS,
-  leaveSidePanes,
-  planExistingSideReveal,
-  selectSidebarControl,
-} from './sideCardLayout';
+import { CONTROL_RADIUS, planExistingSideReveal, selectSidebarControl } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -154,7 +160,7 @@ import {
   BakaNavigationProvider,
   isTouchIdiom,
 } from './ui';
-import { createHost, HostProvider, uiHost, type Host, type Output } from './host';
+import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
@@ -553,12 +559,8 @@ function App(
         : (session()?.title() ?? null),
   );
   const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessions ?? []);
-  type TaskBoard = { render(): JSX.Element; canLeave(): boolean };
-  const sideSlot = signal<SidePane[] | TaskBoard>(restoredSides.map((ref) => createSide(ref)));
-  const sides = () => {
-    const slot = sideSlot();
-    return Array.isArray(slot) ? slot : [];
-  };
+  const sides = signal<SidePane[]>(restoredSides.map((ref) => createSide(ref)));
+  const panel = createBakaPanel(() => mainPreview(), canDockPreview);
   const conversationRoots = computed(() => [
     ...new Set([rootId(), ...sides().map((pane) => pane.ref.rootId)]),
   ]);
@@ -576,17 +578,6 @@ function App(
       return prior ? [prior] : [];
     });
   });
-  const taskBoard = () => {
-    const slot = sideSlot();
-    return Array.isArray(slot) ? null : slot;
-  };
-  const canCloseBoard = () => taskBoard()?.canLeave() ?? true;
-  const removeBoard = () => {
-    if (taskBoard()) sideSlot.set([]);
-  };
-  const closeBoard = () => {
-    if (canCloseBoard()) removeBoard();
-  };
   const besides = (root = rootId()) =>
     sides()
       .filter((pane) => pane.ref.rootId === root)
@@ -1268,14 +1259,15 @@ function App(
       ? (card.quotes ?? [])
       : [];
   };
-  const previewShown = () => preview()?.shown() ?? false;
+  const previewShown = () => panel.current() !== null || (preview()?.shown() ?? false);
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
     canDockPreview() &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
-    preview()?.close();
+    if (panel.current()) panel.close();
+    else preview()?.close();
   };
   const previewDialog = createPreviewDialog({
     shown: previewShown,
@@ -1287,8 +1279,8 @@ function App(
   const conversationLayout = computed(() =>
     workbenchLayout(
       sidebarWidth(),
-      previewFullscreen() ? 0 : taskBoard() ? 1 : sides().length,
-      previewShown() && !previewFullscreen(),
+      previewFullscreen() ? 0 : sides().length,
+      previewShown() && !previewFullscreen() && (!panel.current() || canDockPreview()),
     ),
   );
   const sideRoom = () => conversationLayout().sideLimit;
@@ -1601,7 +1593,7 @@ function App(
       if (plan.kind !== 'reveal') return false;
       batch(() => {
         if (plan.exitPreviewFullscreen) preview()?.setFullscreen?.(false);
-        if (plan.promoted) sideSlot.set(plan.promoted);
+        if (plan.promoted) sides.set(plan.promoted);
       });
       existing.handle()?.revealConversation?.();
       return true;
@@ -1646,7 +1638,7 @@ function App(
       return false;
     }
     batch(() => {
-      if (overlayPanes.length > 0) sideSlot.set(remaining);
+      if (overlayPanes.length > 0) sides.set(remaining);
       if (previewFullscreen()) preview()?.setFullscreen?.(false);
     });
     session()?.revealConversation?.();
@@ -1716,7 +1708,7 @@ function App(
             return false;
           }
           batch(() => {
-            sideSlot.set(nextSides);
+            sides.set(nextSides);
             if (previewFullscreen()) preview()?.setFullscreen?.(false);
           });
           session()?.revealConversation?.();
@@ -1729,14 +1721,14 @@ function App(
       }
       batch(() => {
         if (ref === null) {
-          sideSlot.set(sides().filter((side) => side !== pane));
+          sides.set(sides().filter((side) => side !== pane));
         } else {
           const room = sideRoom();
           const destination = Math.min(index, Math.max(0, room - 1));
           if (changed || index !== destination) {
             const next = sides().filter((side) => side !== pane);
             next.splice(destination, 0, changed ? createSide(ref) : pane);
-            sideSlot.set(next);
+            sides.set(next);
           }
         }
       });
@@ -1834,7 +1826,7 @@ function App(
       draft?: { rootId: string; workspace: AgentWorkspaceSelection; label?: string } | null;
     },
   ) => {
-    if (!canCloseBoard()) return false;
+    if (!panel.canLeave()) return false;
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
     const original = selection();
@@ -1938,8 +1930,8 @@ function App(
         wslError.set(null);
         landing.set(false);
         menuOpen.set(false);
-        if (leavingPanes) sideSlot.set([]);
-        else removeBoard();
+        if (leavingPanes) sides.set([]);
+        panel.dismiss();
         directDraft.set(Boolean(options?.directDraft));
         pendingAutomations.set(options?.automations ?? null);
         pendingDraft.set(options?.draft ?? null);
@@ -2011,9 +2003,30 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
+  const openScoped = async (
+    ref: Selection,
+    anchor?: RecallAnchor,
+    homeRoomSessionId?: string | null,
+  ) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
+    if (
+      homeRoomSessionId &&
+      ref.sessionId &&
+      !terminal &&
+      workbenchLayout(sidebarWidth(), 0, false).sideLimit > 0
+    ) {
+      if (
+        !(await openSessionOn(ref.rootId, homeRoomSessionId, { kind: 'room', generation })) ||
+        !current()
+      )
+        return false;
+      const beside = roomWorkspace()?.openBeside;
+      if (beside) {
+        beside(ref.sessionId, anchor);
+        return true;
+      }
+    }
     const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
@@ -2080,11 +2093,11 @@ function App(
       activeViewOwner()?.rootId === targetRootId &&
       mountedSession
     ) {
-      if (!canCloseBoard()) return;
+      if (!panel.canLeave()) return;
       ++navigationGeneration;
       pendingAutomations.set(null);
       pendingWsl.set(null);
-      removeBoard();
+      panel.dismiss();
       mountedSession.openAutomations?.(sessionFilter);
       return;
     }
@@ -2506,7 +2519,7 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () =>
-    shell.visible() && !menuOpen() && !previewFullscreen() && !previewDialog();
+    shell.visible() && !menuOpen() && !previewFullscreen() && !panel.floating() && !previewDialog();
   const canDockSidebar = () => {
     const rooms = activeRooms();
     if (!rooms) return conversationLayout().canDock;
@@ -2624,7 +2637,7 @@ function App(
         return;
       }
     }
-    apply();
+    panel.navigate(apply);
   };
   if (ownTitleBar)
     cleanup(
@@ -2741,7 +2754,7 @@ function App(
     sidebarDocked: canDockSidebar,
     previewDocked: () =>
       (previewShown() && canDockPreview()) ||
-      Math.min(conversationLayout().slots, taskBoard() ? 1 : sides().length) > 0,
+      Math.min(conversationLayout().slots, sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
@@ -2926,9 +2939,21 @@ function App(
       return ref.rootId === rootId() && !besideSessionIds().includes(ref.sessionId);
     return !sideFor(ref) && !inCard(ref);
   };
+  const bakaSessionOn = (root: string) =>
+    workForRoot(root)?.sessionId ??
+    rootCatalog.bakaStates().get(root)?.sessionId ??
+    (rootId() === root ? session()?.activeBakaSessionId?.() : null) ??
+    null;
+  const selectedBaka = computed(() => selectedBakaRoot(scopedSelection(), bakaSessionOn));
+  // A notification can select a remote conversation before its Baka snapshot arrives.
+  effect(() => {
+    const root = selectedBaka();
+    if (root !== null) managerRootId.set(root);
+  });
   const taskRoot = () => computerFilter() ?? rootId();
   const work: BakaWorkbench = {
     ...workCatalog,
+    panel,
     openBakaOn,
     visualState(root = managerRootId()) {
       const current = rootCatalog.bakaStates().get(root);
@@ -2937,7 +2962,7 @@ function App(
         tasks.some(
           (item) =>
             item.members.some((member) => member.failed && !member.archived) &&
-            item.bucket !== 'accepted',
+            item.bucket === 'needs_you',
         )
       )
         return 'error';
@@ -2949,13 +2974,8 @@ function App(
       (directDraft() || (bakaEnabled() && (work.isBakaSelected() || inTask()))),
     enabled: bakaEnabled,
     selected: scopedSelection,
-    isBakaSelected: () =>
-      rootId() === managerRootId() && selected() !== null && selected() === work.sessionId(),
-    sessionId: () =>
-      workCatalog.snapshot()?.sessionId ??
-      rootCatalog.bakaStates().get(managerRootId())?.sessionId ??
-      (rootId() === managerRootId() ? session()?.activeBakaSessionId?.() : null) ??
-      null,
+    isBakaSelected: () => selectedBaka() === managerRootId(),
+    sessionId: () => bakaSessionOn(managerRootId()),
     avatar: () => {
       const current = rootCatalog.bakaStates().get(managerRootId());
       return workbenchAvatar(
@@ -3013,50 +3033,14 @@ function App(
     },
     openAutomations: () => openAutomationsOn(rootId()),
     async openBoard() {
+      if (work.active() && work.isBakaSelected() && panel.current() === 'tasks') {
+        panel.close();
+        return;
+      }
       const root = managerRootId();
       if (!(work.active() && work.isBakaSelected()) && !(await openBakaOn(root))) return;
-      if (taskBoard()) return;
-      const generation = ++navigationGeneration;
-      const previous = sides();
-      const current = () =>
-        alive &&
-        generation === navigationGeneration &&
-        !blocked() &&
-        rootId() === root &&
-        sideSlot() === previous;
-      try {
-        const host = await resolveHost(root);
-        if (await leaveSidePanes(previous, current)) sideSlot.set(boardPane(host));
-      } catch (reason) {
-        reportRoots(reason);
-      }
+      panel.select('tasks');
     },
-  };
-  const boardPane = (host: Host): TaskBoard => {
-    let canLeave = () => true;
-    return {
-      canLeave: () => canLeave(),
-      render: () => (
-        <BakaTaskBoard
-          work={work}
-          close={closeBoard}
-          canLeave={canCloseBoard}
-          newDiscovery={newDiscovery}
-          discoveries={() => (
-            <DiscoveryWorkspace
-              host={host}
-              sessionId={work.sessionId()!}
-              openWorker={(id) => void openSessionOn(managerRootId(), id, { kind: 'agent' })}
-              chooseModel={() => shell.openSettings(undefined, 'connections')}
-              close={removeBoard}
-              attach={(guard) => {
-                canLeave = guard;
-              }}
-            />
-          )}
-        />
-      ),
-    };
   };
   const newDiscovery = () => session()?.newDiscovery?.() ?? false;
   const bakaRef = () => agentRef(work.sessionId()!, work.managerRootId());
@@ -3085,34 +3069,7 @@ function App(
           </Button>
         </If>
         <If when={work.active() && work.isBakaSelected()}>
-          <Button
-            accessibilityLabel={tr('Task board')}
-            selected={Boolean(taskBoard())}
-            onPress={() => (taskBoard() ? closeBoard() : work.openBoard())}
-            style={{
-              ...controlStyle(),
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              paddingHorizontal: 10,
-              height: 28,
-              backgroundColor: taskBoard() ? C.line : 'transparent',
-            }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
-          >
-            <Icon name="inspector" size={15} color={C.secondary} />
-            <Text style={{ ...sidebarLabelStyle, color: C.text }}>{tr('Task board')}</Text>
-            <If when={work.attentionCount() > 0}>
-              <Text style={{ fontSize: fontSizes.small, color: C.accentText }}>
-                {String(work.attentionCount())}
-              </Text>
-            </If>
-            <If when={newDiscovery()}>
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }} />
-            </If>
-          </Button>
+          <BakaPanelToggle work={work} newDiscovery={newDiscovery()} />
         </If>
       </>
     ),
@@ -3166,9 +3123,10 @@ function App(
     }
     const room = sideRoom();
     if (room === 0) return;
-    if (!canCloseBoard()) return;
+    if (!panel.canLeave()) return;
+    panel.dismiss();
     const open = sides();
-    if (open.length < room) sideSlot.set([...open, createSide(ref)]);
+    if (open.length < room) sides.set([...open, createSide(ref)]);
     else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
   }
   function sideShell(pane: SidePane): ConversationShell {
@@ -3368,9 +3326,9 @@ function App(
       computerFilter.set(next);
       if (next !== null) chooseTarget(next);
     },
-    openSession: (ref) => {
+    openSession: (ref, homeRoomSessionId) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
-      void openScoped(ref);
+      void openScoped(ref, undefined, homeRoomSessionId);
     },
     newConversationOn: (targetId, nextCheckout) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
@@ -3620,6 +3578,17 @@ function App(
           pendingSideQuotes: () => (isLocal() ? pendingSideQuotes() : []),
         }),
   };
+  const withNavigationVisibility = (base: ConversationShell): ConversationShell =>
+    Object.defineProperty(
+      Object.create(
+        Object.getPrototypeOf(base),
+        Object.getOwnPropertyDescriptors(base),
+      ) as ConversationShell,
+      'visible',
+      { value: () => !settingsOpened(), enumerable: true, configurable: true },
+    );
+  const localSidebarShell = withNavigationVisibility(localNavShell);
+  const webSidebarShell = withNavigationVisibility(shell);
   const previewShell = (id: string): ConversationShell => {
     if (isLocalRoot(id)) return localNavShell;
     if (id === rootId()) return shell;
@@ -3656,7 +3625,7 @@ function App(
     <HostProvider value={appHost}>
       <WorkspaceBrowser
         docked={conversationSidebarDocked}
-        visible={shell.visible}
+        visible={() => !settingsOpened()}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3758,8 +3727,7 @@ function App(
           visible={() => !settingsOpened()}
           closeDrawer={() => setSidebarExpanded(false)}
           closeSide={(index) => {
-            if (taskBoard()) closeBoard();
-            else if (activeRooms()) activeRooms()!.closeSide();
+            if (activeRooms()) activeRooms()!.closeSide();
             else void openSide(sides()[index]!, null);
           }}
           previewShown={() => activeRooms()?.previewShown() ?? (shell.visible() && previewShown())}
@@ -3768,6 +3736,7 @@ function App(
           }
           togglePreviewFullscreen={() => {
             if (activeRooms()) return activeRooms()!.togglePreviewFullscreen();
+            if (panel.current() && panel.current() !== 'stage') return;
             const current = preview();
             if (current?.setFullscreen) current.setFullscreen(!(current.fullscreen?.() ?? false));
           }}
@@ -3778,12 +3747,9 @@ function App(
             activeRooms()?.previewDialog() ?? (shell.visible() && previewDialog())
           }
           closePreview={() => (activeRooms() ? activeRooms()!.closePreview() : closePreview())}
+          compactPreview={() => !activeRooms() && work.enabled() && work.isBakaSelected()}
           sides={() =>
-            workspaceSurface() === 'rooms'
-              ? (roomWorkspace()?.sides() ?? [])
-              : taskBoard()
-                ? [taskBoard()!]
-                : sides()
+            workspaceSurface() === 'rooms' ? (roomWorkspace()?.sides() ?? []) : sides()
           }
           preferredSide={() => activeRooms()?.preferredSide() ?? preferredSide()}
           card={() => (shell.visible() ? sideCard() : null)}
@@ -3800,7 +3766,7 @@ function App(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell: localNavShell,
+                        shell: localSidebarShell,
                         fleet,
                         get pinSidebar() {
                           return peek() && canDockSidebar() ? shell.showSidebar : undefined;
@@ -3821,7 +3787,7 @@ function App(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell,
+                          shell: webSidebarShell,
                           fleet,
                           get pinSidebar() {
                             return peek() && canDockSidebar() ? shell.showSidebar : undefined;
@@ -4398,7 +4364,7 @@ function App(
             fleet={fleet}
             initialRootId={shellSearch()!}
             origin={null}
-            open={(_, target) => openScoped(target.ref, target.anchor)}
+            open={(_, target) => openScoped(target.ref, target.anchor, target.homeRoomSessionId)}
             close={() => shellSearch.set(null)}
           />
         </If>

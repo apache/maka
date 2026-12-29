@@ -69,6 +69,35 @@ test('each scope filters both titles and passages without moving a matching pass
   });
 });
 
+test('room agent search keeps the member and passage address alongside the room route', () => {
+  const session = { ...conversation, homeRoomSessionId: 'room-id' };
+  const hits = recallMatches(
+    {
+      titles: [session],
+      passages: [{ ...page.passages[1], session }],
+    },
+    'all',
+  );
+  const member = {
+    ref: { rootId: 'desk', sessionId: 'c', kind: 'agent' },
+    homeRoomSessionId: 'room-id',
+  };
+  assert.deepEqual(
+    hits.map((hit) => searchDestination('desk', hit)),
+    [
+      member,
+      {
+        ...member,
+        anchor: {
+          messageId: 'msg-c',
+          position: { kind: 'live', sequence: 31, fact: 'user', itemIndex: 2 },
+          through: 44,
+        },
+      },
+    ],
+  );
+});
+
 test('within a single conversation, even an archived one, only passages are navigable', () => {
   const hits = recallMatches({ titles: [archive], passages: [page.passages[3]] }, 'within');
   assert.deepEqual(
