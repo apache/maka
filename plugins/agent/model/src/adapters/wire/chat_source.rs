@@ -1023,6 +1023,7 @@ impl Compiler {
                 encode(
                     MessageRecipe::User {
                         is_pinned_memory: false,
+                        degradable_media: false,
                         content: parts(std::mem::take(&mut self.media)),
                         provider_options: None,
                     },
@@ -1060,6 +1061,7 @@ impl Compiler {
         let mut items = Vec::new();
         let message = if let MessageRecipe::User {
             is_pinned_memory,
+            degradable_media,
             content,
             provider_options,
         } = message
@@ -1078,12 +1080,14 @@ impl Compiler {
                 if was_media && matches!(adapted, ContentRecipe::Text { .. }) {
                     MessageRecipe::User {
                         is_pinned_memory,
+                        degradable_media,
                         content: parts(vec![adapted]),
                         provider_options,
                     }
                 } else {
                     MessageRecipe::User {
                         is_pinned_memory,
+                        degradable_media,
                         content,
                         provider_options,
                     }
@@ -1091,6 +1095,7 @@ impl Compiler {
             } else {
                 MessageRecipe::User {
                     is_pinned_memory,
+                    degradable_media,
                     content,
                     provider_options,
                 }
@@ -1120,6 +1125,7 @@ impl Compiler {
                     encode(
                         MessageRecipe::User {
                             is_pinned_memory: false,
+                            degradable_media: false,
                             content,
                             provider_options: None,
                         },

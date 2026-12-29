@@ -44,6 +44,7 @@ pub use submission::{SubmissionKey, WithdrawMessage};
 pub const GOAL_CONTROL_STOP: &str = "goal_control";
 pub const USER_STOP: &str = "user_requested_stop";
 pub const SESSION_STOP: &str = "session_requested_stop";
+pub const STEERING_INTERRUPT: &str = "steering_interrupt";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -314,6 +315,15 @@ impl QueueStore {
             .query(ConsumedWorkerReports { session, workers })
             .await
     }
+    pub async fn orphaned_worker_reports(
+        &self,
+        session: String,
+        workers: Vec<(String, RunId)>,
+    ) -> Result<BTreeSet<RunId>, StoreError> {
+        self.data
+            .query(OrphanedWorkerReports { session, workers })
+            .await
+    }
 
     pub async fn entry(
         &self,
@@ -321,6 +331,13 @@ impl QueueStore {
         request: RequestId,
     ) -> Result<Option<QueueEntry>, StoreError> {
         self.data.query(ReadEntry(session, request)).await
+    }
+    pub async fn has_effective_entry(
+        &self,
+        session: String,
+        request: RequestId,
+    ) -> Result<bool, StoreError> {
+        self.data.query(HasEffectiveEntry(session, request)).await
     }
     pub async fn entry_enqueued_at(
         &self,
@@ -432,8 +449,8 @@ impl QueueStore {
             .query(ReadHandoff(view.spec.session_id.clone(), view.run, message))
             .await
     }
-    pub async fn stopped_by_user(&self, run: RunId) -> Result<bool, StoreError> {
-        self.data.query(StoppedByUser(run)).await
+    pub async fn preserves_completions_after_stop(&self, run: RunId) -> Result<bool, StoreError> {
+        self.data.query(PreservesCompletionsAfterStop(run)).await
     }
     pub async fn steering(&self, session: String, run: RunId) -> Result<Queue, StoreError> {
         self.data.query(Steering(session, run)).await
@@ -522,7 +539,7 @@ impl PreparedEnqueue {
                     id: stop,
                     at,
                     fact: Fact::StopRequested {
-                        diagnostic: "steering_interrupt".into(),
+                        diagnostic: STEERING_INTERRUPT.into(),
                         requester: StopRequester::Internal,
                     },
                 },
@@ -599,7 +616,7 @@ impl PreparedEnqueue {
                     id: stop,
                     at,
                     fact: Fact::StopRequested {
-                        diagnostic: "steering_interrupt".into(),
+                        diagnostic: STEERING_INTERRUPT.into(),
                         requester: StopRequester::Internal,
                     },
                 },
@@ -744,6 +761,13 @@ impl Query for ReadEntry {
         sql::entry(c, &self.0, &self.1)
     }
 }
+struct HasEffectiveEntry(String, RequestId);
+impl Query for HasEffectiveEntry {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::has_effective_entry(c, &self.0, &self.1)
+    }
+}
 struct ReadEntryEnqueuedAt(String, RequestId);
 impl Query for ReadEntryEnqueuedAt {
     type Output = Option<UnixMillis>;
@@ -798,24 +822,29 @@ struct ConsumedWorkerReports {
     workers: Vec<(String, RunId)>,
 }
 
+const CONSUMED_WORKER_REPORTS_SQL: &str = "WITH RECURSIVE recipients(run) AS (
+         SELECT accepted_run FROM agent_queue_items
+         WHERE session=?1 AND request IN (?2,?3) AND accepted_run IS NOT NULL
+         UNION
+         SELECT s.run FROM recipients r
+         CROSS JOIN agent_continuation_successors s ON s.source_run=r.run
+         UNION
+         SELECT q.accepted_run FROM recipients r
+         CROSS JOIN agent_queue_items q
+           ON q.session=?1 AND q.interrupted_run=r.run AND q.accepted_run IS NOT NULL
+     )
+     SELECT EXISTS(
+         SELECT 1 FROM recipients r
+         CROSS JOIN agent_runs a ON a.run=r.run
+         WHERE a.session=?1 AND a.terminal=json_quote('completed')
+           AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+     )";
+
 impl Query for ConsumedWorkerReports {
     type Output = BTreeSet<RunId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
-        let mut completed = c.prepare_cached(
-            "WITH RECURSIVE recipients(run) AS (
-                 SELECT accepted_run FROM agent_queue_items
-                 WHERE session=?1 AND request IN (?2,?3) AND accepted_run IS NOT NULL
-                 UNION ALL
-                 SELECT s.run FROM recipients r
-                 JOIN agent_continuation_successors s ON s.source_run=r.run
-             )
-             SELECT EXISTS(
-                 SELECT 1 FROM recipients r JOIN agent_runs a ON a.run=r.run
-                 WHERE a.session=?1 AND a.terminal=json_quote('completed')
-                   AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
-             )",
-        )?;
+        let mut completed = c.prepare_cached(CONSUMED_WORKER_REPORTS_SQL)?;
         let mut consumed = BTreeSet::new();
         for (worker, run) in self.workers {
             let requests = [
@@ -828,6 +857,18 @@ impl Query for ConsumedWorkerReports {
             }
         }
         Ok(consumed)
+    }
+}
+
+struct OrphanedWorkerReports {
+    session: String,
+    workers: Vec<(String, RunId)>,
+}
+
+impl Query for OrphanedWorkerReports {
+    type Output = BTreeSet<RunId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::orphaned_worker_reports(c, &self.session, &self.workers)
     }
 }
 
@@ -871,11 +912,11 @@ impl Query for ReadContent {
         sql::owned_content(c, &self.0, &self.1, &self.2)
     }
 }
-struct StoppedByUser(RunId);
-impl Query for StoppedByUser {
+struct PreservesCompletionsAfterStop(RunId);
+impl Query for PreservesCompletionsAfterStop {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::stopped_by_user(c, self.0)
+        sql::preserves_completions_after_stop(c, self.0)
     }
 }
 struct Ready(RunOwner, Option<ReadyCursor>, u32);
@@ -891,5 +932,56 @@ impl Query for ReadMessageEntry {
     type Output = Option<QueueEntry>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::message_entry(c, &self.0, &self.1)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::CONSUMED_WORKER_REPORTS_SQL;
+    use rusqlite::Connection;
+
+    #[test]
+    fn consumed_worker_reports_plan_drives_from_recipients_without_session_scans() {
+        let conn = Connection::open_in_memory().expect("open memory sqlite");
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&conn, &migrations).expect("run migrations");
+
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CONSUMED_WORKER_REPORTS_SQL}"))
+            .expect("prepare explain");
+        let plan: Vec<String> = stmt
+            .query_map(["s_baka", "wake_id", "comp_id"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query plan")
+            .collect::<Result<_, _>>()
+            .expect("collect plan");
+        let joined = plan.join(
+            "
+",
+        );
+        assert!(
+            joined.contains(
+                "USING COVERING INDEX agent_queue_items_interrupted_run (session=? AND interrupted_run=?"
+            ),
+            "expected covering index lookup by (session, interrupted_run), got:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH a USING INDEX sqlite_autoindex_agent_runs_1 (run=?)"),
+            "expected agent_runs PK lookup driven by recipients, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("agent_runs_session"),
+            "final join must point-lookup agent_runs by run PK, not scan session:
+{joined}"
+        );
+        assert!(
+            !joined.contains("AUTOMATIC"),
+            "query plan must not materialize automatic transient indexes:
+{joined}"
+        );
     }
 }

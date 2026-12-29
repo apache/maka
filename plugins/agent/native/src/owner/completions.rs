@@ -1054,12 +1054,11 @@ impl Owner {
                 self.retire_completion(&entry).await?;
                 continue;
             };
-            // After a user Stop the result stays with the Session; any other Stop withdraws it.
             let (placement, caller_live) = if source.stopped {
                 if self
                     .durable
                     .queue()
-                    .stopped_by_user(request.source.run_id)
+                    .preserves_completions_after_stop(request.source.run_id)
                     .await
                     .map_err(|error| error.to_string())?
                 {

@@ -20,7 +20,6 @@
 //! Audio evidence shared by Code Mode and MCP outputs.
 use super::{AudioOutput, ProjectionPart};
 use crate::event::ProjectionArtifactWrite;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::time::SystemTime;
 
 use crate::durable::ExecutionIdentity;
@@ -50,14 +49,7 @@ pub(super) fn project_video(
     time: SystemTime,
     execution: &ExecutionIdentity,
 ) -> Option<(ProjectionPart, Option<ProjectionArtifactWrite>)> {
-    let mime = crate::attachment::normalize_media_mime(mime);
-    if !valid_video_mime(&mime) {
-        return None;
-    }
-    let bytes = STANDARD.decode(data).ok()?;
-    if bytes.is_empty() || STANDARD.encode(&bytes) != data {
-        return None;
-    }
+    let (mime, bytes) = super::media::validate_video_base64(data, mime).ok()?;
     let (reference, artifact) =
         super::media::media_artifact(bytes, &mime, id, part, time, execution).ok()?;
     Some((
@@ -79,14 +71,7 @@ pub(super) fn project(
     time: SystemTime,
     execution: &ExecutionIdentity,
 ) -> Option<(ProjectionPart, Option<ProjectionArtifactWrite>)> {
-    let mime = crate::attachment::normalize_media_mime(mime);
-    if !valid_mime(&mime) {
-        return None;
-    }
-    let bytes = STANDARD.decode(data).ok()?;
-    if bytes.is_empty() || STANDARD.encode(&bytes) != data {
-        return None;
-    }
+    let (mime, bytes) = super::media::validate_audio_base64(data, mime).ok()?;
     let (reference, artifact) =
         super::media::media_artifact(bytes, &mime, id, part, time, execution).ok()?;
     Some((

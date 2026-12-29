@@ -4102,13 +4102,7 @@ fn wheel_input(
                 return false;
             };
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
-            if crate::scroll::listens_to_scroll_intent(&view) {
-                surface.event(
-                    view.id(),
-                    EventKind::ScrollIntent,
-                    EventPayload::Map(vec![("intent", PayloadValue::Str("scroll".into()))]),
-                );
-            }
+
             let (dx, dy) = if notches {
                 // A notch is a line, GtkScrolledWindow's length for the
                 // view; a `smoothWheel` or `wheelMomentum` view glides it, and

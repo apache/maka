@@ -2782,7 +2782,9 @@ fn commit_changes(
         )?;
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
-                crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
+                if diagnostic != crate::queue::STEERING_INTERRUPT {
+                    crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
+                }
                 if diagnostic == crate::queue::GOAL_CONTROL_STOP {
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }

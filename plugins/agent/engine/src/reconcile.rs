@@ -598,6 +598,19 @@ pub(crate) fn after_recovery_failure(view: &RunView, live: &Live, fenced: bool) 
     Action::Terminate(Terminal::Failed)
 }
 
+fn wait_targets_cell(tool: &maka_agent_state::fold::Tool, cell: CellId) -> bool {
+    tool.call.name == "wait"
+        && tool
+            .call
+            .input
+            .as_json()
+            .and_then(|input| input.get("cell_id"))
+            .and_then(|value| value.as_str())
+            .and_then(|id| id.parse::<uuid::Uuid>().ok())
+            .and_then(|id| CellId::try_from(id).ok())
+            == Some(cell)
+}
+
 fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
     for cell in view.cells.values() {
         let running = matches!(cell.status, CellStatus::Running);
@@ -657,7 +670,23 @@ fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
             }),
             CellOwner::Standalone { .. } | CellOwner::External { .. } => false,
         };
-        if !fenced && !synchronous_pending {
+        let wait_pending = !view.stopped
+            && view.tools.values().any(|tool| {
+                wait_targets_cell(tool, cell.id)
+                    && tool.accepted.is_none()
+                    && !tool.call.provider_executed
+                    && (live.tool_busy(&tool.key)
+                        || tool.local_returned.as_ref().is_some_and(|local| {
+                            local.settlement != maka_agent_facts::tool_call::ToolSettlement::Unknown
+                        })
+                        || (!tool.admitted
+                            && !unresolved(view)
+                            && view.attempts.get(&tool.key.attempt).is_none_or(|attempt| {
+                                (attempt.interrupted.is_none() && attempt.source_failure.is_none())
+                                    || attempt.recovery.is_some()
+                            })))
+            });
+        if !fenced && !synchronous_pending && !wait_pending {
             if matches!(
                 cell.status,
                 CellStatus::Completed {
@@ -2894,5 +2923,380 @@ mod tests {
             ),
             "fb"
         );
+    }
+
+    #[test]
+    fn active_wait_defers_accept_cell_final_until_wait_settles() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            cells::{CellEvent, CellOwner, CellVmBinding, SessionPublication},
+            durable::{Fact::*, RecordedFact, ToolDecision, ToolDisplay},
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tool_call::ToolSettlement,
+            tools::ToolSemantics,
+        };
+        use maka_plugin_core::operation::OperationCleanup::Confirmed;
+
+        let src = ContentBlob::new(Vec::new()).reference().clone();
+        let (d, n, b, j) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            serde_json::to_string(&src).unwrap(),
+        );
+        let spec: RunSpec = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"cell-wait","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":1}}}}"#,
+        ))
+        .unwrap();
+        let run = RunId::new();
+        let mut view = RunView::admitted(run, spec).unwrap();
+        let mut rev = 1u64;
+        let mut put = |view: &mut RunView, fact: Fact| {
+            view.apply(&RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: rev,
+                at: UnixMillis((rev as i64) * 10),
+                fact,
+            })
+            .expect("fact applies");
+            rev += 1;
+        };
+        put(&mut view, RunAdmitted { spec: src.clone() });
+
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        put(
+            &mut view,
+            StepPrepared {
+                step: step1,
+                request: src.clone(),
+                adjudications: vec![],
+            },
+        );
+        put(
+            &mut view,
+            ModelAttemptPrepared {
+                attempt: attempt1,
+                step: step1,
+            },
+        );
+        put(
+            &mut view,
+            ModelAttemptAdmitted {
+                attempt: attempt1,
+                upstream: json!({}),
+            },
+        );
+        let exec_key = ToolKey {
+            attempt: attempt1,
+            call: "call-exec".into(),
+        };
+        put(
+            &mut view,
+            ModelObserved {
+                attempt: attempt1,
+                index: 0,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: exec_key.call.clone(),
+                        name: "exec".into(),
+                        input: ToolInput::Json(json!({"code": "await sleep(1000)"})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+                continuation: None,
+            },
+        );
+        put(
+            &mut view,
+            ModelClosed {
+                attempt: attempt1,
+                outcome: Outcome::Success,
+                usage: ModelUsage::default(),
+                diagnostic: None,
+                protocol: json!({}),
+            },
+        );
+        put(
+            &mut view,
+            ModelCleanupObserved {
+                attempt: attempt1,
+                cleanup: Confirmed,
+            },
+        );
+        put(
+            &mut view,
+            ToolDecided {
+                tool: exec_key.clone(),
+                decision: ToolDecision::Approved {
+                    input: src.clone(),
+                    semantics: ToolSemantics::Parallel,
+                    resources: vec![],
+                    approval: None,
+                    display: ToolDisplay {
+                        title: None,
+                        presentation: None,
+                    },
+                },
+            },
+        );
+        put(
+            &mut view,
+            ToolAdmitted {
+                tool: exec_key.clone(),
+            },
+        );
+        let link = AgentStepLink {
+            run,
+            step: step1,
+            attempt: attempt1,
+        };
+        let cell_id = CellId::for_agent(link, &exec_key.call);
+        put(
+            &mut view,
+            Cell {
+                event: CellEvent::Started {
+                    cell: cell_id,
+                    owner: CellOwner::Agent {
+                        link,
+                        call: exec_key.call.clone(),
+                    },
+                    source: src.clone(),
+                },
+            },
+        );
+        put(
+            &mut view,
+            Cell {
+                event: CellEvent::VmBound {
+                    cell: cell_id,
+                    binding: CellVmBinding {
+                        runtime: "v8".into(),
+                        version: 1,
+                        descriptor: src.clone(),
+                    },
+                },
+            },
+        );
+        put(
+            &mut view,
+            LocalToolReturned {
+                tool: exec_key.clone(),
+                result: src.clone(),
+                is_error: false,
+                settlement: ToolSettlement::Returned,
+                cell_observation: None,
+            },
+        );
+        put(
+            &mut view,
+            ToolResultAccepted {
+                tool: exec_key,
+                outcome: AcceptedResult::Succeeded,
+                result: src.clone(),
+            },
+        );
+
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        put(
+            &mut view,
+            StepPrepared {
+                step: step2,
+                request: src.clone(),
+                adjudications: vec![],
+            },
+        );
+        put(
+            &mut view,
+            ModelAttemptPrepared {
+                attempt: attempt2,
+                step: step2,
+            },
+        );
+        put(
+            &mut view,
+            ModelAttemptAdmitted {
+                attempt: attempt2,
+                upstream: json!({}),
+            },
+        );
+        let other_cell_id = CellId::for_agent(
+            AgentStepLink {
+                run,
+                step: step2,
+                attempt: attempt2,
+            },
+            "other-cell",
+        );
+        let other_wait_key = ToolKey {
+            attempt: attempt2,
+            call: "call-wait-other".into(),
+        };
+        put(
+            &mut view,
+            ModelObserved {
+                attempt: attempt2,
+                index: 0,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: other_wait_key.call.clone(),
+                        name: "wait".into(),
+                        input: ToolInput::Json(json!({"cell_id": other_cell_id.to_string()})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+                continuation: None,
+            },
+        );
+        put(
+            &mut view,
+            Cell {
+                event: CellEvent::Completed {
+                    cell: cell_id,
+                    result: src.clone(),
+                    publication: SessionPublication {
+                        values: BTreeMap::new(),
+                        loaded_tools: None,
+                    },
+                },
+            },
+        );
+
+        let now = UnixMillis(10_000);
+        // A wait targeting a different cell must not defer AcceptCellFinal.
+        assert!(matches!(
+            next(&view, &Live::default(), now, None, false),
+            Action::AcceptCellFinal(id) if id == cell_id
+        ));
+
+        let wait_key = ToolKey {
+            attempt: attempt2,
+            call: "call-wait-target".into(),
+        };
+        put(
+            &mut view,
+            ModelObserved {
+                attempt: attempt2,
+                index: 1,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: wait_key.call.clone(),
+                        name: "wait".into(),
+                        input: ToolInput::Json(json!({"cell_id": cell_id.to_string()})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+                continuation: None,
+            },
+        );
+        put(
+            &mut view,
+            ModelClosed {
+                attempt: attempt2,
+                outcome: Outcome::Success,
+                usage: ModelUsage::default(),
+                diagnostic: None,
+                protocol: json!({}),
+            },
+        );
+        put(
+            &mut view,
+            ModelCleanupObserved {
+                attempt: attempt2,
+                cleanup: Confirmed,
+            },
+        );
+        // Before dispatch, reconcile decides the wait instead of queueing AcceptCellFinal.
+        assert!(!matches!(
+            next(&view, &Live::default(), now, None, false),
+            Action::AcceptCellFinal(id) if id == cell_id
+        ));
+
+        put(
+            &mut view,
+            ToolDecided {
+                tool: wait_key.clone(),
+                decision: ToolDecision::Approved {
+                    input: src.clone(),
+                    semantics: ToolSemantics::Parallel,
+                    resources: vec![],
+                    approval: None,
+                    display: ToolDisplay {
+                        title: None,
+                        presentation: None,
+                    },
+                },
+            },
+        );
+        put(
+            &mut view,
+            ToolAdmitted {
+                tool: wait_key.clone(),
+            },
+        );
+        let mut busy_live = Live::default();
+        busy_live.work.insert(WorkKey::Tool(wait_key.clone()));
+        assert!(!matches!(
+            next(&view, &busy_live, now, None, false),
+            Action::AcceptCellFinal(id) if id == cell_id
+        ));
+
+        // A wait stuck in ToolSettlement::Unknown after restart must not block AcceptCellFinal.
+        let mut unknown_view = view.clone();
+        let next_rev = unknown_view.revision + 1;
+        unknown_view
+            .apply(&RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: next_rev,
+                at: UnixMillis((next_rev as i64) * 10),
+                fact: LocalToolReturned {
+                    tool: wait_key.clone(),
+                    result: src.clone(),
+                    is_error: false,
+                    settlement: ToolSettlement::Unknown,
+                    cell_observation: None,
+                },
+            })
+            .expect("unknown local return applies");
+        assert!(matches!(
+            next(&unknown_view, &Live::default(), now, None, false),
+            Action::AcceptCellFinal(id) if id == cell_id
+        ));
+
+        put(
+            &mut view,
+            LocalToolReturned {
+                tool: wait_key.clone(),
+                result: src.clone(),
+                is_error: false,
+                settlement: ToolSettlement::Returned,
+                cell_observation: None,
+            },
+        );
+        assert!(matches!(
+            next(&view, &Live::default(), now, None, false),
+            Action::Accept(ref key, AcceptedResult::Succeeded) if key == &wait_key
+        ));
+
+        put(
+            &mut view,
+            ToolResultAccepted {
+                tool: wait_key,
+                outcome: AcceptedResult::Succeeded,
+                result: src,
+            },
+        );
+        assert!(matches!(
+            next(&view, &Live::default(), now, None, false),
+            Action::AcceptCellFinal(id) if id == cell_id
+        ));
     }
 }
