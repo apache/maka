@@ -2744,17 +2744,17 @@ export function RoomTimeline(props: {
         sessionId: props.sessionId,
         action: { kind: pinned ? 'pin' : 'unpin', messageId },
       })
-      .then(({ reply }) => {
-        roomResult(reply);
-        return runTimeline(loadState);
-      })
-      .catch((reason) => {
-        if (alive) {
+      .then(({ reply }) => roomResult(reply))
+      .then(
+        () => runTimeline(loadState),
+        (reason) => {
+          if (!alive) return;
           error.set(reasonText(reason));
-          void runTimeline(() => refreshVisibleMetadata()).catch((refreshError) => {
-            if (alive) error.set(reasonText(refreshError));
-          });
-        }
+          return runTimeline(() => refreshVisibleMetadata());
+        },
+      )
+      .catch((reason) => {
+        if (alive) error.set(reasonText(reason));
       });
   };
 
