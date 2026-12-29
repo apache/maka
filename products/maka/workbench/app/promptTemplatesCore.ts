@@ -23,6 +23,17 @@ import {
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
 export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
+export const PINNED_PROMPT_DESKTOP_RADIUS = 12;
+export const PINNED_PROMPT_TERMINAL_RADIUS = 6;
+
+export function pinnedPromptCornerRadius(input: {
+  readonly terminal: boolean;
+  readonly touch: boolean;
+  readonly pillRadius: number;
+}): number {
+  if (input.terminal) return PINNED_PROMPT_TERMINAL_RADIUS;
+  return input.touch ? input.pillRadius : PINNED_PROMPT_DESKTOP_RADIUS;
+}
 
 export type PromptTemplatePinAction = 'send' | 'insert';
 

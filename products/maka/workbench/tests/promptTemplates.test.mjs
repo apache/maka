@@ -19,7 +19,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { lookRadius, PILL, presetLooks } from '../app/look.ts';
 import {
+  PINNED_PROMPT_DESKTOP_RADIUS,
+  PINNED_PROMPT_TERMINAL_RADIUS,
   collectReservedSlashTriggers,
   createPendingTemplateInsert,
   deletePromptTemplate,
@@ -32,6 +35,7 @@ import {
   promptHistorySearch,
   matchSlashCommands,
   normalizePromptTemplateName,
+  pinnedPromptCornerRadius,
   pinnedPromptPillState,
   pinnedPromptTemplates,
   promptTemplateDetail,
@@ -868,4 +872,48 @@ test('history search returns newest exact texts once and preserves their spellin
   }
   assert.deepEqual(search('coffee'), []);
   assert.deepEqual(promptHistorySearch([])(''), []);
+});
+
+test('pinnedPromptCornerRadius softens desktop chips to 12 while preserving touch pill and terminal radii', () => {
+  assert.equal(
+    pinnedPromptCornerRadius({ terminal: false, touch: false, pillRadius: PILL }),
+    PINNED_PROMPT_DESKTOP_RADIUS,
+  );
+  assert.equal(pinnedPromptCornerRadius({ terminal: false, touch: true, pillRadius: PILL }), PILL);
+  assert.equal(
+    pinnedPromptCornerRadius({ terminal: true, touch: false, pillRadius: PILL }),
+    PINNED_PROMPT_TERMINAL_RADIUS,
+  );
+  assert.equal(
+    pinnedPromptCornerRadius({ terminal: true, touch: true, pillRadius: PILL }),
+    PINNED_PROMPT_TERMINAL_RADIUS,
+  );
+
+  const desktopBase = pinnedPromptCornerRadius({
+    terminal: false,
+    touch: false,
+    pillRadius: PILL,
+  });
+  const touchBase = pinnedPromptCornerRadius({
+    terminal: false,
+    touch: true,
+    pillRadius: PILL,
+  });
+  assert.equal(lookRadius(presetLooks.default, desktopBase), 12);
+  for (const id of ['mono', 'morandi', 'contrast']) {
+    const resolved = lookRadius(presetLooks[id], desktopBase);
+    assert.ok(
+      resolved > 0 && resolved < PILL,
+      `${id} softens desktop chip below PILL (${resolved})`,
+    );
+    assert.equal(
+      resolved,
+      lookRadius(presetLooks[id], PINNED_PROMPT_DESKTOP_RADIUS),
+      `${id} scales desktop chip from radius(12)`,
+    );
+    assert.equal(lookRadius(presetLooks[id], touchBase), PILL, `${id} keeps touch pill`);
+  }
+  for (const id of ['bauhaus', 'terminal']) {
+    assert.equal(lookRadius(presetLooks[id], desktopBase), 0, `${id} keeps sharp corners`);
+  }
 });

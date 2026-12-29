@@ -25,6 +25,7 @@ import { BakaChoiceViewportStrip, type BakaChoiceViewportStripProps } from './Co
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
+  pinnedPromptCornerRadius,
   pinnedPromptPillState,
   type PromptTemplate,
   promptTemplatePillLabel,
@@ -80,6 +81,8 @@ export function BakaComposerActions(props: {
       : label;
   };
   const terminal = platform.idiom === 'terminal';
+  const pinnedPromptRadius = () =>
+    radius(pinnedPromptCornerRadius({ terminal, touch: isTouchIdiom(), pillRadius: PILL }));
 
   return (
     <>
@@ -181,7 +184,7 @@ export function BakaComposerActions(props: {
                     height: terminal ? undefined : isTouchIdiom() ? 36 : 28,
                     paddingHorizontal: terminal ? 6 : 10,
                     paddingVertical: terminal ? 2 : 0,
-                    borderRadius: radius(terminal ? 6 : PILL),
+                    borderRadius: pinnedPromptRadius(),
                     backgroundColor: C.cardRaised,
                     borderWidth: lineWidth(),
                     borderColor: terminal ? C.line : C.lineSoft,
