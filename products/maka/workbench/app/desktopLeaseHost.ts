@@ -155,7 +155,9 @@ function hostState(): LeaseHostState {
   return state;
 }
 
-const hasShell = () => Boolean(shell && typeof shell.available === 'function' && shell.available());
+const hasShell = () =>
+  Boolean(shell && typeof shell.available === 'function' && shell.available()) &&
+  platform.os !== 'web';
 
 export const desktopCapabilitySupported = (capability: UiDesktopCapability) =>
   hasShell() && isDesktopCapabilitySupportedOnOs(capability, platform.os);
