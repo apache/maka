@@ -143,10 +143,10 @@ jobs:
           compression-level: 0
           if-no-files-found: ignore
       - uses: ./.github/actions/ci-cache
-        if: ${{ github.event_name == 'push' && !cancelled() && steps.archive.outcome == 'success' }}
+        if: ${{ github.event_name == 'push' && !cancelled() && steps.setup.outputs.forge_writer == 'true' && steps.archive.outcome == 'success' }}
         with:
-          key: ${{ steps.setup.outputs.compiled_key }}
-          hit: ${{ steps.setup.outputs.compiled_hit }}
+          forge_key: ${{ steps.setup.outputs.forge_key }}
+          forge_hit: ${{ steps.setup.outputs.forge_hit }}
           nsh_key: ${{ steps.setup.outputs.nsh_key }}
           nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report producer storage
@@ -154,6 +154,7 @@ jobs:
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
+          if [ -d "$HOME/.forge/store" ]; then du -sh "$HOME/.forge/store"; fi
           if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   root-tests:
@@ -245,13 +246,10 @@ jobs:
             ${{ runner.temp }}/maka-diagnostics
           if-no-files-found: error
       - uses: ./.github/actions/ci-cache
-        if: ${{ github.event_name == 'push' && !cancelled() && matrix.compile && matrix.saveCache && steps.compile.outcome == 'success' }}
-        env:
-          MAKA_CI_ROLE: ${{ matrix.id }}
+        if: ${{ github.event_name == 'push' && !cancelled() && matrix.compile && matrix.saveCache && steps.setup.outputs.forge_writer == 'true' && steps.compile.outcome == 'success' }}
         with:
-          key: ${{ steps.setup.outputs.compiled_key }}
-          hit: ${{ steps.setup.outputs.compiled_hit }}
-          workspace: ${{ matrix.workspace }}
+          forge_key: ${{ steps.setup.outputs.forge_key }}
+          forge_hit: ${{ steps.setup.outputs.forge_hit }}
           nsh_key: ${{ steps.setup.outputs.nsh_key }}
           nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report worker storage
@@ -259,6 +257,7 @@ jobs:
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
+          if [ -d "$HOME/.forge/store" ]; then du -sh "$HOME/.forge/store"; fi
           if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   test:

@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Genehmigen Sie die Arbeitsbereichsverbindungen und versuchen Sie diese Nachricht erneut.",
   "Switch to {name}": "Zu {name} wechseln",
   "Enter fullscreen": "Vollbild",
   "Exit fullscreen": "Vollbild beenden",
@@ -1262,5 +1263,6 @@
   "Hide spec source": "Spezifikationsquelle ausblenden",
   "Could not display this interface.": "Diese Oberfläche konnte nicht angezeigt werden.",
   "Rendering interface…": "Oberfläche wird gerendert…",
-  "Scheduled": "Geplant"
+  "Scheduled": "Geplant",
+  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen"
 }

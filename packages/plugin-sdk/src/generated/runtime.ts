@@ -4768,6 +4768,7 @@ export type RoomDelivery =
 export type AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';

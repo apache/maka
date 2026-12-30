@@ -25,12 +25,6 @@ export function hiddenInConversations(session: RoomMember): boolean {
   return !session.pinned && session.homeRoom != null;
 }
 
-type Nestable = {
-  id: string;
-  parentSessionId: string | null;
-  ancestorIds?: readonly string[];
-};
-
 /**
  * Resolve the nearest ancestor of `id` that is present in `visible`. Uses the
  * backend's explicit `ancestorIds` chain when present (covering unpinned intermediate
@@ -89,17 +83,5 @@ export function workspaceSessions<T extends { id: string } & RoomMember>(
       session.id !== baka &&
       !hidden?.has(session.id) &&
       (filter !== 'all' || !hiddenInConversations(session)),
-  );
-}
-
-export function outsideBakaFamily<T extends Nestable>(
-  sessions: readonly T[],
-  ancestor: string | null,
-) {
-  if (!ancestor) return [...sessions];
-  const parents = new Map(sessions.map((session) => [session.id, session.parentSessionId]));
-  return sessions.filter(
-    (session) =>
-      session.id !== ancestor && !descendsFrom(session.id, ancestor, parents, session.ancestorIds),
   );
 }

@@ -85,6 +85,7 @@ const rejectionLabels: Record<string, MessageKey> = {
   tools_unavailable: 'Requested tools are unavailable',
   busy: 'Conversation is busy',
   workspace_unavailable: 'Workspace is unavailable',
+  mcp_trust_required: 'Approve workspace connections, then retry this message.',
   session_unavailable: 'Conversation is unavailable',
   history_unavailable: 'Conversation history is unavailable',
   model_unavailable: 'Selected model is unavailable',

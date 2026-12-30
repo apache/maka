@@ -16,7 +16,7 @@
 # under the License.
 
 name: CI setup
-description: Prepare the selected worker and cache reusable Rust dependencies.
+description: Prepare the selected worker and restore reusable compiler caches.
 inputs:
   role:
     description: Stable worker identity.
@@ -34,18 +34,21 @@ inputs:
     description: Install locked npm dependencies.
     default: "false"
   compile:
-    description: Cache compiler outputs.
+    description: Restore compiler caches.
     default: "true"
   nextest:
-    description: Producer version for archive consumers; otherwise resolve latest.
-    default: ""
+    description: Use the producer version when consuming a test archive.
+    default: "0.9.155"
 outputs:
-  compiled_key:
-    description: Compiler cache key.
-    value: ${{ steps.keys.outputs.compiled }}
-  compiled_hit:
-    description: Whether the exact compiler cache was restored.
-    value: ${{ steps.compiled.outputs.cache-hit }}
+  forge_key:
+    description: Forge store cache key for publishing.
+    value: ${{ steps.keys.outputs.forge_store }}-${{ github.run_id }}-${{ github.run_attempt }}
+  forge_hit:
+    description: Whether the exact Forge store cache was restored.
+    value: ${{ steps.forge.outputs.cache-hit }}
+  forge_writer:
+    description: Whether this worker publishes the shared Forge store.
+    value: ${{ steps.keys.outputs.forge_writer }}
   nsh_key:
     description: Nested NSH target cache key for publishing.
     value: ${{ steps.keys.outputs.nsh_target }}
@@ -145,24 +148,16 @@ runs:
         key: ${{ steps.keys.outputs.downloads }}
         restore-keys: ${{ steps.keys.outputs.downloads_prefix }}
         enableCrossOsArchive: true
-    - name: Restore reusable compiler outputs
+    - name: Restore shared Forge store
       uses: actions/cache/restore@v6
-      id: compiled
-      if: inputs.compile == 'true'
+      id: forge
+      if: inputs.compile == 'true' && inputs.role != 'replay'
       with:
         path: |
-          target/CACHEDIR.TAG
-          target/**/.fingerprint
-          target/**/build
-          target/**/gn_out
-          target/**/deps/*.*
-          !target/**/deps/*.exe
-        key: ${{ steps.keys.outputs.compiled }}
-        restore-keys: ${{ steps.keys.outputs.compiled_prefix }}
-    - name: Clean vendored third-party outputs on fallback restore
-      if: inputs.compile == 'true' && inputs.workspace == 'root' && steps.compiled.outputs.cache-hit != 'true'
-      shell: bash
-      run: node scripts/ci/setup.mjs clean-third-party
+          ~/.forge/store
+          ~/.forge/native-cache
+        key: ${{ steps.keys.outputs.forge_store }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.forge_store_prefix }}
     - name: Restore nested NSH build outputs
       uses: actions/cache/restore@v6
       id: nsh
@@ -177,7 +172,7 @@ runs:
       shell: bash
       run: node scripts/ci/setup.mjs clean-nsh-target
     - name: Stage prebuilt V8 archive
-      if: inputs.workspace == 'root' && inputs.role != 'replay' && steps.compiled.outputs.cache-hit != 'true'
+      if: inputs.workspace == 'root' && inputs.role != 'replay' && inputs.compile == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -194,7 +189,7 @@ runs:
       run: |
         npm install --global --no-audit --no-fund npm@latest
         node scripts/setup.mjs
-    - name: Stabilize third-party timestamps on exact cache hit
-      if: inputs.compile == 'true' && inputs.workspace == 'root' && (steps.compiled.outputs.cache-hit == 'true' || steps.nsh.outputs.cache-hit == 'true')
+    - name: Stabilize third-party timestamps on exact nested NSH cache hit
+      if: inputs.compile == 'true' && inputs.workspace == 'root' && inputs.role != 'replay' && steps.nsh.outputs.cache-hit == 'true'
       shell: bash
       run: node scripts/ci/setup.mjs stamp-third-party

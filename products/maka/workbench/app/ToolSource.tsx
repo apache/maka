@@ -43,6 +43,7 @@ export type ToolSourceRef = {
   toolUseId: string;
   position: HistoryRowAddress;
   name?: string;
+  origin?: string;
   presentation?: string | null;
   callPosition: HistoryRowAddress | null;
   resultPosition: HistoryRowAddress | null;

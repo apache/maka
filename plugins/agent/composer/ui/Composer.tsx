@@ -754,7 +754,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (goal && !goal.dismissed) return true;
     if (current.sends().length > 0) return true;
     if (current.queue.snapshot()?.entries.some((entry) => entry.kind === 'followup')) return true;
-    if (current.projectMcp.proposal()) return true;
     return detailsVisibleSession() === current.sessionId;
   };
 
@@ -858,6 +857,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         </View>
       </If>
       {props.request}
+      <Each of={props.session() ? [props.session()!] : []} key={(session) => session.sessionId}>
+        {(session) => <ProjectMcp owner={session().projectMcp} />}
+      </Each>
       <If when={props.session() !== null}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
@@ -882,7 +884,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             const owner = session();
             return (
               <View>
-                <ProjectMcp owner={owner.projectMcp} />
                 <ComposerDetails
                   session={owner}
                   statuses={shelfStatuses}
