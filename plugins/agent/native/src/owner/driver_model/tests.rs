@@ -3582,6 +3582,16 @@ async fn imported_calls_are_followed_by_their_results() {
         ("assistant", text("Something else")),
         ("user", result("late", "fifth")),
         ("user", text("And now")),
+        // Parallel calls after a call that got its result as usual, in two messages and in one.
+        ("assistant", call("four")),
+        ("user", result("four", "sixth")),
+        ("assistant", call("five")),
+        ("assistant", call("six")),
+        ("user", result("five", "seventh")),
+        ("user", result("six", "eighth")),
+        ("assistant", json!([call("seven"), call("eight")])),
+        ("user", result("seven", "ninth")),
+        ("user", result("eight", "tenth")),
         ("assistant", call("one")),
     ]);
     expected.extend([
@@ -3589,6 +3599,14 @@ async fn imported_calls_are_followed_by_their_results() {
         "tool late fifth",
         "assistant text",
         "user text",
+        "assistant four",
+        "tool four sixth",
+        "assistant five six",
+        "tool five seventh",
+        "tool six eighth",
+        "assistant seven eight",
+        "tool seven ninth",
+        "tool eight tenth",
         "assistant one",
         "tool one unrecorded",
         "user text",
@@ -3597,10 +3615,15 @@ async fn imported_calls_are_followed_by_their_results() {
     let mut chat = Vec::new();
     for (index, (role, block)) in rows.into_iter().enumerate() {
         let id = format!("row-{index}");
+        let content = if block.is_array() {
+            block
+        } else {
+            json!([block])
+        };
         let row = json!({
             "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
             "timestamp": format!("2026-12-27T00:{:02}:{:02}.000Z", index / 60, index % 60),
-            "message": {"id": id, "role": role, "content": [block]},
+            "message": {"id": id, "role": role, "content": content},
         });
         parent = json!(id);
         chat.push(row);

@@ -85,13 +85,21 @@ pub(crate) struct Answer {
     pub(crate) result: Option<ImportedResult>,
 }
 
+/// Where a result of the chat goes.
+pub(crate) enum Placed {
+    /// Behind its open call.
+    Answer(ToolOutput),
+    /// Into the chat as ordinary context, because it has no open call.
+    Context(Message),
+}
+
 #[derive(Default)]
 pub(crate) struct ImportedCalls {
     /// The calls without a result, in their order.
     open: BTreeMap<u64, (String, String)>,
     open_ids: HashMap<String, u64>,
     opened: u64,
-    /// Whether a result was sent since the last call.
+    /// Whether some of the open calls that belong together already have their result.
     answering: bool,
     /// What comes under each call id further down: a result, or `None` for another call,
     /// because some providers use their ids again.
@@ -146,18 +154,19 @@ impl ImportedCalls {
         self.sent.remove(&position)
     }
 
-    /// Closes the call of a result. Without an open call the result can only be context.
-    pub(crate) fn close(&mut self, call_id: &str) -> bool {
+    /// Closes the call of a result. `None` is a blank result without an open call: it isn't
+    /// sent and must not end the assistant message that is being put together.
+    pub(crate) fn place(&mut self, call_id: &str, output: ToolOutput) -> Option<Placed> {
         let Some(call) = self.open_ids.remove(call_id) else {
-            return false;
+            return context_result(output).map(Placed::Context);
         };
         self.open.remove(&call);
-        self.answering = true;
-        true
+        self.answering = !self.open.is_empty();
+        Some(Placed::Answer(output))
     }
 
-    /// Closes all open calls. `next` is the first part of the chat that wasn't sent yet, and
-    /// without it there is nothing left to look for.
+    /// Closes all open calls. `next` is the first part of the chat that wasn't sent yet, the
+    /// same as in the last [`Self::pass`], and without it there is nothing left to look for.
     pub(crate) async fn close_all(
         &mut self,
         snapshot: &Snapshot,
@@ -191,7 +200,6 @@ impl ImportedCalls {
         resources: &ModelPreparationResources,
         cancellation: &CancellationToken,
     ) -> Result<Option<ImportedResult>, RunError> {
-        self.pass(next);
         while !self.later.contains_key(call_id) && !self.searched_all {
             self.search(snapshot, next, resources, cancellation).await?;
         }
@@ -210,8 +218,8 @@ impl ImportedCalls {
         Ok(result)
     }
 
-    /// Forgets what comes before `next`.
-    fn pass(&mut self, next: Position) {
+    /// Forgets what comes before `next`, the part that the walk through the chat has reached.
+    pub(crate) fn pass(&mut self, next: Position) {
         while let Some((_, id)) = self.places.pop_front_if(|(place, _)| *place < next) {
             if let Some(later) = self.later.get_mut(&id) {
                 while later.pop_front_if(|(place, _)| *place < next).is_some() {}
@@ -331,7 +339,7 @@ pub(crate) fn unrecorded_result() -> ToolOutput {
 }
 
 /// Keeps a result that has no open call as ordinary context.
-pub(crate) fn context_result(output: ToolOutput) -> Option<Message> {
+fn context_result(output: ToolOutput) -> Option<Message> {
     let content = match output {
         ToolOutput::Text(text) | ToolOutput::ErrorText(text) => vec![ContentPart::text(text)],
         ToolOutput::Json(value) | ToolOutput::ErrorJson(value) => {

@@ -26,7 +26,7 @@ use super::*;
 use crate::owner::driver_model::{
     FrozenInput,
     history_source::HistorySource,
-    imported::calls::{ImportedCalls, ImportedResult, Position, context_result, unrecorded_result},
+    imported::calls::{ImportedCalls, ImportedResult, Placed, Position, unrecorded_result},
     replay::{
         FailureNote,
         readonly::{
@@ -1559,6 +1559,7 @@ async fn reconstruct_imported_snapshot(
                     return Err(maka_agent_engine::RunError::Cancelled);
                 }
                 let position = (ordinal, part_ordinal as u64);
+                calls.pass(position);
                 if msg.role == HistoricalRole::Tool {
                     if calls.was_sent(position) {
                         continue;
@@ -1569,13 +1570,18 @@ async fn reconstruct_imported_snapshot(
                         content: reference.clone(),
                     };
                     let (call_id, name, output) = view.result(&result).await?;
+                    let Some(placed) = calls.place(&call_id, output) else {
+                        continue;
+                    };
                     show_assistant(&mut assistant, out);
-                    if calls.close(&call_id) {
-                        out.push(shown(Message::tool(call_id, name, output)));
-                    } else if let Some(context) = context_result(output) {
-                        view.close_calls(&mut calls, Some(position), out).await?;
-                        out.push(shown(context));
-                    }
+                    let result = match placed {
+                        Placed::Answer(output) => Message::tool(call_id, name, output),
+                        Placed::Context(context) => {
+                            view.close_calls(&mut calls, Some(position), out).await?;
+                            context
+                        }
+                    };
+                    out.push(shown(result));
                     continue;
                 }
                 let Some(part) = view.part(ordinal, reference).await? else {

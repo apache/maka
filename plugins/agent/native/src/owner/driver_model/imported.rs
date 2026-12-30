@@ -29,7 +29,7 @@ use maka_model::prompt::{AssistantPart, ToolOutput};
 use std::{collections::BTreeSet, io::BufReader};
 
 pub(crate) mod calls;
-use calls::{ImportedCalls, ImportedResult, context_result, unrecorded_result};
+use calls::{ImportedCalls, ImportedResult, Placed, unrecorded_result};
 
 // Old OpenCode captures can have the entire tool output in this opaque field.
 #[derive(serde::Deserialize)]
@@ -143,6 +143,7 @@ impl DriverModel {
                         return Err(RunError::Cancelled);
                     }
                     let position = (ordinal, part_ordinal as u64);
+                    calls.pass(position);
                     if message.role == HistoricalRole::Tool {
                         if calls.was_sent(position) {
                             continue;
@@ -153,16 +154,25 @@ impl DriverModel {
                             content: reference.clone(),
                         };
                         let (call_id, name, output) = self.imported_result(&view, &result).await?;
+                        let Some(placed) = calls.place(&call_id, output) else {
+                            continue;
+                        };
                         flush_assistant(messages, &mut assistant).await?;
-                        if calls.close(&call_id) {
-                            messages
-                                .append(custom.result(call_id, name, output))
+                        let result = match placed {
+                            Placed::Answer(output) => custom.result(call_id, name, output),
+                            Placed::Context(context) => {
+                                self.close_calls(
+                                    &view,
+                                    &custom,
+                                    &mut calls,
+                                    Some(position),
+                                    messages,
+                                )
                                 .await?;
-                        } else if let Some(context) = context_result(output) {
-                            self.close_calls(&view, &custom, &mut calls, Some(position), messages)
-                                .await?;
-                            messages.append(context).await?;
-                        }
+                                context
+                            }
+                        };
+                        messages.append(result).await?;
                         continue;
                     }
                     let part: ImportedPart = snapshot

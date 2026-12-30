@@ -4683,6 +4683,18 @@ async fn imported_results_stay_with_their_calls() {
             (Assistant, vec![call("g")]),
             (Assistant, vec![imported_call("g", true)]),
             (Tool, vec![imported_return("g", "six")]),
+            // The next answer has two calls, after a call that got its result as usual.
+            (Assistant, vec![call("j")]),
+            (Tool, vec![imported_return("j", "seven")]),
+            (Assistant, vec![call("k"), call("l")]),
+            (Tool, vec![imported_return("l", "eight")]),
+            (Tool, vec![imported_return("k", "nine")]),
+            // A blank result without a call between two calls that belong together.
+            (Assistant, vec![call("m")]),
+            (Tool, vec![imported_return("step:30:result", " ")]),
+            (Assistant, vec![call("n")]),
+            (Tool, vec![imported_return("m", "ten")]),
+            (Tool, vec![imported_return("n", "eleven")]),
             (Assistant, vec![call("h")]),
         ],
     )
@@ -4717,6 +4729,14 @@ async fn imported_results_stay_with_their_calls() {
             "assistant g",
             "tool g six",
             "assistant g",
+            "assistant j",
+            "tool j seven",
+            "assistant k l",
+            "tool l eight",
+            "tool k nine",
+            "assistant m n",
+            "tool m ten",
+            "tool n eleven",
             "assistant h",
             "tool h unrecorded",
         ]
