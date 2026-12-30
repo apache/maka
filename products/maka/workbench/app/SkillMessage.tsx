@@ -148,27 +148,40 @@ export function SkillMessage(props: {
                 >
                   {(entry) => {
                     const group = () => entry().group;
-                    const segments = () => splitSkillTokenSegments(group());
+                    const segments = () => {
+                      const g = group();
+                      let runningBytes = g.offset;
+                      return splitSkillTokenSegments(g).map((seg) => {
+                        const byteOffset = runningBytes;
+                        runningBytes += messageBytes(seg.text);
+                        return { ...seg, byteOffset };
+                      });
+                    };
                     const matchInfo = () => localRangesForGroup(entry().index, entry().groups);
                     return (
                       <Text style={{ ...readingTextStyle(), color: C.text }}>
                         <Each of={segments()} key={(seg) => `${seg.kind}:${seg.start}`}>
                           {(seg) => {
-                            const byteOffset = () => {
-                              const item = seg();
-                              return (
-                                group().offset + messageBytes(group().text.slice(0, item.start))
-                              );
-                            };
+                            const byteOffset = () => seg().byteOffset;
                             const slices = (): readonly {
                               text: string;
                               kind: 'plain' | 'match' | 'current';
                               offset: number;
+                              byteOffset: number;
                             }[] => {
                               const item = seg();
                               if (item.kind !== 'text') return [];
                               const info = matchInfo();
-                              if (!info) return [{ text: item.text, kind: 'plain', offset: 0 }];
+                              if (!info) {
+                                return [
+                                  {
+                                    text: item.text,
+                                    kind: 'plain',
+                                    offset: 0,
+                                    byteOffset: item.byteOffset,
+                                  },
+                                ];
+                              }
                               const segRanges: FindTextRange[] = [];
                               let currentLocal: number | null = null;
                               for (const entryRange of info.local) {
@@ -183,7 +196,14 @@ export function SkillMessage(props: {
                                   end: end - item.visibleStart,
                                 });
                               }
-                              return splitHighlightRuns(item.text, segRanges, currentLocal);
+                              let runningBytes = item.byteOffset;
+                              return splitHighlightRuns(item.text, segRanges, currentLocal).map(
+                                (run) => {
+                                  const runByteOffset = runningBytes;
+                                  runningBytes += messageBytes(run.text);
+                                  return { ...run, byteOffset: runByteOffset };
+                                },
+                              );
                             };
                             const hitKind = (): 'none' | 'match' | 'current' => {
                               const item = seg();
@@ -236,9 +256,7 @@ export function SkillMessage(props: {
                                     <Text
                                       textSource={{
                                         id: props.sourceId,
-                                        offset:
-                                          byteOffset() +
-                                          messageBytes(seg().text.slice(0, slice().offset)),
+                                        offset: slice().byteOffset,
                                       }}
                                       style={
                                         slice().kind === 'plain'

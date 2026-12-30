@@ -142,3 +142,98 @@ async fn room_search_paginates_older_matches_for_fts_and_short_queries() {
         assert_eq!(at_start.next_before_sequence, None, "query={query}");
     }
 }
+
+#[tokio::test]
+async fn room_search_expanding_unicode_lowercase_snippet_does_not_panic() {
+    let dir = tempdir().unwrap();
+    let (root, rooms) = open_room_store(dir.path()).await;
+    let session_id = "room-search-unicode-snippet";
+    root.create_session(
+        session_id,
+        "fp-room-search-unicode-snippet",
+        &json!({ "title": "Room Search Unicode Snippet", "labels": [], "pinned": false }),
+        1000,
+    )
+    .await
+    .unwrap();
+
+    let writer = root.data_writer().unwrap();
+    writer
+        .write(rooms.create_statement(session_id.to_owned()))
+        .await
+        .unwrap();
+
+    // U+0130 ('İ') lowercases to 2 chars ("i\u{0307}"); repeating it before 'É' must not
+    // overflow char-index slicing when building the match snippet.
+    let expanding_text = format!("{}É tail", "İ".repeat(40));
+    writer
+        .write(rooms.post_statement(Post {
+            session: session_id.to_owned(),
+            id: "m-expanding".to_owned(),
+            at: UnixMillis(1001),
+            author: RoomAuthor::Human,
+            content: MessageInput {
+                preparation: Vec::new(),
+                text: expanding_text,
+                display_text: None,
+                attachments: None,
+                quotes: None,
+                directory_references: None,
+                inline_references: None,
+                stage_context: None,
+                turn_recommendations: None,
+            },
+            reply_to: None,
+            mentions: Vec::new(),
+            deliveries: Vec::new(),
+            published_evidence: Vec::new(),
+        }))
+        .await
+        .unwrap();
+
+    writer
+        .write(rooms.post_statement(Post {
+            session: session_id.to_owned(),
+            id: "m-spaced".to_owned(),
+            at: UnixMillis(1002),
+            author: RoomAuthor::Human,
+            content: MessageInput {
+                preparation: Vec::new(),
+                text: "alpha  beta gamma".to_owned(),
+                display_text: None,
+                attachments: None,
+                quotes: None,
+                directory_references: None,
+                inline_references: None,
+                stage_context: None,
+                turn_recommendations: None,
+            },
+            reply_to: None,
+            mentions: Vec::new(),
+            deliveries: Vec::new(),
+            published_evidence: Vec::new(),
+        }))
+        .await
+        .unwrap();
+
+    let unicode_hits = rooms
+        .search(session_id, "é".to_owned(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(unicode_hits.items.len(), 1);
+    assert_eq!(unicode_hits.items[0].message.id, "m-expanding");
+    assert!(unicode_hits.items[0].snippet.contains('É'));
+
+    let spaced_hits = rooms
+        .search(session_id, " beta ".to_owned(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(spaced_hits.items.len(), 1);
+    assert_eq!(spaced_hits.items[0].message.id, "m-spaced");
+
+    let non_spaced_miss = rooms
+        .search(session_id, " alpha".to_owned(), 10, None)
+        .await
+        .unwrap();
+    assert!(non_spaced_miss.items.is_empty());
+}

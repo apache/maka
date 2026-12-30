@@ -114,9 +114,25 @@ export function createConversationFindController<TRemote = never>(
   const findMode = signal<FindMatchMode>('literal');
   const findTerms = signal<readonly string[] | undefined>(undefined);
   const findFocusSeq = signal(0);
+  const preferredSeq = signal(0);
   const findActiveIndex = signal(-1);
   const remoteLoading = signal(false);
   const navigationFailed = signal(false);
+  const rejectedRemoteKeys = signal<ReadonlySet<string>>(new Set());
+
+  const rejectRemoteKey = (key: string) => {
+    const prev = rejectedRemoteKeys();
+    if (prev.has(key)) return;
+    const next = new Set(prev);
+    next.add(key);
+    rejectedRemoteKeys.set(next);
+  };
+
+  const clearRejectedRemoteKeys = () => {
+    if (rejectedRemoteKeys().size > 0) {
+      rejectedRemoteKeys.set(new Set());
+    }
+  };
 
   let preferredEntryKey: string | null = null;
   let preferredRowId: string | null = null;
@@ -158,7 +174,10 @@ export function createConversationFindController<TRemote = never>(
   const unifiedItems = computed<readonly UnifiedFindItem<TRemote>[]>(() => {
     if (!active() || !findQuery().trim()) return [];
     const loaded = findIndex()?.matches ?? [];
-    const remote = options.remoteMatches?.() ?? [];
+    const rejected = rejectedRemoteKeys();
+    const rawRemote = options.remoteMatches?.() ?? [];
+    const remote =
+      rejected.size === 0 ? rawRemote : rawRemote.filter((item) => !rejected.has(item.key));
     return buildUnifiedFindItems(loaded, remote);
   });
 
@@ -192,13 +211,22 @@ export function createConversationFindController<TRemote = never>(
 
   const restoreFailedIndex = (previousIndex: number) => {
     const items = unifiedItems();
+    if (previousMatch) {
+      findActiveIndex.set(
+        resolveActiveFindIndex({
+          items,
+          previous: previousMatch,
+        }),
+      );
+      return;
+    }
     if (previousIndex >= 0 && previousIndex < items.length) {
       findActiveIndex.set(previousIndex);
     } else {
       findActiveIndex.set(
         resolveActiveFindIndex({
           items,
-          previous: previousMatch,
+          previous: null,
         }),
       );
     }
@@ -229,6 +257,7 @@ export function createConversationFindController<TRemote = never>(
           preferredEntryKey = null;
           preferredRowId = null;
           preferLastInPreferred = false;
+          rejectRemoteKey(remote.key);
           navigationFailed.set(true);
           restoreFailedIndex(previousIndex);
           return;
@@ -245,6 +274,7 @@ export function createConversationFindController<TRemote = never>(
         preferLastInPreferred = false;
         const item = next >= 0 ? (items[next] ?? null) : null;
         if (item?.kind !== 'loaded') {
+          rejectRemoteKey(remote.key);
           navigationFailed.set(true);
           restoreFailedIndex(previousIndex);
           return;
@@ -270,6 +300,7 @@ export function createConversationFindController<TRemote = never>(
 
   effect(() => {
     const items = unifiedItems();
+    preferredSeq();
     // While an explicit remote page load is in flight, defer active-match resolution
     // to navigateToRemote's completion handler to avoid a double-scroll jump or re-entry.
     if (untracked(remoteLoading)) return;
@@ -321,6 +352,8 @@ export function createConversationFindController<TRemote = never>(
   const openFind: ConversationFindController<TRemote>['openFind'] = (openOptions) => {
     if (!options.isAlive()) return;
     options.onOpen?.();
+    const hasPreferredTarget =
+      openOptions?.preferredEntryKey !== undefined || openOptions?.preferredRowId !== undefined;
     if (openOptions?.preferredEntryKey !== undefined) {
       preferredEntryKey = openOptions.preferredEntryKey;
     }
@@ -328,15 +361,27 @@ export function createConversationFindController<TRemote = never>(
       preferredRowId = openOptions.preferredRowId;
     }
     preferLastInPreferred = false;
+    if (hasPreferredTarget || openOptions?.initialQuery !== undefined) {
+      remoteRequestSeq += 1;
+      activeLoadMoreSeq = null;
+      preferredRemoteKey = null;
+    }
     batch(() => {
+      if (hasPreferredTarget || openOptions?.initialQuery !== undefined) {
+        remoteLoading.set(false);
+      }
       navigationFailed.set(false);
       if (openOptions?.initialQuery !== undefined) {
+        clearRejectedRemoteKeys();
         findQuery.set(openOptions.initialQuery);
         findMode.set(openOptions.mode ?? 'literal');
         findTerms.set(openOptions.terms);
         previousMatch = null;
       }
       findOpen.set(true);
+      if (hasPreferredTarget) {
+        preferredSeq.set(preferredSeq() + 1);
+      }
       if (openOptions?.focusInput !== false) {
         findFocusSeq.set(findFocusSeq() + 1);
       }
@@ -352,6 +397,7 @@ export function createConversationFindController<TRemote = never>(
     preferredRemoteKey = null;
     preferLastInPreferred = false;
     batch(() => {
+      clearRejectedRemoteKeys();
       remoteLoading.set(false);
       navigationFailed.set(false);
       findMode.set('literal');
@@ -474,6 +520,7 @@ export function createConversationFindController<TRemote = never>(
     plainTextCache.clear();
     previousMatch = null;
     batch(() => {
+      clearRejectedRemoteKeys();
       navigationFailed.set(false);
       findOpen.set(false);
       findQuery.set('');
@@ -531,8 +578,11 @@ export function createConversationFindController<TRemote = never>(
     if (ranges.length === 0) return null;
     const activeItemMatch = ownerKey ? activeMatch() : null;
     const current =
-      activeItemMatch && activeItemMatch.ownerKey === ownerKey
-        ? Math.min(activeItemMatch.localIndex, ranges.length - 1)
+      activeItemMatch &&
+      activeItemMatch.ownerKey === ownerKey &&
+      activeItemMatch.localIndex < ranges.length &&
+      activeItemMatch.range.start < previewText.length
+        ? activeItemMatch.localIndex
         : null;
     return { ranges, current };
   };

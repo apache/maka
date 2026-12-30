@@ -2322,13 +2322,13 @@ impl Query for SearchQuery {
     fn execute(self, c: &Connection) -> Result<RoomSearchPage, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         core::require_chat(c, &owner, &self.session)?;
-        let needle = self.query.trim();
-        if needle.is_empty() {
+        if self.query.trim().is_empty() {
             return Ok(RoomSearchPage {
                 items: Vec::new(),
                 next_before_sequence: None,
             });
         }
+        let needle = self.query.as_str();
         let max_sequence = match self.before_sequence {
             Some(seq) if seq <= 1 => {
                 return Ok(RoomSearchPage {
@@ -3849,15 +3849,45 @@ fn enrich_messages(
     Ok(())
 }
 
+fn fold_snippet_char(ch: char, out: &mut String) {
+    for lower in ch.to_lowercase() {
+        match lower {
+            'ς' => out.push('σ'),
+            'ſ' => out.push('s'),
+            'K' => out.push('k'),
+            other => out.push(other),
+        }
+    }
+}
+
 fn build_snippet(text: &str, needle: &str) -> String {
     let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = single_line.to_lowercase();
-    let needle_lower = needle.to_lowercase();
-    if let Some(byte_pos) = lower.find(&needle_lower) {
-        let char_pos = lower[..byte_pos].chars().count();
-        let chars: Vec<char> = single_line.chars().collect();
-        let start = char_pos.saturating_sub(36);
-        let end = (char_pos + needle.chars().count() + 64).min(chars.len());
+    let chars: Vec<char> = single_line.chars().collect();
+    let mut folded = String::with_capacity(single_line.len());
+    // Maps each byte offset in `folded` back to the originating index in `chars`, avoiding
+    // out-of-bounds slices when Unicode lowercasing expands one scalar into several (e.g. 'İ').
+    let mut byte_to_orig: Vec<usize> = Vec::with_capacity(single_line.len());
+    for (orig_idx, &ch) in chars.iter().enumerate() {
+        let before = folded.len();
+        fold_snippet_char(ch, &mut folded);
+        byte_to_orig.resize(folded.len(), orig_idx);
+        debug_assert!(folded.len() >= before);
+    }
+    let mut needle_folded = String::with_capacity(needle.len());
+    for ch in needle.chars() {
+        fold_snippet_char(ch, &mut needle_folded);
+    }
+    if !needle_folded.is_empty()
+        && let Some(byte_pos) = folded.find(&needle_folded)
+    {
+        let match_end_byte = (byte_pos + needle_folded.len()).min(byte_to_orig.len());
+        let orig_start = byte_to_orig.get(byte_pos).copied().unwrap_or(0);
+        let orig_end = match_end_byte
+            .checked_sub(1)
+            .and_then(|idx| byte_to_orig.get(idx).copied())
+            .map_or(orig_start, |idx| (idx + 1).min(chars.len()));
+        let start = orig_start.saturating_sub(36);
+        let end = (orig_end + 64).min(chars.len());
         let mut out = String::new();
         if start > 0 {
             out.push('…');
@@ -3868,8 +3898,8 @@ fn build_snippet(text: &str, needle: &str) -> String {
         }
         out
     } else {
-        let mut out: String = single_line.chars().take(120).collect();
-        if single_line.chars().count() > 120 {
+        let mut out: String = chars.iter().take(120).collect();
+        if chars.len() > 120 {
             out.push('…');
         }
         out

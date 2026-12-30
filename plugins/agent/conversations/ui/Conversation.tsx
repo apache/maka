@@ -9559,10 +9559,16 @@ export function Conversation(props: ConversationProps) {
     | { readonly kind: 'row'; readonly entryKey: string; readonly row: Row }
     | { readonly kind: 'baka'; readonly entryKey: string; readonly turnId: string };
 
+  const EMPTY_INDEXED_HISTORY_KEYS: ReadonlySet<string> = new Set();
+  const findIndexGate = signal(false);
+
   const locallySearchable = computed<{
     readonly items: readonly LocalSearchableItem[];
     readonly indexedHistoryKeys: ReadonlySet<string>;
   }>(() => {
+    if (!findIndexGate()) {
+      return { items: [], indexedHistoryKeys: EMPTY_INDEXED_HISTORY_KEYS };
+    }
     const items: LocalSearchableItem[] = [];
     const indexedHistoryKeys = new Set<string>();
     const seenRowIds = new Set<string>();
@@ -9610,6 +9616,34 @@ export function Conversation(props: ConversationProps) {
             const isFoldedFailure = row.role === 'failure' && rowTurn === item.turnKey;
             if (!isFoldedProcessRow && !isFoldedFailure) continue;
             pushRowItem(entry.key, row);
+          }
+        }
+      } else if (
+        !isOrdinary &&
+        (item.kind === 'summary' || item.kind === 'quietSummary' || item.kind === 'quietTurn')
+      ) {
+        const foldedTurnKeys = item.kind === 'quietSummary' ? item.turnKeys : [item.turnKey];
+        for (const turnKey of foldedTurnKeys) {
+          const section = projectedSection(turnKey);
+          const turn = section?.turns.get(turnKey);
+          if (!section || !turn) continue;
+          if (item.kind === 'summary' && turnExpanded(turn)) continue;
+          if (item.kind === 'quietTurn' && turnState(turnKey).expanded() === true) continue;
+          for (const entry of section.entries) {
+            if (entry.kind === 'process') {
+              if (entry.turnKey !== turnKey) continue;
+              for (const member of entry.members) {
+                if (member.kind !== 'row') continue;
+                const row = currentRow(member.rowId);
+                if (row && !bakaChatHidesRow(row)) pushRowItem(entry.key, row);
+              }
+            } else {
+              const row = currentRow(entry.rowId);
+              if (!row || bakaChatHidesRow(row)) continue;
+              const rowTurn = historyTurnKey(row);
+              if (rowTurn !== turnKey && entry.processTurnKey !== turnKey) continue;
+              pushRowItem(entry.key, row);
+            }
           }
         }
       }
@@ -9717,6 +9751,23 @@ export function Conversation(props: ConversationProps) {
 
   // Chat-only reveal used by Cmd+F remote jumps: never steals focus from FindBar,
   // never switches into Trajectory, and never throws unhandled navigation errors.
+  const expandTurnForReveal = (rowTurn: string) => {
+    if (bakaView() !== 'ordinary') {
+      const quiet = display().find(
+        (item) => item.kind === 'quietSummary' && item.turnKeys.includes(rowTurn),
+      );
+      if (quiet) quietGroupState(quiet.key).set(true);
+      const quietTurn = display().find(
+        (item) => item.kind === 'quietTurn' && item.turnKey === rowTurn,
+      );
+      if (quiet || quietTurn) {
+        turnState(rowTurn).expanded.set(true);
+      }
+    }
+    const turn = projectedTurn(rowTurn);
+    if (turn) unfoldTurn(turn);
+  };
+
   const revealHistoryRowInChat = (row: Row): { entryKey: string; rowId: string } | null => {
     const id = stableRowId(row);
     const isBakaChat = bakaView() !== 'ordinary';
@@ -9731,8 +9782,7 @@ export function Conversation(props: ConversationProps) {
       return null;
     }
     if (rowTurn !== undefined) {
-      const turn = projectedTurn(rowTurn);
-      if (turn) unfoldTurn(turn);
+      expandTurnForReveal(rowTurn);
     }
     const entry = display().find((item) =>
       item.kind === 'row'
@@ -9794,7 +9844,7 @@ export function Conversation(props: ConversationProps) {
         const streaming = row.closedAt === null || Boolean(row.preview);
         const cacheKey = `row:${entryKey}:${rowId}`;
         activeKeys.add(cacheKey);
-        const signature = `${row.role}\0${row.field ?? ''}\0${sourceMode ? '1' : '0'}\0${row.preview ? '1' : '0'}`;
+        const signature = `${row.role}\0${row.field ?? ''}\0${sourceMode ? '1' : '0'}\0${row.preview ? '1' : '0'}\0${streaming ? '1' : '0'}`;
         const cached = rowSegmentCache.getOrCompute(
           cacheKey,
           signature,
@@ -9865,8 +9915,7 @@ export function Conversation(props: ConversationProps) {
         if (targetRow) {
           const rowTurn = historyTurnKey(targetRow);
           if (rowTurn !== undefined) {
-            const turn = projectedTurn(rowTurn);
-            if (turn) unfoldTurn(turn);
+            expandTurnForReveal(rowTurn);
           }
           if (
             targetRow.role === 'user' ||
@@ -10060,6 +10109,10 @@ export function Conversation(props: ConversationProps) {
     },
   });
 
+  effect(() => {
+    findIndexGate.set(find.active() && find.query().trim().length > 0);
+  });
+
   // Run full-session durable search via AgentHistorySearch (and bakaOutbox for Baka SendUser
   // replies) so matches in unloaded history pages are discovered without leaving Cmd+F.
   const DURABLE_FIND_DEBOUNCE_MS = 140;
@@ -10188,7 +10241,8 @@ export function Conversation(props: ConversationProps) {
   };
   effect(() => {
     const isActive = find.active();
-    const trimmed = find.query().trim();
+    const rawQuery = find.query();
+    const trimmed = rawQuery.trim();
     const mode = find.mode();
     const terms = find.terms();
     const isBakaChat = bakaView() === 'baka';
@@ -10216,7 +10270,8 @@ export function Conversation(props: ConversationProps) {
       });
       return;
     }
-    const queryKey = `${isBakaChat ? 'baka' : 'ordinary'}\0${trimmed}`;
+    const query = mode === 'literal' ? rawQuery : trimmed;
+    const queryKey = `${isBakaChat ? 'baka' : 'ordinary'}\0${query}`;
     // Pin the historical search fence for the lifetime of an active query so new
     // live messages advancing historyWindow.through never restart the full scan.
     if (durableSearchKey === queryKey) return;
@@ -10258,7 +10313,7 @@ export function Conversation(props: ConversationProps) {
     }
     const seq = ++durableSearchSeq;
     durableSearchKey = queryKey;
-    durableSearchQuery = trimmed;
+    durableSearchQuery = query;
     durableNextAfter = null;
     durableBakaNextBefore = null;
     durableBakaInitialized = false;
@@ -10273,7 +10328,7 @@ export function Conversation(props: ConversationProps) {
     });
     durableSearchTimer = setTimeout(() => {
       durableSearchTimer = undefined;
-      void fetchDurablePages(seq, trimmed, through, DURABLE_FIND_MAX_PAGES);
+      void fetchDurablePages(seq, query, through, DURABLE_FIND_MAX_PAGES);
     }, DURABLE_FIND_DEBOUNCE_MS);
   });
 

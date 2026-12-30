@@ -3383,16 +3383,30 @@ export function RoomTimeline(props: {
     return state;
   };
 
+  effect(() => {
+    const current = map();
+    for (const key of expandedMessages.keys()) {
+      if (!current.has(key)) expandedMessages.delete(key);
+    }
+  });
+
+  const roomChatVisible = () =>
+    planRoomMessageReveal(roomLayout(), {
+      pluginSpaceActive: pluginSpaceActive(),
+      chatDrawerOpen: chatDrawerOpen(),
+    }) === 'none';
+
   const roomFind = createConversationFindController<string>({
     isAlive: () => alive,
-    isSurfaceActive: () => props.visible(),
+    isSurfaceActive: () => props.visible() && roomChatVisible(),
     isTextViewSegment: (segmentKey) => !segmentKey.startsWith('inline:'),
     collectSegments: (query, mode, terms, plainTextCache) => {
       roomSegmentCache.prepareQuery(`${mode}\0${query}\0${terms?.join('\x1f') ?? ''}`);
       const activeKeys = new Set<string>();
       const segments: SearchableSegment[] = [];
+      const activeEditId = editingMessageId();
       for (const msg of messages()) {
-        if (msg.deletedAt || !msg.content.text) continue;
+        if (msg.deletedAt || !msg.content.text || msg.id === activeEditId) continue;
         activeKeys.add(msg.id);
         const cached = roomSegmentCache.getOrCompute(
           msg.id,
@@ -3492,7 +3506,8 @@ export function RoomTimeline(props: {
   // Search full durable Room history via roomSearch when the timeline has unloaded pages.
   effect(() => {
     const isActive = roomFind.active();
-    const trimmed = roomFind.query().trim();
+    const rawQuery = roomFind.query();
+    const trimmed = rawQuery.trim();
     const hasUnloaded = Boolean(before() || after());
     if (!isActive || !trimmed || guest) {
       if (roomRemoteTimer !== undefined) {
@@ -3511,7 +3526,7 @@ export function RoomTimeline(props: {
       return;
     }
     // Preserve cached roomSearch hits when panning timeline pages for the same query.
-    if (roomRemoteQuery === trimmed) return;
+    if (roomRemoteQuery === rawQuery) return;
     if (!hasUnloaded) {
       if (roomRemoteTimer !== undefined) {
         clearTimeout(roomRemoteTimer);
@@ -3533,7 +3548,7 @@ export function RoomTimeline(props: {
       roomRemoteTimer = undefined;
     }
     const seq = ++roomRemoteSeq;
-    roomRemoteQuery = trimmed;
+    roomRemoteQuery = rawQuery;
     roomRemoteCursor = null;
     untracked(() => {
       roomRemoteHits.set([]);
@@ -3543,7 +3558,7 @@ export function RoomTimeline(props: {
     });
     roomRemoteTimer = setTimeout(() => {
       roomRemoteTimer = undefined;
-      void fetchRoomRemotePages(seq, trimmed, ROOM_FIND_INITIAL_MAX_PAGES);
+      void fetchRoomRemotePages(seq, rawQuery, ROOM_FIND_INITIAL_MAX_PAGES);
     }, 140);
   });
 
@@ -3571,6 +3586,7 @@ export function RoomTimeline(props: {
   const canOpenRoomFind = () =>
     alive &&
     props.visible() &&
+    roomChatVisible() &&
     !hasOpenModalSurface() &&
     !membersOpen() &&
     !editingTopic() &&

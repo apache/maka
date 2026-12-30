@@ -78,6 +78,7 @@ pub(super) struct Cache {
     step_groups: Vec<(Option<TurnKey>, StepGroupExtent)>,
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
+    chat_visible_turns: BTreeMap<TurnKey, bool>,
     pub chat: bool,
     pub baka_history: bool,
     pub include_thinking: bool,
@@ -875,8 +876,10 @@ fn text_matches_query(haystack: &str, filter: SearchQueryFilter<'_>) -> bool {
         })
 }
 
-fn chunk_matches_visible_chat_query(
+fn row_body_matches_visible_chat_query(
     chunk: &wire::Chunk,
+    body_text: &str,
+    complete: bool,
     filter: Option<SearchQueryFilter<'_>>,
 ) -> bool {
     let Some(filter) = filter else {
@@ -885,30 +888,24 @@ fn chunk_matches_visible_chat_query(
     if chunk.role != wire::Role::User
         || chunk.origin.is_some()
         || chunk.field != wire::HistoryField::Body
-        || chunk.offset != 0
-        || chunk.total_bytes as usize != chunk.text.len()
-        || chunk.text.contains(['\r', '\n'])
-        || chunk.text.contains("![")
+        || !complete
+        || body_text.is_empty()
     {
         return true;
     }
-    let visible = skill_token_visible_text(&chunk.text);
+    let visible = skill_token_visible_text(body_text);
     match visible {
         std::borrow::Cow::Borrowed(_) => true,
         std::borrow::Cow::Owned(ref visible_text) => text_matches_query(visible_text, filter),
     }
 }
 
-fn chat_mode_allows_chunk(
-    chunk: &wire::Chunk,
-    mode: ui::HistorySearchChatMode,
-    filter: Option<SearchQueryFilter<'_>>,
-) -> bool {
+fn chat_mode_allows_chunk_role(chunk: &wire::Chunk, mode: ui::HistorySearchChatMode) -> bool {
     use maka_agent_facts::message::MessageOrigin;
     if chunk.tool.is_some() || chunk.source_citation {
         return false;
     }
-    let role_allowed = match mode {
+    match mode {
         ui::HistorySearchChatMode::Ordinary => match chunk.role {
             wire::Role::Compaction | wire::Role::ToolCall | wire::Role::ToolResult => false,
             wire::Role::User => !matches!(
@@ -929,15 +926,128 @@ fn chat_mode_allows_chunk(
                 .is_none_or(|origin| matches!(origin, MessageOrigin::Session { .. })),
             _ => false,
         },
-    };
-    role_allowed && chunk_matches_visible_chat_query(chunk, filter)
+    }
 }
 
+async fn selected_matches_visible_chat_query(
+    selected: &Selected,
+    filter: Option<SearchQueryFilter<'_>>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let Some(filter) = filter else {
+        return Ok(true);
+    };
+    let chunk = &selected.row.chunk;
+    if chunk.role != wire::Role::User
+        || chunk.origin.is_some()
+        || chunk.field != wire::HistoryField::Body
+    {
+        return Ok(true);
+    }
+    const MAX_VISIBLE_CHECK_BYTES: usize = 128 * 1024;
+    let (body_text, complete) = match &selected.row.body {
+        projection::Body::Text(body) => (body.to_string(), true),
+        projection::Body::Field(_) => {
+            let excerpt = display(
+                selected,
+                wire::HistoryView::Chat,
+                SourcePosition::Start,
+                MAX_VISIBLE_CHECK_BYTES,
+                stop,
+            )
+            .await?;
+            let complete = excerpt.offset == 0 && excerpt.total as usize == excerpt.text.len();
+            (excerpt.text, complete)
+        }
+        projection::Body::Empty => (
+            chunk.text.clone(),
+            chunk.offset == 0 && chunk.total_bytes as usize == chunk.text.len(),
+        ),
+    };
+    Ok(row_body_matches_visible_chat_query(
+        chunk,
+        &body_text,
+        complete,
+        Some(filter),
+    ))
+}
+
+async fn turn_visible_in_chat(
+    tree: &SourceTree,
+    chunk: &wire::Chunk,
+    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
+    cache: &mut Cache,
+) -> Result<bool, String> {
+    let Some(filter) = transcript_filter else {
+        return Ok(true);
+    };
+    let key = turn_key(chunk);
+    if let Some(ref key) = key
+        && let Some(&cached) = cache.chat_visible_turns.get(key)
+    {
+        return Ok(cached);
+    }
+    let probe = match &chunk.position {
+        wire::HistoryRowAddress::Live { sequence, fact, .. } => wire::HistoryRowAddress::Live {
+            sequence: *sequence,
+            fact: *fact,
+            item_index: 0,
+        },
+        wire::HistoryRowAddress::Snapshot {
+            path,
+            snapshot,
+            sequence,
+            fact,
+            ..
+        } => wire::HistoryRowAddress::Snapshot {
+            path: path.clone(),
+            snapshot: *snapshot,
+            sequence: *sequence,
+            fact: *fact,
+            item_index: 0,
+        },
+        wire::HistoryRowAddress::Imported { .. } => chunk.position.clone(),
+    };
+    let visible = tree
+        .transcript_positions(Some(probe.clone()), false, true, 1, None, filter.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .first()
+        .is_some_and(|first| first.address == probe);
+    if let Some(key) = key {
+        cache.chat_visible_turns.insert(key, visible);
+    }
+    Ok(visible)
+}
+
+async fn chat_mode_allows_selected(
+    tree: &SourceTree,
+    selected: &Selected,
+    mode: ui::HistorySearchChatMode,
+    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
+    query_filter: Option<SearchQueryFilter<'_>>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if !chat_mode_allows_chunk_role(&selected.row.chunk, mode) {
+        return Ok(false);
+    }
+    if !selected_matches_visible_chat_query(selected, query_filter, stop).await? {
+        return Ok(false);
+    }
+    turn_visible_in_chat(tree, &selected.row.chunk, transcript_filter, cache).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Search anchor resolution checks chat mode, transcript turn visibility, visible query text, and shared cache"
+)]
 pub(super) async fn search_anchor(
     tree: &SourceTree,
     address: &wire::HistoryRowAddress,
     order: wire::HistoryOrder,
     chat_mode: Option<ui::HistorySearchChatMode>,
+    transcript_filter: Option<&maka_agent_state::session_history::source_tree::TranscriptFilter>,
     query_filter: Option<SearchQueryFilter<'_>>,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
@@ -974,23 +1084,44 @@ pub(super) async fn search_anchor(
     if !needs_projection {
         return Ok(Some((address.clone(), order)));
     }
-    let row = project_item(tree, address, order, item, cache, false, stop)
-        .await?
-        .row;
-    if row.visible {
-        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&row.chunk, mode, query_filter)) {
-            return Ok(None);
-        }
-        return Ok(Some((row.chunk.position, row.chunk.order)));
-    }
-    if let Some(position) = row.continuation {
-        let first = unpaired_without_media(tree, &position, None, cache, stop)
+    let selected = project_item(tree, address, order, item, cache, false, stop).await?;
+    if selected.row.visible {
+        if let Some(mode) = chat_mode
+            && !chat_mode_allows_selected(
+                tree,
+                &selected,
+                mode,
+                transcript_filter,
+                query_filter,
+                cache,
+                stop,
+            )
             .await?
-            .row;
-        if chat_mode.is_some_and(|mode| !chat_mode_allows_chunk(&first.chunk, mode, query_filter)) {
+        {
             return Ok(None);
         }
-        return Ok(Some((first.chunk.position, first.chunk.order)));
+        return Ok(Some((
+            selected.row.chunk.position,
+            selected.row.chunk.order,
+        )));
+    }
+    if let Some(position) = selected.row.continuation {
+        let first = unpaired_without_media(tree, &position, None, cache, stop).await?;
+        if let Some(mode) = chat_mode
+            && !chat_mode_allows_selected(
+                tree,
+                &first,
+                mode,
+                transcript_filter,
+                query_filter,
+                cache,
+                stop,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        return Ok(Some((first.row.chunk.position, first.row.chunk.order)));
     }
     Ok(None)
 }
@@ -3106,7 +3237,8 @@ mod tests {
             room::RoomAuthor,
         };
 
-        let make_user_chunk = |text: &str, origin: Option<MessageOrigin>| wire::Chunk {
+        // Canonical projection leaves chunk.text empty and stores text in row.body.
+        let make_projected_user_chunk = |origin: Option<MessageOrigin>| wire::Chunk {
             imported_turn: None,
             order: HistoryOrder {
                 path: Vec::new(),
@@ -3140,46 +3272,39 @@ mod tests {
                 item_index: 0,
             },
             offset: 0,
-            total_bytes: text.len() as u64,
-            text: text.to_owned(),
+            total_bytes: 0,
+            text: String::new(),
             tool: None,
             attachments: Vec::new(),
         };
 
         // Room-originated user rows are hidden in Ordinary chat and must be excluded.
-        let room_chunk = make_user_chunk(
-            "room update needle",
-            Some(MessageOrigin::Room {
-                root_id: None,
-                session_id: "room_1".into(),
-                message_id: "rm_1".into(),
-                author: RoomAuthor::Human,
-                reply_to: None,
-                mentions: Vec::new(),
-                hop_count: None,
-            }),
-        );
-        assert!(!chat_mode_allows_chunk(
+        let room_chunk = make_projected_user_chunk(Some(MessageOrigin::Room {
+            root_id: None,
+            session_id: "room_1".into(),
+            message_id: "rm_1".into(),
+            author: RoomAuthor::Human,
+            reply_to: None,
+            mentions: Vec::new(),
+            hop_count: None,
+        }));
+        assert!(!chat_mode_allows_chunk_role(
             &room_chunk,
             ui::HistorySearchChatMode::Ordinary,
-            None,
         ));
 
-        let room_space_chunk = make_user_chunk(
-            "room space needle",
-            Some(MessageOrigin::RoomSpace {
-                room_id: "room_1".into(),
-                space_id: "space_1".into(),
-                seat_id: "seat_1".into(),
-            }),
-        );
-        assert!(!chat_mode_allows_chunk(
+        let room_space_chunk = make_projected_user_chunk(Some(MessageOrigin::RoomSpace {
+            room_id: "room_1".into(),
+            space_id: "space_1".into(),
+            seat_id: "seat_1".into(),
+        }));
+        assert!(!chat_mode_allows_chunk_role(
             &room_space_chunk,
             ui::HistorySearchChatMode::Ordinary,
-            None,
         ));
 
-        // SkillMessage session reference chips must match visible labels, not hidden URIs.
+        // Session reference chips (both single-line and multi-line) must match visible labels,
+        // not hidden URIs, even when chunk.text is empty as emitted by canonical projection.
         let root_hex = "a".repeat(64);
         let token_text = format!(
             r"/skill:review check [@Design Doc](maka://session/sess_42) and [#Ops \[v2\]](maka://root/{root_hex}/session/ops_9)"
@@ -3188,39 +3313,68 @@ mod tests {
             skill_token_visible_text(&token_text),
             "/skill:review check @Design Doc and #Ops [v2]"
         );
-        let token_chunk = make_user_chunk(&token_text, None);
-        assert!(!chat_mode_allows_chunk(
-            &token_chunk,
+        let empty_wire_chunk = make_projected_user_chunk(None);
+        assert!(chat_mode_allows_chunk_role(
+            &empty_wire_chunk,
             ui::HistorySearchChatMode::Ordinary,
+        ));
+        assert!(!row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &token_text,
+            true,
             Some(SearchQueryFilter {
                 query: "sess_42",
                 case_sensitive: false,
                 whole_word: false,
             }),
         ));
-        assert!(!chat_mode_allows_chunk(
-            &token_chunk,
-            ui::HistorySearchChatMode::Ordinary,
+        assert!(!row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &token_text,
+            true,
             Some(SearchQueryFilter {
                 query: "maka://",
                 case_sensitive: false,
                 whole_word: false,
             }),
         ));
-        assert!(chat_mode_allows_chunk(
-            &token_chunk,
-            ui::HistorySearchChatMode::Ordinary,
+        assert!(row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &token_text,
+            true,
             Some(SearchQueryFilter {
                 query: "design doc",
                 case_sensitive: false,
                 whole_word: false,
             }),
         ));
-        assert!(chat_mode_allows_chunk(
-            &token_chunk,
-            ui::HistorySearchChatMode::Ordinary,
+        assert!(row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &token_text,
+            true,
             Some(SearchQueryFilter {
                 query: "#ops [v2]",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
+        let multiline_text = format!("Line 1\nCheck [@Design Doc](maka://session/sess_99)");
+        assert!(!row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &multiline_text,
+            true,
+            Some(SearchQueryFilter {
+                query: "sess_99",
+                case_sensitive: false,
+                whole_word: false,
+            }),
+        ));
+        assert!(row_body_matches_visible_chat_query(
+            &empty_wire_chunk,
+            &multiline_text,
+            true,
+            Some(SearchQueryFilter {
+                query: "Design Doc",
                 case_sensitive: false,
                 whole_word: false,
             }),

@@ -58,6 +58,25 @@ pub(crate) async fn search(
         include_internal: input.include_internal,
         fields,
     };
+    let transcript_filter = match input.chat_mode {
+        Some(ui::HistorySearchChatMode::Ordinary) => {
+            Some(maka_agent_state::session_history::source_tree::TranscriptFilter::Chat)
+        }
+        Some(ui::HistorySearchChatMode::Baka) => Some(
+            match owner
+                .baka_chat_send_user_turns(&input.session_id, &scope.cancellation)
+                .await?
+            {
+                Some(send_user_turns) => {
+                    maka_agent_state::session_history::source_tree::TranscriptFilter::BakaChat {
+                        send_user_turns,
+                    }
+                }
+                None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            },
+        ),
+        None => None,
+    };
     let mut cache = source::Cache::default();
     let page = loop {
         let mut page = tree
@@ -76,6 +95,7 @@ pub(crate) async fn search(
                 &found.position,
                 found.order,
                 input.chat_mode,
+                transcript_filter.as_ref(),
                 Some(query_filter),
                 &mut cache,
                 &scope.cancellation,
