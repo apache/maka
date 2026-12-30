@@ -3366,7 +3366,7 @@ mod tests {
             .await
             .unwrap();
         let queue = fx.owner.durable.queue();
-        let _ordered = fx.owner.runs.ordered(&baka).await;
+        let active = fx.admit_run(&baka, 103).await;
         fx.owner.wake_baka_pass().await.unwrap();
         let retry = RequestId(crate::owner::completions::finished_run_identity(
             &worker, review,
@@ -3379,6 +3379,8 @@ mod tests {
         let revision = queue.revision(baka.clone()).await.unwrap();
         fx.owner.wake_baka_pass().await.unwrap();
         assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+        let _ordered = fx.owner.runs.ordered(&baka).await;
+        fx.finish_run(active, Terminal::Completed, 109).await;
         let accepted = fx
             .owner
             .durable
@@ -3396,13 +3398,13 @@ mod tests {
             .facts[0]
             .run;
         fx.finish_run(accepted, Terminal::Completed, 111).await;
+        drop(_ordered);
         fx.owner.wake_baka_pass().await.unwrap();
         let (_, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
         let watch = watch.unwrap();
         assert!(watch.reviewing.is_empty());
         assert!(watch.report == Report::Idle);
         assert_eq!(watch.notified, Some(latest));
-        drop(_ordered);
         drop(gate);
         fx.close().await;
     }
