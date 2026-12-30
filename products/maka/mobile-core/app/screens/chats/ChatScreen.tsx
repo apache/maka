@@ -5322,10 +5322,22 @@ export function ChatScreen(
       canSendTemplate() &&
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
-      !showLatest() &&
       (platform.os === 'ios' || !workGroups().activeCount) &&
       !hasContent() &&
       !predictionVisible();
+    const PinnedPrompts = () => (
+      <BakaPrompts
+        rootId={rootId}
+        generation={generation()}
+        visible={showPins()}
+        onInsert={(text) => {
+          if (!inputRef || pickerBlocked() || composerText()) return;
+          inputRef.focus();
+          insertComposer({ start: 0, end: 0 }, text);
+        }}
+        onSend={(text) => deliverTemplate('bakaPin', text)}
+      />
+    );
     const pendingCount = () => choices().length + inlineInteractions().length;
     const choiceAnchor = signal<PendingCardAnchor>();
     const deckAnchor = signal<PendingCardAnchor>();
@@ -5816,6 +5828,11 @@ export function ChatScreen(
                   }
                 }}
               />
+              {/* Scroll pins with the last reply. Toggling a dock row at the tail
+                  threshold would change the padding used to measure that distance. */}
+              <If when={props.bakaHome && hasChatSettings() && transcript().length > 0}>
+                <PinnedPrompts />
+              </If>
             </View>
           }
         >
@@ -6360,18 +6377,8 @@ export function ChatScreen(
             <BakaTaskButton groups={workGroups()} onPress={() => workSheetOpen.set(true)} />
           </If>
           <If when={hasChatSettings()}>
-            <If when={props.bakaHome}>
-              <BakaPrompts
-                rootId={rootId}
-                generation={generation()}
-                visible={showPins()}
-                onInsert={(text) => {
-                  if (!inputRef || pickerBlocked() || composerText()) return;
-                  inputRef.focus();
-                  insertComposer({ start: 0, end: 0 }, text);
-                }}
-                onSend={(text) => deliverTemplate('bakaPin', text)}
-              />
+            <If when={props.bakaHome && !transcript().length}>
+              <PinnedPrompts />
             </If>
             <PredictionRow
               onVisible={props.bakaHome ? predictionVisible.set : undefined}
