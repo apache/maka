@@ -18,7 +18,6 @@
  */
 
 import { recordStep } from '../../state/connectionDiagnostics';
-import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
 import {
   effect,
   lifecycle,
@@ -87,6 +86,7 @@ function ReticleCorner(props: {
 export function ScanScreen(props: {
   mode: 'pair' | 'server';
   onBack(): void;
+  onOpenLog(): void;
   onTicketReady?(): void;
   onPasteInvitation?(): void;
   onServerInvite(invitation: ServerInvite): void;
@@ -331,7 +331,13 @@ export function ScanScreen(props: {
                   </Text>
                 </If>
                 <View style={{ width: '100%', gap: 8, marginTop: 6 }}>
-                  <ConnectionDiagnostics />
+                  <If when={platform.os === 'ios'}>
+                    <ActionButton
+                      title={tr('Diagnostics')}
+                      variant="quiet"
+                      onPress={props.onOpenLog}
+                    />
+                  </If>
                   <If when={settingsError()}>
                     <Text style={{ ...type.footnote, color: token('destructive') }}>
                       {settingsError()}
@@ -484,9 +490,14 @@ export function ScanScreen(props: {
                   >
                     {scanError()}
                   </Text>
-                  <View style={{ width: '100%' }}>
-                    <ConnectionDiagnostics />
-                  </View>
+                  <If when={platform.os === 'ios'}>
+                    <ActionButton
+                      title={tr('Diagnostics')}
+                      variant="glassQuiet"
+                      compact
+                      onPress={props.onOpenLog}
+                    />
+                  </If>
                   <ActionButton
                     title={tr('Scan again')}
                     variant="glassPrimary"

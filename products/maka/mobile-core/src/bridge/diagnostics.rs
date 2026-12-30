@@ -20,7 +20,10 @@
 use super::{Bridge, RemoteClientError, directory_failure};
 use maka_remote_client::{DialStage, ServerReadError};
 use serde_json::json;
-use std::{hash::BuildHasher, time::Instant};
+use std::{
+    hash::BuildHasher,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 pub(super) fn category(cause: &RemoteClientError) -> &'static str {
     match cause {
@@ -55,6 +58,13 @@ impl Trace {
     }
 }
 
+fn completed_at() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock predates Unix epoch")
+        .as_millis()
+}
+
 impl Bridge {
     pub(super) fn trace(&self, source: &'static str, root: &str) -> Trace {
         // Random key per bridge lifetime: no durable identifier or reverse lookup table.
@@ -81,7 +91,7 @@ impl Bridge {
         self.emit(
             "ios.connectionDiagnostic",
             json!({
-                "source": trace.source, "alias": trace.alias, "route": route,
+                "at": completed_at(), "source": trace.source, "alias": trace.alias, "route": route,
                 "stage": stage, "ms": started.elapsed().as_millis(),
                 "timings": timings, "outcome": result.as_ref().err().map_or("ok", category)
             }),
@@ -99,7 +109,7 @@ impl Bridge {
         self.emit(
             "ios.connectionDiagnostic",
             json!({
-                "source": trace.source, "alias": trace.alias, "route": trace.route,
+                "at": completed_at(), "source": trace.source, "alias": trace.alias, "route": trace.route,
                 "stage": stage, "ms": started.elapsed().as_millis(), "outcome": outcome
             }),
         );

@@ -319,6 +319,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             if (route.purpose === 'server') {
               return (
                 <ScanScreen
+                  onOpenLog={() => nav.push({ name: 'networkLog' })}
                   mode="server"
                   onBack={() => nav.pop()}
                   onPasteInvitation={() => nav.pop()}
@@ -330,6 +331,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             }
             return (
               <ScanScreen
+                onOpenLog={() => nav.push({ name: 'networkLog' })}
                 mode="pair"
                 onBack={() => nav.pop()}
                 onTicketReady={pushConfirm}
@@ -1288,6 +1290,7 @@ function MainTabShell() {
     if (route.name === 'scan')
       return (
         <ScanScreen
+          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           mode={route.purpose}
           onBack={() => settingsNav.pop()}
           onPasteInvitation={() => settingsNav.pop()}
@@ -1346,6 +1349,7 @@ function MainTabShell() {
     if (route.name === 'computer') {
       return (
         <ComputerSettingsScreen
+          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           rootId={route.rootId}
           onOpenNotes={openNotes}
           onOpenAutomations={(rootId) =>

@@ -153,7 +153,7 @@ export function WelcomeScreen(props: {
               openAdvancedConnectSheet();
             }}
           />
-          <If when={!props.onCloseModal && recentSteps().length > 0}>
+          <If when={platform.os === 'ios' && !props.onCloseModal && recentSteps().length > 0}>
             <ActionButton title={tr('Diagnostics')} variant="quiet" onPress={props.onOpenLog} />
           </If>
         </View>

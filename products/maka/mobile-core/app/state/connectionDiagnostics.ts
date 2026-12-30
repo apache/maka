@@ -17,20 +17,21 @@
  * under the License.
  */
 
-import { host, signal } from 'nsh';
+import { computed, host, signal, platform } from 'nsh';
 import { appendStep, type ConnectionEntry, type ConnectionStep } from './connectionHistory.ts';
 
 const steps = signal<ConnectionEntry[]>([]);
-export const recentSteps = () => steps();
+export const recentSteps = computed(() => [...steps()].sort((a, b) => b.at - a.at));
 
 export function startConnectionDiagnostics() {
+  if (platform.os !== 'ios') return;
   host.on('ios.connectionDiagnostic', (payload) =>
     steps.update((history) => appendStep(history, payload)),
   );
 }
 
 export function recordStep(step: ConnectionStep) {
-  steps.update((history) => appendStep(history, step));
+  if (platform.os === 'ios') steps.update((history) => appendStep(history, step));
 }
 
 export function clearConnectionLog() {

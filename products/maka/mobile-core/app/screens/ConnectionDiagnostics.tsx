@@ -19,7 +19,7 @@
 
 import { iosAttachments } from 'maka/host';
 import { showToast } from '../state/hostPool';
-import { computed, effect, List, safeAreaInsets, signal, token, View } from 'nsh';
+import { platform, Text, computed, effect, List, safeAreaInsets, signal, token, View } from 'nsh';
 import { AlertDialog, NavPage } from 'nsh/base';
 import { createTextCopy } from '../copyText';
 import { tr } from '../locale';
@@ -37,7 +37,7 @@ import {
   type ConnectionFilter,
 } from '../state/connectionHistory';
 import { GroupHeader, GroupRow, Icon, InsetGroup, ScreenHeader, useLiquidGlass } from '../ui';
-import { spacing } from '../theme/tokens';
+import { spacing, type } from '../theme/tokens';
 
 function sourceName(source: ConnectionStep['source']) {
   switch (source) {
@@ -54,7 +54,7 @@ function sourceName(source: ConnectionStep['source']) {
     case 'automatic':
       return tr('Automatic reconnect');
     case 'catalog':
-      return tr('First chat list update');
+      return tr('First chat list subscription delivery');
     case 'host':
       return tr('Host');
     case 'background':
@@ -84,8 +84,8 @@ function stageName(stage: ConnectionStep['stage']) {
       return tr('Join Maka Server');
     case 'ticket':
       return tr('Pairing link');
-    case 'firstPage':
-      return tr('First chat list update');
+    case 'firstWatchDelivery':
+      return tr('First chat list subscription delivery');
     case 'probe':
       return tr('Check connection');
     case 'path':
@@ -103,7 +103,7 @@ function stageName(stage: ConnectionStep['stage']) {
     case 'save':
       return tr('Save');
     case 'qr':
-      return 'QR';
+      return tr('Scan QR Code');
     case 'camera':
       return tr('Camera');
     case 'redeem':
@@ -111,17 +111,42 @@ function stageName(stage: ConnectionStep['stage']) {
     case 'pairInfo':
       return tr('Connection details');
     case 'endpoint':
-      return 'Endpoint';
+      return tr('Local endpoint');
     case 'mirror':
       return tr('Server mirror');
   }
 }
 
 function result(step: ConnectionStep) {
-  if (step.outcome === 'timedOut') return tr('Connection timed out');
-  if (step.outcome === 'accessDenied') return tr('Access denied.');
-  if (step.outcome === 'failed') return tr('Failed');
-  if (failed(step)) return tr('Failed') + ' · ' + step.outcome;
+  switch (step.outcome) {
+    case 'timedOut':
+      return tr('Connection timed out');
+    case 'accessDenied':
+      return tr('Access denied');
+    case 'localAccessBlocked':
+      return tr('Blocked by computer');
+    case 'serverRevoked':
+      return tr('Server access revoked');
+    case 'serverNotAuthorized':
+      return tr('Not authorized by Server');
+    case 'transport':
+      return tr('Connection error');
+    case 'pairing':
+      return tr('Pairing failed');
+    case 'protocol':
+      return tr('Protocol error');
+    case 'io':
+      return tr('I/O error');
+    case 'tls':
+      return tr('TLS error');
+    case 'storage':
+      return tr('Storage error');
+    case 'invalid':
+      return tr('Invalid QR code');
+    case 'failed':
+    case 'unknown':
+      return tr('Failed');
+  }
   if (closed(step)) return tr('Connection ended');
   return step.stage === 'install' ? tr('Connected') : tr('Completed');
 }
@@ -174,7 +199,9 @@ function detail(step: ConnectionEntry) {
 
 // Failure pages show only a short preview. Full history stays on one virtualized page.
 export function ConnectionDiagnostics() {
+  if (platform.os !== 'ios') return null;
   const open = signal(false);
+  const preview = computed(() => recentSteps().slice(0, 4));
   return (
     <InsetGroup>
       <GroupRow
@@ -187,9 +214,15 @@ export function ConnectionDiagnostics() {
         <If when={!recentSteps().length}>
           <GroupRow title={tr('No connection attempts yet')} />
         </If>
-        <Each of={recentSteps().slice(0, 4)} key={(step) => step.sequence}>
-          {(step) => (
-            <GroupRow title={heading(step())} subtitle={detail(step())} multiline divider />
+        <Each of={preview()} key={(step) => step.sequence}>
+          {(step, index) => (
+            <GroupRow
+              tabular
+              title={heading(step())}
+              subtitle={detail(step())}
+              multiline
+              divider={index() < preview().length - 1}
+            />
           )}
         </Each>
       </If>
@@ -231,6 +264,7 @@ function RecordRow(props: {
     (props.step.stage === 'directory' && props.step.outcome === 'timedOut');
   return (
     <GroupRow
+      tabular
       title={heading(props.step)}
       multiline
       divider={props.divider}
@@ -304,7 +338,7 @@ export function NetworkLogScreen(props: { onBack: () => void }) {
         ['direct', tr('Direct')],
         ['relay', tr('Relay')],
         ['websocket', tr('WebSocket')],
-        ['catalog', tr('First chat list update')],
+        ['catalog', tr('First chat list subscription delivery')],
         ['background', tr('Background refresh')],
       ],
       filter(),
@@ -422,7 +456,17 @@ export function NetworkLogScreen(props: { onBack: () => void }) {
         header={
           <View style={{ paddingTop: insets().top + spacing.pageX }}>
             <If when={scope()}>
-              <GroupHeader title={exportLabel()} />
+              <Text
+                style={{
+                  ...type.footnote,
+                  fontWeight: '600',
+                  color: token('primary'),
+                  marginHorizontal: spacing.pageX + 16,
+                  marginBottom: spacing.pageX,
+                }}
+              >
+                {exportLabel()}
+              </Text>
             </If>
             <If when={latest()}>
               {(step) => (

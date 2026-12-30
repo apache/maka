@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { firstCatalogDelivery } from './connectionHistory';
 import { recordStep } from './connectionDiagnostics';
 import {
   activeChoices,
@@ -1234,20 +1235,10 @@ function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead)
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
-  const started = Date.now();
-  let pending = true;
-  const firstPage = (outcome: 'ok' | 'failed') => {
-    if (!pending) return;
-    pending = false;
-    if (activeHostInfo(rootId)?.generation !== sub.connectionGeneration) return;
-    recordStep({
-      ...logTarget(rootId),
-      source: 'catalog',
-      stage: 'firstPage',
-      outcome,
-      ms: Math.max(0, Date.now() - started),
-    });
-  };
+  const firstWatchDelivery = firstCatalogDelivery((step) => {
+    if (activeHostInfo(rootId)?.generation === sub.connectionGeneration)
+      recordStep({ ...logTarget(rootId), ...step });
+  });
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
@@ -1255,7 +1246,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     'catalog',
     catalogInput('all'),
     (page) => {
-      firstPage('ok');
+      firstWatchDelivery('ok');
       if (showArchived()) return;
       const window = sessionsByHost()[rootId];
       if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
@@ -1272,7 +1263,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
     },
     (cause) => {
-      firstPage('failed');
+      firstWatchDelivery('failed');
       sub.catalogWatchError.set(errorMessage(cause));
     },
     () => sub.catalogWatchError.set(null),

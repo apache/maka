@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
 import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint, pathLabel } from '../../bridge';
@@ -60,6 +59,7 @@ import { hostSourceLabels } from './hostDisplay';
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenLog(): void;
   onOpenNotes: (rootId: string) => void;
   onOpenAutomations?: (rootId: string) => void;
   settings?: JSX.Element;
@@ -401,8 +401,15 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
-            <ConnectionDiagnostics />
             <InsetGroup header={tr('Diagnostics')}>
+              <If when={platform.os === 'ios'}>
+                <GroupRow
+                  title={tr('All connection records')}
+                  chevron
+                  divider
+                  onPress={props.onOpenLog}
+                />
+              </If>
               <GroupRow
                 title={tr('Connection details')}
                 value={showDiagnostics() ? tr('Hide') : tr('Show')}

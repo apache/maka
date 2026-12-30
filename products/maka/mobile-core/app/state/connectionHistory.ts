@@ -50,7 +50,7 @@ const stages = [
   'directory',
   'enroll',
   'mirror',
-  'firstPage',
+  'firstWatchDelivery',
   'probe',
   'path',
   'lost',
@@ -102,6 +102,23 @@ export type ConnectionFilter = {
     | (typeof routes)[number];
 };
 
+// A catalog subscription and an explicit list query can race. Only the
+// subscription callbacks belong to this measurement, not UI application.
+export function firstCatalogDelivery(report: (step: ConnectionStep) => void) {
+  const started = Date.now();
+  let pending = true;
+  return (outcome: 'ok' | 'failed') => {
+    if (!pending) return;
+    pending = false;
+    report({
+      source: 'catalog',
+      stage: 'firstWatchDelivery',
+      outcome,
+      ms: Math.max(0, Date.now() - started),
+    });
+  };
+}
+
 function duration(ms: number) {
   return Number.isSafeInteger(ms) && ms >= 0;
 }
@@ -112,7 +129,17 @@ export function appendStep(
   at = Date.now(),
 ): ConnectionEntry[] {
   if (!input || typeof input !== 'object') return history;
-  const { source, stage, outcome, ms, alias, route, timings } = input as ConnectionStep;
+  const {
+    source,
+    stage,
+    outcome,
+    ms,
+    alias,
+    route,
+    timings,
+    at: completedAt = at,
+  } = input as ConnectionStep & { at?: number };
+  if (!duration(completedAt) || completedAt > 8_640_000_000_000_000) return history;
   if (
     !sources.includes(source) ||
     !stages.includes(stage) ||
@@ -127,7 +154,7 @@ export function appendStep(
   // its nested arrays, even if a producer adds extra diagnostic fields.
   const entry: ConnectionEntry = {
     sequence: (history[0]?.sequence ?? 0) + 1,
-    at,
+    at: completedAt,
     source,
     stage,
     outcome,

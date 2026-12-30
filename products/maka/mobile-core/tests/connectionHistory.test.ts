@@ -23,7 +23,9 @@ import {
   appendStep,
   copyLog,
   diagnosticFile,
+  firstCatalogDelivery,
   matchesStep,
+  type ConnectionStep,
   type ConnectionEntry,
 } from '../app/state/connectionHistory.ts';
 
@@ -158,14 +160,14 @@ test('diagnostic text exports the visible snapshot and scope, never the bridge p
   };
   const log = appendStep(appendStep([], timeout), {
     source: 'catalog',
-    stage: 'firstPage',
+    stage: 'firstWatchDelivery',
     outcome: 'ok',
     ms: 32,
     alias: 15,
   });
   const all = diagnosticFile(log, { minutes: 0, status: 'all', kind: 'all' });
   assert.match(all, /Records: 2/);
-  assert.match(all, /H-00000F · catalog · firstPage/);
+  assert.match(all, /H-00000F · catalog · firstWatchDelivery/);
   assert.doesNotMatch(all, /secret|private|raw/);
   const filter = { minutes: 5, status: 'failed', kind: 'server' } as const;
   const text = diagnosticFile(
@@ -175,4 +177,38 @@ test('diagnostic text exports the visible snapshot and scope, never the bridge p
   assert.match(text, /Time: 5 min \| Status: failed \| Connection: server \| Records: 1/);
   assert.match(text, /server · directory · timedOut · 5001ms/);
   assert.doesNotMatch(text, /catalog|H-00000F/);
+});
+
+test('a delayed native event uses completion time for filtering and rejects malformed timestamps', () => {
+  const event = {
+    source: 'background',
+    stage: 'waitConnected',
+    outcome: 'timedOut',
+    ms: 5000,
+    at: 1000,
+  };
+  const [step] = appendStep([], event, 302000);
+  assert.equal(matchesStep(step, { minutes: 5, status: 'failed', kind: 'all' }, 302000), false);
+  for (const at of ['private', -1, Infinity, Number.MAX_SAFE_INTEGER])
+    assert.deepEqual(appendStep([], { ...event, at }), []);
+});
+
+test('each catalog watch reports only its first delivery or error, not list readiness', () => {
+  let log: ConnectionEntry[] = [];
+  const record = (step: ConnectionStep) => {
+    log = appendStep(log, step);
+  };
+  const a = firstCatalogDelivery(record);
+  const b = firstCatalogDelivery(record);
+  a('ok');
+  b('failed');
+  a('failed');
+  b('ok');
+  assert.deepEqual(
+    log.map((e) => [e.stage, e.outcome]),
+    [
+      ['firstWatchDelivery', 'failed'],
+      ['firstWatchDelivery', 'ok'],
+    ],
+  );
 });

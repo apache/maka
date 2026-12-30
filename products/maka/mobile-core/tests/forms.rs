@@ -227,3 +227,35 @@ fn assert_text_fits(app: &Headless, label: &str, single_line: bool) {
         "{label} needs {needed:?}, got {size:?}"
     );
 }
+
+#[test]
+fn diagnostics_before_pairing_shows_localized_failure_without_raw_details() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| {
+        call.reply(Ok(
+            json!({"revision":1,"devicePeerId":"fixture","hosts":[],"connections":{}}),
+        ));
+    });
+    let mut app = start_form("tests/forms.tsx", channel.clone(), &runtime);
+    app.wait_for("role:button[Scan QR code to connect computer]")
+        .unwrap();
+    let entry = "role:button[Diagnostics]";
+    assert!(!app.screen().matches(entry).unwrap());
+    channel
+        .send(
+            "ios.connectionDiagnostic",
+            json!({
+                "source":"pair","stage":"endpoint","outcome":"localAccessBlocked","ms":20,
+                "error":"sensitive detail"
+            }),
+        )
+        .unwrap();
+    app.wait_for(entry).unwrap();
+    app.press(entry).unwrap();
+    app.wait_for("text:Blocked by computer · Local endpoint")
+        .unwrap();
+    let text = app.screen().texts().join(" ");
+    assert!(!text.contains("localAccessBlocked"));
+    assert!(!text.contains("sensitive detail"));
+}
