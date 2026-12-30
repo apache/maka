@@ -18,9 +18,10 @@
  */
 
 pub use maka_fs_tools::files::{
-    DEFAULT_SPREADSHEET_PAGE_ROWS, FileChange, FileContent, FileCursor, FileEntry, FileKind,
-    FilePage, FileUnavailable, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS,
-    MAX_SPREADSHEET_ROWS, SpreadsheetInvalidReason,
+    DEFAULT_SPREADSHEET_PAGE_ROWS, DirectoryListCursor, DirectoryListEntry, DirectoryListPage,
+    FileChange, FileContent, FileCursor, FileEntry, FileKind, FilePage, FileUnavailable,
+    MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES, MAX_SPREADSHEET_PAGE_ROWS, MAX_SPREADSHEET_ROWS,
+    SpreadsheetInvalidReason,
 };
 
 const _: () = assert!(MAX_RANGE_BYTES == 262_144);
@@ -41,6 +42,17 @@ pub struct FileListRead {
     pub path: Option<WorkspacePath>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<FileCursor>")]
     pub after: Option<FileCursor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDirectoryListRead")]
+pub struct DirectoryListRead {
+    pub session_id: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<FileReadPath>")]
+    pub path: Option<FileReadPath>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<DirectoryListCursor>")]
+    pub after: Option<DirectoryListCursor>,
 }
 
 /// Workspace-relative file suggestions from the selected completion context.

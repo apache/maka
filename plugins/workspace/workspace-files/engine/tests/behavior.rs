@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod directory_preview;
 mod edit;
 mod patch;
 mod policy;

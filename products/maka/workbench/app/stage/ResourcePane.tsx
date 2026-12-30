@@ -1257,6 +1257,7 @@ export function ResourcePane(props: {
                   model={current.model}
                   openImageViewer={openImageViewer}
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
+                  openFile={(target) => resources.openFile(target, undefined, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
                     insideDialog: platform.idiom === 'terminal' && !props.docked,

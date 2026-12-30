@@ -1521,6 +1521,16 @@ impl Handler for Agent {
                     .map_err(|_| "agent_files_output_unavailable")?;
                 Ok(result)
             }),
+            "listDirectory" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .list_directory(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
             "watchFiles" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.watch_files(decode(input)?, context).await
             }),

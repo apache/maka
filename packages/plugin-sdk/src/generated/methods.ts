@@ -1298,6 +1298,49 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'pendingHost';
 export type AgentJoinedRoomsOutput_AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
 export type AgentJoinedRoomsOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
+/**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
+export type AgentListDirectoryInput_FileReadPath =
+  | AgentListDirectoryInput_WorkspacePath
+  | {
+      absolute: string;
+    };
+export type AgentListDirectoryInput_AgentDirectoryListCursor =
+  | {
+      kind: 'workspace';
+      directoryIdentity: string;
+      isDirectory: boolean;
+      after: AgentListDirectoryInput_WorkspacePath;
+    }
+  | {
+      kind: 'external';
+      directoryIdentity: string;
+      isDirectory: boolean;
+      after: string;
+    };
+/**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
+export type AgentListDirectoryOutput_FileReadPath =
+  | AgentListDirectoryOutput_WorkspacePath
+  | {
+      absolute: string;
+    };
+export type AgentListDirectoryOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+export type AgentListDirectoryOutput_AgentDirectoryListCursor =
+  | {
+      kind: 'workspace';
+      directoryIdentity: string;
+      isDirectory: boolean;
+      after: AgentListDirectoryOutput_WorkspacePath;
+    }
+  | {
+      kind: 'external';
+      directoryIdentity: string;
+      isDirectory: boolean;
+      after: string;
+    };
 export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
 export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
 export type AgentListRootSessionsInput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
@@ -6766,6 +6809,21 @@ export interface ServiceMethods {
       input: Runtime.AgentList;
       output: Runtime.AgentSessionPage;
     };
+    listDirectory: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        path: AgentListDirectoryInput_FileReadPath | null;
+        after: AgentListDirectoryInput_AgentDirectoryListCursor | null;
+      };
+      output: {
+        directoryIdentity: string;
+        entries: AgentListDirectoryOutput_AgentDirectoryListEntry[];
+        next: AgentListDirectoryOutput_AgentDirectoryListCursor | null;
+        hasOmittedEntries?: boolean;
+        workspaceRoot?: boolean;
+      };
+    };
     listFiles: {
       mode: 'query';
       input: Runtime.AgentFileListRead;
@@ -12110,6 +12168,17 @@ export interface AgentJoinedRoomsOutput_AgentJoinedRoomSummary {
   mode: AgentJoinedRoomsOutput_AgentRoomInviteMode;
   name: string;
   localSessionId?: string | null;
+}
+export interface AgentListDirectoryInput_WorkspacePath {
+  bytesBase64: string;
+}
+export interface AgentListDirectoryOutput_AgentDirectoryListEntry {
+  name: string;
+  path: AgentListDirectoryOutput_FileReadPath;
+  kind: AgentListDirectoryOutput_AgentFileKind;
+}
+export interface AgentListDirectoryOutput_WorkspacePath {
+  bytesBase64: string;
 }
 export interface AgentListRootSessionsOutput_AgentSessionSummary {
   hostCapabilities?: AgentListRootSessionsOutput_HostCapabilities;

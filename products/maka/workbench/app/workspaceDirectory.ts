@@ -18,218 +18,208 @@
  */
 
 import { batch, signal } from 'nsh';
-import { createText, errorText, isObservationCancelled, UiError } from './text';
+import {
+  createPagedDirectoryDriver,
+  isPreviewWorkspacePath,
+  previewPathKey,
+  sameDirectoryCursor,
+  type PreviewDirectoryCursor,
+  type PreviewDirectoryEntry,
+  type PreviewDirectoryPage,
+  type PreviewFileReadPath,
+} from './directoryPreviewCore';
+import {
+  createText,
+  errorMessage,
+  errorText,
+  isObservationCancelled,
+  message,
+  UiError,
+  type UiText,
+} from './text';
 import type { Host } from './host';
 import type {
-  AgentFileChange,
   AgentFileCursor,
   AgentFileEntry,
   AgentFilePage,
   WorkspacePath,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-type Subscription = {
-  next(): Promise<AgentFileChange | null>;
-  close(): Promise<void>;
-};
-type DirectoryRead = {
-  stream: Subscription | null;
-  identity: string | null;
-  generation: number;
-  reading: boolean;
-  dirty: boolean;
-  extend: boolean;
-  page: AgentFilePage | null;
-};
-
 const samePath = (left: WorkspacePath | null, right: WorkspacePath | null) =>
   left?.bytesBase64 === right?.bytesBase64;
+
+function directoryErrorText(reason: unknown): UiText {
+  const detail = errorMessage(reason);
+  if (detail === 'agent_files_permission_denied') {
+    return message('Maka does not have permission to read this directory.');
+  }
+  if (detail === 'agent_files_not_found') {
+    return message('This directory no longer exists.');
+  }
+  return errorText(reason, 'The directory changed or is unavailable. Refresh to reopen it.');
+}
 
 export function watchDirectory(host: Host, sessionId: string, path: WorkspacePath | null) {
   const entries = signal<AgentFileEntry[]>([]);
   const loading = signal(false);
-
   const error = createText();
   const next = signal<AgentFileCursor | null>(null);
 
-  let current: DirectoryRead | null = null;
-
-  const owns = (read: DirectoryRead) => current === read;
-  const close = (read: DirectoryRead | null) => {
-    if (!read) return;
-    const stream = read.stream;
-    read.stream = null;
-    if (stream) void stream.close().catch(() => {});
-  };
-  const stop = () => {
-    const previous = current;
-    current = null;
-    close(previous);
-  };
-  const fail = (read: DirectoryRead, reason: unknown) => {
-    if (!owns(read)) return;
-    stop();
-    batch(() => {
-      entries.set([]);
-      next.set(null);
-      error.set(
-        errorText(reason, 'The directory changed or is unavailable. Refresh to reopen it.'),
-      );
+  const driver = createPagedDirectoryDriver<AgentFileEntry, AgentFileCursor, AgentFilePage>({
+    watchMode: 'required',
+    invalidationMode: 'preserve-extent',
+    listPage: (after) => host.query('agent', 'listFiles', { sessionId, path, after }),
+    openWatch: () => host.subscribe('agent', 'watchFiles', { sessionId, path }),
+    entryKey: (entry) => entry.path.bytesBase64,
+    pageIdentity: (page) => page.directoryIdentity,
+    pageEntries: (page) => page.entries,
+    pageNext: (page) => page.next,
+    cursorIdentity: (cursor) => cursor.directoryIdentity,
+    sameCursor: (left, right) => samePath(left?.after ?? null, right?.after ?? null),
+    isRetryableError: isObservationCancelled,
+    createChangedError: () => new UiError('The directory changed. Refresh to reopen it.'),
+    createCursorMismatchError: () =>
+      new UiError('The file cursor belongs to a different directory.'),
+    createNoAdvanceError: () => new UiError('File paging did not advance. Refresh to continue.'),
+    createEndedError: () => new UiError('File updates ended. Refresh to reconnect.'),
+    createUnavailableError: () =>
+      new UiError('The directory changed or is unavailable. Refresh to reopen it.'),
+    onStart() {
+      batch(() => {
+        entries.set([]);
+        next.set(null);
+        error.set('');
+        loading.set(true);
+      });
+    },
+    onInvalidate() {
+      error.set('');
+    },
+    onLoaded(snapshot) {
+      batch(() => {
+        entries.set(snapshot.entries);
+        next.set(snapshot.next);
+        error.set('');
+        loading.set(false);
+      });
+    },
+    onLoadingDone() {
       loading.set(false);
-    });
-  };
-  const pump = async (read: DirectoryRead) => {
-    if (!owns(read) || read.reading || read.identity === null) return;
-    read.reading = true;
+    },
+    onError(reason) {
+      batch(() => {
+        entries.set([]);
+        next.set(null);
+        error.set(directoryErrorText(reason));
+        loading.set(false);
+      });
+    },
+  });
 
-    try {
-      refill: while (owns(read) && (read.dirty || read.extend)) {
-        const generation = read.generation;
-        const valid = () => owns(read) && read.generation === generation;
-        const list = async (after: AgentFileCursor | null) => {
-          const page: AgentFilePage = await host.query('agent', 'listFiles', {
-            sessionId,
-            path,
-            after,
-          });
-          if (!valid()) return null;
-          if (page.directoryIdentity !== read.identity)
-            throw new UiError('The directory changed. Refresh to reopen it.');
-          if (page.next && page.next.directoryIdentity !== read.identity)
-            throw new UiError('The file cursor belongs to a different directory.');
-          if (page.next && samePath(page.next.after, after?.after ?? null))
-            throw new UiError('File paging did not advance. Refresh to continue.');
-          return page;
-        };
-        try {
-          // This count preserves requested reading depth, not a file snapshot.
-          // Only Host cursors determine order; opaque paths are equality keys.
-          const extent = entries().length;
-          const rows = new Map(
-            (read.dirty ? [] : entries()).map((entry) => [entry.path.bytesBase64, entry]),
-          );
-          let tail = read.page;
-          if (read.dirty) {
-            let after: AgentFileCursor | null = null;
-            do {
-              const page = await list(after);
-              if (!page) continue refill;
-              for (const entry of page.entries) rows.set(entry.path.bytesBase64, entry);
-              tail = page;
-              after = page.next;
-            } while (after && rows.size < extent);
-          }
-          // Coalesced end demand survives invalidation and an in-flight refill.
-          // It admits at most one extra page after the requested prefix.
-          if (read.extend && tail?.next) {
-            const page = await list(tail.next);
-            if (!page) continue refill;
-            for (const entry of page.entries) rows.set(entry.path.bytesBase64, entry);
-            tail = page;
-          }
-          if (!valid()) continue;
-          read.page = tail;
-          read.dirty = false;
-          read.extend = false;
-          batch(() => {
-            entries.set([...rows.values()]);
-            next.set(tail?.next ?? null);
-            error.set('');
-            loading.set(false);
-          });
-        } catch (reason) {
-          if (valid()) fail(read, reason);
-        }
-      }
-    } finally {
-      read.reading = false;
-      if (owns(read)) loading.set(false);
-    }
+  return {
+    entries,
+    loading,
+    error,
+    next,
+    refresh: driver.refresh,
+    close: driver.close,
+    more: driver.more,
   };
-  const invalidate = (read: DirectoryRead) => {
-    if (!owns(read)) return;
-    read.generation += 1;
-    read.dirty = true;
-    error.set('');
-    void pump(read);
-  };
-  const start = () => {
-    stop();
-    error.set('');
-    loading.set(true);
-    const read: DirectoryRead = {
-      stream: null,
-      identity: null,
-      generation: 0,
-      reading: false,
-      dirty: false,
-      extend: false,
-      page: null,
-    };
-    current = read;
-    void (async () => {
-      for (let reconnects = 0; owns(read); ) {
-        let opened: Subscription | null = null;
-        try {
-          opened = await host.subscribe('agent', 'watchFiles', {
-            sessionId,
-            path,
-          });
-          if (!owns(read)) {
-            await opened.close();
-            return;
-          }
-          read.stream = opened;
-          for (;;) {
-            const change = await opened.next();
-            if (!owns(read)) return;
-            if (change === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1)
-                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-                break;
-              }
-              throw new UiError('File updates ended. Refresh to reconnect.');
-            }
-            reconnects = 0;
-            if (change.kind === 'unavailable')
-              throw new UiError('The directory changed or is unavailable. Refresh to reopen it.');
-            if (change.kind === 'ready') read.identity = change.directoryIdentity;
-            invalidate(read);
-          }
-        } catch (reason) {
-          if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
-            reconnects += 1;
-            if (reconnects > 1)
-              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-            continue;
-          }
-          throw reason;
-        } finally {
-          if (opened && read.stream === opened) {
-            read.stream = null;
-            await opened.close().catch(() => {});
-          }
-        }
-      }
-    })().catch((reason) => fail(read, reason));
-  };
-  start();
+}
+
+export type PreviewDirectoryReader = ReturnType<typeof readPreviewDirectory>;
+
+export function readPreviewDirectory(host: Host, sessionId: string, path: PreviewFileReadPath) {
+  const entries = signal<PreviewDirectoryEntry[]>([]);
+  const loading = signal(false);
+  const error = createText();
+  const errorCode = signal<string | null>(null);
+  const next = signal<PreviewDirectoryCursor | null>(null);
+  const identity = signal<string | null>(null);
+  const hasOmittedEntries = signal(false);
+  const workspace = isPreviewWorkspacePath(path);
+
+  const driver = createPagedDirectoryDriver<
+    PreviewDirectoryEntry,
+    PreviewDirectoryCursor,
+    PreviewDirectoryPage
+  >({
+    watchMode: workspace ? 'required' : 'lazy',
+    invalidationMode: 'reset-first-page',
+    listPage: (after) => host.query('agent', 'listDirectory', { sessionId, path, after }),
+    openWatch: () =>
+      host.subscribe('agent', 'watchFiles', { sessionId, path: workspace ? path : null }),
+    entryKey: (entry) => previewPathKey(entry.path),
+    pageIdentity: (page) => page.directoryIdentity,
+    pageEntries: (page) => page.entries,
+    pageNext: (page) => page.next,
+    pageHasOmitted: (page) => Boolean(page.hasOmittedEntries),
+    shouldUpgradeWatch: (page) => Boolean(page.workspaceRoot),
+    cursorIdentity: (cursor) => cursor.directoryIdentity,
+    sameCursor: sameDirectoryCursor,
+    isRetryableError: isObservationCancelled,
+    createChangedError: () => new UiError('The directory changed. Refresh to reopen it.'),
+    createCursorMismatchError: () =>
+      new UiError('The file cursor belongs to a different directory.'),
+    createNoAdvanceError: () => new UiError('File paging did not advance. Refresh to continue.'),
+    createEndedError: () => new UiError('File updates ended. Refresh to reconnect.'),
+    createUnavailableError: () =>
+      new UiError('The directory changed or is unavailable. Refresh to reopen it.'),
+    onStart() {
+      batch(() => {
+        entries.set([]);
+        next.set(null);
+        identity.set(null);
+        hasOmittedEntries.set(false);
+        errorCode.set(null);
+        error.set('');
+        loading.set(true);
+      });
+    },
+    onIdentity(value) {
+      identity.set(value);
+    },
+    onInvalidate() {
+      errorCode.set(null);
+      error.set('');
+    },
+    onLoaded(snapshot) {
+      batch(() => {
+        entries.set(snapshot.entries);
+        next.set(snapshot.next);
+        identity.set(snapshot.identity);
+        hasOmittedEntries.set(snapshot.hasOmittedEntries);
+        errorCode.set(null);
+        error.set('');
+        loading.set(false);
+      });
+    },
+    onLoadingDone() {
+      loading.set(false);
+    },
+    onError(reason, structuredCode) {
+      const code = structuredCode ?? (errorMessage(reason) || null);
+      batch(() => {
+        entries.set([]);
+        next.set(null);
+        hasOmittedEntries.set(false);
+        errorCode.set(code);
+        error.set(directoryErrorText(reason));
+        loading.set(false);
+      });
+    },
+  });
+
   return {
     entries,
     loading,
     next,
+    identity,
+    hasOmittedEntries,
     error,
-    refresh: start,
-    close: stop,
-    more() {
-      const read = current;
-      if (read?.page?.next && !read.extend) {
-        read.extend = true;
-        void pump(read);
-      }
-    },
+    errorCode,
+    refresh: driver.refresh,
+    close: driver.close,
+    more: driver.more,
   };
 }

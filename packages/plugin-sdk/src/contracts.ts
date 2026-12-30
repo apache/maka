@@ -33210,6 +33210,248 @@ export const contracts: {
           },
           resources: {},
         },
+        listDirectory: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDirectoryListRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              path: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/FileReadPath',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              after: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentDirectoryListCursor',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'path', 'after'],
+            $defs: {
+              FileReadPath: {
+                description:
+                  'A file selected for reading. Only workspace paths are accepted by editing APIs.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                ],
+              },
+              WorkspacePath: {
+                type: 'object',
+                properties: {
+                  bytesBase64: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bytesBase64'],
+              },
+              AgentDirectoryListCursor: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace',
+                      },
+                      directoryIdentity: {
+                        type: 'string',
+                      },
+                      isDirectory: {
+                        type: 'boolean',
+                      },
+                      after: {
+                        $ref: '#/$defs/WorkspacePath',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'directoryIdentity', 'isDirectory', 'after'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external',
+                      },
+                      directoryIdentity: {
+                        type: 'string',
+                      },
+                      isDirectory: {
+                        type: 'boolean',
+                      },
+                      after: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'directoryIdentity', 'isDirectory', 'after'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDirectoryListPage',
+            type: 'object',
+            properties: {
+              directoryIdentity: {
+                type: 'string',
+              },
+              entries: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentDirectoryListEntry',
+                },
+              },
+              next: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentDirectoryListCursor',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              hasOmittedEntries: {
+                type: 'boolean',
+                default: false,
+              },
+              workspaceRoot: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+            required: ['directoryIdentity', 'entries', 'next'],
+            $defs: {
+              AgentDirectoryListEntry: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  path: {
+                    $ref: '#/$defs/FileReadPath',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentFileKind',
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'path', 'kind'],
+              },
+              FileReadPath: {
+                description:
+                  'A file selected for reading. Only workspace paths are accepted by editing APIs.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                ],
+              },
+              WorkspacePath: {
+                type: 'object',
+                properties: {
+                  bytesBase64: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bytesBase64'],
+              },
+              AgentFileKind: {
+                type: 'string',
+                enum: ['file', 'directory', 'symlink', 'other'],
+              },
+              AgentDirectoryListCursor: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace',
+                      },
+                      directoryIdentity: {
+                        type: 'string',
+                      },
+                      isDirectory: {
+                        type: 'boolean',
+                      },
+                      after: {
+                        $ref: '#/$defs/WorkspacePath',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'directoryIdentity', 'isDirectory', 'after'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external',
+                      },
+                      directoryIdentity: {
+                        type: 'string',
+                      },
+                      isDirectory: {
+                        type: 'boolean',
+                      },
+                      after: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'directoryIdentity', 'isDirectory', 'after'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         listFiles: {
           mode: 'query',
           input: {
