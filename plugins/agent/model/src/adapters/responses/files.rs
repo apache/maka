@@ -31,7 +31,7 @@ use maka_agent_facts::{
         prompt::{ContentPart, FileData, Message, ToolOutput},
         prompt_source::source::{
             Allocate, ChargedBuffer, ContentRecipe, MessageRecipe, SourceBudget, SourceBytes,
-            TextEncoding, TextSource, ToolOutputRecipe,
+            TextSource, ToolOutputRecipe, text,
         },
     },
 };
@@ -246,7 +246,7 @@ impl SourceBudget for FixedBudget {
 
 async fn read_text_source(source: &TextSource) -> Result<String, ModelError> {
     let budget: Arc<dyn SourceBudget> = Arc::new(FixedBudget);
-    let mut cursor = source.bytes().open(budget.clone());
+    let mut cursor = text::cursor(source.clone(), budget.clone());
     let mut raw = Vec::new();
     loop {
         let buf = budget
@@ -265,12 +265,7 @@ async fn read_text_source(source: &TextSource) -> Result<String, ModelError> {
             break;
         }
     }
-    let text = String::from_utf8(raw).map_err(|e| ModelError::Adapter(e.to_string()))?;
-    match source.encoding() {
-        TextEncoding::Utf8 => Ok(text),
-        TextEncoding::JsonString => serde_json::from_str(&format!("\"{text}\""))
-            .map_err(|e| ModelError::Adapter(e.to_string())),
-    }
+    String::from_utf8(raw).map_err(|e| ModelError::Adapter(e.to_string()))
 }
 
 async fn hash_source_bytes(
@@ -837,4 +832,19 @@ pub(super) async fn stage_request(
         has_video_ref,
         reused_entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::model::prompt_source::source::TextEncoding;
+
+    #[tokio::test]
+    async fn reads_a_media_type_that_was_stored_as_json() {
+        let stored = TextSource::new(
+            SourceBytes::Inline(Bytes::from_static(b"\"image/png\"")),
+            TextEncoding::JsonString,
+        );
+        assert_eq!(read_text_source(&stored).await.unwrap(), "image/png");
+    }
 }
