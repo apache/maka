@@ -3881,8 +3881,7 @@ export function ChatScreen(
       return;
     }
     if (id === 'automations') {
-      if (!props.active() || platform.os !== 'ios' || !hasAgentEndpoint(activeHostInfo(rootId)))
-        return;
+      if (!props.active() || !hasAgentEndpoint(activeHostInfo(rootId))) return;
       const state = ctrl.roomState();
       if (ctrl.isRoom()) {
         if (!state) return;
@@ -4284,6 +4283,7 @@ export function ChatScreen(
       headerBackgroundOnScroll={useLiquidGlass()}
       headerShadowVisible={false}
       ios={nativeHeader()}
+      headerRight={sideDraft || selection.active() ? undefined : headerActions()}
       header={
         <ScreenHeader
           compact

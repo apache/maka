@@ -41,6 +41,7 @@ import { activeHostInfo, hostById } from '../state/hostPool';
 import {
   ActionButton,
   BannerNotice,
+  Button,
   EmptyState,
   GroupRow,
   Icon,
@@ -67,15 +68,14 @@ type Editor = {
 function translate(key: string, values?: Readonly<Record<string, string | number>>): string {
   return tr(key as MessageKey, values);
 }
-const localTz = localTimeZone();
-function dateTime(at: number, timeZone?: string) {
-  return formatDateTimeLocalized(at, currentLocale(), timeZone);
+function dateTime(at: number) {
+  return formatDateTimeLocalized(at, currentLocale());
 }
 function caption(row: AgentScheduledSummary) {
   return formatScheduleCaptionLocalized(
     row.schedule,
     row.timezone,
-    localTz,
+    localTimeZone(),
     currentLocale(),
     translate,
   );
@@ -94,11 +94,15 @@ function subtitle(row: AgentScheduledSummary) {
         : row.lastOutcome
           ? outcome(row.lastOutcome)
           : null;
+  const schedule = caption(row);
   const next =
     row.nextFireAt != null && row.status === 'active'
-      ? tr('Automation next run: {time}', { time: dateTime(row.nextFireAt, row.timezone) })
-      : caption(row);
-  return [[row.sessionTitle || row.sessionId, status].filter(Boolean).join(' · '), next].join('\n');
+      ? tr('Automation next run: {time}', { time: dateTime(row.nextFireAt) })
+      : null;
+  return [
+    [row.sessionTitle || row.sessionId, status].filter(Boolean).join(' · '),
+    next ? `${schedule} · ${next}` : schedule,
+  ].join('\n');
 }
 
 function roomSubtitle(row: AgentScheduledSummary) {
@@ -228,7 +232,7 @@ function AutomationDetails(props: {
         <If when={!!row().lastFireAt}>
           <GroupRow
             title={tr('Automation last run: {time}', {
-              time: dateTime(row().lastFireAt!, row().timezone),
+              time: dateTime(row().lastFireAt!),
             })}
             multiline
             subtitle={
@@ -354,14 +358,19 @@ export function AutomationsScreen(props: {
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
       headerRight={
-        <ActionButton
-          title={add()}
-          variant="quiet"
-          compact
-          minHeight={44}
+        <Button
+          accessibilityLabel={add()}
           disabled={generation() === undefined}
           onPress={create}
-        />
+          style={{
+            minWidth: 48,
+            minHeight: 48,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="plus" color={token('primary')} size={22} />
+        </Button>
       }
       ios={{
         headerRightItems: [
