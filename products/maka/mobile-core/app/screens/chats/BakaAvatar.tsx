@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Canvas, View, computed, effect, signal } from 'nsh';
+import { Canvas, View, computed } from 'nsh';
 import { AvatarStillImage, face } from '../../../../workbench/app/BakaAvatarArt';
 import { defaultBakaAppearance } from '../../../../workbench/app/bakaAppearance';
 import {
@@ -29,25 +29,13 @@ import {
   visualState,
   type BakaAvatarState,
 } from '../../../../workbench/app/bakaAvatarState';
-import { hostBakaAvatar } from '../../state/sessions';
 
 export function BakaAvatar(props: {
-  rootId: string;
+  portrait?: typeof defaultBakaAppearance.avatar;
   state: BakaAvatarState;
   size: number;
-  retain?: boolean;
 }) {
-  const portrait = signal<{ id: string; value: typeof defaultBakaAppearance.avatar }>();
-  effect(() => {
-    const id = props.rootId;
-    const value = hostBakaAvatar(id);
-    if (value) portrait.set({ id, value });
-    else if (!props.retain) portrait.set(undefined);
-  });
-  const avatar = () => {
-    const last = portrait();
-    return last?.id === props.rootId ? last.value : defaultBakaAppearance.avatar;
-  };
+  const avatar = () => props.portrait ?? defaultBakaAppearance.avatar;
   const image = computed(() => {
     const value = avatar();
     return value.kind === 'custom'

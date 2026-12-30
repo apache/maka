@@ -34,7 +34,7 @@ import {
 } from 'nsh';
 import { hasLiquidGlass } from 'nsh/mobile';
 import { NavPage, MenuButton } from 'nsh/base';
-import { connecting, connectionFeedback, type Feedback } from './bakaFeedback';
+import { connecting, disconnected, connectionFeedback, type Feedback } from './bakaFeedback';
 import { BakaAvatar } from './BakaAvatar';
 import type { BakaAvatarState } from '../../../../workbench/app/bakaAvatarState';
 import { hasAgentEndpoint } from '../../bridge';
@@ -44,7 +44,7 @@ import {
   connectSavedHost,
   hostById,
   hostConnectionProgress,
-  isHostConnected,
+  hostConnectionState,
   hostStatusText,
   manualHostConnection,
   openAddComputerFlow,
@@ -54,6 +54,7 @@ import {
 } from '../../state/hostPool';
 import {
   connectedBakas,
+  hostBakaAvatar,
   markHostBakaRead,
   openHostBaka,
   type ScopedSession,
@@ -90,21 +91,25 @@ export function bakaRoot(id?: string) {
 
 export function createBakaFeedback(root: () => string | undefined) {
   const feedback = signal<Feedback>('online');
+  const update = connectionFeedback(feedback.set, motion);
   effect(() => {
     const id = root();
-    if (!id) return;
-    const update = connectionFeedback(feedback.set, motion);
-    const state = computed(
-      () => hostConnectionProgress(id) ?? (isHostConnected(id) ? 'online' : 'offline'),
-    );
+    if (!id) return update(undefined, 'online');
+    const state = computed(() => {
+      const status = hostConnectionState(id).status;
+      return hostConnectionProgress(id) ?? (status === 'connected' ? 'online' : status);
+    });
+    let initial = true;
     effect(() => {
       const next = state();
-      if (next !== 'online' || !connecting(untracked(feedback))) return update(next);
+      const confirm = !initial && next === 'online' && connecting(untracked(feedback));
+      initial = false;
+      if (!confirm) return update(id, next);
       // Rebuilding UIKit's connected menus also remounts the title. Give it a
       // frame at the previous opacity before starting the confirmation.
       let stop: (() => void) | undefined;
       const frame = requestAnimationFrame(() => {
-        stop = update(next);
+        stop = update(id, next);
       });
       return () => {
         cancelAnimationFrame(frame);
@@ -118,6 +123,7 @@ export function createBakaFeedback(root: () => string | undefined) {
 function connectionLabel(value: Feedback) {
   if (value === 'connecting') return tr('Connecting…');
   if (value === 'reconnecting') return tr('Reconnecting…');
+  if (value === 'error') return tr('Connection error');
   if (value === 'offline') return tr('Currently offline');
 }
 
@@ -136,6 +142,7 @@ export function BakaTitle(props: {
   rootId: string;
   onOpenAutomations: (rootId: string) => void;
   avatarState: BakaAvatarState;
+  portrait: ReturnType<typeof hostBakaAvatar>;
   status?: string | null;
   rightItems: number;
   settings: () => void;
@@ -155,7 +162,6 @@ export function BakaTitle(props: {
     titleWidth() >= 104 &&
     (type.subheadlineMedium.lineHeight + 14) * fontScale() <= 44;
   const activity = () => {
-    if (props.feedback === 'offline') return 'offline';
     if (props.feedback === 'confirmed') return 'online';
     if (props.avatarState === 'failed') return 'error';
     if (props.avatarState === 'waiting-for-you') return 'waiting';
@@ -287,12 +293,7 @@ export function BakaTitle(props: {
                   class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
                   style={{ opacity: avatarOpacity() }}
                 >
-                  <BakaAvatar
-                    rootId={props.rootId}
-                    state={props.avatarState}
-                    size={21}
-                    retain={props.feedback !== 'offline'}
-                  />
+                  <BakaAvatar portrait={props.portrait} state={props.avatarState} size={21} />
                 </View>
               </If>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length > 1}>
@@ -316,11 +317,11 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <If when={label() || props.status}>
-              <Text style={{ ...type.caption, color: token('glass-muted'), numberOfLines: 1 }}>
-                {label() ?? props.status}
+            <View style={{ height: 14, maxWidth: '100%' }}>
+              <Text adjustsFontSizeToFit minimumFontScale={0.78} style={subtitle()}>
+                {label() ?? props.status ?? ''}
               </Text>
-            </If>
+            </View>
           </View>
         }
       >
@@ -339,12 +340,7 @@ export function BakaTitle(props: {
               class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
               style={{ opacity: avatarOpacity() }}
             >
-              <BakaAvatar
-                rootId={props.rootId}
-                state={props.avatarState}
-                size={21}
-                retain={props.feedback !== 'offline'}
-              />
+              <BakaAvatar portrait={props.portrait} state={props.avatarState} size={21} />
             </View>
             <Text
               style={{
@@ -361,54 +357,56 @@ export function BakaTitle(props: {
             </If>
             <Icon name="chevronDown" size={13} color={token('glass-muted')} />
           </View>
-          <View
-            style={{
-              height: 14,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 3,
-              maxWidth: '100%',
-            }}
-          >
-            <View style={{ scale }}>
-              <If when={busyConnection()} else={<StatusDot kind={activity()} size={5} />}>
+          <View accessibilityElementsHidden style={{ height: 14, width: '100%' }}>
+            {(['online', 'connecting', 'reconnecting', 'offline', 'error'] as const).map(
+              (phase) => (
                 <View
+                  class={`transition-opacity duration-${motion.swapText} motion-reduce:transition-none`}
                   style={{
-                    width: 5,
-                    height: 5,
-                    borderRadius: 2.5,
-                    backgroundColor: token('glass-accent'),
-                    opacity: reduceMotion() ? 0.65 : opacity,
-                    borderWidth: reduceMotion() ? 1 : 0,
-                    borderColor: token('glass-muted'),
-                  }}
-                />
-              </If>
-            </View>
-            <View
-              accessibilityElementsHidden
-              style={{ minWidth: 64, maxWidth: titleWidth() - 20, height: 14 }}
-            >
-              {(['online', 'connecting', 'reconnecting', 'offline'] as const).map((phase) => (
-                <Text
-                  class={`transition-opacity duration-${motion.swapText}`}
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.78}
-                  style={{
-                    ...subtitle(),
-                    position: phase === 'online' ? 'relative' : 'absolute',
+                    position: 'absolute',
                     left: 0,
                     right: 0,
+                    height: 14,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 3,
                     opacity:
                       (props.feedback === 'confirmed' ? 'online' : props.feedback) === phase
                         ? 1
                         : 0,
                   }}
                 >
-                  {connectionLabel(phase) ?? name()}
-                </Text>
-              ))}
-            </View>
+                  {connecting(phase) ? (
+                    <View
+                      style={{
+                        width: 5,
+                        height: 5,
+                        flexShrink: 0,
+                        borderRadius: 2.5,
+                        backgroundColor: token('glass-accent'),
+                        opacity: reduceMotion() ? 0.65 : opacity,
+                        borderWidth: reduceMotion() ? 1 : 0,
+                        borderColor: token('glass-muted'),
+                      }}
+                    />
+                  ) : phase === 'online' ? (
+                    <View style={{ scale }}>
+                      <StatusDot kind={activity()} size={5} />
+                    </View>
+                  ) : (
+                    <StatusDot kind={phase} size={5} />
+                  )}
+                  <Text
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.78}
+                    style={{ ...subtitle(), flexShrink: 1 }}
+                  >
+                    {connectionLabel(phase) ?? name()}
+                  </Text>
+                </View>
+              ),
+            )}
           </View>
         </View>
       </If>
@@ -481,7 +479,7 @@ export function BakaHome(props: {
   const retryable = () =>
     !root() ||
     openFailed() ||
-    (props.feedback === 'offline' && !progress() && !activeHostInfo(root()!));
+    (disconnected(props.feedback) && !progress() && !activeHostInfo(root()!));
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
     if (!root()) return;
@@ -503,6 +501,7 @@ export function BakaHome(props: {
             feedback={props.feedback}
             rightItems={2}
             avatarState="idle"
+            portrait={hostBakaAvatar(root()!)}
             rootId={root()!}
             choose={props.choose}
             settings={props.settings}
@@ -534,7 +533,7 @@ export function BakaHome(props: {
           }}
         >
           <If when={root()} else={<Icon name="baka" size={56} color={token('primary')} />}>
-            {(id) => <BakaAvatar rootId={id()} state="idle" size={56} />}
+            {(id) => <BakaAvatar portrait={hostBakaAvatar(id())} state="idle" size={56} />}
           </If>
         </View>
         <Text

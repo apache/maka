@@ -19,9 +19,13 @@
 
 import type { HostConnectionProgress } from '../../state/hostPool';
 
-export type Feedback = HostConnectionProgress | 'online' | 'offline' | 'confirmed';
+export type Feedback = HostConnectionProgress | 'online' | 'offline' | 'error' | 'confirmed';
 export function connecting(value: Feedback): value is HostConnectionProgress {
   return value === 'connecting' || value === 'reconnecting';
+}
+
+export function disconnected(value: Feedback) {
+  return value === 'offline' || value === 'error';
 }
 
 // NavStack replaces the cold page as soon as the conversation is usable.
@@ -29,6 +33,7 @@ export function connectionFeedback(
   show: (value: Feedback) => void,
   timing: { feedbackDelay: number; feedbackMin: number; confirmation: number },
 ) {
+  let host: string | undefined;
   let current: Feedback = 'online';
   let since: number | undefined;
   let visibleUntil = 0;
@@ -37,33 +42,32 @@ export function connectionFeedback(
     current = value;
     show(value);
   }
-  display('online');
-  return (next: Exclude<Feedback, 'confirmed'>) => {
+  return (id: string | undefined, next: Exclude<Feedback, 'confirmed'>) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const now = Date.now();
-    if (next !== 'online' && !connecting(current) && current !== next) {
-      since ??= now;
-      timer = setTimeout(
-        () => {
-          since = undefined;
-          if (connecting(next)) visibleUntil = Date.now() + timing.feedbackMin;
-          display(next);
-        },
-        Math.max(0, since + timing.feedbackDelay + 1 - now),
-      );
-    } else if (connecting(next)) {
-      display(next);
-    } else {
+    if (host !== id) {
+      host = id;
       since = undefined;
-      const finish = () => {
-        if (next === 'online' && connecting(current)) {
-          display('confirmed');
-          timer = setTimeout(() => display('online'), timing.confirmation);
-        } else display(next);
-      };
-      if (visibleUntil > now) timer = setTimeout(finish, visibleUntil - now);
-      else finish();
+      visibleUntil = 0;
+      display(disconnected(next) ? next : 'online');
     }
+    const finish = () => {
+      since = undefined;
+      if (next === 'online' && connecting(current)) {
+        display('confirmed');
+        timer = setTimeout(() => display('online'), timing.confirmation);
+      } else {
+        if (connecting(next) && !connecting(current))
+          visibleUntil = Date.now() + timing.feedbackMin;
+        display(next);
+      }
+    };
+    if (next !== 'online' && (current === 'online' || current === 'confirmed')) {
+      since ??= now;
+      timer = setTimeout(finish, Math.max(0, since + timing.feedbackDelay + 1 - now));
+    } else if (!connecting(next) && visibleUntil > now) {
+      timer = setTimeout(finish, visibleUntil - now);
+    } else finish();
     return () => {
       if (timer !== undefined) clearTimeout(timer);
     };

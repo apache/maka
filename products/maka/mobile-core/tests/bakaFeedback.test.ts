@@ -30,22 +30,22 @@ test('brief outages stay quiet; retries share a delay and a minimum visible inte
     },
     { feedbackDelay: 300, feedbackMin: 500, confirmation: 800 },
   );
-  let cancel = update('connecting');
+  let cancel = update('Mac', 'connecting');
   t.mock.timers.tick(300);
   cancel();
-  cancel = update('online');
+  cancel = update('Mac', 'online');
   t.mock.timers.tick(1000);
   assert.deepEqual(seen, ['online']);
 
   cancel();
-  cancel = update('offline');
+  cancel = update('Mac', 'offline');
   t.mock.timers.tick(100);
   cancel();
-  cancel = update('reconnecting');
+  cancel = update('Mac', 'reconnecting');
   t.mock.timers.tick(201);
   assert.equal(seen.at(-1), 'reconnecting');
   cancel();
-  cancel = update('online');
+  cancel = update('Mac', 'online');
   t.mock.timers.tick(499);
   assert.equal(seen.at(-1), 'reconnecting');
   t.mock.timers.tick(1);
@@ -54,19 +54,75 @@ test('brief outages stay quiet; retries share a delay and a minimum visible inte
   assert.deepEqual(seen, ['online', 'reconnecting', 'confirmed', 'online']);
 
   cancel();
-  cancel = update('connecting');
+  cancel = update('Mac', 'connecting');
   t.mock.timers.tick(301);
   cancel();
-  cancel = update('offline');
+  cancel = update('Mac', 'offline');
   t.mock.timers.tick(499);
   assert.equal(seen.at(-1), 'connecting');
   t.mock.timers.tick(1);
   assert.equal(seen.at(-1), 'offline');
 
   cancel();
-  cancel = update('reconnecting');
+  cancel = update('Mac', 'connecting');
+  assert.equal(seen.at(-1), 'connecting');
   t.mock.timers.tick(200);
   cancel();
+  cancel = update('Mac', 'error');
+  t.mock.timers.tick(299);
+  assert.equal(seen.at(-1), 'connecting');
+  t.mock.timers.tick(1);
+  assert.equal(seen.at(-1), 'error');
+  cancel();
+});
+
+test('selection resets pending delays and holds; removing the last host stops feedback', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const seen: Feedback[] = [];
+  const update = connectionFeedback(
+    (value) => {
+      if (seen.at(-1) !== value) seen.push(value);
+    },
+    { feedbackDelay: 300, feedbackMin: 500, confirmation: 800 },
+  );
+  let cancel = update('Mac', 'reconnecting');
+  t.mock.timers.tick(200);
+  cancel();
+  cancel = update('Studio', 'offline');
+  assert.deepEqual(seen, ['online', 'offline']);
   t.mock.timers.tick(1000);
   assert.equal(seen.at(-1), 'offline');
+  cancel();
+  cancel = update('Studio', 'connecting');
+  assert.equal(seen.at(-1), 'connecting');
+  cancel();
+  cancel = update('Mac', 'error');
+  assert.equal(seen.at(-1), 'error');
+  cancel();
+  cancel = update('Mac', 'reconnecting');
+  assert.equal(seen.at(-1), 'reconnecting');
+  cancel();
+  cancel = update(undefined, 'online');
+  assert.equal(seen.at(-1), 'online');
+  t.mock.timers.tick(1000);
+  assert.equal(seen.at(-1), 'online');
+  cancel();
+});
+
+test('steady errors are distinct from offline but brief failures stay quiet', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let value: Feedback | undefined;
+  const update = connectionFeedback((v) => (value = v), {
+    feedbackDelay: 300,
+    feedbackMin: 500,
+    confirmation: 800,
+  });
+  const initial = update('Mac', 'online');
+  initial();
+  const cancel = update('Mac', 'error');
+  t.mock.timers.tick(300);
+  assert.equal(value, 'online');
+  t.mock.timers.tick(1);
+  assert.equal(value, 'error');
+  cancel();
 });

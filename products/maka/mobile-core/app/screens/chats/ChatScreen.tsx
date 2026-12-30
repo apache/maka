@@ -132,13 +132,14 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
-import { connecting, type Feedback } from './bakaFeedback';
+import { connecting, disconnected, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
   changeHostBakaWorkItem,
+  hostBakaAvatar,
   hostBakaWorkError,
   hostBakaWorkItemForSession,
   hostBakaWorkItems,
@@ -1143,6 +1144,15 @@ export function ChatScreen(
     const snapshot = hostBakaWorkItems(rootId);
     return snapshot?.sessionId === sessionId ? snapshot.items : [];
   });
+  // UIKit rebuilds the title on disconnect. Keep this portrait with its chat instead.
+  const portrait = signal<ReturnType<typeof hostBakaAvatar>>();
+  if (props.bakaHome) {
+    const { feedback } = props.bakaHome;
+    effect(() => {
+      const avatar = hostBakaAvatar(rootId);
+      if (avatar || disconnected(feedback())) portrait.set(avatar);
+    });
+  }
   const avatarState = computed(() =>
     workbenchAvatar(bakaWork(), session(), false, choices().length),
   );
@@ -4218,6 +4228,7 @@ export function ChatScreen(
             feedback={props.bakaHome.feedback()}
             rightItems={nativeHeader().headerRightItems.length}
             avatarState={avatarState()}
+            portrait={portrait()}
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
@@ -5108,7 +5119,10 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (canReconnect() && (props.bakaHome || manualHostConnection(rootId)))
+      if (
+        canReconnect() &&
+        (props.bakaHome ? disconnected(props.bakaHome.feedback()) : manualHostConnection(rootId))
+      )
         return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
@@ -5256,6 +5270,7 @@ export function ChatScreen(
     const primaryButton = () => (
       <Button
         testID="chat-primary-action"
+        disabledStyle={{ opacity: dimPrimary() ? 0.45 : 1 }}
         hitSlop={4}
         ios={{
           largeContentSymbol: primarySymbols[glyph()],
