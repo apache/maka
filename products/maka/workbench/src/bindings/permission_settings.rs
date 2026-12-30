@@ -115,12 +115,12 @@ pub(super) fn dictation_microphone_status() -> &'static str {
     unsafe {
         microphone_state(maka_microphone_status())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        // WASAPI enforces desktop microphone access when opening the stream.
+        // WASAPI and Linux audio servers enforce microphone access when opening the stream.
         "checkOnStart"
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         "unknown"
     }
@@ -229,6 +229,10 @@ pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), Stri
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if action == "open" && grant == "microphone" {
+            return Err("dictation.error.microphone_permission_denied".into());
         }
         let _ = (action, grant);
         Err("Requires macOS".into())

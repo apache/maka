@@ -508,6 +508,7 @@
   "desktopLeases.windowsScopeNote": "僅適用於一般桌面視窗，不支援以系統管理員身份執行的應用程式、UAC 提示、系統安全畫面或部分受保護的密碼輸入欄位。",
   "dictation.error.microphone_in_use": "另一個應用程式正在使用咪高風。",
   "dictation.error.microphone_permission_denied": "請在系統設定中允許 Maka 使用咪高風。",
+  "dictation.error.microphone_permission_denied_linux": "請在系統音效或權限設定中允許 Maka 使用咪高風。",
   "dictation.error.microphone_permission_denied_windows": "請在「設定」中允許桌面應用程式使用咪高風。",
   "dictation.error.microphone_start_failed": "無法啟動咪高風。",
   "dictation.error.no_audio_recorded": "未錄得咪高風音訊。",

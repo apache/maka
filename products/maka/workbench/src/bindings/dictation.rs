@@ -17,14 +17,21 @@
  * under the License.
  */
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(any(windows, target_os = "linux", test))]
 mod pcm;
 #[cfg(windows)]
 mod wasapi;
 
+#[cfg(target_os = "linux")]
+use linux as native_capture;
+#[cfg(windows)]
+use wasapi as native_capture;
+
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
     local_asr::{LocalWhisperEngine, inspect_local_asr_readiness, resolve_whisper_asset_paths},
@@ -46,26 +53,26 @@ use nsh_core::prelude::*;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use std::time::SystemTime;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use tokio::sync::mpsc;
 #[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Bounded PCM chunk channel capacity (~10 seconds even with 10 ms Windows WASAPI packets).
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 const PCM_CHANNEL_CAPACITY: usize = 1024;
 /// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 const MAX_COALESCED_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 10;
 
 #[cfg(any(target_os = "macos", test))]
@@ -167,7 +174,7 @@ extern "C" fn sampled(context: *mut c_void, value: f64) {
     let _ = sender.send(value);
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     path: PathBuf,
@@ -175,7 +182,7 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 impl FileStamp {
     fn of(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
@@ -187,7 +194,7 @@ impl FileStamp {
     }
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalEngineFingerprint {
     model_id: String,
@@ -197,26 +204,26 @@ struct LocalEngineFingerprint {
     ort_dylib: FileStamp,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 struct CachedLocalEngine {
     fingerprint: LocalEngineFingerprint,
     engine: LocalWhisperEngine,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
     static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalNativeRequest {
     model_id: String,
     language: Option<String>,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 fn parse_local_native_request(
     connection: Option<&serde_json::Value>,
 ) -> Option<LocalNativeRequest> {
@@ -240,7 +247,7 @@ fn parse_local_native_request(
     Some(LocalNativeRequest { model_id, language })
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
@@ -309,7 +316,7 @@ struct PcmPumpOutcome {
     fatal_error: Option<String>,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 async fn run_pcm_pump(
     mut pcm_rx: mpsc::Receiver<Vec<i16>>,
     mut coordinator: StreamingVoiceCoordinator,
@@ -546,11 +553,11 @@ pub(super) fn microphones() -> Vec<serde_json::Value> {
         }
         devices
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        wasapi::microphones()
+        native_capture::microphones()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     Vec::new()
 }
 
@@ -646,8 +653,8 @@ pub struct MessageDictation {
     directory: Arc<tempfile::TempDir>,
     #[cfg(target_os = "macos")]
     path: CString,
-    #[cfg(windows)]
-    capture: Arc<wasapi::Recorder>,
+    #[cfg(any(windows, target_os = "linux"))]
+    capture: Arc<native_capture::Recorder>,
     key: OnceLock<String>,
     recorded: Arc<AtomicBool>,
     cancelled: CancellationToken,
@@ -674,7 +681,7 @@ impl MessageDictation {
             directory: Arc::new(directory),
             #[cfg(target_os = "macos")]
             path,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             capture: Arc::default(),
             key: OnceLock::new(),
             recorded: Arc::new(AtomicBool::new(false)),
@@ -682,7 +689,7 @@ impl MessageDictation {
         })
     }
     fn stop(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.capture.cancel();
         #[cfg(target_os = "macos")]
         unsafe {
@@ -704,7 +711,7 @@ impl MessageDictation {
         connection: Option<serde_json::Value>,
         quick_launcher: Option<bool>,
     ) -> Result<bool, String> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         {
             // NSH installs the storage context for async engine tasks.
             let prefix =
@@ -718,7 +725,7 @@ impl MessageDictation {
                 .unwrap_or_default();
             #[cfg(target_os = "macos")]
             let device = CString::new(device).map_err(|_| "Invalid microphone identifier")?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if connection.is_none() {
                 return Err("dictation.error.model_connection_required".into());
             }
@@ -817,14 +824,15 @@ impl MessageDictation {
                 });
             };
 
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let _ = quick_launcher;
                 let ready = this.with(|r| {
                     if r.cancelled.is_cancelled() {
                         return Err("Dictation cancelled".into());
                     }
-                    let pcm_sink = pcm_tx.map(|(tx, dropped)| wasapi::PcmSink { tx, dropped });
+                    let pcm_sink =
+                        pcm_tx.map(|(tx, dropped)| native_capture::PcmSink { tx, dropped });
                     r.capture.start(device, pcm_sink)
                 });
                 let ready = match ready {
@@ -922,7 +930,7 @@ impl MessageDictation {
                 })
             }
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             let _ = (this, connection, quick_launcher);
             Err("dictation.error.macos_required".into())
@@ -938,11 +946,11 @@ impl MessageDictation {
             });
             rx.await.map_err(|e| e.to_string())
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             this.with(|r| r.capture.level())
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             let _ = this;
             Ok(-1.0)
@@ -1018,16 +1026,16 @@ impl MessageDictation {
                 r.cancelled.clone(),
                 #[cfg(target_os = "macos")]
                 r.path.clone(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 r.capture.clone(),
-                #[cfg(not(any(target_os = "macos", windows)))]
+                #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
                 (),
             )
         });
         let key = key.ok_or("Recording has not started")?;
         execute(owner, async move {
             let wav_path = directory.path().join("speech.wav");
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let (destination, stop_cancelled) = (wav_path.clone(), cancelled.clone());
 
             let stop_capture = || async move {
@@ -1044,7 +1052,7 @@ impl MessageDictation {
                     };
                     Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     tokio::task::spawn_blocking(move || {
                         let result = path.finish(&destination);
@@ -1057,7 +1065,7 @@ impl MessageDictation {
                     .await
                     .map_err(|e| e.to_string())?
                 }
-                #[cfg(not(any(target_os = "macos", windows)))]
+                #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
                 {
                     let () = path;
                     Ok(true)
@@ -1782,5 +1790,119 @@ mod tests {
             .collect();
         assert!(collected.iter().any(|ev| ev["type"] == "cancelled"));
         assert!(!collected.iter().any(|ev| ev["type"] == "partial"));
+    }
+
+    #[tokio::test]
+    async fn linux_recorder_streams_pcm_into_local_whisper_pipeline_and_saves_wav() {
+        struct BurstStream {
+            remaining: usize,
+        }
+        impl linux::AudioStream for BurstStream {
+            fn format(&self) -> linux::CaptureFormat {
+                linux::CaptureFormat {
+                    sample: pcm::Sample::Pcm16,
+                    channels: 1,
+                    rate: 16_000,
+                }
+            }
+            fn read_packet(
+                &mut self,
+                pcm: &mut pcm::Pcm,
+            ) -> Result<Option<f64>, linux::CaptureError> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                let frames = self.remaining.min(1600);
+                self.remaining -= frames;
+                let bytes: Vec<u8> = vec![3000i16; frames]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect();
+                Ok(Some(pcm.packet(frames, Some(&bytes))))
+            }
+        }
+
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = ScriptedBackend {
+                config: WhisperModelConfig::default(),
+                tokens: VecDeque::from(vec![10, WHISPER_DEFAULT_EOT, 10, 11, WHISPER_DEFAULT_EOT]),
+            };
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker)
+            .with_partial_cadence(2048, 2048)
+            .with_blocking_partials(true);
+        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+            &engine,
+            StreamingPipelineConfig {
+                session: VoiceSessionConfig {
+                    language_hint: Some("zh".into()),
+                    vad: Some(VadConfig::default()),
+                    ..VoiceSessionConfig::default()
+                },
+                vad_policy: VadSelectionPolicy::ForceEnergy,
+                ..StreamingPipelineConfig::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(PCM_CHANNEL_CAPACITY);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pump = tokio::spawn(run_pcm_pump(
+            pcm_rx,
+            coordinator,
+            CancellationToken::new(),
+            dropped.clone(),
+        ));
+
+        let recorder = linux::RecorderCore::with_active_flag(Arc::new(AtomicBool::new(false)));
+        let started = recorder
+            .start_with(
+                false,
+                || Ok(Box::new(BurstStream { remaining: 6400 })),
+                Some(linux::PcmSink {
+                    tx: pcm_tx,
+                    dropped: dropped.clone(),
+                }),
+            )
+            .unwrap();
+        started.await.unwrap().unwrap();
+
+        // Wait briefly for the worker thread to read all 6400 frames (4 chunks).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("speech.wav");
+        assert!(recorder.finish(&wav_path).unwrap());
+        assert_eq!(std::fs::read(&wav_path).unwrap().len(), 44 + 6400 * 2);
+
+        let mut outcome = pump.await.unwrap();
+        assert!(outcome.fatal_error.is_none());
+        assert_eq!(outcome.pushed_samples, 6400);
+        let final_ev = outcome.coordinator.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好世界".into(),
+                refined: false,
+            }
+        );
+
+        let collected: Vec<serde_json::Value> = events
+            .collect_all()
+            .await
+            .into_iter()
+            .map(serialize_stream_event)
+            .collect();
+        assert!(collected.iter().any(|ev| ev["type"] == "partial"));
+        assert!(
+            collected
+                .iter()
+                .any(|ev| ev["type"] == "final" && ev["text"] == "你好世界")
+        );
     }
 }

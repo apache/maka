@@ -77,6 +77,9 @@ windows = { version = "0.62.2", features = ["Win32_Devices_FunctionDiscovery", "
 clipboard-win = "5.5.1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "webp"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["tiff"] }
 libc.workspace = true

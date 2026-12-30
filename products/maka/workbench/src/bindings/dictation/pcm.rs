@@ -20,7 +20,7 @@
 const RATE: u32 = 16_000;
 const LIMIT: usize = 120 * RATE as usize;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sample {
     Float32,
     Pcm16,
@@ -142,5 +142,54 @@ impl Pcm {
             wav.extend(s.to_le_bytes());
         }
         Some(wav)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamples_48khz_stereo_to_16khz_mono_and_builds_wav() {
+        let mut pcm = Pcm::new(Sample::Pcm16, 2, 48_000);
+        let mut buf = Vec::with_capacity(960 * 4);
+        for _ in 0..960 {
+            let s: i16 = 8192;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        let level = pcm.packet(960, Some(&buf));
+        assert!(level > 0.0 && level <= 1.0);
+        assert_eq!(pcm.sample_count(), 320);
+        assert_eq!(pcm.samples_since(100).len(), 220);
+
+        let wav = pcm.wav().expect("wav output");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(wav.len(), 44 + 320 * 2);
+        assert!(pcm.wav().is_none());
+    }
+
+    #[test]
+    fn decodes_float32_s24_and_s32_samples() {
+        let mut f32_pcm = Pcm::new(Sample::Float32, 1, 16_000);
+        let bytes: Vec<u8> = [0.5f32, -0.5f32, f32::NAN]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        f32_pcm.packet(3, Some(&bytes));
+        assert_eq!(f32_pcm.samples_since(0), &[16384, -16384, 0]);
+
+        let mut s24_pcm = Pcm::new(Sample::Pcm24, 1, 16_000);
+        // +0.5 in signed 24-bit little-endian is 0x400000 -> [0x00, 0x00, 0x40]
+        s24_pcm.packet(1, Some(&[0x00, 0x00, 0x40]));
+        assert_eq!(s24_pcm.samples_since(0), &[16384]);
+
+        let mut s32_pcm = Pcm::new(Sample::Pcm32, 1, 16_000);
+        let s32_half = (i32::MAX / 2).to_le_bytes();
+        s32_pcm.packet(1, Some(&s32_half));
+        assert!((16383..=16384).contains(&s32_pcm.samples_since(0)[0]));
     }
 }

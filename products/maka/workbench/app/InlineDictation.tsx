@@ -74,6 +74,8 @@ const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.microphone_in_use': 'dictation.error.microphone_in_use',
   'dictation.error.microphone_start_failed': 'dictation.error.microphone_start_failed',
   'dictation.error.microphone_permission_denied': 'dictation.error.microphone_permission_denied',
+  'dictation.error.microphone_permission_denied_linux':
+    'dictation.error.microphone_permission_denied_linux',
   'dictation.error.already_active': 'dictation.error.already_active',
   'dictation.error.chat_window_required': 'dictation.error.chat_window_required',
   'dictation.error.app_bundle_required': 'dictation.error.app_bundle_required',
@@ -84,10 +86,14 @@ const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.no_audio_recorded': 'dictation.error.no_audio_recorded',
 } as const satisfies Record<string, MessageKey>;
 
-export function microphonePermissionKey() {
-  return platform.os === 'windows'
-    ? 'dictation.error.microphone_permission_denied_windows'
-    : 'dictation.error.microphone_permission_denied';
+export function microphonePermissionKeyForOs(os: string): MessageKey {
+  if (os === 'windows') return 'dictation.error.microphone_permission_denied_windows';
+  if (os === 'linux') return 'dictation.error.microphone_permission_denied_linux';
+  return 'dictation.error.microphone_permission_denied';
+}
+
+export function microphonePermissionKey(): MessageKey {
+  return microphonePermissionKeyForOs(platform.os);
 }
 
 export function hasActiveInlineDictation(): boolean {
@@ -331,8 +337,11 @@ function controller(id: string, open: () => Recording) {
             !view.quickLauncher &&
             key === 'dictation.error.microphone_permission_denied'
           ) {
-            if (host.dictationMicrophoneStatus() === 'checkOnStart') permission.set('settings');
-            else refreshPermission();
+            if (host.dictationMicrophoneStatus() === 'checkOnStart') {
+              if (platform.os !== 'linux') permission.set('settings');
+            } else {
+              refreshPermission();
+            }
             if (permission()) {
               view.editor()?.focus();
               return;

@@ -4033,6 +4033,7 @@
   "dictation.error.macos_required": "Dictation requires macOS.",
   "dictation.error.microphone_in_use": "Another application is using the microphone.",
   "dictation.error.microphone_permission_denied": "Allow microphone access for Maka in System Settings.",
+  "dictation.error.microphone_permission_denied_linux": "Allow microphone access for Maka in your system sound or permission settings.",
   "dictation.error.microphone_permission_denied_windows": "Allow desktop apps to access your microphone in Settings.",
   "dictation.error.microphone_start_failed": "Could not start the microphone.",
   "dictation.error.model_connection_required": "Choose a DeepSeek model connection in Settings first.",
