@@ -18,6 +18,7 @@
  */
 
 import type { AgentHistoryChunk, AgentHistoryPage, HistoryRowAddress } from '../bridge';
+import type { HistoryRow } from './chat';
 
 type Page = Pick<Extract<AgentHistoryPage, { kind: 'ready' }>, 'chunks' | 'before'>;
 type Cursor = NonNullable<Page['before']>;
@@ -61,6 +62,10 @@ export function compareHistoryRows(
 
 export const chunkEnd = (chunk: AgentHistoryChunk) =>
   chunk.offset + Buffer.byteLength(chunk.text, 'utf8');
+
+export function isCompleteHistoryRow(row: HistoryRow): boolean {
+  return row.first.offset === 0 && chunkEnd(row.last) === row.last.totalBytes;
+}
 
 export function historyAddressKey(position: HistoryRowAddress): string {
   switch (position.kind) {
