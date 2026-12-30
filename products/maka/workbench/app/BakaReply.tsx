@@ -193,7 +193,6 @@ export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMess
 }
 
 export type MergedBakaHeaderProps = {
-  workerResult?: () => BakaTranscriptMessage['workerResult'];
   timestamp: () => string;
   timestampTooltip: () => string | undefined;
   paneWidth?: () => number;
@@ -214,7 +213,6 @@ export function createMergedBakaHeaderProps(options: {
     return isValidMessageTimestamp(value) ? messageTime(value) : '';
   });
   return {
-    workerResult: () => options.messages().find(isVisible)?.workerResult,
     timestamp,
     timestampTooltip: () => {
       const value = firstGroup()?.firstVisibleAt;
@@ -229,6 +227,7 @@ export function createMergedBakaHeaderProps(options: {
 
 export function BakaReplyHeader(
   props: MergedBakaHeaderProps & {
+    workerResult?: () => BakaTranscriptMessage['workerResult'];
     inlineSummary?: () => JSX.Element;
     showTrailing?: () => boolean;
     trailing?: (options: { iconOnly: () => boolean }) => JSX.Element;

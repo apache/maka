@@ -754,7 +754,6 @@ export function TurnSummary(props: {
         }
       >
         <BakaReplyHeader
-          workerResult={() => props.mergedHeader?.()?.workerResult?.()}
           timestamp={() => props.mergedHeader?.()?.timestamp() ?? ''}
           timestampTooltip={() => props.mergedHeader?.()?.timestampTooltip()}
           paneWidth={() => props.mergedHeader?.()?.paneWidth?.() ?? 0}
