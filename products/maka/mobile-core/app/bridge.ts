@@ -46,6 +46,7 @@ export type DictationBasis =
   ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
 
 export interface ActiveHostInfo {
+  logAlias?: number;
   dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
