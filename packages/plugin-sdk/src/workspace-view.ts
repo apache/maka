@@ -95,8 +95,8 @@ export interface WorkspaceActions {
     target: { sessionId: string; ref: string },
     restoreFocus: () => boolean,
   ): Promise<void>;
-  openImage(image: WorkspaceImagePreview): void;
-  openAttachment?(attachment: WorkspaceAttachmentPreview): void;
+  openImage(image: WorkspaceImagePreview, focus?: boolean): void;
+  openAttachment?(attachment: WorkspaceAttachmentPreview, focus?: boolean): void;
   openLink(
     sessionId: string,
     target: string,

@@ -464,8 +464,8 @@ export function createHost(application: UiHost) {
     get initialSession() {
       return nativeHost.initialSession;
     },
-    session(sessionId: string) {
-      return nativeHost.session(sessionId);
+    session(sessionId: string, draftSlot: 'composer' | 'voice_relay' = 'composer') {
+      return nativeHost.session(sessionId, draftSlot);
     },
     pathLabel(path: unknown) {
       return nativeHost.pathLabel(path);

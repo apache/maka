@@ -1322,7 +1322,6 @@ function App(
     launcherClosed();
     return true;
   };
-  // A conversation is open in one pane at a time, and the popup is one of them.
   const inAssistant = (ref: ScopedSessionRef) => sameSession(assistant()?.ref ?? null, ref);
   const releaseAssistant = (ref: ScopedSessionRef | null, current?: () => boolean) =>
     ref && inAssistant(ref) ? closeLauncher(ref, current) : Promise.resolve(true);
@@ -2434,12 +2433,13 @@ function App(
       cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
   });
   const vacate = (id: string) => {
-    const side = sideFor(agentRef(id));
+    const ref = agentRef(id, localRootId);
+    const side = sideFor(ref);
     if (side) return openSide(side, null);
-    return selected() === id ? openSession(null) : Promise.resolve(true);
+    return sameSession(scopedSelection(), ref) ? openSession(null) : Promise.resolve(true);
   };
   const showSession = async (id: string) => {
-    if (!(await openSession(id))) return false;
+    if (!(await openSessionOn(localRootId, id))) return false;
     mainWindow?.focus();
     return true;
   };
@@ -3238,12 +3238,19 @@ function App(
       },
     };
   }
-  const openAssistant = (id: string, message?: string): boolean => {
+  const openLauncherComposer = (id: string, message?: string): boolean => {
+    const ref = agentRef(id, localRootId);
     // Navigation or dismissal may have won while the launcher was preparing the draft.
-    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(agentRef(id)))
+    if (
+      !alive ||
+      blocked() ||
+      !launcherOpened() ||
+      sameSession(scopedSelection(), ref) ||
+      sideFor(ref)
+    )
       return false;
     assistant.set(
-      createSide(agentRef(id), assistantShell, message, {
+      createSide(ref, assistantShell, message, {
         expand: () => void expandAssistant(),
         close: () => void closeLauncher(),
       }),
@@ -3754,7 +3761,7 @@ function App(
           }}
           prepareUsage={ensureLegacyNotesMigrated}
           vacate={vacate}
-          open={openAssistant}
+          open={openLauncherComposer}
           opened={launcherOpened}
           conversing={() => assistant() !== null}
           conversation={() => assistant()!.render()}
@@ -4450,11 +4457,8 @@ function App(
             <BakaCapsuleWindow
               work={work}
               visible={desktopCapsule.set}
-              conversation={(sessionId) =>
-                runtime.renderView(configuration.session, conversationSessionView, {
-                  chrome: 'floating',
-                  sessionId,
-                })
+              conversation={(input) =>
+                runtime.renderView(configuration.session, conversationSessionView, input)
               }
             />
           </BakaNavigationProvider>

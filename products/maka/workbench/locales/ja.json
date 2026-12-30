@@ -1,4 +1,9 @@
 {
+  "Retract or stop": "取消または停止",
+  "Quick reply": "クイック返信",
+  "Sent": "送信済み",
+  "Could not retract the message.": "メッセージを取り消せませんでした。",
+  "Add a note": "補足を追加",
   "(empty)": "（空）",
   "(no commit message)": "（コミットメッセージなし）",
   "+ Col": "+ 列",

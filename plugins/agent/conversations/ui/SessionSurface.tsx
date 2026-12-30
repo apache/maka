@@ -160,6 +160,8 @@ import {
   type Output,
   type RecentModel,
 } from '../../../../products/maka/workbench/app/host';
+import type { FloatingSessionInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating/FloatingOutbox';
 import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
@@ -6750,12 +6752,24 @@ function projectComposerSession(
 }
 
 export function SessionSurface(props: {
-  chrome: 'floating';
-  sessionId: string;
+  input: FloatingSessionInput;
   host: Host;
   workspace: ConversationWindow['workspace'];
 }) {
-  const { host, sessionId, workspace } = props;
+  const { host, input, workspace } = props;
+  const { target, editNote } = input;
+  const { sessionId } = target;
+  const actions = createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const sharedActions = {
+    editNote,
+    onSubmitChoice: actions.submit,
+    onDismissChoice: actions.dismiss,
+    previewImage: (image: ImagePreview) => workspace()?.openImage(image, false),
+    openAttachment: (attachment: AttachmentFilePreview) =>
+      workspace()?.openAttachment?.(attachment, false),
+  };
+  if (target.kind !== 'session')
+    return <FloatingOutbox target={target} engage={input.engage} {...sharedActions} />;
   type Page = Extract<Output<'agent', 'history'>, { kind: 'ready' }>;
   const page = signal<Page | null | undefined>(undefined);
   const transcript = createBakaTranscript(host, sessionId);
@@ -6856,9 +6870,7 @@ export function SessionSurface(props: {
     sessionId,
     scrollTick,
     userScroll: () => scrollTick.update((n) => n + 1),
-    previewImage: (image: ImagePreview) => workspace()?.openImage(image),
-    openAttachment: (attachment: AttachmentFilePreview) =>
-      workspace()?.openAttachment?.(attachment),
+    ...sharedActions,
     openLink: async (target: string, restore: () => boolean) => {
       await workspace()?.openLink(sessionId, target, restore);
     },

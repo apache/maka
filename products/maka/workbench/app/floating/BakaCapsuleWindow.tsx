@@ -29,7 +29,10 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { displays, Window } from 'nsh/desktop';
+import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
+import { typingShortcut } from './RelayBar';
+import { createRelayInput, type Editor } from './voiceRelay';
+import { displays, Window, GlobalShortcut } from 'nsh/desktop';
 import { subscribeStreamFrame } from '../streamPacing';
 import { lineWidth } from '../ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
@@ -39,6 +42,8 @@ import { dictationPreferences, supportsDictation } from '../dictationPreferences
 import { useHost } from '../host';
 import { BakaFloatingPanel } from './BakaFloatingPanel';
 import {
+  capsuleWindowId,
+  floatingTargetKey,
   glassFrame,
   glassInset,
   glassRadius,
@@ -59,7 +64,7 @@ const key = 'maka.baka.desktop.pin';
 export function BakaCapsuleWindow(props: {
   work: BakaWorkbench;
   visible(value: boolean): void;
-  conversation(id: string): JSX.Element;
+  conversation(input: FloatingSessionInput): JSX.Element;
 }) {
   const host = useHost();
   const request = signal<Shown | null>(null);
@@ -160,10 +165,25 @@ function CapsuleSurface(props: {
   expanded: boolean;
   dictating: boolean;
   notice: object | null;
-  conversation(id: string): JSX.Element;
+  conversation(input: FloatingSessionInput): JSX.Element;
   toggle(): void;
   pin(point: { x: number; y: number }): void;
 }) {
+  const editor = signal<Editor | null>(null);
+  const focused = computed(() => editor() !== null);
+  const { edit, editNote, release } = createRelayInput(editor, editor.set);
+  const shortcut = () => {
+    if (!props.expanded) props.toggle();
+    edit();
+  };
+  const canType = computed(() => !!props.request && !props.dictating);
+  effect(() => {
+    if (!canType()) return;
+    void GlobalShortcut.register(typingShortcut, shortcut).then((ok) => {
+      if (!ok) console.warn('Quick reply shortcut unavailable', typingShortcut);
+    });
+    cleanup(() => GlobalShortcut.unregister(typingShortcut));
+  });
   const frame = signal<DesktopRect>(props.layout.capsule);
   const content = signal(0);
   const engaged = signal(false);
@@ -183,14 +203,17 @@ function CapsuleSurface(props: {
     props.dictating;
     leave();
   });
-  const open = () => props.expanded && !!props.request && !props.dictating;
+  const open = () => props.expanded && canType();
+  effect(() => {
+    if (!open()) untracked(release);
+  });
   const target = computed(() => glassFrame(props.layout, open() ? content() : 0));
   let moving = false;
   let dragged = false;
   effect(() => {
     const to = target();
     const from = untracked(frame);
-    const win = Window.get('baka-capsule');
+    const win = Window.get(capsuleWindowId);
     const snap = dragged || props.dictating || reduceMotion();
     dragged = false;
     if (
@@ -224,6 +247,19 @@ function CapsuleSurface(props: {
       moving = false;
     });
   });
+  effect(() => {
+    if (!focused()) return;
+    const win = Window.get(capsuleWindowId)!;
+    const frame = requestAnimationFrame(() => win.focus());
+    cleanup(() => {
+      cancelAnimationFrame(frame);
+      // A nonactivating NSPanel keeps the keyboard until ordered out even after canBecomeKeyWindow changes.
+      if (win.state()?.focused) {
+        win.hide();
+        win.show();
+      }
+    });
+  });
   const progress = () => {
     const { capsule, panel } = props.layout;
     if (panel.width === capsule.width) return open() ? 1 : 0;
@@ -234,15 +270,19 @@ function CapsuleSurface(props: {
   };
   return (
     <Window
-      id="baka-capsule"
+      id={capsuleWindowId}
       kind="panel"
       frame="none"
       level="aboveDock"
       workspaces="all"
       activate={false}
-      focusable={false}
+      focusable={focused()}
+      onFocusChange={({ focused }) => {
+        if (!focused) release();
+      }}
       transparent
       shadow={false}
+      closeOnEscape={false}
       capture={false}
       pointerEvents="box-none"
       resizable={false}
@@ -308,13 +348,15 @@ function CapsuleSurface(props: {
                     pointerEvents: 'box-none',
                   }}
                 >
-                  <Each of={[props.request!.target]} key={(item) => item}>
+                  <Each of={[props.request!.target]} key={floatingTargetKey}>
                     {(item) => (
                       <BakaFloatingPanel
-                        target={item()}
+                        input={{ chrome: 'floating', target: item(), open, engage, editNote }}
+                        editor={editor()}
+                        edit={edit}
+                        release={release}
                         layout={props.layout}
                         conversation={props.conversation}
-                        engage={engage}
                         engaged={engaged()}
                         measure={content.set}
                       />
