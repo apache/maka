@@ -1731,6 +1731,15 @@ async fn queued_message_with_untrusted_workspace_mcp_admits_to_current_authority
     )
     .await;
 
+    let blocked_run = fx
+        .owner
+        .durable
+        .latest_run(session.clone())
+        .await
+        .expect("latest run")
+        .expect("blocked run");
+    assert_ne!(blocked_run, hold_run);
+
     let work = fx
         .query(
             "work",
@@ -1742,6 +1751,31 @@ async fn queued_message_with_untrusted_workspace_mcp_admits_to_current_authority
         .await;
     assert_eq!(work["kind"], "delivered", "{work}");
     assert_eq!(work["execution"]["state"]["kind"], "waiting", "{work}");
+
+    // Resolving workspace MCP consent must wake and finish the original blocked run.
+    let view = fx
+        .query("projectMcp", json!({ "sessionId": session }))
+        .await;
+    assert_eq!(view["kind"], "configuration", "{view}");
+    let revision = view["revision"].as_str().expect("revision").to_owned();
+    let declined = fx
+        .mutate(
+            "declineProjectMcp",
+            json!({ "sessionId": session, "revision": revision }),
+        )
+        .await;
+    assert_eq!(declined["kind"], "declined", "{declined}");
+
+    fx.wait_done(&session, &queued_msg).await;
+    assert_eq!(
+        fx.owner
+            .durable
+            .latest_run(session.clone())
+            .await
+            .expect("latest run after recovery"),
+        Some(blocked_run),
+        "resolving MCP consent must resume the original blocked run rather than requiring a resend"
+    );
 
     fx.shutdown().await;
 }
@@ -2005,6 +2039,189 @@ async fn queued_message_preserves_frozen_mcp_declaration_while_rebinding_upgrade
         !observed_tools.iter().any(|name| name == "mcp__demo__ping"),
         "driver_assembly must still exclude stale MCP generation from live run_catalog: {observed_tools:?}"
     );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn home_workspace_proposal_does_not_duplicate_global_mcp_as_project_mcp() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { reply("ok") }).await;
+    let fx = Boundary::open(mock, false).await;
+
+    let temp = tempfile::tempdir().expect("temp home");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(home.join(".maka")).expect("create home .maka");
+    std::fs::write(
+        home.join(".maka").join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "global_demo": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write home mcp.json");
+
+    let home_dir = Arc::new(
+        cap_std::fs::Dir::open_ambient_dir(&home, cap_std::ambient_authority())
+            .expect("open home dir"),
+    );
+    let base = fx.owner.mcp_projects.base();
+    let projects = crate::mcp::Projects::new(
+        crate::mcp::Catalog {
+            revision: None,
+            client_mcp: None,
+            plugin_overlay: false,
+            _parent: None,
+            _layer_owner: None,
+            tools: base.tools.clone(),
+            definitions: base.definitions.clone(),
+            bindings: base.bindings.clone(),
+            live_bindings: Vec::new(),
+            live_servers: base.live_servers.clone(),
+        },
+        fx.owner.tool_providers.clone(),
+        "test-home-dedup".into(),
+        Some((home_dir, home.clone())),
+        fx.owner.durable.clone(),
+        fx.owner.run_owner(),
+        fx.config.clone(),
+        tokio_util::task::TaskTracker::new(),
+        CancellationToken::new(),
+    );
+
+    let home_canonical = std::fs::canonicalize(&home).expect("canonical home");
+    let home_host_path = maka_fs_tools::workspace::project::host_path(&home_canonical)
+        .expect("host path for home")
+        .to_string();
+    let home_ws = crate::owner::Workspace {
+        path: home_host_path,
+        project_id: None,
+        worktree: None,
+    };
+    let proposal = projects.proposal(&home_ws).await.expect("home proposal");
+    assert!(
+        !proposal.has_project_file(),
+        "home workspace must not have a project MCP file"
+    );
+    assert!(proposal.project_revision.is_none());
+    assert_eq!(
+        projects.decision(&proposal).await.expect("decision"),
+        Some(maka_config::ProjectMcpDecision::Trusted)
+    );
+    let view = projects.view(&proposal).await.expect("view");
+    assert!(matches!(view, maka_agent_api::contract::McpView::Absent));
+
+    #[cfg(unix)]
+    {
+        let alias = temp.path().join("home-link");
+        std::os::unix::fs::symlink(&home_canonical, &alias).expect("symlink");
+        let alias_dir = Arc::new(
+            cap_std::fs::Dir::open_ambient_dir(&alias, cap_std::ambient_authority())
+                .expect("open alias home dir"),
+        );
+        let alias_projects = crate::mcp::Projects::new(
+            crate::mcp::Catalog {
+                revision: None,
+                client_mcp: None,
+                plugin_overlay: false,
+                _parent: None,
+                _layer_owner: None,
+                tools: base.tools.clone(),
+                definitions: base.definitions.clone(),
+                bindings: base.bindings.clone(),
+                live_bindings: Vec::new(),
+                live_servers: base.live_servers.clone(),
+            },
+            fx.owner.tool_providers.clone(),
+            "test-home-dedup-alias".into(),
+            Some((alias_dir, alias)),
+            fx.owner.durable.clone(),
+            fx.owner.run_owner(),
+            fx.config.clone(),
+            tokio_util::task::TaskTracker::new(),
+            CancellationToken::new(),
+        );
+        let alias_proposal = alias_projects
+            .proposal(&home_ws)
+            .await
+            .expect("alias proposal");
+        assert!(!alias_proposal.has_project_file());
+        assert!(alias_proposal.project_revision.is_none());
+        alias_projects.close().await.expect("close alias projects");
+    }
+
+    projects.close().await.expect("close projects");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_rejects_untrusted_project_mcp_with_structured_reason_and_recovers() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+        reply("recovered")
+    })
+    .await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx
+        .create_session_with_tools("mcp-structured-reject", &[])
+        .await;
+
+    let mcp_dir = std::path::Path::new(&fx.ws_path).join(".maka");
+    std::fs::create_dir_all(&mcp_dir).expect("create .maka");
+    std::fs::write(
+        mcp_dir.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "untrusted": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write untrusted mcp.json");
+
+    let rejected = fx
+        .mutate(
+            "send",
+            json!({
+                "sessionId": session,
+                "message": "hello before approval",
+                "backend": fx.backend(),
+            }),
+        )
+        .await;
+    assert_eq!(rejected["kind"], "rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "mcp_trust_required", "{rejected}");
+
+    let view = fx
+        .query("projectMcp", json!({ "sessionId": session }))
+        .await;
+    assert_eq!(view["kind"], "configuration", "{view}");
+    let revision = view["revision"].as_str().expect("revision").to_owned();
+
+    let declined = fx
+        .mutate(
+            "declineProjectMcp",
+            json!({ "sessionId": session, "revision": revision }),
+        )
+        .await;
+    assert_eq!(declined["kind"], "declined", "{declined}");
+
+    let sent = fx
+        .send(
+            &session,
+            json!({
+                "message": "hello after decline",
+                "backend": fx.backend(),
+            }),
+        )
+        .await;
+    fx.wait_done(&session, &sent).await;
 
     fx.shutdown().await;
 }

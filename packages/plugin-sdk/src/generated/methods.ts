@@ -2065,6 +2065,7 @@ export type AgentRespondBakaChoiceOutput_AgentBakaChoiceDismissActor = 'baka' | 
 export type AgentRespondBakaChoiceOutput_AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';

@@ -144,6 +144,7 @@ impl CaptureError {
             Self::RouteChanged => Ok(MODEL_ROUTE_CHANGED),
             Self::AuthenticationRequired => Ok("agent_authentication_required"),
             Self::WorkspaceUnavailable => Ok("agent_workspace_unavailable"),
+            Self::McpTrustRequired => Ok("agent_mcp_trust_required"),
             Self::Other(error) => Err(error),
         }
     }
