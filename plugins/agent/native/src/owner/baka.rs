@@ -6869,6 +6869,104 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn local_direct_handoff_keeps_the_result_and_only_wakes_for_the_next_run() {
+        check_local_handoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_direct_handoff_does_not_replay_a_result_read_during_takeover() {
+        check_local_handoff(true).await;
+    }
+
+    async fn check_local_handoff(read_during_takeover: bool) {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, last_user, mock_ai, reply, tool_call,
+        };
+        use serde_json::json;
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            let user = last_baka_user(&req);
+            let input = match user {
+                "check release" => return reply("release ready"),
+                "check build" => return reply("next build passed"),
+                wake if wake.contains(r#""kind":"baka_worker""#) => wake,
+                _ => last_user(&req),
+            };
+            script.outputs.lock().await.push(input.to_owned());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        let run = async |session: &str, message: &str| {
+            let sent = fx
+                .send(session, json!({"message":message,"backend":fx.backend()}))
+                .await;
+            fx.wait_done(session, &sent).await;
+            fx.wait_idle(session).await;
+        };
+        run(&baka, "start").await;
+        let worker = fx.create_session_with_tools("release", &[]).await;
+        let change = "changeBakaWorkItem";
+        let mode = if read_during_takeover {
+            "delegated"
+        } else {
+            "direct"
+        };
+        fx.mutate(
+            change,
+            json!({"kind":"adopt","sessionId":worker,"mode":mode}),
+        )
+        .await;
+        run(&worker, "check release").await;
+        if read_during_takeover {
+            fx.mutate(
+                change,
+                json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+            )
+            .await;
+            run(&baka, "status").await;
+            assert_eq!(script.count("release ready").await, 1);
+        }
+        let queue = fx.owner.durable.queue();
+        let before = queue.revision(baka.clone()).await.unwrap();
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+        )
+        .await;
+        assert_eq!(
+            fx.query("bakaWorkItems", json!({})).await["items"][0]["bucket"],
+            "done"
+        );
+        fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
+
+        run(&baka, "status").await;
+        assert_eq!(
+            script.count("release ready").await,
+            1,
+            "{:?}",
+            script.all().await
+        );
+        run(&worker, "check build").await;
+        for _ in 0..2 {
+            fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+            fx.wait_idle(&baka).await;
+        }
+        let inputs = script.all().await;
+        assert_eq!(
+            script.count(r#""kind":"baka_worker""#).await,
+            1,
+            "{inputs:?}"
+        );
+        assert_eq!(script.count("next build passed").await, 1, "{inputs:?}");
+        assert_eq!(script.count("release ready").await, 1, "{inputs:?}");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn work_items_adopt_direct_and_detach_return_facts_once() {
         use super::settings_test_support::{
             Boundary, Script, last_user, mock_ai, reply, tool_call,
@@ -7388,6 +7486,15 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn work_items_detach_before_worker_finishes_only_suppresses_the_managed_send() {
+        check_delayed_notify_caller(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_direct_handoff_suppresses_delayed_notify_caller() {
+        check_delayed_notify_caller(true).await;
+    }
+
+    async fn check_delayed_notify_caller(hand_back: bool) {
         use super::settings_test_support::Script;
         use crate::owner::completions::finished_run_identity;
         use maka_agent_state::queue::RequestId;
@@ -7433,14 +7540,23 @@ mod prompt_tests {
             .await
             .unwrap()
             .unwrap();
-        fx.mutate(
-            "changeBakaWorkItem",
-            json!({"kind":"detach","sessionId":worker}),
-        )
-        .await;
+        let change = "changeBakaWorkItem";
+        let takeover = if hand_back {
+            json!({"kind":"set_mode","id":worker,"mode":"direct"})
+        } else {
+            json!({"kind":"detach","sessionId":worker})
+        };
+        fx.mutate(change, takeover).await;
         let before = queue.revision(baka.clone()).await.unwrap();
         release.send(()).unwrap();
         fx.wait_done(&worker, &sent).await;
+        if hand_back {
+            fx.mutate(
+                change,
+                json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+            )
+            .await;
+        }
         fx.owner.deliver_completions_at(now()).await.unwrap();
         assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
         assert!(
