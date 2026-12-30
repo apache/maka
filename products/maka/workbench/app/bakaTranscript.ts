@@ -59,6 +59,7 @@ export function createBakaTranscript(
     forTurn: (turnId: string) => (version(), bound.forTurn(turnId)),
     turns: () => (version(), bound.turns()),
     latest: () => (version(), bound.latest()),
+    readThrough: () => (version(), bound.readThrough()),
     firstUnreadWorker: () => (version(), bound.firstUnreadWorker()),
     continuousFrom: () => (version(), bound.continuousFrom()),
     hasMoreBefore: () => (version(), bound.hasMoreBefore()),

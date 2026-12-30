@@ -37,6 +37,7 @@ type Query = (
   /** Whether the asked Session is, or once was, a Baka Session. */
   isBaka: boolean;
   through: number;
+  readThrough: number;
   discoveryLink?: ServiceMethods['agent']['bakaOutbox']['output']['discoveryLink'];
   choiceResolution?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolution'];
   choiceResolutions?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolutions'];
@@ -281,6 +282,7 @@ export function createBakaTranscriptCore(
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let nextBefore: number | null = null;
+  let readThrough = 0;
   let firstUnreadWorker: number | undefined;
   let earliestAt: number | null = null;
   let tailPagingSupported = true;
@@ -472,8 +474,11 @@ export function createBakaTranscriptCore(
 
   // Load just the missing answer without moving the continuous paging boundary.
   const syncWorker = async (head: Awaited<ReturnType<Query>>) => {
+    const through = head.readThrough ?? 0;
+    if (through < readThrough) return;
     const sequence = head.firstUnreadWorkerSequence ?? undefined;
-    const updated = firstUnreadWorker !== sequence;
+    const updated = through !== readThrough || firstUnreadWorker !== sequence;
+    readThrough = through;
     firstUnreadWorker = sequence;
     if (
       sequence &&
@@ -840,6 +845,7 @@ export function createBakaTranscriptCore(
     forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    readThrough: () => readThrough,
     firstUnreadWorker: () => firstUnreadWorker,
     continuousFrom: () => nextBefore ?? 1,
     hasMoreBefore: () => nextBefore !== null,

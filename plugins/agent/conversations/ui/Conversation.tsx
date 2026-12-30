@@ -3012,9 +3012,10 @@ export function Conversation(props: ConversationProps) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
-        if (alive && ticket === chatVisits) bakaReadThrough.set(outbox.readThrough);
-        if (outbox.through > outbox.readThrough)
-          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+        if (!alive || ticket !== chatVisits) return;
+        if (outbox.readThrough > bakaReadThrough()) localBakaReadThrough.set(outbox.readThrough);
+        const through = bakaReadThrough();
+        if (outbox.through > through) raw = { kind: 'reply', through, latest: outbox.through };
       } catch {
         // Without the outbox position the visit shows no line.
       }
@@ -8432,7 +8433,8 @@ export function Conversation(props: ConversationProps) {
   };
 
   const choiceCardNodes = new Map<string, ViewRef>();
-  const bakaReadThrough = signal(0);
+  const localBakaReadThrough = signal(0);
+  const bakaReadThrough = computed(() => Math.max(localBakaReadThrough(), baka.readThrough()));
   const unreadWorker = computed(() =>
     bakaView() === 'baka' ? nextWorkerReply(stableBakaTurns(), bakaReadThrough()) : undefined,
   );
@@ -10089,7 +10091,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > bakaReadThrough()) bakaReadThrough.set(through);
+      if (through > bakaReadThrough()) localBakaReadThrough.set(through);
       if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {

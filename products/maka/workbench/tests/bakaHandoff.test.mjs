@@ -211,6 +211,73 @@ test('a sparse worker cannot acknowledge a regular reply before the loaded tail'
   assert.equal(nextBakaReadTarget(turns, 0, worker, tail.at(-1), 2, 1), before);
 });
 
+test('a read from another device advances the open worker jump and ACK together', async (t) => {
+  const messages = [1, 2].map((sequence) => ({
+    ...mixed,
+    sequence,
+    messageId: 'm' + sequence,
+    turnId: 'turn' + sequence,
+    workerResult: { title: 'Build' },
+  }));
+  let head = {
+    sessionId: 'baka',
+    isBaka: true,
+    through: 2,
+    readThrough: 0,
+    firstUnreadWorkerSequence: 1,
+  };
+  let notify;
+  const transcript = createBakaTranscriptCore(
+    {
+      async query(_endpoint, _method, input) {
+        return { ...head, messages: input.tail ? messages : [] };
+      },
+      async subscribe() {
+        return {
+          next: () =>
+            new Promise((resolve) => {
+              notify = resolve;
+            }),
+          async close() {
+            notify?.(null);
+          },
+        };
+      },
+    },
+    'baka',
+    () => {},
+  );
+  t.after(transcript.close);
+  await transcript.started;
+  await new Promise(setImmediate);
+  const targets = () => {
+    const turns = transcript.turns();
+    const read = transcript.readThrough();
+    const worker = nextWorkerReply(turns, read);
+    const ack = nextBakaReadTarget(
+      turns,
+      read,
+      worker,
+      transcript.latest(),
+      transcript.firstUnreadWorker(),
+      transcript.continuousFrom(),
+    );
+    return [read, worker?.sequence, ack && ack.sequence > read ? ack.sequence : undefined];
+  };
+  const publish = async (readThrough, firstUnreadWorkerSequence) => {
+    head = { ...head, readThrough, firstUnreadWorkerSequence };
+    notify(head);
+    await new Promise(setImmediate);
+  };
+  assert.deepEqual(targets(), [0, 1, 1]);
+  await publish(1, 2);
+  assert.deepEqual(targets(), [1, 2, 2]);
+  await publish(0, 1);
+  assert.deepEqual(targets(), [1, 2, 2]);
+  await publish(2, null);
+  assert.deepEqual(targets(), [2, undefined, undefined]);
+});
+
 test('tail hydration reads just the missing worker without moving the previous page cursor', async (t) => {
   const worker = { ...mixed, sequence: 1, turnId: 'old', workerResult: { title: 'Build' } };
   const tail = Array.from({ length: 100 }, (_, i) => ({
