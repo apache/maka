@@ -5413,5 +5413,8 @@
   "Default Agent": "Default Agent",
   "No default Agent": "No default Agent",
   "Remove as default Agent": "Remove as default Agent",
-  "Set as default Agent": "Set as default Agent"
+  "Set as default Agent": "Set as default Agent",
+  "Page not found: {title}": "Page not found: {title}",
+  "Multiple pages match {target}": "Multiple pages match {target}",
+  "{count} matches": "{count} matches"
 }

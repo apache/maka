@@ -430,9 +430,9 @@ export function resolveNotesStageRoute(
     typeof params === 'object' &&
     'uri' in params &&
     typeof params.uri === 'string' &&
-    params.uri.startsWith('note://')
+    params.uri.trim().toLowerCase().startsWith('note://')
   ) {
-    return { kind: 'personal-uri', uri: params.uri };
+    return { kind: 'personal-uri', uri: params.uri.trim() };
   }
   if (params && typeof params === 'object' && 'kind' in params && params.kind === 'personal') {
     const noteId =

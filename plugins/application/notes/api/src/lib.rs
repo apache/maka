@@ -40,6 +40,24 @@ pub fn configuration_schema() -> Value {
     schemars::schema_for!(Configuration).into()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "NoteLinkSyntax")]
+pub enum NoteLinkSyntax {
+    #[default]
+    Auto,
+    NoteUri,
+    Wikilink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteLinkRef")]
+pub struct NoteLinkRef {
+    pub syntax: NoteLinkSyntax,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NoteSummary")]
@@ -52,6 +70,8 @@ pub struct NoteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
     pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_refs: Vec<NoteLinkRef>,
     pub revision: String,
     pub updated_at: u64,
 }
@@ -671,6 +691,67 @@ pub enum WatchEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "NoteLinkMatchKind")]
+pub enum NoteLinkMatchKind {
+    ExactId,
+    Title,
+    UniqueLeafId,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveLinkInput")]
+pub struct ResolveLinkInput {
+    pub target: String,
+    #[serde(default)]
+    pub syntax: NoteLinkSyntax,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveLinkOutput")]
+pub enum ResolveLinkOutput {
+    #[serde(rename_all = "camelCase")]
+    Resolved {
+        note: NoteSummary,
+        matched_by: NoteLinkMatchKind,
+    },
+    #[serde(rename_all = "camelCase")]
+    Ambiguous {
+        normalized_target: String,
+        candidates: Vec<NoteSummary>,
+        matched_by: NoteLinkMatchKind,
+    },
+    #[serde(rename_all = "camelCase")]
+    Missing { normalized_target: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesBacklinksInput")]
+pub struct BacklinksInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteBacklink")]
+pub struct NoteBacklink {
+    pub note: NoteSummary,
+    pub matched_targets: Vec<String>,
+    pub match_kind: NoteLinkMatchKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesBacklinksOutput")]
+pub struct BacklinksOutput {
+    pub target_id: String,
+    pub backlinks: Vec<NoteBacklink>,
+}
+
 fn schema<T: JsonSchema>() -> Schema {
     Value::from(schemars::schema_for!(T)).into()
 }
@@ -698,6 +779,14 @@ pub fn contract() -> Contract {
         (
             "read".into(),
             method::<ReadInput, ReadOutput>(MethodMode::Query),
+        ),
+        (
+            "resolveLink".into(),
+            method::<ResolveLinkInput, ResolveLinkOutput>(MethodMode::Query),
+        ),
+        (
+            "backlinks".into(),
+            method::<BacklinksInput, BacklinksOutput>(MethodMode::Query),
         ),
         (
             "applyPatch".into(),

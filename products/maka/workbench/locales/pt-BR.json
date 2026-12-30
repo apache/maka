@@ -5413,5 +5413,8 @@
   "Default Agent": "Agent padrão",
   "No default Agent": "Nenhum Agent padrão",
   "Remove as default Agent": "Remover como Agent padrão",
-  "Set as default Agent": "Definir como Agent padrão"
+  "Set as default Agent": "Definir como Agent padrão",
+  "Page not found: {title}": "Página não encontrada: {title}",
+  "Multiple pages match {target}": "Várias páginas correspondem a {target}",
+  "{count} matches": "{count} correspondências"
 }

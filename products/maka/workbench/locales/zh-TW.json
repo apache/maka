@@ -5413,5 +5413,8 @@
   "Default Agent": "預設 Agent",
   "No default Agent": "無預設 Agent",
   "Remove as default Agent": "取消預設 Agent",
-  "Set as default Agent": "設為預設 Agent"
+  "Set as default Agent": "設為預設 Agent",
+  "Page not found: {title}": "找不到頁面：{title}",
+  "Multiple pages match {target}": "多個頁面符合 {target}",
+  "{count} matches": "{count} 個符合"
 }

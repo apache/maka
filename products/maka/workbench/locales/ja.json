@@ -5413,5 +5413,8 @@
   "Default Agent": "デフォルト Agent",
   "No default Agent": "デフォルト Agent なし",
   "Remove as default Agent": "デフォルト Agent を解除",
-  "Set as default Agent": "デフォルト Agent に設定"
+  "Set as default Agent": "デフォルト Agent に設定",
+  "Page not found: {title}": "ページが見つかりません：{title}",
+  "Multiple pages match {target}": "{target} に一致するページが複数あります",
+  "{count} matches": "{count} 件一致"
 }

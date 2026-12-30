@@ -33,19 +33,21 @@ use maka_host_runtime::application::{
     NativeOwner, NativeRegistry,
 };
 mod ax;
+mod links;
 
 use maka_notes_api::{
     AbortAssetUploadInput, AbortAssetUploadOutput, AppendAssetChunkInput, AppendAssetChunkOutput,
-    ApplyPatchInput, ApplyPatchOutput, BeginAssetUploadInput, BeginAssetUploadOutput,
-    Configuration, CreateFolderInput, CreateFolderOutput, CreateInput, CreateOutput,
-    DeleteAssetsInput, DeleteAssetsOutput, DeleteFolderInput, DeleteFolderOutput, DeleteInput,
-    DeleteOutput, EXPORT, EditInput, EditOutput, FinishAssetUploadInput, IMPLEMENTATION,
-    ImportAssetInput, ListAssetsInput, ListAssetsOutput, ListInput, ListOutput, MoveFolderInput,
-    MoveFolderOutput, MoveInput, MoveOutput, MovedNoteRef, NoteAsset, NoteAssetInfo, NoteAssetRef,
-    NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
-    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
-    ResolvedAsset, SearchInput, SearchOutput, StoreAssetInput, StoreAssetOutput, WatchEvent,
-    WatchInput, WriteAction, WriteInput, WriteOutput, contract,
+    ApplyPatchInput, ApplyPatchOutput, BacklinksInput, BacklinksOutput, BeginAssetUploadInput,
+    BeginAssetUploadOutput, Configuration, CreateFolderInput, CreateFolderOutput, CreateInput,
+    CreateOutput, DeleteAssetsInput, DeleteAssetsOutput, DeleteFolderInput, DeleteFolderOutput,
+    DeleteInput, DeleteOutput, EXPORT, EditInput, EditOutput, FinishAssetUploadInput,
+    IMPLEMENTATION, ImportAssetInput, ListAssetsInput, ListAssetsOutput, ListInput, ListOutput,
+    MoveFolderInput, MoveFolderOutput, MoveInput, MoveOutput, MovedNoteRef, NoteAsset,
+    NoteAssetInfo, NoteAssetRef, NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput,
+    ReadAssetChunkOutput, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput,
+    ResolveAssetInput, ResolveAssetOutput, ResolveLinkInput, ResolveLinkOutput, ResolvedAsset,
+    SearchInput, SearchOutput, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput,
+    WriteAction, WriteInput, WriteOutput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -114,6 +116,7 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
             notes_dir,
             write_lock: Mutex::new(()),
             summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            link_index_cache: links::new_link_index_cache(),
             active_uploads: std::sync::Mutex::new(BTreeMap::new()),
             events,
             stopping: CancellationToken::new(),
@@ -209,6 +212,7 @@ struct NotesStore {
     notes_dir: PathBuf,
     write_lock: Mutex<()>,
     summary_cache: SummaryCache,
+    link_index_cache: links::LinkIndexCache,
     active_uploads: std::sync::Mutex<BTreeMap<String, Arc<Mutex<ActiveUpload>>>>,
     events: broadcast::Sender<WatchEvent>,
     stopping: CancellationToken,
@@ -275,6 +279,22 @@ impl Handler for Service {
                     let input: ReadInput = serde_json::from_value(input)
                         .map_err(|e| HandlerError::from(format!("notes_read_invalid: {e}")))?;
                     let output = store.read(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "resolveLink" => {
+                    let input: ResolveLinkInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_resolve_link_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .resolve_link(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "backlinks" => {
+                    let input: BacklinksInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_backlinks_invalid: {e}")))?;
+                    let output = store.backlinks(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
                 "applyPatch" => {
@@ -491,21 +511,105 @@ fn encode<T: serde::Serialize>(value: T) -> HandlerResult {
         .map_err(|e| HandlerError::from(format!("notes_encode_failed: {e}")))
 }
 
+fn build_cached_summary(
+    id: &str,
+    content: &str,
+    modified: Option<SystemTime>,
+    len: u64,
+    updated_at: u64,
+) -> Arc<CachedSummary> {
+    let parsed = parse_frontmatter(content);
+    let title = extract_title(content, "Untitled");
+    let search_haystack = format!(
+        "{}\n{}\n{}\n{}",
+        id.to_lowercase(),
+        title.to_lowercase(),
+        parsed.tags.join(" ").to_lowercase(),
+        content.to_lowercase()
+    );
+    let asset_refs = extract_asset_refs(content);
+    let link_refs = links::extract_note_links(content);
+    let deduped_links = links::dedup_link_targets(&link_refs);
+    Arc::new(CachedSummary {
+        modified,
+        len,
+        summary: NoteSummary {
+            id: id.to_owned(),
+            title,
+            uri: note_uri(id),
+            status: parsed.status,
+            tags: parsed.tags,
+            priority: parsed.priority,
+            links: deduped_links,
+            link_refs,
+            revision: revision_of(content),
+            updated_at,
+        },
+        search_haystack,
+        asset_refs,
+    })
+}
+
+struct WrittenNote {
+    note: NoteDocument,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn upsert_cached_summary_sync(
+    summary_cache: &std::sync::Mutex<SummaryMap>,
+    link_index_cache: &links::LinkIndexCache,
+    written: &WrittenNote,
+) {
+    let cached = build_cached_summary(
+        &written.note.id,
+        &written.note.content,
+        written.modified,
+        written.len,
+        written.note.updated_at,
+    );
+    if let Ok(mut guard) = summary_cache.lock() {
+        guard.insert(written.note.id.clone(), Arc::clone(&cached));
+    }
+    link_index_cache.upsert_note(cached);
+}
+
+fn remove_cached_note_sync(
+    summary_cache: &std::sync::Mutex<SummaryMap>,
+    link_index_cache: &links::LinkIndexCache,
+    id: &str,
+) {
+    if let Ok(mut guard) = summary_cache.lock() {
+        guard.remove(id);
+    }
+    link_index_cache.remove_note(id);
+}
+
 impl NotesStore {
     fn invalidate_summary(&self, id: &str) {
         if let Ok(mut guard) = self.summary_cache.lock() {
             guard.remove(id);
         }
+        self.link_index_cache.mark_dirty();
     }
 
     async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
         let dir = self.notes_dir.clone();
         let cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let query = input.query.map(|q| q.trim().to_lowercase());
-        let mut out =
-            tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
-                .await
-                .map_err(|_| "notes_list_join_failed".to_owned())??;
+        let mut out = tokio::task::spawn_blocking(move || {
+            let start_version = link_index_cache.snapshot_version();
+            let (summaries, folders) = scan_summaries_snapshot(&dir, &cache)?;
+            if link_index_cache.sync_from_scan(&summaries, start_version)
+                && let Ok(mut guard) = cache.lock()
+            {
+                *guard = summaries.clone();
+            }
+            Ok::<_, String>(build_list_output(&summaries, folders, query.as_deref()))
+        })
+        .await
+        .map_err(|_| "notes_list_join_failed".to_owned())??;
         out.root_id = Some(self.root_id.clone());
         Ok(out)
     }
@@ -525,6 +629,28 @@ impl NotesStore {
             .map_err(|_| "notes_read_join_failed".to_owned())?
     }
 
+    async fn resolve_link(&self, input: ResolveLinkInput) -> Result<ResolveLinkOutput, String> {
+        let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            links::resolve_link_sync(&dir, &summary_cache, &link_index_cache, &input)
+        })
+        .await
+        .map_err(|_| "notes_resolve_link_join_failed".to_owned())?
+    }
+
+    async fn backlinks(&self, input: BacklinksInput) -> Result<BacklinksOutput, String> {
+        let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            links::backlinks_sync(&dir, &summary_cache, &link_index_cache, &input)
+        })
+        .await
+        .map_err(|_| "notes_backlinks_join_failed".to_owned())?
+    }
+
     async fn apply_patch(&self, input: ApplyPatchInput) -> Result<ApplyPatchOutput, String> {
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
@@ -537,6 +663,7 @@ impl NotesStore {
                 if let Ok(mut guard) = self.summary_cache.lock() {
                     guard.clear();
                 }
+                self.link_index_cache.mark_dirty();
                 return Err(err);
             }
         };
@@ -570,6 +697,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id_clone = id.clone();
         let note = tokio::task::spawn_blocking(move || {
             ensure_dirs(&dir)?;
@@ -578,11 +707,12 @@ impl NotesStore {
                     "notes_already_exists: note `{id_clone}` already exists; use NotePatch with expectedRevisions"
                 ));
             }
-            write_note_sync(&dir, &id_clone, &content)
+            let written = write_note_with_meta_sync(&dir, &id_clone, &content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok::<_, String>(written.note)
         })
         .await
         .map_err(|_| "notes_create_join_failed".to_owned())??;
-        self.invalidate_summary(&note.id);
         let _ = self.events.send(WatchEvent::Changed {
             id: note.id.clone(),
             revision: note.revision.clone(),
@@ -597,6 +727,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id = input.id.clone();
         let expected = input.expected_revision.clone();
         let content = input.content;
@@ -610,13 +742,13 @@ impl NotesStore {
             {
                 return Ok(EditOutput::Conflict { current });
             }
-            let updated = write_note_sync(&dir, &id, &content)?;
-            Ok(EditOutput::Updated { note: updated })
+            let written = write_note_with_meta_sync(&dir, &id, &content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok(EditOutput::Updated { note: written.note })
         })
         .await
         .map_err(|_| "notes_edit_join_failed".to_owned())??;
         if let EditOutput::Updated { ref note } = outcome {
-            self.invalidate_summary(&note.id);
             let _ = self.events.send(WatchEvent::Changed {
                 id: note.id.clone(),
                 revision: note.revision.clone(),
@@ -632,6 +764,8 @@ impl NotesStore {
         }
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id = input.id.clone();
         let expected = input.expected_revision.clone();
         let old_str = input.old_string;
@@ -686,13 +820,13 @@ impl NotesStore {
             } else {
                 current.content.replacen(&old_str, &new_str, 1)
             };
-            let updated = write_note_sync(&dir, &id, &next_content)?;
-            Ok(EditOutput::Updated { note: updated })
+            let written = write_note_with_meta_sync(&dir, &id, &next_content)?;
+            upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            Ok(EditOutput::Updated { note: written.note })
         })
         .await
         .map_err(|_| "notes_patch_join_failed".to_owned())??;
         if let EditOutput::Updated { ref note } = outcome {
-            self.invalidate_summary(&note.id);
             let _ = self.events.send(WatchEvent::Changed {
                 id: note.id.clone(),
                 revision: note.revision.clone(),
@@ -708,6 +842,8 @@ impl NotesStore {
         validate_id(&dst_id)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let src_clone = src_id.clone();
         let dst_clone = dst_id.clone();
         let retitling = input.title.is_some();
@@ -738,30 +874,45 @@ impl NotesStore {
                 fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
             }
             if let Some(content) = updated {
-                return write_note_sync(&dir, &dst_clone, &content).or_else(|error| {
-                    if src_clone != dst_clone {
-                        fs::rename(dst_path, src_path)
-                            .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
-                    }
-                    Err(error)
-                });
+                let written =
+                    write_note_with_meta_sync(&dir, &dst_clone, &content).or_else(|error| {
+                        if src_clone != dst_clone {
+                            fs::rename(&dst_path, &src_path)
+                                .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
+                        }
+                        Err(error)
+                    })?;
+                if src_clone != dst_clone {
+                    remove_cached_note_sync(&summary_cache, &link_index_cache, &src_clone);
+                }
+                upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                return Ok(written.note);
             }
             note.uri = note_uri(&dst_clone);
-            note.id = dst_clone;
+            note.id = dst_clone.clone();
+            if src_clone != dst_clone {
+                let meta = fs::metadata(&dst_path).ok();
+                let written = WrittenNote {
+                    modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                    len: meta
+                        .as_ref()
+                        .map_or(note.content.len() as u64, fs::Metadata::len),
+                    note: note.clone(),
+                };
+                remove_cached_note_sync(&summary_cache, &link_index_cache, &src_clone);
+                upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+            }
             Ok(note)
         })
         .await
         .map_err(|_| "notes_move_join_failed".to_owned())??;
         if src_id != dst_id {
-            self.invalidate_summary(&src_id);
-            self.invalidate_summary(&dst_id);
             let _ = self.events.send(WatchEvent::Moved {
                 from_id: src_id,
                 to_id: note.id.clone(),
                 revision: note.revision.clone(),
             });
         } else if retitling {
-            self.invalidate_summary(&src_id);
             let _ = self.events.send(WatchEvent::Changed {
                 id: src_id,
                 revision: note.revision.clone(),
@@ -806,6 +957,8 @@ impl NotesStore {
                 }
                 let _guard = self.write_lock.lock().await;
                 let dir = self.notes_dir.clone();
+                let summary_cache = self.summary_cache.clone();
+                let link_index_cache = self.link_index_cache.clone();
                 let id_clone = id.clone();
                 let title = input.title;
                 let content = input.content;
@@ -821,8 +974,9 @@ impl NotesStore {
                         let Some(next_content) = content else {
                             return Err("notes_write_content_required".into());
                         };
-                        let updated = write_note_sync(&dir, &id_clone, &next_content)?;
-                        Ok(WriteOutput::Updated { note: updated })
+                        let written = write_note_with_meta_sync(&dir, &id_clone, &next_content)?;
+                        upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                        Ok(WriteOutput::Updated { note: written.note })
                     } else {
                         if expected.is_some() {
                             return Ok(WriteOutput::NotFound);
@@ -842,8 +996,9 @@ impl NotesStore {
                         if initial.len() > MAX_NOTE_BYTES {
                             return Err("notes_content_too_large".into());
                         }
-                        let created = write_note_sync(&dir, &id_clone, &initial)?;
-                        Ok(WriteOutput::Created { note: created })
+                        let written = write_note_with_meta_sync(&dir, &id_clone, &initial)?;
+                        upsert_cached_summary_sync(&summary_cache, &link_index_cache, &written);
+                        Ok(WriteOutput::Created { note: written.note })
                     }
                 })
                 .await
@@ -851,7 +1006,6 @@ impl NotesStore {
                 if let WriteOutput::Created { ref note } | WriteOutput::Updated { ref note } =
                     outcome
                 {
-                    self.invalidate_summary(&note.id);
                     let _ = self.events.send(WatchEvent::Changed {
                         id: note.id.clone(),
                         revision: note.revision.clone(),
@@ -987,6 +1141,9 @@ impl NotesStore {
         let Some((path, deleted_ids)) = result else {
             return Ok(DeleteFolderOutput { deleted: false });
         };
+        for id in &deleted_ids {
+            self.link_index_cache.remove_note(id);
+        }
         let _ = self
             .events
             .send(WatchEvent::FolderDeleted { path, deleted_ids });
@@ -1093,11 +1250,16 @@ impl NotesStore {
         validate_id(id)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
+        let summary_cache = self.summary_cache.clone();
+        let link_index_cache = self.link_index_cache.clone();
         let id_owned = id.to_owned();
         let deleted = tokio::task::spawn_blocking(move || {
             let path = note_path(&dir, &id_owned);
             match fs::remove_file(&path) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    remove_cached_note_sync(&summary_cache, &link_index_cache, &id_owned);
+                    Ok(true)
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(err) => Err(format!("notes_delete_failed: {err}")),
             }
@@ -1105,7 +1267,6 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_delete_join_failed".to_owned())??;
         if deleted {
-            self.invalidate_summary(id);
             let _ = self.events.send(WatchEvent::Deleted { id: id.to_owned() });
         }
         Ok(DeleteOutput { deleted })
@@ -1775,19 +1936,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+fn write_note_with_meta_sync(
+    notes_dir: &Path,
+    id: &str,
+    content: &str,
+) -> Result<WrittenNote, String> {
     let path = note_path(notes_dir, id);
     write_atomic(&path, content.as_bytes())?;
     let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
     let title = extract_title(content, "Untitled");
-    Ok(NoteDocument {
-        id: id.to_owned(),
-        title,
-        uri: note_uri(id),
-        content: content.to_owned(),
-        revision: revision_of(content),
-        updated_at: mtime_ms(&meta),
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    Ok(WrittenNote {
+        note: NoteDocument {
+            id: id.to_owned(),
+            title,
+            uri: note_uri(id),
+            content: content.to_owned(),
+            revision: revision_of(content),
+            updated_at: mtime_ms(&meta),
+        },
+        modified,
+        len,
     })
+}
+
+fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+    write_note_with_meta_sync(notes_dir, id, content).map(|w| w.note)
 }
 
 fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
@@ -1890,33 +2065,7 @@ fn scan_dir_recursive(
                 let Ok(content) = fs::read_to_string(&path) else {
                     continue;
                 };
-                let parsed = parse_frontmatter(&content);
-                let title = extract_title(&content, "Untitled");
-                let search_haystack = format!(
-                    "{}\n{}\n{}\n{}",
-                    id.to_lowercase(),
-                    title.to_lowercase(),
-                    parsed.tags.join(" ").to_lowercase(),
-                    content.to_lowercase()
-                );
-                let asset_refs = extract_asset_refs(&content);
-                Arc::new(CachedSummary {
-                    modified,
-                    len,
-                    summary: NoteSummary {
-                        id: id.clone(),
-                        title,
-                        uri: note_uri(&id),
-                        status: parsed.status,
-                        tags: parsed.tags,
-                        priority: parsed.priority,
-                        links: extract_wikilinks(&content),
-                        revision: revision_of(&content),
-                        updated_at: mtime_ms(&fs_meta),
-                    },
-                    search_haystack,
-                    asset_refs,
-                })
+                build_cached_summary(&id, &content, modified, len, mtime_ms(&fs_meta))
             }
         };
         next_cache.insert(id, cached);
@@ -1924,7 +2073,7 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-fn scan_summaries_sync(
+pub(crate) fn scan_summaries_snapshot(
     notes_dir: &Path,
     cache: &std::sync::Mutex<SummaryMap>,
 ) -> Result<(SummaryMap, Vec<String>), String> {
@@ -1933,18 +2082,25 @@ fn scan_summaries_sync(
     let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
     let mut folders = BTreeSet::new();
     scan_dir_recursive(notes_dir, "", 0, &snapshot, &mut next_cache, &mut folders)?;
-    if let Ok(mut guard) = cache.lock() {
-        *guard = next_cache.clone();
-    }
     Ok((next_cache, folders.into_iter().collect()))
 }
 
-fn list_sync(
+fn scan_summaries_sync(
     notes_dir: &Path,
-    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    cache: &std::sync::Mutex<SummaryMap>,
+) -> Result<(SummaryMap, Vec<String>), String> {
+    let (next_cache, folders) = scan_summaries_snapshot(notes_dir, cache)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = next_cache.clone();
+    }
+    Ok((next_cache, folders))
+}
+
+fn build_list_output(
+    summaries: &SummaryMap,
+    folders: Vec<String>,
     query: Option<&str>,
-) -> Result<ListOutput, String> {
-    let (summaries, folders) = scan_summaries_sync(notes_dir, cache)?;
+) -> ListOutput {
     let mut notes: Vec<NoteSummary> = summaries
         .values()
         .filter(|cached| match query {
@@ -1958,11 +2114,11 @@ fn list_sync(
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(ListOutput {
+    ListOutput {
         notes,
         folders,
         root_id: None,
-    })
+    }
 }
 
 fn extract_asset_refs(content: &str) -> Vec<String> {
@@ -3156,37 +3312,6 @@ fn extract_title(raw: &str, fallback: &str) -> String {
     first_plain.unwrap_or_else(|| fallback.to_owned())
 }
 
-fn extract_wikilinks(raw: &str) -> Vec<String> {
-    let (_, body) = split_frontmatter(raw);
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let mut rest = line;
-        while let Some(start) = rest.find("[[") {
-            rest = &rest[start + 2..];
-            let Some(end) = rest.find("]]") else { break };
-            let target = rest[..end].split('|').next().unwrap_or("").trim();
-            if !target.is_empty()
-                && !out
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(target))
-            {
-                out.push(target.to_owned());
-            }
-            rest = &rest[end + 2..];
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3208,6 +3333,7 @@ mod tests {
             notes_dir: dir.clone(),
             write_lock: Mutex::new(()),
             summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            link_index_cache: links::new_link_index_cache(),
             active_uploads: std::sync::Mutex::new(BTreeMap::new()),
             events,
             stopping: CancellationToken::new(),
@@ -3908,5 +4034,293 @@ mod tests {
             &notes_dir.join("Daily-Plan.md"),
             &notes_dir.join("DAILY-~1.md"),
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_link_and_backlinks_distinguish_exact_uris_ambiguity_and_refresh_on_mutations()
+    {
+        use maka_notes_api::{NoteLinkMatchKind, NoteLinkSyntax};
+
+        let (_guard, store) = test_store();
+
+        store
+            .create(CreateInput {
+                id: Some("projects/roadmap".into()),
+                title: Some("Roadmap".into()),
+                content: Some(
+                    "# Roadmap
+
+Self link [[Roadmap]] and [[projects/roadmap]]
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("team/spec".into()),
+                title: Some("Shared Title".into()),
+                content: Some(
+                    "# Shared Title
+
+See [[projects/roadmap|Q1 Plan]]
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("archive/spec".into()),
+                title: Some("Shared Title".into()),
+                content: Some(
+                    "# Shared Title
+
+Check [Roadmap](note://projects/roadmap#top)
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("inbox/triage".into()),
+                title: Some("Triage".into()),
+                content: Some(
+                    "# Triage
+
+Ambiguous [[Shared Title]] and leaf [[roadmap]] and missing [Missing](note://Shared%20Title)
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        // Exact note:// URI resolves strictly by personal id, never by title fallback.
+        assert_eq!(
+            store
+                .resolve_link(ResolveLinkInput {
+                    target: "NOTE://projects/roadmap#section".into(),
+                    syntax: NoteLinkSyntax::Auto,
+                })
+                .await
+                .unwrap(),
+            ResolveLinkOutput::Resolved {
+                note: store
+                    .list(ListInput::default())
+                    .await
+                    .unwrap()
+                    .notes
+                    .into_iter()
+                    .find(|n| n.id == "projects/roadmap")
+                    .unwrap(),
+                matched_by: NoteLinkMatchKind::ExactId,
+            }
+        );
+
+        assert_eq!(
+            store
+                .resolve_link(ResolveLinkInput {
+                    target: "note://Roadmap".into(),
+                    syntax: NoteLinkSyntax::Auto,
+                })
+                .await
+                .unwrap(),
+            ResolveLinkOutput::Missing {
+                normalized_target: "Roadmap".into(),
+            }
+        );
+
+        // Duplicate symbolic title reports Ambiguous with all matching candidates.
+        match store
+            .resolve_link(ResolveLinkInput {
+                target: "Shared Title".into(),
+                syntax: NoteLinkSyntax::Wikilink,
+            })
+            .await
+            .unwrap()
+        {
+            ResolveLinkOutput::Ambiguous {
+                normalized_target,
+                candidates,
+                matched_by,
+            } => {
+                assert_eq!(normalized_target, "Shared Title");
+                assert_eq!(matched_by, NoteLinkMatchKind::Title);
+                let mut ids: Vec<String> = candidates.into_iter().map(|c| c.id).collect();
+                ids.sort();
+                assert_eq!(ids, vec!["archive/spec", "team/spec"]);
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+
+        // Duplicate leaf id also reports Ambiguous.
+        match store
+            .resolve_link(ResolveLinkInput {
+                target: "spec".into(),
+                syntax: NoteLinkSyntax::Wikilink,
+            })
+            .await
+            .unwrap()
+        {
+            ResolveLinkOutput::Ambiguous {
+                matched_by,
+                candidates,
+                ..
+            } => {
+                assert_eq!(matched_by, NoteLinkMatchKind::UniqueLeafId);
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("expected Ambiguous leaf, got {other:?}"),
+        }
+
+        // Backlinks for projects/roadmap include team/spec (exact id), archive/spec (note://), and inbox/triage (unique leaf/title),
+        // while excluding self-references.
+        let bl = store
+            .backlinks(BacklinksInput {
+                id: "note://projects/roadmap".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bl.target_id, "projects/roadmap");
+        let mut bl_ids: Vec<String> = bl.backlinks.iter().map(|b| b.note.id.clone()).collect();
+        bl_ids.sort();
+        assert_eq!(bl_ids, vec!["archive/spec", "inbox/triage", "team/spec"]);
+
+        // Ambiguous [[Shared Title]] in inbox/triage must not be misattributed to either duplicate target.
+        let team_bl = store
+            .backlinks(BacklinksInput {
+                id: "team/spec".into(),
+            })
+            .await
+            .unwrap();
+        assert!(team_bl.backlinks.is_empty());
+
+        // Editing a source note refreshes the cached link index immediately.
+        store
+            .edit(EditInput {
+                id: "team/spec".into(),
+                content: "# Shared Title
+
+Link removed
+"
+                .into(),
+                expected_revision: None,
+            })
+            .await
+            .unwrap();
+        let bl_after_edit = store
+            .backlinks(BacklinksInput {
+                id: "projects/roadmap".into(),
+            })
+            .await
+            .unwrap();
+        let mut bl_ids_after: Vec<String> = bl_after_edit
+            .backlinks
+            .iter()
+            .map(|b| b.note.id.clone())
+            .collect();
+        bl_ids_after.sort();
+        assert_eq!(bl_ids_after, vec!["archive/spec", "inbox/triage"]);
+
+        // List exposes typed link_refs so cold UI caches retain note_uri vs wikilink syntax.
+        let listed = store.list(ListInput::default()).await.unwrap();
+        let archive_summary = listed
+            .notes
+            .iter()
+            .find(|n| n.id == "archive/spec")
+            .expect("archive/spec in list");
+        assert_eq!(
+            archive_summary.link_refs,
+            vec![maka_notes_api::NoteLinkRef {
+                syntax: NoteLinkSyntax::NoteUri,
+                target: "projects/roadmap".into(),
+            }]
+        );
+
+        // Hot edits increment link index version incrementally and backlinks queries stay at the same version (no rescan).
+        let ver_before_edit = store.link_index_cache.version();
+        store
+            .edit(EditInput {
+                id: "team/spec".into(),
+                content: "# Shared Title\n\nBack to [[projects/roadmap]]\n".into(),
+                expected_revision: None,
+            })
+            .await
+            .unwrap();
+        let ver_after_edit = store.link_index_cache.version();
+        assert_eq!(ver_after_edit, ver_before_edit + 1);
+        let bl_hot = store
+            .backlinks(BacklinksInput {
+                id: "projects/roadmap".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.link_index_cache.version(), ver_after_edit);
+        assert_eq!(bl_hot.backlinks.len(), 3);
+
+        // Blocking writes populate real filesystem modified metadata in summary_cache (no forced disk re-read on next scan).
+        {
+            let cache_guard = store.summary_cache.lock().unwrap();
+            let cached_team = cache_guard.get("team/spec").expect("team/spec cached");
+            assert!(cached_team.modified.is_some());
+        }
+
+        // Notes whose ID contains '#' resolve and index accurately via percent-encoded note://C%23.
+        store
+            .create(CreateInput {
+                id: Some("C".into()),
+                title: Some("C".into()),
+                content: Some(
+                    "# C
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("C#".into()),
+                title: Some("C#".into()),
+                content: Some(
+                    "# C#
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("langs/index".into()),
+                title: Some("Languages".into()),
+                content: Some(
+                    "# Languages
+
+See [C Sharp](note://C%23) and [Docs](note://C%23#types).
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        let bl_c = store
+            .backlinks(BacklinksInput { id: "C".into() })
+            .await
+            .unwrap();
+        assert!(bl_c.backlinks.is_empty());
+
+        let bl_cs = store
+            .backlinks(BacklinksInput { id: "C#".into() })
+            .await
+            .unwrap();
+        assert_eq!(bl_cs.backlinks.len(), 1);
+        assert_eq!(bl_cs.backlinks[0].note.id, "langs/index");
     }
 }
