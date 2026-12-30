@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "Diese Oberfläche konnte nicht angezeigt werden.",
   "Rendering interface…": "Oberfläche wird gerendert…",
   "Scheduled": "Geplant",
-  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen"
+  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen",
+  "Daily at {time}": "Täglich um {time}",
+  "Weekly on {day} at {time}": "Jeden {day} um {time}",
+  "Monthly on day {day} at {time}": "Monatlich am {day}. um {time}",
+  "Weekday Mon short": "Mo",
+  "Weekday Tue short": "Di",
+  "Weekday Wed short": "Mi",
+  "Weekday Thu short": "Do",
+  "Weekday Fri short": "Fr",
+  "Weekday Sat short": "Sa",
+  "Weekday Sun short": "So"
 }

@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
   "Rendering interface…": "Отрисовка интерфейса…",
   "Scheduled": "Запланировано",
-  "Check runtime snapshot": "Проверить снимок состояния"
+  "Check runtime snapshot": "Проверить снимок состояния",
+  "Daily at {time}": "Ежедневно в {time}",
+  "Weekly on {day} at {time}": "Каждую {day} в {time}",
+  "Monthly on day {day} at {time}": "Ежемесячно {day}-го в {time}",
+  "Weekday Mon short": "Пн",
+  "Weekday Tue short": "Вт",
+  "Weekday Wed short": "Ср",
+  "Weekday Thu short": "Чт",
+  "Weekday Fri short": "Пт",
+  "Weekday Sat short": "Сб",
+  "Weekday Sun short": "Вс"
 }

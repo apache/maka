@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "この画面を表示できませんでした。",
   "Rendering interface…": "インターフェースを描画しています…",
   "Scheduled": "予約済み",
-  "Check runtime snapshot": "実行状態スナップショットを確認"
+  "Check runtime snapshot": "実行状態スナップショットを確認",
+  "Daily at {time}": "毎日 {time}",
+  "Weekly on {day} at {time}": "毎週{day} {time}",
+  "Monthly on day {day} at {time}": "毎月 {day} 日 {time}",
+  "Weekday Mon short": "月",
+  "Weekday Tue short": "火",
+  "Weekday Wed short": "水",
+  "Weekday Thu short": "木",
+  "Weekday Fri short": "金",
+  "Weekday Sat short": "土",
+  "Weekday Sun short": "日"
 }

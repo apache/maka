@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "No se pudo mostrar esta interfaz.",
   "Rendering interface…": "Renderizando interfaz…",
   "Scheduled": "Programado",
-  "Check runtime snapshot": "Consultar estado de ejecución"
+  "Check runtime snapshot": "Consultar estado de ejecución",
+  "Daily at {time}": "Cada día a las {time}",
+  "Weekly on {day} at {time}": "Cada {day} a las {time}",
+  "Monthly on day {day} at {time}": "El día {day} de cada mes a las {time}",
+  "Weekday Mon short": "Lun",
+  "Weekday Tue short": "Mar",
+  "Weekday Wed short": "Mié",
+  "Weekday Thu short": "Jue",
+  "Weekday Fri short": "Vie",
+  "Weekday Sat short": "Sáb",
+  "Weekday Sun short": "Dom"
 }

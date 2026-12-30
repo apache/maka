@@ -3686,7 +3686,6 @@ export function ChatScreen(
           : []),
         ...(previewAction ? [previewAction] : []),
         ...(!pending &&
-        platform.os === 'ios' &&
         props.onOpenAutomations &&
         hasAgentEndpoint(activeHostInfo(rootId)) &&
         (!ctrl.isRoom() || ctrl.roomState())

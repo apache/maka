@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "이 인터페이스를 표시할 수 없습니다.",
   "Rendering interface…": "인터페이스 렌더링 중…",
   "Scheduled": "예약됨",
-  "Check runtime snapshot": "런타임 스냅샷 확인"
+  "Check runtime snapshot": "런타임 스냅샷 확인",
+  "Daily at {time}": "매일 {time}",
+  "Weekly on {day} at {time}": "매주 {day} {time}",
+  "Monthly on day {day} at {time}": "매월 {day}일 {time}",
+  "Weekday Mon short": "월",
+  "Weekday Tue short": "화",
+  "Weekday Wed short": "수",
+  "Weekday Thu short": "목",
+  "Weekday Fri short": "금",
+  "Weekday Sat short": "토",
+  "Weekday Sun short": "일"
 }

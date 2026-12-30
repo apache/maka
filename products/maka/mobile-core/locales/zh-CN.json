@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "界面暂时无法显示。",
   "Rendering interface…": "正在生成界面…",
   "Scheduled": "定时消息",
-  "Check runtime snapshot": "查看运行态快照"
+  "Check runtime snapshot": "查看运行态快照",
+  "Daily at {time}": "每天 {time}",
+  "Weekly on {day} at {time}": "每{day} {time}",
+  "Monthly on day {day} at {time}": "每月 {day} 日 {time}",
+  "Weekday Mon short": "周一",
+  "Weekday Tue short": "周二",
+  "Weekday Wed short": "周三",
+  "Weekday Thu short": "周四",
+  "Weekday Fri short": "周五",
+  "Weekday Sat short": "周六",
+  "Weekday Sun short": "周日"
 }

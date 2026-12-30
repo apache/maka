@@ -1374,5 +1374,15 @@
   "Could not display this interface.": "Could not display this interface.",
   "Rendering interface…": "Rendering interface…",
   "Scheduled": "Scheduled",
-  "Check runtime snapshot": "Check runtime snapshot"
+  "Check runtime snapshot": "Check runtime snapshot",
+  "Daily at {time}": "Daily at {time}",
+  "Weekly on {day} at {time}": "Weekly on {day} at {time}",
+  "Monthly on day {day} at {time}": "Monthly on day {day} at {time}",
+  "Weekday Mon short": "Mon",
+  "Weekday Tue short": "Tue",
+  "Weekday Wed short": "Wed",
+  "Weekday Thu short": "Thu",
+  "Weekday Fri short": "Fri",
+  "Weekday Sat short": "Sat",
+  "Weekday Sun short": "Sun"
 }
