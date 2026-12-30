@@ -758,8 +758,7 @@ impl Portal {
         )
     }
 
-    /// The visual WebView2 draws into (its root visual target).
-    #[cfg(feature = "webview")]
+    /// The inner visual that nested compositions and WebView2 attach to.
     pub(crate) fn target(&self) -> &IDCompositionVisual2 {
         &self.inner
     }

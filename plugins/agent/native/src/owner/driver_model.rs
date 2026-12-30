@@ -51,7 +51,7 @@ pub(super) mod auxiliary;
 mod codex_switch;
 mod compacted;
 pub(crate) mod history_source;
-mod imported;
+pub(crate) mod imported;
 mod materialize;
 mod original;
 pub(crate) mod recovered;

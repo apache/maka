@@ -34,7 +34,10 @@ use maka_agent_facts::{
         RunSpec, SCHEMA_VERSION, StepId, Terminal, ToolKey, Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding, ThinkingLevel},
-    history_snapshot::{RequestSource, SnapshotId},
+    history_snapshot::{
+        Entry, ImportedArtifactScope, ImportedMessage, ImportedTurnOrdinal, OriginalRecordsPage,
+        OriginalSource, RequestSource, SnapshotId,
+    },
     input::{DeliveredMessage, MessageInput, RunInput},
     language::Language,
     message::{MessageDisposition, Placement, RootSourceMessage},
@@ -4431,5 +4434,335 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
     assert!(
         !ord_json.contains(&format!("[userMessageId: {ord_steering_id}]")),
         "Ordinary session steering user message must not include userMessageId: {ord_json}"
+    );
+}
+
+/// Stores a chat the way an import does, one entry for each message.
+async fn import_chat(
+    h: &TestHarness,
+    chat: Vec<(HistoricalRole, Vec<ImportedPart>)>,
+) -> maka_agent_state::session_history::snapshot::Snapshot {
+    use maka_agent_state::session_history::snapshot::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest};
+    use std::io::Write;
+
+    fn content(
+        tape: &mut std::fs::File,
+        value: impl serde::Serialize,
+    ) -> maka_agent_facts::durable::ContentRef {
+        let raw = serde_json::to_vec(&value).unwrap();
+        let reference = ContentBlob::json(&value).unwrap().reference().clone();
+        tape.write_all(&[0]).unwrap();
+        tape.write_all(&hex::decode(&reference.digest[7..]).unwrap())
+            .unwrap();
+        tape.write_all(&(raw.len() as u64).to_be_bytes()).unwrap();
+        tape.write_all(&raw).unwrap();
+        reference
+    }
+
+    let mut tape = tempfile::tempfile().unwrap();
+    tape.write_all(IMPORT_TAPE_MAGIC).unwrap();
+    let mut records = Vec::new();
+    for (ordinal, (role, parts)) in chat.into_iter().enumerate() {
+        let original = content(&mut tape, json!({"id": ordinal}));
+        records.push(original.clone());
+        let parts = parts
+            .into_iter()
+            .map(|part| content(&mut tape, part))
+            .collect();
+        let message = content(
+            &mut tape,
+            ImportedMessage {
+                reply_info: None,
+                turn_ordinal: ImportedTurnOrdinal(0),
+                original_ordinal: ordinal as u64,
+                media: Vec::new(),
+                source_message_id: None,
+                source_turn_id: None,
+                timestamp: None,
+                role,
+                artifact_scope: ImportedArtifactScope {
+                    owner: h.owner.clone(),
+                    session: "imported".into(),
+                },
+                parts,
+                provider_metadata: None,
+                original,
+            },
+        );
+        let entry = serde_json::to_vec(&Entry::Imported {
+            ordinal: ordinal as u64,
+            message,
+        })
+        .unwrap();
+        tape.write_all(&[1]).unwrap();
+        tape.write_all(&(entry.len() as u64).to_be_bytes()).unwrap();
+        tape.write_all(&entry).unwrap();
+    }
+    let records = content(
+        &mut tape,
+        OriginalRecordsPage {
+            previous: None,
+            records,
+        },
+    );
+    let fingerprint = content(
+        &mut tape,
+        OriginalSource {
+            version: 1,
+            fingerprint: "fixture".into(),
+            records: Some(records),
+        },
+    );
+    h.history("imported")
+        .capture_imported(
+            ImportedCaptureRequest {
+                id: SnapshotId::new(),
+                source: maka_agent_facts::import::Source {
+                    adapter: "fixture".into(),
+                    session_id: "source".into(),
+                },
+                fingerprint,
+                model_start: None,
+            },
+            tape,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+}
+
+fn imported_call(id: &str, provider_executed: bool) -> ImportedPart {
+    ImportedPart::Model {
+        part: ModelPart::ToolCall {
+            call: ModelToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                input: ToolInput::Json(json!({})),
+                provider_options: None,
+                provider_executed,
+            },
+        },
+    }
+}
+
+fn imported_return(id: &str, text: &str) -> ImportedPart {
+    ImportedPart::ToolReturn {
+        call_id: id.into(),
+        name: "Read".into(),
+        result: ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: ReturnedToolResult {
+                output: maka_agent_facts::tool_output::ToolOutput::Text(text.into()),
+                // An import stores a text like this too.
+                projection: DurableToolProjection::Content {
+                    parts: vec![maka_agent_facts::tool_output::ProjectionPart::Text {
+                        text: text.into(),
+                    }],
+                },
+                is_error: false,
+                loaded_tools: BTreeSet::new(),
+                display_budget_chars: None,
+            },
+        },
+    }
+}
+
+async fn shown_shapes(
+    h: &TestHarness,
+    chat_completions: bool,
+    chat: Vec<(HistoricalRole, Vec<ImportedPart>)>,
+) -> Vec<String> {
+    let snapshot = import_chat(h, chat).await;
+    let mut shown = Vec::new();
+    reconstruct_imported_snapshot(
+        &snapshot,
+        &[],
+        MediaProjection::new(Default::default(), false),
+        chat_completions,
+        &h.resources,
+        &CancellationToken::new(),
+        &mut shown,
+    )
+    .await
+    .unwrap();
+    shown
+        .iter()
+        .map(|entry| match &entry.message {
+            Message::Assistant { content, .. } => {
+                content.iter().fold("assistant".to_owned(), |shape, part| {
+                    let part = match part {
+                        AssistantPart::ToolCall { tool_call_id, .. } => tool_call_id,
+                        AssistantPart::Reasoning { .. } => "thinking",
+                        _ => "text",
+                    };
+                    format!("{shape} {part}")
+                })
+            }
+            Message::Tool { content, .. } => {
+                let output = match &content[0].output {
+                    ToolOutput::Content(parts) => match &parts[..] {
+                        [ContentPart::Text { text, .. }] => text,
+                        _ => panic!("unexpected tool output"),
+                    },
+                    ToolOutput::Json(preview) => {
+                        assert!(preview.to_string().contains("line of a file"));
+                        "large"
+                    }
+                    ToolOutput::ErrorJson(_) => "unrecorded",
+                    _ => panic!("unexpected tool output"),
+                };
+                format!("tool {} {output}", content[0].tool_call_id)
+            }
+            Message::User { content, .. } => match &content[0] {
+                ContentPart::Text { text, .. } => format!("user {text}"),
+                ContentPart::File { .. } => panic!("unexpected file"),
+            },
+            Message::System { .. } => panic!("unexpected system message"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn imported_results_stay_with_their_calls() {
+    use HistoricalRole::{Assistant, Tool, User};
+    let text = |text_kind, text: &str| ImportedPart::Model {
+        part: ModelPart::Text {
+            text_kind,
+            text: text.into(),
+            provider_options: None,
+        },
+    };
+    let user = |text: &str| ImportedPart::Input {
+        content: MessageInput::from(text),
+    };
+    let call = |id| imported_call(id, false);
+    // Too large to be read at once when the result is looked for.
+    let large = "line of a file\n".repeat(8_000);
+    let mut large_call = call("i");
+    if let ImportedPart::Model {
+        part: ModelPart::ToolCall { call },
+    } = &mut large_call
+    {
+        call.input = ToolInput::Json(json!({"text": large}));
+    }
+    let h = TestHarness::open().await;
+
+    let shapes = shown_shapes(
+        &h,
+        false,
+        vec![
+            (User, vec![user("start")]),
+            // The id of an open call is used again in the middle of the next message.
+            (Assistant, vec![call("a")]),
+            (Assistant, vec![call("b"), call("a")]),
+            (Tool, vec![imported_return("b", "one")]),
+            (Tool, vec![imported_return("a", "two")]),
+            // A second result, and one that never had a call.
+            (Tool, vec![imported_return("a", "twice")]),
+            (Tool, vec![imported_return("step:9:result", "alone")]),
+            // Text and thinking belong to the next answer.
+            (Assistant, vec![call("c")]),
+            (Assistant, vec![text(TextKind::Text, "Meanwhile")]),
+            (Assistant, vec![call("d")]),
+            (
+                Assistant,
+                vec![text(TextKind::Thinking, "Hm"), call("e"), call("f")],
+            ),
+            (Tool, vec![imported_return("f", "three")]),
+            (Tool, vec![imported_return("alone", "between")]),
+            (
+                Tool,
+                vec![imported_return("e", "four"), imported_return("d", "five")],
+            ),
+            (User, vec![user("next")]),
+            (Tool, vec![imported_return("c", &large)]),
+            // The next use of the id is a large call.
+            (Assistant, vec![call("i")]),
+            (User, vec![user("wait")]),
+            (Assistant, vec![large_call]),
+            (Tool, vec![imported_return("i", "last")]),
+            // A call that the provider ran itself is not another use of the id.
+            (Assistant, vec![call("g")]),
+            (Assistant, vec![imported_call("g", true)]),
+            (Tool, vec![imported_return("g", "six")]),
+            // The next answer has two calls, after a call that got its result as usual.
+            (Assistant, vec![call("j")]),
+            (Tool, vec![imported_return("j", "seven")]),
+            (Assistant, vec![call("k"), call("l")]),
+            (Tool, vec![imported_return("l", "eight")]),
+            (Tool, vec![imported_return("k", "nine")]),
+            // A blank result without a call between two calls that belong together.
+            (Assistant, vec![call("m")]),
+            (Tool, vec![imported_return("step:30:result", " ")]),
+            (Assistant, vec![call("n")]),
+            (Tool, vec![imported_return("m", "ten")]),
+            (Tool, vec![imported_return("n", "eleven")]),
+            (Assistant, vec![call("h")]),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        shapes,
+        [
+            "user start",
+            "assistant a b",
+            "tool a unrecorded",
+            "tool b one",
+            "assistant a",
+            "tool a two",
+            "user twice",
+            "user alone",
+            "assistant c",
+            "tool c large",
+            "assistant text",
+            "assistant d",
+            "tool d five",
+            "assistant thinking e f",
+            "tool f three",
+            "tool e four",
+            "user between",
+            "user next",
+            "assistant i",
+            "tool i unrecorded",
+            "user wait",
+            "assistant i",
+            "tool i last",
+            "assistant g",
+            "tool g six",
+            "assistant g",
+            "assistant j",
+            "tool j seven",
+            "assistant k l",
+            "tool l eight",
+            "tool k nine",
+            "assistant m n",
+            "tool m ten",
+            "tool n eleven",
+            "assistant h",
+            "tool h unrecorded",
+        ]
+    );
+
+    // Chat Completions has only ordinary calls, so this one is another use of the id there.
+    let shapes = shown_shapes(
+        &h,
+        true,
+        vec![
+            (Assistant, vec![call("g")]),
+            (Assistant, vec![imported_call("g", true)]),
+            (Tool, vec![imported_return("g", "six")]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        shapes,
+        [
+            "assistant g",
+            "tool g unrecorded",
+            "assistant g",
+            "tool g six",
+        ]
     );
 }

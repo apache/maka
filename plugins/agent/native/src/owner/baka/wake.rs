@@ -4532,10 +4532,8 @@ mod tests {
                 .await;
             fx.watch_worker(worker, None).await;
         }
-        let orphan_run = fx.admit_run(&orphan_worker, 110).await;
-        fx.finish_run(orphan_run, Terminal::Completed, 111).await;
-        let claimed_run = fx.admit_run(&claimed_worker, 112).await;
-        fx.finish_run(claimed_run, Terminal::Completed, 113).await;
+        let orphan_run = fx.complete_run(&orphan_worker, 110).await;
+        let claimed_run = fx.complete_run(&claimed_worker, 112).await;
 
         let enqueue_comp = |worker: &str,
                             run: RunId,
