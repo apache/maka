@@ -575,8 +575,8 @@ impl Owner {
                 if update.version != remote.version + 1 || !watch.reviews.is_empty() {
                     return Ok(NativeMutation::Returned(json!({"retry":true})));
                 }
-                if !update.answers.is_empty()
-                    && watch.mode == WorkMode::Delegated
+                let published = watch.mode == WorkMode::Delegated
+                    && !update.answers.is_empty()
                     && self
                         .receive_worker_answers(
                             &update,
@@ -585,17 +585,28 @@ impl Owner {
                             &mut answers,
                             &mut watch.reviews,
                         )
-                        .await?
-                {
-                    watch.notified = update.snapshot.run;
-                    watch.report = Report::Pending;
-                    update.snapshot.summary = None;
-                }
+                        .await?;
                 watch.reviews.reverse();
                 let mut next = update.snapshot;
                 next.member.adopted = watch.adopted;
                 let finished = next.terminal.is_some()
                     && (next.run != remote.snapshot.run || remote.snapshot.terminal.is_none());
+                if let Some(run) = next.run
+                    && watch.mode == WorkMode::Delegated
+                    && (published
+                        || (finished
+                            && self
+                                .baka
+                                .has_message(
+                                    &update.manager_session_id,
+                                    &delivery::delivery_id(&id, run),
+                                )
+                                .await?))
+                {
+                    watch.notified = Some(run);
+                    watch.report = Report::Pending;
+                    next.summary = None;
+                }
                 if finished || update.user_preview.is_some() {
                     let cursor_key = format!("{CURSORS}{id}");
                     let (rev, cursor) = self

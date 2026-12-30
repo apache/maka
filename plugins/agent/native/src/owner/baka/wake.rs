@@ -261,25 +261,13 @@ impl Baka {
         mut watch: Watch,
         run: RunId,
     ) -> Result<(), StoreError> {
-        if let Some(remote) = &watch.remote
-            && watch.mode == WorkMode::Delegated
+        if watch
+            .reviews
+            .last()
+            .is_some_and(|(pending, _)| *pending == run)
+            && let Some((_, terminal)) = watch.reviews.pop()
         {
-            let status = if watch
-                .reviews
-                .last()
-                .is_some_and(|(pending, _)| *pending == run)
-            {
-                watch.reviews.pop().map(|(_, status)| status)
-            } else {
-                remote
-                    .snapshot
-                    .terminal
-                    .clone()
-                    .filter(|_| remote.snapshot.run == Some(run))
-            };
-            if let Some(status) = status {
-                watch.reviewing.insert(run, status);
-            }
+            watch.reviewing.insert(run, terminal);
         }
         if watch
             .remote
@@ -296,10 +284,8 @@ impl Baka {
         self.storage
             .batch(vec![Self::mutation(watch_key(worker), revision, &watch)?])
             .await?;
-        // A held notice will not finish a Run to trigger the next wake pass.
-        if !watch.reviews.is_empty() {
-            self.changed.send_replace(());
-        }
+        // A held or already consumed notice won't produce another RunFinished event.
+        self.changed.send_replace(());
         Ok(())
     }
 }
@@ -1294,9 +1280,7 @@ impl Owner {
         {
             return Ok(true);
         }
-        if watch.remote.is_none()
-            && let Some(status) = review
-        {
+        if let Some(status) = review {
             watch.reviewing.insert(wake.run, status);
         }
         match self
