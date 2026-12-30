@@ -195,10 +195,11 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
     // 6. Escape closes full-screen viewer and restores keyboard focus to Stage's expand button.
     app.press_key("escape").unwrap();
     wait_for_viewer_closed(&mut app, "5 / 5");
+    app.wait_for("id:image-preview-footer >> text:5/5").unwrap();
     app.press_key("space").unwrap();
-    wait_for_viewer_meta(&mut app, "1 / 5");
+    wait_for_viewer_meta(&mut app, "5 / 5");
     app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "1 / 5");
+    wait_for_viewer_closed(&mut app, "5 / 5");
 
     // 7. Clicking a Baka artifact attachment also preserves Stage inline preview and hands off at 5 / 5.
     app.press("role:button[Open attachment artifact-shot.png]")
@@ -224,6 +225,35 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
     wait_for_viewer_meta(&mut app, "3 / 5 · 360 × 220 · 100%");
     app.press_key("escape").unwrap();
     wait_for_viewer_closed(&mut app, "3 / 5");
+}
+
+#[test]
+fn stage_pages_by_occurrence_and_keeps_keyboard_focus_across_viewer_and_boundaries() {
+    let mut app = gallery_app();
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    dispatch_image_load(&mut app, "First shot", 360, 220);
+    dispatch_image_load(&mut app, "Second shot", 360, 220);
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
+    app.press("role:button[Next image]").unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
+    app.press("role:button[Previous image]").unwrap();
+    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
+    app.press("role:button[Open image full screen]").unwrap();
+    wait_for_viewer_meta(&mut app, "3 / 5 · 360 × 220 · 100%");
+    assert!(app.shows("Second shot"));
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 5 · 360 × 220 · 100%");
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "2 / 5");
+    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
 }
 
 #[test]
@@ -309,6 +339,12 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
         .unwrap();
     dispatch_image_load(&mut app, "user-shot.png", 320, 200);
     app.wait_for("text:320 × 200").unwrap();
+    assert!(
+        app.screen()
+            .layout("role:button[Next image]")
+            .unwrap()
+            .is_none()
+    );
     app.press("role:button[Open image full screen]").unwrap();
     app.wait_for("role:button[Close full screen image]")
         .unwrap();

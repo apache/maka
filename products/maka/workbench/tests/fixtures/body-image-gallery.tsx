@@ -570,7 +570,7 @@ function Harness() {
                     ? resources.imageViewer()!.gallery!.images
                     : [resources.imageViewer()!.image]
                 }
-                start={resources.imageViewer()!.gallery?.start}
+                selection={resources.imageViewer()!.selection}
                 close={resources.imageViewer()!.close}
               />
             </If>

@@ -60,7 +60,7 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { BodyImageGallerySession } from '../bodyImageGallery';
 import type { ImagePreview } from '../ImageThumbnail';
-import type { ViewerImage } from '../ImageViewer';
+import { galleryImageKey, type GalleryImage } from '../ImageViewer';
 import type { PullRequestShown } from '../PullRequestTab';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
@@ -113,6 +113,16 @@ export type StageScope =
   | { readonly kind: 'session'; readonly sessionId: string }
   | { readonly kind: 'root' };
 
+type ImagePage = { item: GalleryImage; index: number; count: number };
+
+function galleryPage(gallery: BodyImageGallerySession, key: string, step = 0): ImagePage | null {
+  const images = untracked(gallery.images);
+  const index = images.findIndex((item) => galleryImageKey(item) === key);
+  if (index < 0) return null;
+  const target = images[index + step] ? index + step : index;
+  return { item: images[target]!, index: target, count: images.length };
+}
+
 export type ResourceTab = {
   instance: number;
   identity: string;
@@ -127,6 +137,8 @@ export type ResourceTab = {
         title?: string;
         externalUrl?: string;
         hostname?: string;
+        page: Signal<ImagePage | null>;
+        select(step?: -1 | 1): void;
         resolveGallery?: () => BodyImageGallerySession | null;
       };
     }
@@ -164,8 +176,9 @@ type StageOverlayEntry = {
 
 type ImageViewerState = {
   tab: ResourceTab;
-  image: ViewerImage;
+  image: GalleryImage;
   gallery?: BodyImageGallerySession | null;
+  selection?: Signal<string>;
   close(): void;
 };
 
@@ -822,20 +835,47 @@ export function createResources(
   ) => {
     if (!admits(sessionId)) return;
     if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
-    const tab = open(sessionId, uri, (instance) => ({
-      kind: 'image',
-      instance,
-      identity: uri,
-      sessionId,
-      get title() {
-        return meta?.title || tr('Original image');
-      },
-      image: { uri, ...(meta ?? {}) },
-    }));
+    const tab = open(sessionId, uri, (instance) => {
+      const title = meta?.title;
+      const page = signal<ImagePage | null>(null);
+      const image = {
+        uri,
+        externalUrl: meta?.externalUrl,
+        hostname: meta?.hostname,
+        get title() {
+          return page()?.item.title ?? title;
+        },
+        page,
+        resolveGallery: meta?.resolveGallery,
+        select(step?: -1 | 1) {
+          const gallery = image.resolveGallery?.();
+          if (!gallery) {
+            page.set(null);
+            return;
+          }
+          try {
+            const selected = step ? page() : null;
+            const key = selected ? galleryImageKey(selected.item) : gallery.start;
+            page.set(galleryPage(gallery, key, step));
+          } finally {
+            gallery.release();
+          }
+        },
+      };
+      return {
+        kind: 'image',
+        instance,
+        identity: uri,
+        sessionId,
+        image,
+        get title() {
+          return image.title || tr('Original image');
+        },
+      };
+    });
     if (tab?.kind === 'image') {
-      // Explicitly replace or clear gallery handoff so reusing a tab from a non-gallery
-      // entry (e.g. Inspector) never retains stale ownership from an earlier body preview.
       tab.image.resolveGallery = meta?.resolveGallery;
+      tab.image.select();
     }
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
@@ -1556,7 +1596,7 @@ export function createResources(
   });
 
   const openImageViewer = (
-    target: { sessionId: string; instance: number; image: ViewerImage; sourceUri?: string },
+    target: { sessionId: string; instance: number; image: GalleryImage; sourceUri?: string },
     restoreFocus: () => boolean,
   ) => {
     if (!admits(target.sessionId) || active() !== target.instance) return;
@@ -1566,12 +1606,19 @@ export function createResources(
     if (!tab || (tab.kind !== 'image' && tab.kind !== 'file')) return;
     if (tab.kind === 'image' && tab.image.uri !== (target.sourceUri ?? target.image.uri)) return;
     const gallery = tab.kind === 'image' ? (tab.image.resolveGallery?.() ?? null) : null;
+    const selected = tab.kind === 'image' ? tab.image.page() : null;
+    const selection = gallery
+      ? signal(selected ? galleryImageKey(selected.item) : gallery.start)
+      : undefined;
     const state: ImageViewerState = {
       tab,
       image: target.image,
       gallery,
+      selection,
       close() {
         if (!alive || imageViewer() !== state || session() !== tab.sessionId) return;
+        if (tab.kind === 'image' && gallery && selection)
+          tab.image.page.set(galleryPage(gallery, selection()));
         setImageViewer(null);
         if (!restoreFocus()) focusRequest.set(true);
       },
