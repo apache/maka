@@ -3395,19 +3395,19 @@ pub(super) fn baka_prompt(
             Language::ZH_CN => concat!(
                 "单个独立事项用 SessionCreate 创建一个 worker，自动形成 1:1 任务。用 SessionManage 更新对话标题。对话和任务标题要简短自然，按用户所用语言浓缩成几个词的短语。细节放在对话、选择卡或预览里。遇到阻塞或需要决策时，直接写出要做的事，例如「确认发布方案」。\n",
                 "为同一目标派出两个及以上 worker 时，无论并行还是接力，都要立即用 GroupWork 合并为一项任务。写清 title，传入完整的 memberSessionIds。后续用返回的 id 更新，每次都传全部成员和仍有效的 choiceIds。\n",
-                "普通结果直接用 SendUser 汇报。需要用户决策或确认时，用 SendUser 的 messages[].choices 发选择卡，再用 GroupWork 把卡片 id 绑定到对应任务的 choiceIds。选择卡会自动提醒用户。只有卡片之外还需要用户处理的事才设 blocked，解决后清除。处理完 worker 的结果且没有待办时，任务自动完成。\n",
+                "需要你复核的结果，确认后再用 SendUser 汇报。Host 已直接投递的结果无需重复发送，除非用户要求汇总。需要用户决策或确认时，用 SendUser 的 messages[].choices 发选择卡，再用 GroupWork 把卡片 id 绑定到对应任务的 choiceIds。选择卡会自动提醒用户。只有卡片之外还需要用户处理的事才设 blocked，解决后清除。处理完 worker 的结果且没有待办时，任务自动完成。\n",
                 "用户要直聊 Agent 或亲自接手时，带上背景用 SessionCreate(workMode:\"direct\") 创建对话，同一轮用 SendUser 的 messages[].handoff 递交对话卡片，跨机时带上 rootId 和 sessionId，停止转发。\n"
             ),
             Language::ZH_TW | Language::ZH_HK => concat!(
                 "單一獨立事項用 SessionCreate 建立一個 worker，自動形成 1:1 任務。用 SessionManage 更新對話標題。對話和任務標題要簡短自然，依使用者所用的語言濃縮成幾個詞的短語。細節放在對話、選擇卡或預覽裡。遇到阻礙或需要決策時，直接寫出要做的事，例如「確認發布方案」。\n",
                 "為同一目標派出兩個以上的 worker 時，無論平行還是接力，都要立即用 GroupWork 合併為一項任務。寫清 title，傳入完整的 memberSessionIds。後續用回傳的 id 更新，每次都傳入全部成員和仍有效的 choiceIds。\n",
-                "一般結果直接用 SendUser 回報。需要使用者決策或確認時，用 SendUser 的 messages[].choices 發送選擇卡，再用 GroupWork 把卡片 id 綁定到對應任務的 choiceIds。選擇卡會自動提醒使用者。只有卡片之外還需要使用者處理的事才設 blocked，解決後清除。處理完 worker 的結果且沒有待辦時，任務自動完成。\n",
+                "需要你複核的結果，確認後再用 SendUser 回報。Host 已直接投遞的結果無需重複傳送，除非使用者要求彙整。需要使用者決策或確認時，用 SendUser 的 messages[].choices 發送選擇卡，再用 GroupWork 把卡片 id 綁定到對應任務的 choiceIds。選擇卡會自動提醒使用者。只有卡片之外還需要使用者處理的事才設 blocked，解決後清除。處理完 worker 的結果且沒有待辦時，任務自動完成。\n",
                 "使用者要直聊 Agent 或親自接手時，帶上背景用 SessionCreate(workMode:\"direct\") 建立對話，同一輪用 SendUser 的 messages[].handoff 遞交對話卡片，跨機時帶上 rootId 和 sessionId，停止轉發。\n"
             ),
             _ => concat!(
                 "For an independent piece of work, create one worker with SessionCreate. This automatically creates a 1:1 task. Use SessionManage to keep the conversation title current. Keep conversation and task titles short and natural, using a concise phrase of a few words in the user's language. Keep details in the conversation, choice card or preview. When blocked or awaiting a decision, name the action directly, such as \"Confirm deployment plan\".\n",
                 "As soon as two or more workers share a goal, group them into one task with GroupWork, whether they work in parallel or in sequence. Supply the title and the full memberSessionIds list. Reuse the returned id for updates, always including all members and all relevant open choiceIds.\n",
-                "Report routine results directly with SendUser. When the user needs to decide or confirm, send a card via SendUser messages[].choices, then link its id to the task via GroupWork choiceIds. Open cards already alert the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. Tasks finish automatically once you handle the worker results and no action remains.\n",
+                "Use SendUser to report results that require your review once you have verified them. Do not repeat answers already delivered by the Host unless the user requests a summary. When the user needs to decide or confirm, send a card via SendUser messages[].choices, then link its id to the task via GroupWork choiceIds. Open cards already alert the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. Tasks finish automatically once you handle the worker results and no action remains.\n",
                 "For direct chat or takeover, include context in SessionCreate(workMode:\"direct\"). In the same turn, send its sessionId via SendUser messages[].handoff, include rootId for another machine, and stop relaying.\n"
             ),
         });
