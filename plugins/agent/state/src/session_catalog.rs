@@ -94,6 +94,8 @@ pub struct Filter {
     pub side: SideQuestions,
     pub exclude_incognito: bool,
     pub grouped_only: bool,
+    /// Leave out conversations a schedule started; the schedule keeps their history.
+    pub exclude_scheduled: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeRoom {
@@ -316,6 +318,7 @@ impl SessionCatalog {
             side: SideQuestions::Any,
             exclude_incognito: false,
             grouped_only: false,
+            exclude_scheduled: false,
         };
         (scope, filter)
     }

@@ -603,3 +603,96 @@ async fn upgrade_v121_restores_scheduled_baka_workers_and_clears_retired_archive
     root.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn upgrade_v124_records_the_schedule_that_opened_each_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS.iter().chain(MIGRATIONS).copied().collect();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 124)],
+    )
+    .await?;
+    let request = |fire: &str| hex::encode(Sha256::digest(fire.as_bytes()));
+    let session = |fire: &str| format!("ma_a_{}", &request(fire)[..32]);
+    let (queued, failed, starting) = (session("queued"), session("failed"), session("starting"));
+    let worker = session("not a firing");
+    old.create_session("ma_a_baka", "baka", &json!({"title": "Baka"}), 1)
+        .await?;
+    for id in [&queued, &failed, &starting, &worker] {
+        let configuration = json!({"title": "Check", "parentSessionId": "ma_a_baka"});
+        old.create_session(id, id, &configuration, 1).await?;
+    }
+    old.shutdown().await?;
+    drop(old);
+
+    let revision = |c: &Connection| {
+        c.query_row("SELECT revision FROM session_catalog_revision", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let before = {
+        let c = Connection::open(&db)?;
+        // The schedule also woke the worker later. That does not make it a check.
+        for (id, request) in [(&queued, request("queued")), (&worker, request("wake"))] {
+            c.execute(
+                "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,entry_json)
+                 VALUES(?1,?2,?2,'{}',1,'next_turn','delivered',?3)",
+                params![
+                    id,
+                    request,
+                    json!({"request":{"spec":{"trigger":{"kind":"schedule","schedule_id":"task-queued"}}}})
+                        .to_string()
+                ],
+            )?;
+        }
+        for (key, plan) in [
+            (
+                "ma_a_task:task-failed",
+                json!({"task":{"id":"task-failed","runs":[{"id":"failed","outcome":"blocked"}]},"pending":null}),
+            ),
+            (
+                "ma_a_task:task-starting",
+                json!({"task":{"id":"task-starting","runs":[]},"pending":{"id":"starting"}}),
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO plugin_data(package_id, scope_id, key, revision, value_json)
+                 VALUES ('maka.agent.scheduler', 'profile', ?1, 1, ?2)",
+                params![key, plan.to_string()],
+            )?;
+        }
+        revision(&c)?
+    };
+
+    let root = RootStore::open(owner, &migrations).await?;
+    let c = Connection::open(&db)?;
+    for (id, schedule) in [
+        (queued.as_str(), Some("task-queued")),
+        (&failed, Some("task-failed")),
+        (&starting, Some("task-starting")),
+        (&worker, None),
+        ("ma_a_baka", None),
+    ] {
+        let recorded: Option<String> = c.query_row(
+            "SELECT configuration ->> '$.scheduleId' FROM session_control WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recorded.as_deref(), schedule, "{id}");
+    }
+    assert!(revision(&c)? > before);
+    root.shutdown().await?;
+    Ok(())
+}

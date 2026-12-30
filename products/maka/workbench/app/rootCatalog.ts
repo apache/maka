@@ -550,19 +550,21 @@ export function createRootCatalog(
     let delay = 250;
     const stillWatching = () => owns(read) && read.bakaWorkerSessionId === sessionId;
     const client = rootClient(read.root.rootId);
-    const workerQuery = {
+    let excludeScheduled = Boolean(options?.desktopWorkbench);
+    const workerQuery = () => ({
       kind: 'agent' as const,
       filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
       includeArchived: false,
+      ...(excludeScheduled && { excludeScheduled }),
       scope: { kind: 'children' as const, sessionId },
-    };
+    });
     const connect = async () => {
       if (!stillWatching()) return;
       let stream: RootSubscription<AgentSessionPage> | undefined;
       let lastRevision: string | null = null;
       try {
         stream = await client.subscribe('catalog', {
-          ...workerQuery,
+          ...workerQuery(),
           position: { kind: 'start' },
         });
         if (!stillWatching()) {
@@ -583,7 +585,7 @@ export function createRootCatalog(
                   return Promise.resolve({ ...previous, sessions: [], after: null });
                 }
                 return client.query('agent', 'list', {
-                  ...workerQuery,
+                  ...workerQuery(),
                   position: {
                     kind: 'after',
                     cursor: previous.after!,
@@ -599,7 +601,9 @@ export function createRootCatalog(
             // The catalog moved or a page read failed; keep the previous worker list until the next push.
           }
         }
-      } catch {
+      } catch (reason) {
+        // A computer on an earlier version rejects the option; read it without.
+        if (/excludeScheduled|agent_input_invalid/.test(String(reason))) excludeScheduled = false;
         // Reconnect with bounded backoff while this Root remains active.
       } finally {
         if (stream && read.bakaWorkerStream === stream) {

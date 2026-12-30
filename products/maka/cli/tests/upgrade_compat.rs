@@ -2685,6 +2685,20 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     legacy_scheduler, 0,
                     "v115 left legacy bot fields in scheduler plugin_data on {rel}"
                 );
+                let unmarked_checks: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM session_control s JOIN agent_queue_items q
+                           ON q.session = s.id AND q.request GLOB substr(s.id, -32) || '*'
+                         WHERE q.entry_json ->> '$.request.spec.trigger.kind' = 'schedule'
+                           AND json_extract(s.configuration, '$.scheduleId') IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    unmarked_checks, 0,
+                    "v124 left a check without its schedule on {rel}"
+                );
                 let legacy_active_manifests: i64 = conn
                     .query_row(
                         r#"SELECT COUNT(*) FROM application_package_files f

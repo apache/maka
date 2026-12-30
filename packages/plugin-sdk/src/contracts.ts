@@ -3711,6 +3711,12 @@ export const contracts: {
                 type: 'boolean',
                 default: false,
               },
+              excludeScheduled: {
+                description:
+                  'Leave out conversations a schedule started. Its run history lists them.',
+                type: 'boolean',
+                default: false,
+              },
               position: {
                 $ref: '#/$defs/AgentSessionPosition',
               },
@@ -31845,6 +31851,12 @@ export const contracts: {
               rootsOnly: {
                 description:
                   'Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.',
+                type: 'boolean',
+                default: false,
+              },
+              excludeScheduled: {
+                description:
+                  'Leave out conversations a schedule started. Its run history lists them.',
                 type: 'boolean',
                 default: false,
               },

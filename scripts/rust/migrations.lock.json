@@ -489,6 +489,10 @@
       "plugins/agent/state/migrations/0123_room_default_responder.sql": {
         "version": 123,
         "sha384": "7004c09d57bec741ab6599d1ee1353b5343245c383d3fb3f9bb62ea49b4364e7d060ac0c2c42b9cbfbf7caf6347cced3"
+      },
+      "plugins/agent/state/migrations/0124_session_schedule_origin.sql": {
+        "version": 124,
+        "sha384": "3d1365f89279c0c07b2aa38fbc59a17e6c22da7a0683348530cd00ea8311aae335d9f74053478a09c2cc8a389e6036b0"
       }
     },
     "checkpoint-repository": {

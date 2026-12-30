@@ -148,6 +148,7 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
 }
 
@@ -1198,6 +1199,7 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
         side: SideQuestions::Any,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     };
     let reference = catalog
         .page(
@@ -1555,6 +1557,51 @@ async fn scoped_ids(catalog: &SessionCatalog, scope: CatalogScope, filter: Filte
 
 async fn profile_ids(catalog: &SessionCatalog, filter: Filter) -> Vec<String> {
     scoped_ids(catalog, CatalogScope::Profile, filter).await
+}
+
+#[tokio::test]
+async fn a_list_can_leave_out_the_conversations_a_schedule_started() {
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let (check, worker) = ("s_check".to_owned(), "s_worker".to_owned());
+    create_session(&root, "s_baka", "Baka", 1, None).await;
+    root.create_session(
+        &check,
+        "fp-check",
+        &json!({"title": "Patrol", "parentSessionId": "s_baka", "scheduleId": "task-1"}),
+        2,
+    )
+    .await
+    .unwrap();
+    create_session(&root, &worker, "Worker", 3, Some("s_baka")).await;
+    let children = || CatalogScope::Owned {
+        id_prefix: "s_".into(),
+        selection: maka_event_log::sessions::CatalogSelection::Children("s_baka".into()),
+        title_query: String::new(),
+    };
+    let everything = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            ..root_filter().base
+        },
+        ..root_filter()
+    };
+    let kept = Filter {
+        exclude_scheduled: true,
+        ..everything.clone()
+    };
+    assert_eq!(
+        scoped_ids(&catalog, children(), everything).await,
+        [worker.clone(), check]
+    );
+    let page = catalog
+        .page(children(), None, Position::Start, kept, 20)
+        .await
+        .unwrap();
+    assert_eq!(page.total_count, Some(1));
+    assert_eq!(page.sessions[0].metadata.id, worker);
 }
 
 async fn assert_only_needs_you(catalog: &SessionCatalog, filter: Filter, expected_id: &str) {

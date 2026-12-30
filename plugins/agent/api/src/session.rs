@@ -35,6 +35,9 @@ pub struct StoredSessionConfiguration {
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_room: Option<crate::contract::HomeRoomRef>,
+    /// The schedule that opened this conversation for one of its checks. Set only at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::contract::BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

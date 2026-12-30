@@ -2664,6 +2664,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_that_never_starts_stays_out_of_the_sidebar() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
+        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, true).await;
+        let baka = fx
+            .mutate(
+                "openBaka",
+                json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let id = baka["sessionId"].as_str().unwrap().to_owned();
+        let observed = fx.query("observe", json!({"sessionId": id})).await;
+        let s = &observed["session"];
+        let backend = fx.backend();
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "create", "input": {
+                    "timezone": "UTC",
+                    "misfire": "latest",
+                    "task": {
+                        "title": "Patrol",
+                        "intentBody": "Check",
+                        "maxFires": null,
+                        "expiresAt": null,
+                        "schedule": {"kind": "once", "runAt": now_ms() + 3_600_000},
+                        "effect": {
+                            "kind": "discovery",
+                            "target": {
+                                "sessionId": s["id"],
+                                "workspace": s["workspace"],
+                                "permissions": s["permissions"],
+                                "boundaryRevision": s["boundaryRevision"],
+                                "binding": s["binding"]
+                            },
+                            "model": {
+                                "connectionId": backend["connectionId"],
+                                "modelId": backend["modelId"]
+                            },
+                            "thinkingLevel": null,
+                            "workerTools": "read_only"
+                        }
+                    }
+                }}),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let connection = fx.config.catalog().await.unwrap().connections.remove(0);
+        fx.config
+            .update_connection(
+                serde_json::from_value(json!({
+                    "expected": {
+                        "connectionId": connection.connection_id,
+                        "revision": connection.revision
+                    },
+                    "changes": {"enabled": false}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail = async || {
+            fx.query("schedules", json!({"kind": "get", "taskId": task_id}))
+                .await["detail"]
+                .clone()
+        };
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "trigger_now",
+                    "taskId": task_id,
+                    "revision": detail().await["revision"]
+                }),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
+        let run = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let run = detail().await["task"]["runs"][0].clone();
+                if !run.is_null() {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the check should settle");
+        assert_eq!(run["outcome"], "blocked", "{run}");
+        let check = run["sessionId"].as_str().unwrap();
+        let queue = fx.query("queue", json!({"sessionId": check})).await;
+        assert_eq!(queue["entries"], json!([]), "{queue}");
+        let listed = async |exclude: bool| {
+            let page = fx
+                .query(
+                    "list",
+                    json!({
+                        "filter": "all",
+                        "rootsOnly": false,
+                        "excludeScheduled": exclude,
+                        "position": {"kind": "start"}
+                    }),
+                )
+                .await;
+            page["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|session| session["id"] == check)
+        };
+        assert!(listed(false).await);
+        assert!(!listed(true).await);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn discovery_script_read_only_clears_external_native_access() {
         let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
         let fx = Boundary::open_full(mock, true, "read_only", None, None, true, false).await;

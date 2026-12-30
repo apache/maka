@@ -259,6 +259,9 @@ pub struct List {
     /// Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
     #[serde(default)]
     pub roots_only: bool,
+    /// Leave out conversations a schedule started. Its run history lists them.
+    #[serde(default)]
+    pub exclude_scheduled: bool,
     pub position: SessionPosition,
     #[serde(default)]
     pub scope: SessionListScope,
