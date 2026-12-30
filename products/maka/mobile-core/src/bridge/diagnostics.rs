@@ -25,6 +25,13 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+// Only iOS registers the consumer. Unhandled events share the HostChannel inbox.
+// Desktop unit tests install their own listener for the iOS bridge.
+const ENABLED: bool = cfg!(any(
+    target_os = "ios",
+    all(test, not(target_os = "android"))
+));
+
 pub(super) fn category(cause: &RemoteClientError) -> &'static str {
     match cause {
         RemoteClientError::HostHandshakeFailed(inner) => category(inner),
@@ -67,6 +74,9 @@ fn completed_at() -> u128 {
 
 impl Bridge {
     pub(super) fn trace(&self, source: &'static str, root: &str) -> Trace {
+        if !ENABLED {
+            return Trace::anonymous(source);
+        }
         // Random key per bridge lifetime: no durable identifier or reverse lookup table.
         let alias = (self.log_key.hash_one(root) & 0xff_ffff) as u32;
         Trace {
@@ -82,6 +92,9 @@ impl Bridge {
         initial: DialStage,
         future: impl Future<Output = Result<T, RemoteClientError>>,
     ) -> Result<T, RemoteClientError> {
+        if !ENABLED {
+            return future.await;
+        }
         let started = Instant::now();
         let (result, timings, direct) = initial.observe(future).await;
         let route = direct
@@ -106,6 +119,9 @@ impl Bridge {
         started: Instant,
         outcome: &'static str,
     ) {
+        if !ENABLED {
+            return;
+        }
         self.emit(
             "ios.connectionDiagnostic",
             json!({
