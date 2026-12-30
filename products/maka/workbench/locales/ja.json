@@ -5418,5 +5418,10 @@
   "{count} more waiting for you": "ほか {count} 件が返答待ち",
   "Never started": "まだ開始されていません",
   "{count} more rooms": "ほか {count} 件のルーム",
-  "{count} more conversations": "ほか {count} 件の会話"
+  "{count} more conversations": "ほか {count} 件の会話",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small（CPU · バランス高品質）",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "ONNX Runtime によるクロスプラットフォームのバランス高品質 CPU オフライン音声認識。中国語・英語混在音声に優れています。",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "バランス高品質な多言語オンデバイス音声認識（約 358 MB）。",
+  "Balanced high-quality multilingual on-device recognition": "バランス高品質な多言語オンデバイス音声認識"
 }

@@ -5418,5 +5418,10 @@
   "{count} more waiting for you": "其余 {count} 件等你",
   "Never started": "从未开始",
   "{count} more rooms": "还有 {count} 个群组",
-  "{count} more conversations": "其余 {count} 个对话"
+  "{count} more conversations": "其余 {count} 个对话",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small（CPU · 均衡高质）",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "基于 ONNX Runtime 的跨平台均衡高质 CPU 离线识别，中英混说效果更佳。",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "多语种离线识别（约 358 MB）。",
+  "Balanced high-quality multilingual on-device recognition": "多语种离线识别"
 }

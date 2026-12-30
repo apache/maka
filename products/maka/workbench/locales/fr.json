@@ -5418,5 +5418,10 @@
   "{count} more waiting for you": "{count} de plus vous attendent",
   "Never started": "Jamais démarrée",
   "{count} more rooms": "{count} autres salons",
-  "{count} more conversations": "{count} autres conversations"
+  "{count} more conversations": "{count} autres conversations",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · Qualité équilibrée)",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Reconnaissance hors ligne CPU multiplateforme de haute qualité équilibrée via ONNX Runtime, meilleure pour le discours mixte chinois-anglais.",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "Reconnaissance multilingue locale de haute qualité équilibrée (~358 Mo).",
+  "Balanced high-quality multilingual on-device recognition": "Reconnaissance multilingue locale de haute qualité équilibrée"
 }

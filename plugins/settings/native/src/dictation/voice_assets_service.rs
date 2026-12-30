@@ -26,10 +26,12 @@ use super::assets::{
     ONNX_RUNTIME_ASSET_ID, QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_Q8_MODEL_ID,
     QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID, SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind,
     VoiceAssetManager, WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID,
-    default_voice_assets_dir, new_shared_in_flight,
+    WHISPER_SMALL_INT8_ASSET_IDS, WHISPER_SMALL_INT8_MODEL_ID, default_voice_assets_dir,
+    new_shared_in_flight,
 };
 use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
+    is_onnx_whisper_model_id, whisper_model_display_label,
 };
 use super::qwen3_asr::{
     Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path,
@@ -140,7 +142,7 @@ pub struct VoiceAssetsCoordinator {
     /// Shared staging reservation map passed into every `VoiceAssetManager` instance
     /// so `cleanup_staging()` never deletes active downloads owned by concurrent tasks.
     in_flight: SharedInFlightMap,
-    cached_whisper_engine: Mutex<Option<Arc<LocalWhisperEngine>>>,
+    cached_whisper_engine: Mutex<Option<(String, Arc<LocalWhisperEngine>)>>,
     cached_qwen3_engine: Mutex<Option<Arc<Qwen3AsrEngine>>>,
 }
 
@@ -211,6 +213,16 @@ impl VoiceAssetsCoordinator {
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect()
+        } else if trimmed == WHISPER_SMALL_INT8_MODEL_ID {
+            let ids: Vec<String> = WHISPER_SMALL_INT8_ASSET_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect();
+            if ids.iter().all(|id| self.catalog.get(id).is_some()) {
+                ids
+            } else {
+                return Err(format!("Unknown voice asset '{trimmed}'"));
+            }
         } else if trimmed == QWEN3_ASR_0_6B_Q8_MODEL_ID {
             let ids: Vec<String> = QWEN3_ASR_0_6B_ASSET_IDS
                 .iter()
@@ -285,8 +297,16 @@ impl VoiceAssetsCoordinator {
         if active_local_model != Some(QWEN3_ASR_0_6B_Q8_MODEL_ID) {
             self.unload_qwen3_engine();
         }
-        if active_local_model != Some(WHISPER_BASE_INT8_MODEL_ID) {
-            self.unload_whisper_engine();
+        let keep_whisper = active_local_model.filter(|id| is_onnx_whisper_model_id(id));
+        let mut whisper = self
+            .cached_whisper_engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if whisper
+            .as_ref()
+            .is_some_and(|(cached_id, _)| keep_whisper != Some(cached_id.as_str()))
+        {
+            *whisper = None;
         }
     }
 
@@ -935,7 +955,8 @@ impl VoiceAssetsCoordinator {
     }
 
     /// Transcribe WAV audio using the selected local on-device ASR engine
-    /// (Whisper Base INT8 CPU fast tier or Qwen3-ASR 0.6B Q8_0 Apple Silicon Metal GPU tier).
+    /// (Whisper Base INT8 CPU fast tier, Whisper Small INT8 CPU balanced quality tier,
+    /// or Qwen3-ASR 0.6B Q8_0 Apple Silicon Metal GPU flagship tier).
     pub async fn transcribe_local_wav(
         &self,
         wav: Vec<u8>,
@@ -947,7 +968,7 @@ impl VoiceAssetsCoordinator {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or(WHISPER_BASE_INT8_MODEL_ID);
-        if effective_model != WHISPER_BASE_INT8_MODEL_ID
+        if !is_onnx_whisper_model_id(effective_model)
             && effective_model != QWEN3_ASR_0_6B_Q8_MODEL_ID
         {
             return Err(TranscriptionError::InvalidInput(format!(
@@ -967,7 +988,7 @@ impl VoiceAssetsCoordinator {
             let model_label = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
                 "Qwen3-ASR 0.6B"
             } else {
-                "Whisper Base"
+                whisper_model_display_label(effective_model)
             };
             let message = match readiness.blocked_reason.as_deref() {
                 Some("local_assets_not_installed") => format!(
@@ -1032,11 +1053,16 @@ impl VoiceAssetsCoordinator {
                     .cached_whisper_engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(existing) = guard.as_ref() {
+                if let Some((cached_id, existing)) = guard.as_ref()
+                    && cached_id == effective_model
+                {
                     existing.clone()
                 } else {
-                    let created = Arc::new(LocalWhisperEngine::from_asset_manager(manager));
-                    *guard = Some(created.clone());
+                    let created = Arc::new(LocalWhisperEngine::from_asset_manager_for_model(
+                        manager,
+                        effective_model,
+                    ));
+                    *guard = Some((effective_model.to_owned(), created.clone()));
                     created
                 }
             };
@@ -2279,5 +2305,141 @@ mod tests {
             .unwrap();
         assert_eq!(item.state, VoiceAssetInstallState::Installed);
         assert!(item.verified);
+    }
+
+    #[tokio::test]
+    async fn whisper_small_bundle_install_status_remove_and_engine_reconciliation() {
+        use crate::dictation::assets::{
+            WHISPER_SMALL_INT8_DECODER_ASSET_ID, WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+            WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+        };
+        use maka_agent_facts::configuration::policy::DictationTarget;
+
+        let enc = b"whisper-small-encoder-bytes-0123456789".to_vec();
+        let dec = b"whisper-small-decoder-bytes-abcdefghij".to_vec();
+        let tok = b"whisper-small-tokens-bytes-klmnopqrst".to_vec();
+        let mut catalog = VoiceAssetCatalog::new();
+        catalog
+            .register(test_spec(
+                WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+                "asr/whisper-small-int8/small-encoder.int8.onnx",
+                &enc,
+            ))
+            .unwrap();
+        catalog
+            .register(test_spec(
+                WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+                "asr/whisper-small-int8/small-decoder.int8.onnx",
+                &dec,
+            ))
+            .unwrap();
+        catalog
+            .register(test_spec(
+                WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+                "asr/whisper-small-int8/small-tokens.txt",
+                &tok,
+            ))
+            .unwrap();
+        let mut payloads = HashMap::new();
+        payloads.insert(WHISPER_SMALL_INT8_ENCODER_ASSET_ID.into(), enc.clone());
+        payloads.insert(WHISPER_SMALL_INT8_DECODER_ASSET_ID.into(), dec.clone());
+        payloads.insert(WHISPER_SMALL_INT8_TOKENS_ASSET_ID.into(), tok.clone());
+
+        let root = tempfile::tempdir().unwrap();
+        let source = Arc::new(ScriptedAssetSource::new(payloads));
+        let coordinator =
+            VoiceAssetsCoordinator::with_root_and_source(root.path(), catalog, source);
+
+        // Before install, transcribe_local_wav fails fast with an actionable Whisper Small error.
+        let err = coordinator
+            .transcribe_local_wav(
+                vec![0u8; 64],
+                Some(WHISPER_SMALL_INT8_MODEL_ID),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            TranscriptionError::Transport { code, message } => {
+                assert_eq!(code, "dictation_local_asr_unavailable");
+                assert!(
+                    message.contains("Whisper Small"),
+                    "expected Whisper Small prompt, got: {message}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // Install bundle by model ID.
+        let installed = coordinator
+            .install(
+                WHISPER_SMALL_INT8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status, "installed");
+
+        let status = coordinator
+            .status_for_model(Some(WHISPER_SMALL_INT8_MODEL_ID.into()), true)
+            .await
+            .unwrap();
+        assert_eq!(status.local_asr.model_id, WHISPER_SMALL_INT8_MODEL_ID);
+        assert!(status.local_asr.assets_ready);
+
+        // Seed cached whisper engine for Base, then verify switching to Small evicts it,
+        // staying on Small keeps it, and switching back to Base evicts Small.
+        let manager = coordinator
+            .build_manager(maka_network::Policy::default())
+            .unwrap();
+        *coordinator.cached_whisper_engine.lock().unwrap() = Some((
+            WHISPER_BASE_INT8_MODEL_ID.into(),
+            Arc::new(LocalWhisperEngine::from_asset_manager_for_model(
+                manager.clone(),
+                WHISPER_BASE_INT8_MODEL_ID,
+            )),
+        ));
+        coordinator.reconcile_cached_engines_for_target(Some(&DictationTarget::LocalNative {
+            model_id: Some(WHISPER_SMALL_INT8_MODEL_ID.into()),
+        }));
+        assert!(
+            coordinator.cached_whisper_engine.lock().unwrap().is_none(),
+            "switching from whisper-base-int8 to whisper-small-int8 must evict cached Base engine"
+        );
+
+        *coordinator.cached_whisper_engine.lock().unwrap() = Some((
+            WHISPER_SMALL_INT8_MODEL_ID.into(),
+            Arc::new(LocalWhisperEngine::from_asset_manager_for_model(
+                manager,
+                WHISPER_SMALL_INT8_MODEL_ID,
+            )),
+        ));
+        coordinator.reconcile_cached_engines_for_target(Some(&DictationTarget::LocalNative {
+            model_id: Some(WHISPER_SMALL_INT8_MODEL_ID.into()),
+        }));
+        assert!(
+            coordinator.cached_whisper_engine.lock().unwrap().is_some(),
+            "staying on whisper-small-int8 must retain cached Small engine"
+        );
+        coordinator.reconcile_cached_engines_for_target(Some(&DictationTarget::LocalNative {
+            model_id: Some(WHISPER_BASE_INT8_MODEL_ID.into()),
+        }));
+        assert!(
+            coordinator.cached_whisper_engine.lock().unwrap().is_none(),
+            "switching from whisper-small-int8 to whisper-base-int8 must evict cached Small engine"
+        );
+
+        // Remove bundle by model ID reclaims all 3 assets.
+        let removed = coordinator
+            .remove(WHISPER_SMALL_INT8_MODEL_ID)
+            .await
+            .unwrap();
+        assert_eq!(removed.status, "removed");
+        assert_eq!(
+            removed.freed_bytes,
+            (enc.len() + dec.len() + tok.len()) as u64
+        );
     }
 }
