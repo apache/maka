@@ -5354,5 +5354,6 @@
   "Folders": "Ordner",
   "Default: inbox (e.g. projects/wiki)": "Standard: inbox (z. B. projects/wiki)",
   "Optional tags (comma-separated)": "Optionale Tags (durch Kommas getrennt)",
-  "Save and open": "Speichern und öffnen"
+  "Save and open": "Speichern und öffnen",
+  "Note saved, but it could not be opened.": "Notiz gespeichert, konnte aber nicht geöffnet werden."
 }

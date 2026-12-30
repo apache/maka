@@ -5354,5 +5354,6 @@
   "Folders": "Carpetas",
   "Default: inbox (e.g. projects/wiki)": "Predeterminado: inbox (p. ej., projects/wiki)",
   "Optional tags (comma-separated)": "Etiquetas opcionales (separadas por comas)",
-  "Save and open": "Guardar y abrir"
+  "Save and open": "Guardar y abrir",
+  "Note saved, but it could not be opened.": "La nota se guardó, pero no se pudo abrir."
 }

@@ -5354,5 +5354,6 @@
   "Folders": "Pastas",
   "Default: inbox (e.g. projects/wiki)": "Padrão: inbox (ex.: projects/wiki)",
   "Optional tags (comma-separated)": "Tags opcionais (separadas por vírgula)",
-  "Save and open": "Salvar e abrir"
+  "Save and open": "Salvar e abrir",
+  "Note saved, but it could not be opened.": "Nota salva, mas não foi possível abri-la."
 }

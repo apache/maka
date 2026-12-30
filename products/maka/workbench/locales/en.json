@@ -5354,5 +5354,6 @@
   "Folders": "Folders",
   "Default: inbox (e.g. projects/wiki)": "Default: inbox (e.g. projects/wiki)",
   "Optional tags (comma-separated)": "Optional tags (comma-separated)",
-  "Save and open": "Save and open"
+  "Save and open": "Save and open",
+  "Note saved, but it could not be opened.": "Note saved, but it could not be opened."
 }

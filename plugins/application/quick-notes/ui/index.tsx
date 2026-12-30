@@ -38,7 +38,9 @@ import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/l
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
+  type CaptureDraftState,
   collectUniqueNoteFolders,
+  createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
   initialNoteMarkdown,
   invalidatePreviewCache,
@@ -48,6 +50,7 @@ import {
   noteSummaryDetail,
   stripFrontmatter,
   stripFrontmatterForCopy,
+  suggestedCaptureFolders,
   upsertPreviewCache,
 } from '../notes';
 import { QuickNoteCapturePanel } from './capturePanel';
@@ -76,8 +79,6 @@ interface CapturePanelParams {
 
 interface QuickNotesBridge {
   folders: () => readonly string[];
-  refresh: () => void;
-  openStageUri?: (uri: string) => Promise<boolean>;
 }
 
 const SEARCH_DEBOUNCE_MS = 120;
@@ -103,6 +104,7 @@ function UnavailableNotesTool(props: { input: QuickToolInput }) {
 function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: QuickNotesBridge }) {
   const { input, host, bridge } = props;
   const summaries = signal<readonly NoteSummary[]>([]);
+  const listedFolders = signal<readonly string[]>([]);
   const contentHits = signal<SearchHitState>({ query: '', hits: [] });
   const previewCache = signal<ReadonlyMap<string, CachedPreview>>(new Map());
   const inFlightReads = new Set<string>();
@@ -127,6 +129,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
       const res = await host.query('notes', 'list', {});
       if (!alive || seq !== listSeq) return;
       summaries.set(res?.notes ?? []);
+      listedFolders.set(res?.folders ?? []);
     } catch (reason) {
       if (alive && seq === listSeq) input.report(reason);
     }
@@ -270,14 +273,11 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
     }
   };
 
-  bridge.folders = () => collectUniqueNoteFolders(summaries());
-  bridge.refresh = () => {
-    void refreshList();
-  };
-  bridge.openStageUri = (uri) => input.openStageUri(uri);
+  bridge.folders = () => suggestedCaptureFolders(summaries(), listedFolders(), 4);
 
   cleanup(() => {
     alive = false;
+    bridge.folders = () => [];
     if (searchTimer !== null) clearTimeout(searchTimer);
     const sub = watchSub;
     watchSub = null;
@@ -509,7 +509,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
     preview: (id: string): QuickPreview | undefined => {
       if (id.startsWith('create:')) return undefined;
       if (id.startsWith('capture:')) {
-        const folders = collectUniqueNoteFolders(summaries());
+        const folders = collectUniqueNoteFolders(summaries(), listedFolders());
         const fields: { label: string; value: string }[] = [
           { label: tr('Action'), value: tr('Quick capture') },
           { label: tr('Folder'), value: DEFAULT_CAPTURE_FOLDER },
@@ -558,8 +558,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = notes ? createHost(context.application) : null;
   const bridge: QuickNotesBridge = {
     folders: () => [],
-    refresh: () => {},
   };
+  // Persist uncommitted capture draft at plugin scope across launcher blur/unmount cycles.
+  const captureDraft = signal<CaptureDraftState>(createEmptyCaptureDraft());
   return {
     exports: {
       tool: {
@@ -594,6 +595,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           return (
             <QuickNoteCapturePanel
               host={host}
+              draft={captureDraft}
               initialTitle={params?.initialTitle}
               folders={() => bridge.folders()}
               back={input.back}
@@ -601,12 +603,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 if (input.close) input.close();
                 else input.back();
               }}
-              openStageUri={async (uri) => {
-                if (input.openStageUri) return await input.openStageUri(uri);
-                if (bridge.openStageUri) return await bridge.openStageUri(uri);
-                return false;
-              }}
-              onSaved={() => bridge.refresh()}
+              openStageUri={input.openStageUri}
             />
           );
         },

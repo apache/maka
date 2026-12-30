@@ -5354,5 +5354,6 @@
   "Folders": "폴더",
   "Default: inbox (e.g. projects/wiki)": "기본값: inbox (예: projects/wiki)",
   "Optional tags (comma-separated)": "태그(선택 사항, 쉼표로 구분)",
-  "Save and open": "저장하고 열기"
+  "Save and open": "저장하고 열기",
+  "Note saved, but it could not be opened.": "노트가 저장되었지만 열 수 없습니다."
 }

@@ -22,10 +22,13 @@ import test from 'node:test';
 import {
   buildCapturedNotePayload,
   collectUniqueNoteFolders,
+  createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
+  hasCaptureDraftContent,
   MAX_NOTE_TITLE_LENGTH,
   normalizeCaptureFolder,
   parseCaptureTags,
+  resolveInitialCaptureDraft,
   suggestedCaptureFolders,
 } from './notes.ts';
 
@@ -39,7 +42,7 @@ test('parseCaptureTags cleans, splits, and deduplicates tags case-insensitively'
   assert.deepEqual(parseCaptureTags('   , ; #  '), []);
 });
 
-test('normalizeCaptureFolder enforces Host Notes folder path rules including UTF-8 byte bounds', () => {
+test('normalizeCaptureFolder enforces Host Notes folder path rules against the 512-byte limit', () => {
   assert.deepEqual(normalizeCaptureFolder(''), { folder: null, valid: true });
   assert.deepEqual(normalizeCaptureFolder('  /projects/wiki/  '), {
     folder: 'projects/wiki',
@@ -55,12 +58,36 @@ test('normalizeCaptureFolder enforces Host Notes folder path rules including UTF
   // 43 CJK chars = 129 UTF-8 bytes (> 128 byte Rust validate_segment limit)
   assert.equal(normalizeCaptureFolder('中'.repeat(43)).valid, false);
   assert.equal(normalizeCaptureFolder('中'.repeat(42)).valid, true);
-  // 4 segments of 42 CJK chars = 4 * 126 + 3 = 507 UTF-8 bytes (> 470-byte folder headroom)
-  assert.equal(
-    normalizeCaptureFolder(Array.from({ length: 4 }, () => '中'.repeat(42)).join('/')).valid,
-    false,
-  );
+  // Folder path up to 512 bytes is accepted by normalizeCaptureFolder; final ID check enforces 512 bytes total
+  const folder480 = Array.from({ length: 4 }, () => 'a'.repeat(119)).join('/'); // 479 bytes
+  assert.equal(normalizeCaptureFolder(folder480).valid, true);
+  const folder513 = Array.from({ length: 5 }, () => 'a'.repeat(102)).join('/'); // 514 bytes
+  assert.equal(normalizeCaptureFolder(folder513).valid, false);
   assert.equal(normalizeCaptureFolder('a/b/c/d/e/f/g/h').valid, false);
+});
+
+test('buildCapturedNotePayload enforces Host 512-byte ceiling on the final note ID directly', () => {
+  // 479-byte folder + '/n-' (3) + token (14) = 496 <= 512 -> valid
+  const folder479 = Array.from({ length: 4 }, () => 'a'.repeat(119)).join('/');
+  const fits = buildCapturedNotePayload({
+    title: 'Fits Within 512 Bytes',
+    body: 'ok',
+    folder: folder479,
+    now: 1700000000000,
+    randomSuffix: 'abc123',
+  });
+  assert.equal(fits.ok, true);
+
+  // 503-byte folder + '/n-' (3) + token (14) = 520 > 512 -> rejected
+  const folder503 = Array.from({ length: 4 }, () => 'a'.repeat(125)).join('/');
+  const tooLong = buildCapturedNotePayload({
+    title: 'Exceeds 512 Bytes',
+    body: 'nope',
+    folder: folder503,
+    now: 1700000000000,
+    randomSuffix: 'abc123',
+  });
+  assert.deepEqual(tooLong, { ok: false, error: 'invalid-folder' });
 });
 
 test('buildCapturedNotePayload defaults blank folders to inbox/ with unique IDs', () => {
@@ -86,7 +113,7 @@ test('buildCapturedNotePayload defaults blank folders to inbox/ with unique IDs'
   // Whitespace-only or slash-only folder also falls back to inbox/
   const blankFolder = buildCapturedNotePayload({
     title: 'Blank Folder Fallback',
-    body: '',
+    body: '   \n\t  ',
     folder: '   /   ',
     now: 1700000000000,
     randomSuffix: 'xyz999',
@@ -99,7 +126,37 @@ test('buildCapturedNotePayload defaults blank folders to inbox/ with unique IDs'
   }
 });
 
-test('buildCapturedNotePayload validates fields and emits structured Markdown with optional folder and tags', () => {
+test('buildCapturedNotePayload preserves Markdown leading indentation in code blocks, nested lists, and indented # lines', () => {
+  const indentedCode = buildCapturedNotePayload({
+    title: 'Indented Code',
+    body: '\n    const x = 1;\n    const y = 2;\n\n',
+  });
+  assert.equal(indentedCode.ok, true);
+  if (indentedCode.ok) {
+    assert.equal(indentedCode.content, '# Indented Code\n\n    const x = 1;\n    const y = 2;\n');
+  }
+
+  const nestedList = buildCapturedNotePayload({
+    title: 'Nested List',
+    body: '  - nested item\n    - deeper item',
+  });
+  assert.equal(nestedList.ok, true);
+  if (nestedList.ok) {
+    assert.equal(nestedList.content, '# Nested List\n\n  - nested item\n    - deeper item\n');
+  }
+
+  // An indented '# Title' is an indented code block, not an H1 heading
+  const indentedHash = buildCapturedNotePayload({
+    title: 'Shell Snippet',
+    body: '    # Shell Snippet\n    echo hi',
+  });
+  assert.equal(indentedHash.ok, true);
+  if (indentedHash.ok) {
+    assert.equal(indentedHash.content, '# Shell Snippet\n\n    # Shell Snippet\n    echo hi\n');
+  }
+});
+
+test('buildCapturedNotePayload validates fields and emits shared frontmatter tags with optional folder', () => {
   assert.deepEqual(buildCapturedNotePayload({ title: '   ', body: 'hi' }), {
     ok: false,
     error: 'empty-title',
@@ -117,7 +174,7 @@ test('buildCapturedNotePayload validates fields and emits structured Markdown wi
     title: 'Phase 1 Notes',
     body: '## Goals\n- Ship capture\n- Keep inbox clean',
     folder: '/projects/wiki/',
-    tags: '#wiki, phase-1, yes, y, n, .inf, -.inf, .nan, #WIKI',
+    tags: '#wiki, phase-1, yes, true, null, ~, #WIKI',
     now: 1700000000000,
     randomSuffix: 'abc123',
   });
@@ -125,20 +182,12 @@ test('buildCapturedNotePayload validates fields and emits structured Markdown wi
   if (full.ok) {
     assert.equal(full.folder, 'projects/wiki');
     assert.equal(full.id, `projects/wiki/n-${(1700000000000).toString(36)}abc123`);
-    assert.deepEqual(full.tags, ['wiki', 'phase-1', 'yes', 'y', 'n', '.inf', '-.inf', '.nan']);
+    assert.deepEqual(full.tags, ['wiki', 'phase-1', 'yes', 'true', 'null', '~']);
     assert.equal(
       full.content,
       [
         '---',
-        'tags:',
-        '  - wiki',
-        '  - phase-1',
-        '  - "yes"',
-        '  - "y"',
-        '  - "n"',
-        '  - ".inf"',
-        '  - "-.inf"',
-        '  - ".nan"',
+        'tags: [wiki, phase-1, "yes", "true", "null", "~"]',
         '---',
         '',
         '# Phase 1 Notes',
@@ -151,7 +200,7 @@ test('buildCapturedNotePayload validates fields and emits structured Markdown wi
     );
   }
 
-  // Body starting with matching H1 is not double-prefixed
+  // Body starting with matching unindented H1 is not double-prefixed
   const matchingH1 = buildCapturedNotePayload({
     title: 'Custom Heading',
     body: '# Custom Heading\n\nParagraph.',
@@ -172,15 +221,76 @@ test('buildCapturedNotePayload validates fields and emits structured Markdown wi
   }
 });
 
-test('collectUniqueNoteFolders and suggestedCaptureFolders order folders with inbox pinned first', () => {
-  const unique = collectUniqueNoteFolders([
-    { id: 'root-note' },
-    { id: 'projects/wiki/page-1' },
-    { id: 'daily/2026-12-30' },
-    { id: 'inbox/n-1' },
-    { id: 'projects/wiki/page-2' },
+test('collectUniqueNoteFolders and suggestedCaptureFolders merge listed empty folders and rank by recency with inbox pinned first', () => {
+  const summaries = [
+    { id: 'root-note', updatedAt: 500 },
+    { id: 'archive/old', updatedAt: 100 },
+    { id: 'work/spec', updatedAt: 400 },
+    { id: 'projects/wiki/page-1', updatedAt: 250 },
+    { id: 'projects/wiki/page-2', updatedAt: 600 },
+    { id: 'inbox/n-1', updatedAt: 999 },
+    { id: 'daily/2026-12-30', updatedAt: 300 },
+  ];
+  const listedFolders = ['zebra-empty', 'alpha-empty', 'projects/wiki', 'inbox'];
+
+  assert.deepEqual(collectUniqueNoteFolders(summaries, listedFolders), [
+    'alpha-empty',
+    'archive',
+    'daily',
+    'inbox',
+    'projects/wiki',
+    'work',
+    'zebra-empty',
   ]);
-  assert.deepEqual(unique, ['daily', 'inbox', 'projects/wiki']);
-  assert.deepEqual(suggestedCaptureFolders(unique, 4), ['inbox', 'daily', 'projects/wiki']);
-  assert.deepEqual(suggestedCaptureFolders([], 4), ['inbox']);
+
+  // inbox pinned first, then active folders by latest updatedAt desc: projects/wiki (600), work (400), daily (300)
+  assert.deepEqual(suggestedCaptureFolders(summaries, listedFolders, 4), [
+    'inbox',
+    'projects/wiki',
+    'work',
+    'daily',
+  ]);
+
+  // With larger limit, empty listed folders follow active folders alphabetically
+  assert.deepEqual(suggestedCaptureFolders(summaries, listedFolders, 8), [
+    'inbox',
+    'projects/wiki',
+    'work',
+    'daily',
+    'archive',
+    'alpha-empty',
+    'zebra-empty',
+  ]);
+
+  // Empty vault still keeps inbox first and surfaces empty listed folders alphabetically
+  assert.deepEqual(suggestedCaptureFolders([], ['zeta', 'alpha'], 4), ['inbox', 'alpha', 'zeta']);
+  assert.deepEqual(suggestedCaptureFolders([], [], 4), ['inbox']);
+});
+
+test('capture draft lifecycle helpers preserve uncommitted drafts and seed only empty drafts', () => {
+  const empty = createEmptyCaptureDraft();
+  assert.equal(hasCaptureDraftContent(empty), false);
+
+  const seeded = resolveInitialCaptureDraft(empty, '  Meeting Notes  ');
+  assert.equal(seeded.title, 'Meeting Notes');
+  assert.equal(seeded.folder, 'inbox');
+  assert.equal(hasCaptureDraftContent(seeded), true);
+
+  // Reopening with another title does not overwrite an uncommitted draft
+  const preserved = resolveInitialCaptureDraft(
+    { title: 'Existing Draft', body: 'Keep me', folder: 'work', tags: 'p1' },
+    'Another Title',
+  );
+  assert.deepEqual(preserved, {
+    title: 'Existing Draft',
+    body: 'Keep me',
+    folder: 'work',
+    tags: 'p1',
+  });
+
+  // Changing folder away from inbox counts as draft content
+  assert.equal(
+    hasCaptureDraftContent({ title: '', body: '', folder: 'projects/wiki', tags: '' }),
+    true,
+  );
 });

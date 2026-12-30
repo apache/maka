@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, keymap, signal, Text, View } from 'nsh';
+import { cleanup, keymap, Scroll, signal, Text, untracked, View, type Signal } from 'nsh';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import type { Host, Output } from '../../../../products/maka/workbench/app/host';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -25,6 +25,7 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { WorkbenchInput as Input } from '../../../../products/maka/workbench/app/WorkbenchInput';
 import {
+  ActionButton,
   bodyTextStyle,
   Button,
   C,
@@ -40,40 +41,68 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import {
   buildCapturedNotePayload,
+  type CaptureDraftState,
+  createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
+  hasCaptureDraftContent,
   MAX_NOTE_TITLE_LENGTH,
-  suggestedCaptureFolders,
+  resolveInitialCaptureDraft,
 } from '../notes';
 
 type NoteDocument = NonNullable<Output<'notes', 'read'>['note']>;
 
 export interface QuickNoteCapturePanelProps {
   readonly host: Host;
+  readonly draft: Signal<CaptureDraftState>;
   readonly initialTitle?: string;
   readonly folders: () => readonly string[];
   readonly back: () => void;
   readonly close: () => void;
-  readonly openStageUri: (uri: string) => Promise<boolean>;
-  readonly onSaved?: () => void;
+  readonly openStageUri?: (uri: string) => Promise<boolean>;
 }
 
 export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
-  const title = signal(props.initialTitle?.trim() ?? '');
-  const body = signal('');
-  const folder = signal(DEFAULT_CAPTURE_FOLDER);
-  const tags = signal('');
-  const saving = signal(false);
+  const seeded = resolveInitialCaptureDraft(untracked(props.draft), props.initialTitle);
+  if (seeded !== untracked(props.draft)) {
+    props.draft.set(seeded);
+  }
+
+  const savingAction = signal<'save' | 'open' | null>(null);
   const errorMessage = signal<string | null>(null);
+  let alive = true;
+  let submitSeq = 0;
+
+  cleanup(() => {
+    alive = false;
+  });
+
+  const saving = () => savingAction() !== null;
+  const title = () => props.draft().title;
+  const body = () => props.draft().body;
+  const folder = () => props.draft().folder;
+  const tags = () => props.draft().tags;
+
+  const patchDraft = (patch: Partial<CaptureDraftState>) => {
+    props.draft.set({ ...untracked(props.draft), ...patch });
+  };
 
   const canSave = () => title().trim().length > 0 && !saving();
+  const canClear = () => hasCaptureDraftContent(props.draft()) && !saving();
+
+  const discardDraft = () => {
+    if (saving()) return;
+    props.draft.set(createEmptyCaptureDraft());
+    errorMessage.set(null);
+  };
 
   const submit = async (openAfter: boolean) => {
     if (saving()) return;
+    const snapshot = untracked(props.draft);
     const payload = buildCapturedNotePayload({
-      title: title(),
-      body: body(),
-      folder: folder(),
-      tags: tags(),
+      title: snapshot.title,
+      body: snapshot.body,
+      folder: snapshot.folder,
+      tags: snapshot.tags,
     });
     if (!payload.ok) {
       if (payload.error === 'empty-title') {
@@ -86,7 +115,8 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       return;
     }
     errorMessage.set(null);
-    saving.set(true);
+    const seq = ++submitSeq;
+    savingAction.set(openAfter ? 'open' : 'save');
     try {
       const attempt = await props.host.mutation('notes', 'create', {
         id: payload.id,
@@ -96,17 +126,30 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       const out = settingsValue(attempt.reply) as { note?: NoteDocument } | undefined;
       const created = out?.note;
       if (!created) throw new Error(tr('Could not create note'));
-      props.onSaved?.();
+      // Creation succeeded on Host: clear plugin-level draft even if the panel unmounted in flight.
+      props.draft.set(createEmptyCaptureDraft());
+      if (!alive || seq !== submitSeq) return;
       if (openAfter) {
-        const opened = await props.openStageUri(created.uri);
-        if (!opened) props.close();
+        let opened = false;
+        try {
+          opened = props.openStageUri ? await props.openStageUri(created.uri) : false;
+        } catch {
+          opened = false;
+        }
+        if (!alive || seq !== submitSeq) return;
+        if (!opened) {
+          errorMessage.set(tr('Note saved, but it could not be opened.'));
+        }
       } else {
         props.close();
       }
     } catch (reason) {
+      if (!alive || seq !== submitSeq) return;
       errorMessage.set(reason instanceof Error ? reason.message : tr('Could not create note'));
     } finally {
-      saving.set(false);
+      if (alive && seq === submitSeq) {
+        savingAction.set(null);
+      }
     }
   };
 
@@ -129,7 +172,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
     ),
   );
 
-  const suggestedFolders = () => suggestedCaptureFolders(props.folders(), 4);
+  const suggestedFolders = () => props.folders();
 
   const fieldLabelStyle = {
     ...captionTextStyle,
@@ -146,12 +189,16 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
     color: C.text,
   };
 
+  const inputFocusStyle = { borderColor: C.accent };
+
   return (
     <View
       testID="quick-note-capture-panel"
       style={{
         width: '100%',
         flexDirection: 'column',
+        flexShrink: 1,
+        minHeight: 0,
         backgroundColor: C.sheet,
       }}
     >
@@ -163,6 +210,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
+          flexShrink: 0,
           borderBottomWidth: lineWidth(),
           borderColor: C.lineSoft,
         }}
@@ -171,6 +219,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           compact
           icon="back"
           label={tr('Back')}
+          disabled={saving()}
           onPress={() => {
             if (!saving()) props.back();
           }}
@@ -186,138 +235,159 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
         >
           {tr('Quick capture')}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{keymap.label('mod+enter')}</Text>
       </View>
 
-      {/* Form body */}
-      <View style={{ padding: 14, gap: 10 }}>
-        <View style={{ gap: 4 }}>
-          <Text style={fieldLabelStyle}>{tr('Title')}</Text>
-          <Input
-            testID="quick-capture-title"
-            value={title()}
-            onChange={({ value }) => {
-              title.set(value.slice(0, MAX_NOTE_TITLE_LENGTH));
-              if (errorMessage()) errorMessage.set(null);
-            }}
-            placeholder={tr('Note title')}
-            autoFocus
-            style={{
-              ...fieldBoxStyle,
-              ...bodyTextStyle,
-              height: 34,
-              paddingVertical: 6,
-            }}
-          />
-        </View>
-
-        <View style={{ gap: 4 }}>
-          <Text style={fieldLabelStyle}>{tr('Content')}</Text>
-          <Input
-            testID="quick-capture-body"
-            value={body()}
-            onChange={({ value }) => body.set(value)}
-            placeholder={tr('Write note content in Markdown…')}
-            multiline
-            style={{
-              ...fieldBoxStyle,
-              ...secondaryTextStyle,
-              height: 132,
-              paddingVertical: 8,
-            }}
-          />
-        </View>
-
-        <View style={{ flexDirection: 'row', gap: 10 }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <Text style={fieldLabelStyle}>{tr('Folder')}</Text>
+      {/* Scrollable form body so footer actions are never clipped under QuickToolPanel's 560px ceiling */}
+      <Scroll testID="quick-capture-scroll" style={{ flexShrink: 1, minHeight: 0 }}>
+        <View style={{ padding: 14, gap: 10 }}>
+          <View style={{ gap: 4 }}>
+            <Text style={fieldLabelStyle}>{tr('Title')}</Text>
             <Input
-              testID="quick-capture-folder"
-              value={folder()}
+              testID="quick-capture-title"
+              value={title()}
+              disabled={saving()}
               onChange={({ value }) => {
-                folder.set(value);
+                if (saving()) return;
+                patchDraft({ title: value.slice(0, MAX_NOTE_TITLE_LENGTH) });
                 if (errorMessage()) errorMessage.set(null);
               }}
-              placeholder={tr('Default: inbox (e.g. projects/wiki)')}
+              placeholder={tr('Note title')}
+              autoFocus
+              focusStyle={inputFocusStyle}
               style={{
                 ...fieldBoxStyle,
-                ...captionTextStyle,
-                height: 30,
-                paddingVertical: 5,
+                ...bodyTextStyle,
+                height: 34,
+                paddingVertical: 6,
               }}
             />
           </View>
 
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <Text style={fieldLabelStyle}>{tr('Tags')}</Text>
+          <View style={{ gap: 4 }}>
+            <Text style={fieldLabelStyle}>{tr('Content')}</Text>
             <Input
-              testID="quick-capture-tags"
-              value={tags()}
-              onChange={({ value }) => tags.set(value)}
-              placeholder={tr('Optional tags (comma-separated)')}
+              testID="quick-capture-body"
+              value={body()}
+              disabled={saving()}
+              onChange={({ value }) => {
+                if (saving()) return;
+                patchDraft({ body: value });
+              }}
+              placeholder={tr('Write note content in Markdown…')}
+              multiline
+              focusStyle={inputFocusStyle}
               style={{
                 ...fieldBoxStyle,
-                ...captionTextStyle,
-                height: 30,
-                paddingVertical: 5,
+                ...secondaryTextStyle,
+                height: 132,
+                paddingVertical: 8,
               }}
             />
           </View>
-        </View>
 
-        <If when={suggestedFolders().length > 1}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-            <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{tr('Folders')}:</Text>
-            <Each of={suggestedFolders()} key={(item) => item}>
-              {(item) => {
-                const selected = () => {
-                  const current =
-                    folder()
-                      .trim()
-                      .replace(/^\/+|\/+$/g, '') || DEFAULT_CAPTURE_FOLDER;
-                  return current === item();
-                };
-                return (
-                  <Button
-                    accessibilityLabel={item()}
-                    onPress={() => {
-                      folder.set(selected() ? DEFAULT_CAPTURE_FOLDER : item());
-                      if (errorMessage()) errorMessage.set(null);
-                    }}
-                    style={{
-                      height: 22,
-                      paddingHorizontal: 7,
-                      borderRadius: radius(6),
-                      backgroundColor: selected() ? stateLayer('selected') : C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: selected() ? C.accentText : C.lineSoft,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: fontSizes.small,
-                        color: selected() ? C.accentText : C.secondary,
-                      }}
-                    >
-                      {item()}
-                    </Text>
-                  </Button>
-                );
-              }}
-            </Each>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <Text style={fieldLabelStyle}>{tr('Folder')}</Text>
+              <Input
+                testID="quick-capture-folder"
+                value={folder()}
+                disabled={saving()}
+                onChange={({ value }) => {
+                  if (saving()) return;
+                  patchDraft({ folder: value });
+                  if (errorMessage()) errorMessage.set(null);
+                }}
+                placeholder={tr('Default: inbox (e.g. projects/wiki)')}
+                focusStyle={inputFocusStyle}
+                style={{
+                  ...fieldBoxStyle,
+                  ...captionTextStyle,
+                  height: 30,
+                  paddingVertical: 5,
+                }}
+              />
+            </View>
+
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <Text style={fieldLabelStyle}>{tr('Tags')}</Text>
+              <Input
+                testID="quick-capture-tags"
+                value={tags()}
+                disabled={saving()}
+                onChange={({ value }) => {
+                  if (saving()) return;
+                  patchDraft({ tags: value });
+                }}
+                placeholder={tr('Optional tags (comma-separated)')}
+                focusStyle={inputFocusStyle}
+                style={{
+                  ...fieldBoxStyle,
+                  ...captionTextStyle,
+                  height: 30,
+                  paddingVertical: 5,
+                }}
+              />
+            </View>
           </View>
-        </If>
 
-        <If when={errorMessage() !== null}>
-          <InlineCallout
-            tone="danger"
-            message={errorMessage()!}
-            onDismiss={() => errorMessage.set(null)}
-          />
-        </If>
-      </View>
+          <If when={suggestedFolders().length > 1}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <Each of={suggestedFolders()} key={(item) => item}>
+                {(item) => {
+                  const selected = () => {
+                    const current =
+                      folder()
+                        .trim()
+                        .replace(/^\/+|\/+$/g, '') || DEFAULT_CAPTURE_FOLDER;
+                    return current === item();
+                  };
+                  return (
+                    <Button
+                      accessibilityLabel={item()}
+                      disabled={saving()}
+                      onPress={() => {
+                        if (saving()) return;
+                        patchDraft({ folder: selected() ? DEFAULT_CAPTURE_FOLDER : item() });
+                        if (errorMessage()) errorMessage.set(null);
+                      }}
+                      style={[
+                        {
+                          height: 22,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(6),
+                          backgroundColor: selected() ? stateLayer('selected') : C.panel,
+                          borderWidth: lineWidth(),
+                          borderColor: selected() ? C.accent : C.lineSoft,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        },
+                        saving() ? controlDisabledStyle : undefined,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          color: selected() ? C.accentText : C.secondary,
+                        }}
+                      >
+                        {item()}
+                      </Text>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+
+          <If when={errorMessage() !== null}>
+            <InlineCallout
+              tone="danger"
+              message={errorMessage()!}
+              onDismiss={() => errorMessage.set(null)}
+            />
+          </If>
+        </View>
+      </Scroll>
 
       {/* Footer actions */}
       <View
@@ -326,70 +396,43 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           paddingHorizontal: 14,
           flexDirection: 'row',
           alignItems: 'center',
-          justifyContent: 'flex-end',
+          justifyContent: 'space-between',
           gap: 8,
+          flexShrink: 0,
           borderTopWidth: lineWidth(),
           borderColor: C.lineSoft,
-          backgroundColor: C.chrome,
         }}
       >
-        <Button
-          testID="quick-capture-save"
-          accessibilityLabel={tr('Save')}
-          disabled={!canSave()}
-          onPress={() => void submit(false)}
-          style={[
-            {
-              height: 30,
-              paddingHorizontal: 12,
-              borderRadius: radius(7),
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              alignItems: 'center',
-              justifyContent: 'center',
-            },
-            !canSave() ? controlDisabledStyle : undefined,
-          ]}
-        >
-          <Text
-            style={{
-              ...captionTextStyle,
-              color: C.text,
-              fontWeight: fontWeights.medium,
-            }}
-          >
-            {tr('Save')}
-          </Text>
-        </Button>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <If when={hasCaptureDraftContent(props.draft())}>
+            <ActionButton
+              label={tr('Clear')}
+              tone="quiet"
+              disabled={!canClear()}
+              onPress={discardDraft}
+            />
+          </If>
+        </View>
 
-        <Button
-          testID="quick-capture-save-open"
-          accessibilityLabel={tr('Save and open')}
-          disabled={!canSave()}
-          onPress={() => void submit(true)}
-          style={[
-            {
-              height: 30,
-              paddingHorizontal: 14,
-              borderRadius: radius(7),
-              backgroundColor: C.accent,
-              alignItems: 'center',
-              justifyContent: 'center',
-            },
-            !canSave() ? controlDisabledStyle : undefined,
-          ]}
-        >
-          <Text
-            style={{
-              ...captionTextStyle,
-              color: C.onAccent,
-              fontWeight: fontWeights.semibold,
-            }}
-          >
-            {tr('Save and open')}
-          </Text>
-        </Button>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <ActionButton
+            label={tr('Save')}
+            tone="default"
+            disabled={!canSave()}
+            loading={savingAction() === 'save'}
+            onPress={() => void submit(false)}
+          />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <ActionButton
+              label={tr('Save and open')}
+              tone="primary"
+              disabled={!canSave()}
+              loading={savingAction() === 'open'}
+              onPress={() => void submit(true)}
+            />
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{keymap.label('mod+enter')}</Text>
+          </View>
+        </View>
       </View>
     </View>
   );

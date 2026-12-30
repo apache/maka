@@ -5354,5 +5354,6 @@
   "Folders": "Папки",
   "Default: inbox (e.g. projects/wiki)": "По умолчанию: inbox (напр. projects/wiki)",
   "Optional tags (comma-separated)": "Теги (необязательно, через запятую)",
-  "Save and open": "Сохранить и открыть"
+  "Save and open": "Сохранить и открыть",
+  "Note saved, but it could not be opened.": "Заметка сохранена, но открыть её не удалось."
 }

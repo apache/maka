@@ -5354,5 +5354,6 @@
   "Folders": "Cartelle",
   "Default: inbox (e.g. projects/wiki)": "Predefinita: inbox (es. projects/wiki)",
   "Optional tags (comma-separated)": "Tag facoltativi (separati da virgola)",
-  "Save and open": "Salva e apri"
+  "Save and open": "Salva e apri",
+  "Note saved, but it could not be opened.": "Nota salvata, ma non è stato possibile aprirla."
 }

@@ -5354,5 +5354,6 @@
   "Folders": "Dossiers",
   "Default: inbox (e.g. projects/wiki)": "Par défaut : inbox (ex. projects/wiki)",
   "Optional tags (comma-separated)": "Étiquettes facultatives (séparées par des virgules)",
-  "Save and open": "Enregistrer et ouvrir"
+  "Save and open": "Enregistrer et ouvrir",
+  "Note saved, but it could not be opened.": "Note enregistrée, mais impossible de l’ouvrir."
 }

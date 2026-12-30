@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { splitFrontmatter } from '../../shared/noteFrontmatter.ts';
+import { splitFrontmatter, updateFrontmatterTags } from '../../shared/noteFrontmatter.ts';
 
 export const MAX_PREVIEW_CACHE_ENTRIES = 24;
 export const MAX_NOTE_TITLE_LENGTH = 160;
@@ -103,8 +103,48 @@ export function invalidatePreviewCache<T>(
 const VALID_FOLDER_SEGMENT_RE = /^[^\\/:*?"<>|\x00-\x1f\x7f-\x9f]+$/;
 const MAX_NOTE_ID_UTF8_BYTES = 512;
 const MAX_FOLDER_SEGMENT_UTF8_BYTES = 128;
-// Leave room for `/n-<32-char-uuid>` within the Host 512-byte note ID ceiling.
-const MAX_CAPTURE_FOLDER_UTF8_BYTES = 470;
+
+export interface CaptureDraftState {
+  readonly title: string;
+  readonly body: string;
+  readonly folder: string;
+  readonly tags: string;
+}
+
+export function createEmptyCaptureDraft(): CaptureDraftState {
+  return {
+    title: '',
+    body: '',
+    folder: DEFAULT_CAPTURE_FOLDER,
+    tags: '',
+  };
+}
+
+export function hasCaptureDraftContent(draft: CaptureDraftState): boolean {
+  const normalizedFolder = draft.folder.trim().replace(/^\/+|\/+$/g, '');
+  return (
+    draft.title.trim().length > 0 ||
+    draft.body.trim().length > 0 ||
+    draft.tags.trim().length > 0 ||
+    (normalizedFolder.length > 0 && normalizedFolder !== DEFAULT_CAPTURE_FOLDER)
+  );
+}
+
+/**
+ * Seed a fresh plugin-level capture draft with an optional `initialTitle` while
+ * preserving any existing uncommitted draft across launcher blur/reopen cycles.
+ */
+export function resolveInitialCaptureDraft(
+  current: CaptureDraftState,
+  initialTitle?: string,
+): CaptureDraftState {
+  const seededTitle = initialTitle?.trim().slice(0, MAX_NOTE_TITLE_LENGTH) ?? '';
+  if (!seededTitle || hasCaptureDraftContent(current)) return current;
+  return {
+    ...current,
+    title: seededTitle,
+  };
+}
 
 export interface CaptureNoteDraft {
   readonly title: string;
@@ -162,7 +202,7 @@ function utf8ByteLength(input: string): number {
 export function normalizeCaptureFolder(raw: string): { folder: string | null; valid: boolean } {
   const trimmed = raw.trim().replace(/^\/+|\/+$/g, '');
   if (!trimmed) return { folder: null, valid: true };
-  if (utf8ByteLength(trimmed) > MAX_CAPTURE_FOLDER_UTF8_BYTES) {
+  if (utf8ByteLength(trimmed) > MAX_NOTE_ID_UTF8_BYTES) {
     return { folder: null, valid: false };
   }
   const segments = trimmed.split('/');
@@ -186,14 +226,13 @@ export function normalizeCaptureFolder(raw: string): { folder: string | null; va
   return { folder: segments.join('/'), valid: true };
 }
 
-function formatYamlTagScalar(tag: string): string {
-  if (
-    /^[A-Za-z0-9_./-]+$/.test(tag) &&
-    !/^(true|false|null|~|yes|no|on|off|y|n|[+-]?\.inf|\.nan)$/i.test(tag)
-  ) {
-    return tag;
-  }
-  return JSON.stringify(tag);
+function trimBlankEdges(text: string): string {
+  const lines = text.split('\n');
+  let start = 0;
+  while (start < lines.length && lines[start]!.trim().length === 0) start += 1;
+  let end = lines.length;
+  while (end > start && lines[end - 1]!.trim().length === 0) end -= 1;
+  return lines.slice(start, end).join('\n');
 }
 
 function buildCaptureUniqueToken(now?: number, randomSuffix?: string): string {
@@ -222,22 +261,19 @@ export function buildCapturedNotePayload(draft: CaptureNoteDraft): CaptureNotePa
 
   const folder = folderCheck.folder ?? DEFAULT_CAPTURE_FOLDER;
   const tags = parseCaptureTags(draft.tags ?? '');
-  const body = draft.body.replace(/\r\n/g, '\n').trim();
-  const leadingH1Match = /^#\s+([^\n]+)/.exec(body);
+  const normalizedBody = draft.body.replace(/\r\n/g, '\n');
+  const hasBody = normalizedBody.trim().length > 0;
+  const preservedBody = hasBody ? trimBlankEdges(normalizedBody) : '';
+  const leadingH1Match = /^#\s+([^\n]+)/.exec(preservedBody);
   const hasMatchingLeadingH1 =
     leadingH1Match !== null && leadingH1Match[1]!.trim().toLowerCase() === title.toLowerCase();
-  const bodyDoc = body
+  const bodyDoc = hasBody
     ? hasMatchingLeadingH1
-      ? `${body}\n`
-      : `# ${title}\n\n${body}\n`
+      ? `${preservedBody}\n`
+      : `# ${title}\n\n${preservedBody}\n`
     : initialNoteMarkdown(title);
 
-  const frontmatter =
-    tags.length > 0
-      ? `---\ntags:\n${tags.map((tag) => `  - ${formatYamlTagScalar(tag)}`).join('\n')}\n---\n\n`
-      : '';
-
-  const content = `${frontmatter}${bodyDoc}`;
+  const content = tags.length > 0 ? updateFrontmatterTags(bodyDoc, tags) : bodyDoc;
   const token = buildCaptureUniqueToken(draft.now, draft.randomSuffix);
   const id = `${folder}/n-${token}`;
   if (utf8ByteLength(id) > MAX_NOTE_ID_UTF8_BYTES) {
@@ -254,9 +290,16 @@ export function buildCapturedNotePayload(draft: CaptureNoteDraft): CaptureNotePa
   };
 }
 
-/** Extract sorted unique folder names from note summaries. */
-export function collectUniqueNoteFolders(notes: readonly { readonly id: string }[]): string[] {
+/** Extract sorted unique folder names from note summaries and Host-listed folders. */
+export function collectUniqueNoteFolders(
+  notes: readonly { readonly id: string }[],
+  listedFolders: readonly string[] = [],
+): string[] {
   const set = new Set<string>();
+  for (const raw of listedFolders) {
+    const cleaned = raw.trim().replace(/^\/+|\/+$/g, '');
+    if (cleaned) set.add(cleaned);
+  }
   for (const note of notes) {
     const folder = noteFolder(note.id);
     if (folder) set.add(folder);
@@ -264,11 +307,41 @@ export function collectUniqueNoteFolders(notes: readonly { readonly id: string }
   return [...set].sort((a, b) => a.localeCompare(b));
 }
 
-/** Build the ordered folder suggestion list with `inbox` pinned first. */
-export function suggestedCaptureFolders(existingFolders: readonly string[], limit = 4): string[] {
-  const ordered = [
-    DEFAULT_CAPTURE_FOLDER,
-    ...existingFolders.filter((folder) => folder !== DEFAULT_CAPTURE_FOLDER),
-  ];
-  return ordered.slice(0, Math.max(0, limit));
+/**
+ * Build the ordered folder suggestion list with `inbox` pinned first, active folders
+ * ranked by most recent `updatedAt` descending, and empty folders appended alphabetically.
+ */
+export function suggestedCaptureFolders(
+  notes: readonly { readonly id: string; readonly updatedAt?: number }[],
+  listedFolders: readonly string[] = [],
+  limit = 4,
+): string[] {
+  const latestByFolder = new Map<string, number>();
+  const allFolders = new Set<string>();
+  for (const raw of listedFolders) {
+    const cleaned = raw.trim().replace(/^\/+|\/+$/g, '');
+    if (cleaned) allFolders.add(cleaned);
+  }
+  for (const note of notes) {
+    const folder = noteFolder(note.id);
+    if (!folder) continue;
+    allFolders.add(folder);
+    const ts = note.updatedAt ?? 0;
+    const prev = latestByFolder.get(folder);
+    if (prev === undefined || ts > prev) latestByFolder.set(folder, ts);
+  }
+
+  const remaining = [...allFolders].filter((folder) => folder !== DEFAULT_CAPTURE_FOLDER);
+  remaining.sort((a, b) => {
+    const aHas = latestByFolder.has(a);
+    const bHas = latestByFolder.has(b);
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas && bHas) {
+      const diff = latestByFolder.get(b)! - latestByFolder.get(a)!;
+      if (diff !== 0) return diff;
+    }
+    return a.localeCompare(b);
+  });
+
+  return [DEFAULT_CAPTURE_FOLDER, ...remaining].slice(0, Math.max(0, limit));
 }

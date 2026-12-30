@@ -5354,5 +5354,6 @@
   "Folders": "資料夾",
   "Default: inbox (e.g. projects/wiki)": "預設：inbox（例如 projects/wiki）",
   "Optional tags (comma-separated)": "選填標籤（以逗號分隔）",
-  "Save and open": "儲存並開啟"
+  "Save and open": "儲存並開啟",
+  "Note saved, but it could not be opened.": "筆記已儲存，但暫時無法開啟。"
 }

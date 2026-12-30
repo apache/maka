@@ -5354,5 +5354,6 @@
   "Folders": "フォルダ",
   "Default: inbox (e.g. projects/wiki)": "既定: inbox（例: projects/wiki）",
   "Optional tags (comma-separated)": "タグ（任意、カンマ区切り）",
-  "Save and open": "保存して開く"
+  "Save and open": "保存して開く",
+  "Note saved, but it could not be opened.": "ノートは保存されましたが、開けませんでした。"
 }
