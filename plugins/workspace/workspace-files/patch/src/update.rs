@@ -8,7 +8,7 @@ use crate::text_file::Replacement;
 use crate::{PatchError, UpdateChunk, seek_sequence};
 
 pub(crate) fn compute_replacements(
-    original_lines: &[String],
+    original_lines: &[&str],
     path: &str,
     chunks: &[UpdateChunk],
 ) -> std::result::Result<Vec<Replacement>, PatchError> {
