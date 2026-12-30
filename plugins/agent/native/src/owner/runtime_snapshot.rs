@@ -1463,6 +1463,7 @@ mod tests {
                 revision: 1,
                 title: id.into(),
                 session_id: "b1".into(),
+                room: false,
                 session_title: None,
                 home_room_title: None,
                 home_room_session_id: None,

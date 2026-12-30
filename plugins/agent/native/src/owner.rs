@@ -93,6 +93,7 @@ mod remote_image;
 mod roles;
 mod video_view;
 pub use roles::role_model_availability;
+pub(crate) mod dictation_polish;
 mod projects;
 mod queue;
 pub(crate) mod quick_tools_tools;

@@ -43088,6 +43088,40 @@ export const contracts: {
           },
           resources: {},
         },
+        polishDictation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishInput',
+            type: 'object',
+            properties: {
+              rawText: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['rawText'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishResult',
+            type: 'object',
+            properties: {
+              text: {
+                type: 'string',
+              },
+              rawText: {
+                type: 'string',
+              },
+              polished: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['text', 'rawText', 'polished'],
+          },
+          resources: {},
+        },
         predictNextMessage: {
           mode: 'mutation',
           input: {
@@ -92711,6 +92745,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -92761,6 +92798,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',
@@ -95974,6 +96032,16 @@ export const contracts: {
                   },
                 ],
               },
+              polishTarget: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationPolishTargetSummary',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['revision', 'policy', 'choices', 'resolved'],
@@ -95999,6 +96067,9 @@ export const contracts: {
                   },
                   prompt: {
                     type: ['string', 'null'],
+                  },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
                   },
                 },
                 additionalProperties: false,
@@ -96050,6 +96121,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -96221,6 +96313,37 @@ export const contracts: {
                   'ortReady',
                   'blockedReason',
                   'detail',
+                ],
+              },
+              SettingsDictationPolishTargetSummary: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  connectionName: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'connectionId',
+                  'connectionName',
+                  'providerName',
+                  'modelId',
+                  'isLoopback',
                 ],
               },
             },
@@ -101640,6 +101763,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -101690,6 +101816,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',
@@ -105485,6 +105632,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -105535,6 +105685,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',

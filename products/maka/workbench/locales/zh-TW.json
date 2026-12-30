@@ -5326,5 +5326,19 @@
   "Others collaborating in this room ({count})": "房間裡還有 {count} 人正在協作。",
   "Deleting rooms keeps agents outside this selection.": "刪除房間時會保留未選取的 Agent。",
   "Group tasks": "合併任務",
-  "Linked choices": "關聯選擇卡"
+  "Linked choices": "關聯選擇卡",
+  "Post-processing": "轉寫後潤飾",
+  "Polish transcripts": "潤飾轉寫文字",
+  "Polish model": "潤飾模型",
+  "Default model ({model})": "預設模型（{model}）",
+  "Custom dictionary": "自訂詞典",
+  "Each dictionary term can be at most 64 characters.": "每條詞典術語最多 64 個字元。",
+  "You can add up to 200 dictionary terms.": "最多可新增 200 條詞典術語。",
+  "Dictionary terms cannot contain control characters.": "詞典術語不能包含控制字元。",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "選填名稱或術語，會在轉寫前傳送給語音辨識引擎作為提示。",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "目前尚無可用的潤飾模型，將直接保留原始轉寫文字。",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "本機音訊留在裝置上；轉寫文字與自訂詞典會傳送至本機連線 {connection} 進行潤飾。",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "音訊會留在此裝置上，但轉寫文字與完整自訂詞典會傳送至 {connection} 進行潤飾。",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "去除語助詞、整理自我改口、修正專有名詞並補全標點；不可用時會保留原始轉寫。",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "轉寫後套用的首選拼寫（每行一個詞條，最多 {max} 條，每條最多 {maxChars} 個字元）。"
 }

@@ -178,6 +178,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],
     ['dictation-model', 'Model', '语音转写 模型 whisper'],
     ['dictation-local-model', 'Local model', '本地模型 离线模型 whisper qwen3 metal gpu cpu'],
+    ['dictation-polish', 'Post-processing', '润色 去口癖 改口 标点 纠偏 polish post-processing'],
+    [
+      'dictation-polish-dictionary',
+      'Custom dictionary',
+      '词典 术语 专有名词 缩写 dictionary glossary terms',
+    ],
     [
       'dictation-local-assets',
       'Local voice assets',

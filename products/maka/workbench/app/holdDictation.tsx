@@ -290,16 +290,18 @@ function createHoldDictationController() {
       overlayPhase.set('transcribing');
       void (async () => {
         try {
-          const text = await native.finish();
+          const rawText = await native.finish();
           if (token !== sessionToken) return;
-          if (!text.trim()) {
+          if (!rawText.trim()) {
             toast.show({ tone: 'info', message: tr('No speech detected') });
           } else {
-            const inserted = await target.insertText(text, snapshot);
+            // Hold-to-dictate targets arbitrary inputs without guaranteed single-step
+            // undo back to rawText, so insert rawText immediately without blocking.
+            const inserted = await target.insertText(rawText, snapshot);
             if (!inserted) {
               toast.show({
                 tone: 'warning',
-                message: tr('Draft changed. Dictation: {text}', { text }),
+                message: tr('Draft changed. Dictation: {text}', { text: rawText }),
               });
             }
           }

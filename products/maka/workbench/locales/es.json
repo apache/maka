@@ -5326,5 +5326,19 @@
   "Others collaborating in this room ({count})": "Otras personas que colaboran en esta sala ({count})",
   "Deleting rooms keeps agents outside this selection.": "Al eliminar salas, se conservarán los agentes no seleccionados.",
   "Group tasks": "Agrupar tareas",
-  "Linked choices": "Tarjetas de elección vinculadas"
+  "Linked choices": "Tarjetas de elección vinculadas",
+  "Post-processing": "Posprocesamiento",
+  "Polish transcripts": "Pulir transcripciones",
+  "Polish model": "Modelo de pulido",
+  "Default model ({model})": "Modelo predeterminado ({model})",
+  "Custom dictionary": "Diccionario personalizado",
+  "Each dictionary term can be at most 64 characters.": "Cada término del diccionario puede tener como máximo 64 caracteres.",
+  "You can add up to 200 dictionary terms.": "Puedes añadir hasta 200 términos al diccionario.",
+  "Dictionary terms cannot contain control characters.": "Los términos del diccionario no pueden contener caracteres de control.",
+  "Optional names or terms sent to the speech-to-text engine before transcription.": "Nombres o términos opcionales enviados al motor de voz a texto antes de la transcripción.",
+  "No polish model is available yet. Raw transcripts will be kept as-is.": "Aún no hay ningún modelo de pulido disponible. Las transcripciones sin procesar se conservarán tal cual.",
+  "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "El audio en el dispositivo permanece local. Las transcripciones y tu diccionario personalizado se envían a la conexión local {connection}.",
+  "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "El audio permanece en este dispositivo, pero las transcripciones y tu diccionario personalizado se envían a {connection} para su pulido.",
+  "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Elimina muletillas, corrige rectificaciones, ajusta términos y añade puntuación. Si no está disponible, conserva el texto sin procesar.",
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Grafías preferidas aplicadas tras la transcripción (un término por línea, hasta {max} términos, {maxChars} caracteres cada uno)."
 }

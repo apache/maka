@@ -6884,6 +6884,17 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentPendingInteractions;
     };
+    polishDictation: {
+      mode: 'mutation';
+      input: {
+        rawText: string;
+      };
+      output: {
+        text: string;
+        rawText: string;
+        polished: boolean;
+      };
+    };
     predictNextMessage: {
       mode: 'mutation';
       input: {
@@ -8958,6 +8969,7 @@ export interface ServiceMethods {
         choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
         localNative?: SettingsDictationStatusOutput_SettingsDictationLocalNativeStatus | null;
+        polishTarget?: SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary | null;
       };
     };
     listModelShares: {
@@ -13792,6 +13804,13 @@ export interface SettingsAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsAssistantPreferencesOutput_DictationPolishPolicy;
+}
+export interface SettingsAssistantPreferencesOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
@@ -13879,6 +13898,13 @@ export interface SettingsDictationStatusOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsDictationStatusOutput_DictationPolishPolicy;
+}
+export interface SettingsDictationStatusOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsDictationStatusOutput_SettingsDictationChoice {
   name: string;
@@ -13917,6 +13943,14 @@ export interface SettingsDictationStatusOutput_SettingsDictationLocalNativeStatu
   ortReady: boolean;
   blockedReason: string | null;
   detail: string | null;
+}
+export interface SettingsDictationStatusOutput_SettingsDictationPolishTargetSummary {
+  connectionId: string;
+  connectionName: string;
+  providerName: string;
+  modelId: string;
+  isLoopback: boolean;
+  endpointHost?: string | null;
 }
 export interface SettingsListModelSharesOutput_ModelShareSummary {
   shareId: string;
@@ -14514,6 +14548,13 @@ export interface SettingsWatchAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: SettingsWatchAssistantPreferencesOutput_DictationPolishPolicy;
+}
+export interface SettingsWatchAssistantPreferencesOutput_DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsWatchModelSharesOutput_ModelShareSummary {
   shareId: string;

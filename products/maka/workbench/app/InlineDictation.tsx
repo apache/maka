@@ -39,7 +39,13 @@ import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/co
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
-import { dictateIntoDraft, speechEndpoint } from './composerDictation';
+import {
+  applyPolishedSpan,
+  createPolishEpochTracker,
+  dictateIntoDraft,
+  shouldPolishDictationOnFinish,
+  speechEndpoint,
+} from './composerDictation';
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
@@ -59,6 +65,7 @@ type Attachment = {
 };
 type Phase = 'idle' | 'starting' | 'recording' | 'paused' | 'upload' | 'retry' | 'insert';
 const sessions = new Map<string, ReturnType<typeof controller>>();
+const polishEpochs = createPolishEpochTracker();
 const authorizing = signal(false);
 
 const NATIVE_DICTATION_ERROR_KEYS = {
@@ -156,6 +163,7 @@ function controller(id: string, open: () => Recording) {
     timer = undefined;
   };
   const cancel = () => {
+    polishEpochs.bump(id);
     streamGeneration += 1;
     stopTimer();
     recorder?.cancel();
@@ -227,7 +235,10 @@ function controller(id: string, open: () => Recording) {
     },
     detach() {
       view = null;
-      if (!['upload', 'retry', 'insert'].includes(phase())) cancel();
+      if (!['upload', 'retry', 'insert'].includes(phase())) {
+        cancel();
+        polishEpochs.clear(id);
+      }
     },
     async start() {
       if (
@@ -245,6 +256,7 @@ function controller(id: string, open: () => Recording) {
         view.error(localizeDictationError(reason));
         return;
       }
+      polishEpochs.bump(id);
       recorder = native;
       sessions.set(id, api);
       sendOnFinish = false;
@@ -339,31 +351,61 @@ function controller(id: string, open: () => Recording) {
       const original = view;
       const quotes = original?.quotes?.();
       try {
-        const text = await native.finish();
+        const rawText = await native.finish();
         if (recorder !== native) return;
-        if (!text.trim()) {
+        if (!rawText.trim()) {
           cancel();
           view?.error(tr('No speech detected'));
           return;
         }
-        pendingText.set(text);
+        pendingText.set(rawText);
         const editor = original?.editor();
+        const stillLive = () =>
+          original !== null && original === view && original.active() && recorder === native;
         if (editor && original && original === view && original.active()) {
+          const insertRange = { ...range };
+          const expectedBefore = expected;
           const result = await dictateIntoDraft(
             editor,
-            expected,
-            range,
-            async () => text,
-            () => original === view && original.active() && recorder === native,
+            expectedBefore,
+            insertRange,
+            async () => rawText,
+            stillLive,
           );
           if (recorder !== native) return;
           if (!result && original === view && original.active()) {
-            const message = expected.slice(0, range.start) + text + expected.slice(range.end);
+            const message =
+              expectedBefore.slice(0, insertRange.start) +
+              rawText +
+              expectedBefore.slice(insertRange.end);
             cancel();
-            if (send && original.quotes?.() === quotes) original.send(message, expected);
+            if (send) {
+              if (original.quotes?.() === quotes) original.send(message, expectedBefore);
+              return;
+            }
+            if (!shouldPolishDictationOnFinish(send, editor.undoableReplace === true)) {
+              return;
+            }
+            const epoch = polishEpochs.bump(id);
+            // Apply post-processing asynchronously as a second undoable edit so rawText
+            // lands immediately (zero loss) and Cmd+Z reverts cleanly to rawText.
+            void dictationPreferences.polishTranscript(rawText).then((polished) => {
+              if (!polishEpochs.isCurrent(id, epoch)) return;
+              if (!polished.polished || polished.text === rawText) return;
+              void applyPolishedSpan(
+                editor,
+                expectedBefore,
+                insertRange,
+                rawText,
+                polished.text,
+                () => polishEpochs.isCurrent(id, epoch) && original === view && original.active(),
+              ).catch(() => {});
+            });
             return;
           }
         }
+        // Manual confirmation keeps the raw transcript verbatim in pendingText
+        // so the only copy of rawText is never overwritten in place.
         phase.set('insert');
       } catch (reason) {
         if (recorder === native) {
@@ -393,11 +435,14 @@ function controller(id: string, open: () => Recording) {
       if (!view?.active() || phase() !== 'insert') return;
       const editor = view.editor();
       if (!editor) return;
+      // Invalidate any in-flight background polish so manual confirmation cannot be overwritten.
+      polishEpochs.bump(id);
+      const textToInsert = pendingText();
       const result = await dictateIntoDraft(
         editor,
         view.draft(),
         view.selection(),
-        async () => pendingText(),
+        async () => textToInsert,
         () => !!view?.active(),
       );
       if (!result) cancel();
