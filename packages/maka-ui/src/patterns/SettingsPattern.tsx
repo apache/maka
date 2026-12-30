@@ -34,7 +34,6 @@ import {
 import {
   resolvePatternSurfacePalette,
   resolveSettingsDirtyBarRecipe,
-  toControlSurface,
   toFeedbackSurface,
   type PatternSurface,
 } from './recipes.ts';
@@ -189,7 +188,7 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
           </View>
         </If>
 
-        <If when={Boolean(props.error)}>
+        <If when={Boolean(props.error) && !props.leavePromptOpen}>
           <Callout
             tone="danger"
             surface={toFeedbackSurface(surface())}
@@ -245,7 +244,7 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
             <View
               style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 160 }}
             >
-              <StatusDot tone="warning" />
+              <StatusDot tone="warning" surface={surface()} color={dirtyBar().dotColor} />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text
                   style={{
@@ -296,7 +295,6 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
                 label={props.leaveStayLabel ?? 'Keep editing'}
                 emphasis="default"
                 tone="neutral"
-                surface={toControlSurface(surface())}
                 autoFocus
                 ref={(node) => {
                   stayButtonRef = node;
@@ -310,7 +308,6 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
                   label={props.leaveDiscardLabel ?? 'Discard changes'}
                   emphasis={props.onSaveAndLeave ? 'subtle' : 'primary'}
                   tone="danger"
-                  surface={toControlSurface(surface())}
                   disabled={Boolean(props.saving)}
                   testID={
                     props.leaveDialogTestID ? `${props.leaveDialogTestID}-discard` : undefined
@@ -323,7 +320,6 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
                   label={props.leaveSaveLabel ?? 'Save and leave'}
                   emphasis="primary"
                   tone="neutral"
-                  surface={toControlSurface(surface())}
                   loading={Boolean(props.saving)}
                   testID={props.leaveDialogTestID ? `${props.leaveDialogTestID}-save` : undefined}
                   onPress={() => props.onSaveAndLeave?.()}
@@ -332,7 +328,19 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
             </>
           }
         >
-          <View />
+          <View style={{ gap: 10 }}>
+            <If when={Boolean(props.error)}>
+              <Callout
+                testID={props.leaveDialogTestID ? `${props.leaveDialogTestID}-error` : undefined}
+                tone="danger"
+                surface="panel"
+                title={props.rolledBack ? 'Previous setting restored' : 'Could not save setting'}
+                message={props.error!}
+                detail={props.rolledBack ? props.rolledBackMessage : undefined}
+                onDismiss={props.onDismissError}
+              />
+            </If>
+          </View>
         </ModalDialog>
       </View>
     </TaskPatternScope>

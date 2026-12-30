@@ -33,8 +33,10 @@ import {
   presetLooks,
   resolveTheme,
   SettingsPattern,
+  PatternActionBar,
   SinglePrimaryCtaError,
   TaskPatternPolicyProvider,
+  TaskPatternScope,
   UI_RUNTIME_CONTRACT_VERSION,
 } from '@maka-agent/ui';
 import type { UiToolkit } from '@maka-agent/plugin-sdk';
@@ -119,13 +121,22 @@ mount(() => {
   const archived = signal(false);
   const deleteCount = signal(0);
 
-  // 6. CollectionPattern
+  // 6. CollectionPattern (with refresh error toggle)
   const activeFilter = signal('all');
+  const collectionRefreshError = signal<string | null>('Refresh timed out');
   const allItems = [
     { id: '1', title: 'Alpha task', group: 'active' },
     { id: '2', title: 'Beta task', group: 'active' },
     { id: '3', title: 'Gamma task', group: 'done' },
   ] as const;
+
+  // 7. P2-1 local demote override under throw policy + sibling bar reactive handoff
+  const localDemoteViolations = signal(0);
+  const showPrimaryBar1 = signal(true);
+  const siblingViolations = signal(0);
+
+  // 8. P2-6 vague destructive confirmLabel detection
+  const vagueLabelCaught = signal('none');
   const filteredItems = () => {
     const f = activeFilter();
     if (f === 'all') return allItems;
@@ -217,6 +228,9 @@ mount(() => {
           onRollback={() => settingsCtrl.rollback()}
           onCancelLeave={() => settingsCtrl.cancelLeave()}
           onConfirmLeave={() => settingsCtrl.confirmLeave()}
+          onSaveAndLeave={() => {
+            void settingsCtrl.saveAndLeave();
+          }}
         >
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Text testID="settings-value">{`draft:${settingsState().value}`}</Text>
@@ -280,12 +294,14 @@ mount(() => {
         />
         <Text testID="deleted-state">{`deleted:${deleteCount()}`}</Text>
 
-        {/* 5. CollectionPattern (filter + tabular-nums count + filtered-empty) */}
+        {/* 5. CollectionPattern (filter + tabular-nums count + filtered-empty + refresh error) */}
         <CollectionPattern
           testID="collection-pattern"
           title="Tasks"
           totalCount={allItems.length}
           filteredCount={filteredItems().length}
+          error={collectionRefreshError()}
+          onRetry={() => collectionRefreshError.set(null)}
           activeFilterId={activeFilter()}
           hasActiveFilter={activeFilter() !== 'all'}
           filters={[
@@ -329,6 +345,58 @@ mount(() => {
           detail="https://docs.example.com"
           meta="1.2s"
         />
+
+        {/* P2-1: local primaryCtaPolicy="demote" overrides parent "throw" + multi-bar reactive handoff */}
+        <TaskPatternPolicyProvider primaryCtaPolicy="throw">
+          <TaskPatternScope pattern="OverrideTest">
+            <PatternActionBar
+              primaryCtaPolicy="demote"
+              onPrimaryCtaViolation={() => localDemoteViolations.set(localDemoteViolations() + 1)}
+              actions={[
+                { id: 'p1', label: 'Primary A', emphasis: 'primary', onPress: () => {} },
+                { id: 'p2', label: 'Primary B', emphasis: 'primary', onPress: () => {} },
+              ]}
+            />
+          </TaskPatternScope>
+        </TaskPatternPolicyProvider>
+        <Text testID="local-demote-count">{`localDemote:${localDemoteViolations()}`}</Text>
+
+        <TaskPatternScope
+          pattern="SiblingHandoff"
+          onPrimaryCtaViolation={() => siblingViolations.set(siblingViolations() + 1)}
+        >
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <If when={showPrimaryBar1()}>
+              <PatternActionBar
+                actions={[
+                  { id: 'b1', label: 'Bar 1 Primary', emphasis: 'primary', onPress: () => {} },
+                ]}
+              />
+            </If>
+            <PatternActionBar
+              actions={[
+                { id: 'b2', label: 'Bar 2 Primary', emphasis: 'primary', onPress: () => {} },
+              ]}
+            />
+            <Button
+              testID="unmount-bar1-btn"
+              label="Unmount bar 1"
+              onPress={() => showPrimaryBar1.set(false)}
+            />
+          </View>
+        </TaskPatternScope>
+        <Text testID="sibling-violations">{`siblingViolations:${siblingViolations()}`}</Text>
+
+        {/* P2-6: vague confirmLabel detection */}
+        <DestructiveActionPattern
+          testID="vague-confirm-pattern"
+          path="confirm"
+          triggerLabel="Purge cache"
+          confirmLabel="OK"
+          onVagueConfirmLabel={(label) => vagueLabelCaught.set(`vague:${label}`)}
+          onExecute={() => {}}
+        />
+        <Text testID="vague-label-caught">{vagueLabelCaught()}</Text>
       </View>
     </MakaUiProvider>
   );

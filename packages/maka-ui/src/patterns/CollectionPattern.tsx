@@ -20,7 +20,7 @@
 import { Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
-import { EmptyState } from '../components/Feedback.tsx';
+import { Callout, EmptyState } from '../components/Feedback.tsx';
 import { Pill } from '../components/Indicators.tsx';
 import { Surface } from '../components/Surface.tsx';
 import { TextField } from '../components/TextField.tsx';
@@ -267,16 +267,26 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
         </If>
 
         <If when={viewState() === 'empty'}>
-          <EmptyState
-            testID={props.testID ? `${props.testID}-empty` : undefined}
-            tone="neutral"
-            compact={props.compact}
-            surface={toFeedbackSurface(surface())}
-            icon={props.emptyIcon}
-            title={props.emptyTitle ?? 'No items yet'}
-            description={props.emptyDescription}
-            actions={props.emptyAction ? [props.emptyAction] : undefined}
-          />
+          <View style={{ alignItems: 'center', gap: 10 }}>
+            <EmptyState
+              testID={props.testID ? `${props.testID}-empty` : undefined}
+              tone="neutral"
+              compact={props.compact}
+              surface={toFeedbackSurface(surface())}
+              icon={props.emptyIcon}
+              title={props.emptyTitle ?? 'No items yet'}
+              description={props.emptyDescription}
+            />
+            <If when={props.emptyAction !== undefined}>
+              <PatternActionBar
+                pattern="CollectionPattern"
+                surface={surface()}
+                align="start"
+                actions={props.emptyAction ? [props.emptyAction] : []}
+                testID={props.testID ? `${props.testID}-empty-actions` : undefined}
+              />
+            </If>
+          </View>
         </If>
 
         <If when={viewState() === 'filtered-empty'}>
@@ -293,6 +303,26 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
             actions={
               props.onClearFilters
                 ? [{ label: 'Clear filters', emphasis: 'default', onPress: props.onClearFilters }]
+                : undefined
+            }
+          />
+        </If>
+
+        <If when={Boolean(props.error) && props.totalCount > 0}>
+          <Callout
+            testID={props.testID ? `${props.testID}-refresh-error` : undefined}
+            tone="danger"
+            surface={toFeedbackSurface(surface())}
+            title="Could not refresh items"
+            message={props.error!}
+            action={
+              props.onRetry
+                ? {
+                    label: 'Retry',
+                    emphasis: 'default',
+                    tone: 'danger',
+                    onPress: props.onRetry,
+                  }
                 : undefined
             }
           />

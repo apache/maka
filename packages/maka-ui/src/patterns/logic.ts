@@ -183,8 +183,16 @@ export type PrimaryCtaSlotClaim = {
 export type PrimaryCtaTracker = {
   readonly pattern: string;
   readonly policy: SinglePrimaryCtaPolicy;
-  readonly claim: (slotId: string, label: string, emphasis: ButtonEmphasis) => PrimaryCtaSlotClaim;
-  readonly reportViolation: (violation: SinglePrimaryCtaViolation) => void;
+  readonly claim: (
+    slotId: string,
+    label: string,
+    emphasis: ButtonEmphasis,
+    policyOverride?: SinglePrimaryCtaPolicy,
+  ) => PrimaryCtaSlotClaim;
+  readonly reportViolation: (
+    violation: SinglePrimaryCtaViolation,
+    policyOverride?: SinglePrimaryCtaPolicy,
+  ) => void;
   readonly release: (slotId: string) => void;
   readonly owner: () => { readonly slotId: string; readonly label: string } | null;
   readonly violations: () => readonly SinglePrimaryCtaViolation[];
@@ -198,6 +206,7 @@ export function createPrimaryCtaTracker(options: {
   readonly pattern: string;
   readonly policy?: SinglePrimaryCtaPolicy;
   readonly onViolation?: (violation: SinglePrimaryCtaViolation) => void;
+  readonly onOwnerChange?: () => void;
 }): PrimaryCtaTracker {
   const policy = options.policy ?? 'demote';
   let ownerSlot: { readonly slotId: string; readonly label: string } | null = null;
@@ -206,10 +215,28 @@ export function createPrimaryCtaTracker(options: {
   const release = (slotId: string) => {
     if (ownerSlot?.slotId === slotId) {
       ownerSlot = null;
+      options.onOwnerChange?.();
     }
   };
 
-  const claim = (slotId: string, label: string, emphasis: ButtonEmphasis): PrimaryCtaSlotClaim => {
+  const reportViolation = (
+    violation: SinglePrimaryCtaViolation,
+    policyOverride?: SinglePrimaryCtaPolicy,
+  ) => {
+    const effectivePolicy = policyOverride ?? policy;
+    recordedViolations.push(violation);
+    options.onViolation?.(violation);
+    if (effectivePolicy === 'throw') {
+      throw new SinglePrimaryCtaError(violation);
+    }
+  };
+
+  const claim = (
+    slotId: string,
+    label: string,
+    emphasis: ButtonEmphasis,
+    policyOverride?: SinglePrimaryCtaPolicy,
+  ): PrimaryCtaSlotClaim => {
     if (emphasis !== 'primary') {
       release(slotId);
       return {
@@ -238,21 +265,13 @@ export function createPrimaryCtaTracker(options: {
       duplicateLabel: label,
       message: `Single Primary CTA violation in ${options.pattern}: primary slot already owned by "${ownerSlot.label}", cannot also promote "${label}" to emphasis="primary".`,
     };
-    reportViolation(violation);
+    reportViolation(violation, policyOverride);
     return {
       allowed: false,
       effectiveEmphasis: 'default',
       violation,
       release: () => release(slotId),
     };
-  };
-
-  const reportViolation = (violation: SinglePrimaryCtaViolation) => {
-    recordedViolations.push(violation);
-    options.onViolation?.(violation);
-    if (policy === 'throw') {
-      throw new SinglePrimaryCtaError(violation);
-    }
   };
 
   return {
@@ -337,11 +356,13 @@ export function createSettingsController<T>(
   let committed = options.initialValue;
   let current = options.initialValue;
   let saving = false;
+  let saveInFlight = false;
   let error: string | null = null;
   let rolledBack = false;
   let leavePromptOpen = false;
   let pendingLeaveProceed: (() => void) | null = null;
   let generation = 0;
+  let draftVersion = 0;
 
   const isDirty = () => options.mode === 'draft' && !equals(current, committed);
 
@@ -362,6 +383,7 @@ export function createSettingsController<T>(
     rolledBack = false;
     error = null;
     if (options.mode === 'draft') {
+      draftVersion++;
       current = next;
       emit();
       return true;
@@ -369,6 +391,7 @@ export function createSettingsController<T>(
 
     const previous = committed;
     const opGen = ++generation;
+    draftVersion++;
     current = next;
     saving = true;
     emit();
@@ -398,10 +421,13 @@ export function createSettingsController<T>(
 
   const save = async (): Promise<boolean> => {
     if (options.mode !== 'draft') return true;
+    if (saveInFlight) return false;
     if (!isDirty()) return true;
-    const draft = current;
+    const savedDraft = current;
+    const savedDraftVersion = draftVersion;
     const previous = committed;
     const opGen = ++generation;
+    saveInFlight = true;
     saving = true;
     error = null;
     rolledBack = false;
@@ -409,20 +435,24 @@ export function createSettingsController<T>(
 
     try {
       const handler = options.onSave ?? options.onApply;
-      await handler?.(draft, previous);
+      await handler?.(savedDraft, previous);
       if (opGen !== generation) return false;
-      committed = draft;
-      current = draft;
+      saveInFlight = false;
       saving = false;
+      committed = savedDraft;
+      if (draftVersion === savedDraftVersion) {
+        current = savedDraft;
+      }
       error = null;
       rolledBack = false;
       emit();
       return true;
     } catch (reason) {
       if (opGen !== generation) return false;
+      saveInFlight = false;
       saving = false;
       error = formatError(reason, 'Could not save changes.');
-      if (options.rollbackOnSaveFailure) {
+      if (options.rollbackOnSaveFailure && draftVersion === savedDraftVersion) {
         current = previous;
         rolledBack = true;
       }
@@ -433,6 +463,8 @@ export function createSettingsController<T>(
 
   const discard = () => {
     generation++;
+    draftVersion++;
+    saveInFlight = false;
     current = committed;
     saving = false;
     error = null;
@@ -444,6 +476,8 @@ export function createSettingsController<T>(
 
   const rollback = () => {
     generation++;
+    draftVersion++;
+    saveInFlight = false;
     current = committed;
     saving = false;
     rolledBack = true;
@@ -458,9 +492,21 @@ export function createSettingsController<T>(
   };
 
   const syncCommitted = (next: T) => {
+    if (options.mode === 'instant') {
+      generation++;
+      draftVersion++;
+      committed = next;
+      current = next;
+      saving = false;
+      error = null;
+      rolledBack = false;
+      emit();
+      return;
+    }
     const wasDirty = isDirty();
     committed = next;
-    if (!wasDirty) {
+    if (!wasDirty && !saveInFlight) {
+      draftVersion++;
       current = next;
     }
     emit();
@@ -479,6 +525,10 @@ export function createSettingsController<T>(
 
   const confirmLeave = () => {
     const proceed = pendingLeaveProceed;
+    generation++;
+    draftVersion++;
+    saveInFlight = false;
+    saving = false;
     current = committed;
     error = null;
     rolledBack = false;
@@ -491,6 +541,7 @@ export function createSettingsController<T>(
   const saveAndLeave = async (): Promise<boolean> => {
     const ok = await save();
     if (!ok) return false;
+    if (isDirty() || !leavePromptOpen) return false;
     const proceed = pendingLeaveProceed;
     leavePromptOpen = false;
     pendingLeaveProceed = null;
@@ -577,6 +628,10 @@ export function resolveNextChoiceIndex(
         ? -1
         : 0;
   if (step === 0) return currentIndex;
+
+  if (currentIndex < 0 || currentIndex >= count) {
+    return step > 0 ? firstEnabled() : lastEnabled();
+  }
 
   let index = currentIndex;
   for (let tried = 0; tried < count; tried++) {
@@ -824,6 +879,7 @@ export function createDestructiveActionController(
   let undoOpen = false;
   let executing = false;
   let undoing = false;
+  let disposed = false;
   let error: string | null = null;
   let undoTimer: DelayedLoadingTimerHandle | null = null;
 
@@ -836,7 +892,10 @@ export function createDestructiveActionController(
     error,
   });
 
-  const emit = () => options.onChange?.(snapshot());
+  const emit = () => {
+    if (disposed) return;
+    options.onChange?.(snapshot());
+  };
 
   const clearUndoTimer = () => {
     if (undoTimer !== null) {
@@ -847,19 +906,20 @@ export function createDestructiveActionController(
 
   const finalizeUndo = () => {
     clearUndoTimer();
-    if (!undoOpen) return;
+    if (disposed || !undoOpen) return;
     undoOpen = false;
     emit();
     options.onCommit?.();
   };
 
   const execute = async (): Promise<boolean> => {
-    if (executing) return false;
+    if (disposed || executing) return false;
     executing = true;
     error = null;
     emit();
     try {
       await options.onExecute();
+      if (disposed) return false;
       executing = false;
       confirmOpen = false;
       if (options.path === 'undo') {
@@ -868,6 +928,7 @@ export function createDestructiveActionController(
         if (undoDurationMs > 0) {
           undoTimer = schedule(() => {
             undoTimer = null;
+            if (disposed) return;
             finalizeUndo();
           }, undoDurationMs);
         }
@@ -875,6 +936,7 @@ export function createDestructiveActionController(
       emit();
       return true;
     } catch (reason) {
+      if (disposed) return false;
       executing = false;
       error = formatError(reason, 'Action could not be completed.');
       emit();
@@ -883,7 +945,7 @@ export function createDestructiveActionController(
   };
 
   const trigger = async (): Promise<boolean> => {
-    if (executing || undoing) return false;
+    if (disposed || executing || undoing) return false;
     error = null;
     if (options.path === 'confirm') {
       confirmOpen = true;
@@ -894,30 +956,32 @@ export function createDestructiveActionController(
   };
 
   const confirm = async (): Promise<boolean> => {
-    if (options.path !== 'confirm' || !confirmOpen) return false;
+    if (disposed || options.path !== 'confirm' || !confirmOpen) return false;
     return execute();
   };
 
   const cancelConfirm = () => {
-    if (executing) return;
+    if (disposed || executing) return;
     confirmOpen = false;
     error = null;
     emit();
   };
 
   const undo = async (): Promise<boolean> => {
-    if (options.path !== 'undo' || !undoOpen || undoing) return false;
+    if (disposed || options.path !== 'undo' || !undoOpen || undoing) return false;
     clearUndoTimer();
     undoing = true;
     error = null;
     emit();
     try {
       await options.onUndo?.();
+      if (disposed) return false;
       undoing = false;
       undoOpen = false;
       emit();
       return true;
     } catch (reason) {
+      if (disposed) return false;
       undoing = false;
       error = formatError(reason, 'Could not undo change.');
       emit();
@@ -928,12 +992,15 @@ export function createDestructiveActionController(
   const dismissUndo = () => finalizeUndo();
 
   const dismissError = () => {
-    if (error === null) return;
+    if (disposed || error === null) return;
     error = null;
     emit();
   };
 
-  const dispose = () => clearUndoTimer();
+  const dispose = () => {
+    disposed = true;
+    clearUndoTimer();
+  };
 
   return {
     snapshot,

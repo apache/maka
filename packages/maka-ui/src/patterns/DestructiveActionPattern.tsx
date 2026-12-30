@@ -17,15 +17,16 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, View, type JSX, type ViewRef, type ViewStyle } from 'nsh';
+import { cleanup, effect, signal, Text, View, type JSX, type ViewRef, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button, IconButton } from '../components/Button.tsx';
 import { Callout } from '../components/Feedback.tsx';
 import { ModalDialog } from '../components/ModalDialog.tsx';
-import { TaskPatternScope } from './actionScope.tsx';
+import { TaskPatternScope, useTaskPatternPolicy } from './actionScope.tsx';
 import {
   createDestructiveActionController,
+  isConcreteDestructiveVerb,
   type DestructivePath,
   type SinglePrimaryCtaPolicy,
   type SinglePrimaryCtaViolation,
@@ -77,6 +78,8 @@ export type DestructiveActionPatternProps = {
   readonly undoOpen?: boolean;
   readonly primaryCtaPolicy?: SinglePrimaryCtaPolicy;
   readonly onPrimaryCtaViolation?: (violation: SinglePrimaryCtaViolation) => void;
+  /** Invoked when a `path="confirm"` CTA uses a vague label like "OK", "Yes", or "Confirm". */
+  readonly onVagueConfirmLabel?: (label: string) => void;
   readonly testID?: string;
   readonly triggerTestID?: string;
   readonly dialogTestID?: string;
@@ -130,7 +133,28 @@ export function DestructiveActionPattern(props: DestructiveActionPatternProps): 
     props.confirmOpen !== undefined ? props.confirmOpen : snap().confirmOpen;
   const isUndoOpen = () => (props.undoOpen !== undefined ? props.undoOpen : snap().undoOpen);
 
+  const inheritedPolicy = useTaskPatternPolicy();
   const confirmVerb = () => props.confirmLabel ?? props.triggerLabel;
+  const warnedVagueLabels = new Set<string>();
+
+  effect(() => {
+    if (props.path !== 'confirm') return;
+    const verb = confirmVerb();
+    if (isConcreteDestructiveVerb(verb)) return;
+    const policy = props.primaryCtaPolicy ?? inheritedPolicy.primaryCtaPolicy;
+    props.onVagueConfirmLabel?.(verb);
+    if (policy === 'throw') {
+      throw new Error(
+        `DestructiveActionPattern requires a concrete action verb for confirmLabel, got "${verb}".`,
+      );
+    }
+    if (!warnedVagueLabels.has(verb)) {
+      warnedVagueLabels.add(verb);
+      console.warn(
+        `DestructiveActionPattern: confirmLabel "${verb}" is too vague; use a concrete verb such as "Delete workspace".`,
+      );
+    }
+  });
 
   return (
     <TaskPatternScope

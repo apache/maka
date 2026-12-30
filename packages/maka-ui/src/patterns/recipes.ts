@@ -33,6 +33,7 @@ import {
   resolveOnSolidColor,
   resolveOpaqueLayer,
   resolveReadableToneAcross,
+  resolveStatusDotColor,
   resolveSurfaceStyle,
   type ControlSurface,
 } from '../components/recipes.ts';
@@ -529,6 +530,7 @@ export function resolveInspectorRecipe(
 export type AgentActivityRecipe = {
   readonly status: AgentActivityStatus;
   readonly dotTone: ReturnType<typeof resolveAgentActivityMeta>['dotTone'];
+  readonly dotColor: string;
   readonly dotSize: number;
   readonly dotRadius: number;
   readonly dotRing: boolean;
@@ -612,9 +614,12 @@ export function resolveAgentActivityRecipe(
         ? resolveOpaqueLayer(withAlpha(theme.colors.warning, bgDark ? 0.35 : 0.28), backdrop)
         : palette.borderColor;
 
+  const dotColor = resolveStatusDotColor(theme, meta.dotTone, surface, tintedBg);
+
   return {
     status: options.status,
     dotTone: meta.dotTone,
+    dotColor,
     dotSize: STATUS_DOT_SIZE,
     dotRadius: STATUS_DOT_RADIUS,
     dotRing: meta.dotRing,

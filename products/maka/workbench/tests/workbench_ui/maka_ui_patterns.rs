@@ -94,14 +94,17 @@ fn task_patterns_enforce_invariants_and_interactive_flows_in_quickjs() {
 
     app.press("id:settings-leave-btn").unwrap();
     app.wait_for("id:settings-leave-dialog").unwrap();
+    // P1-2: saveAndLeave failure keeps dialog open and renders error Callout inside the dialog!
+    app.press("id:settings-leave-dialog-save").unwrap();
+    app.wait_for("id:settings-leave-dialog-error").unwrap();
+    assert!(app.shows("Validation rejected"));
+    assert!(app.screen().matches("id:settings-leave-dialog").unwrap());
     app.press("id:settings-leave-dialog-stay").unwrap();
     app.run_for(Duration::from_millis(50)).unwrap();
     assert!(!app.screen().matches("id:settings-leave-dialog").unwrap());
     assert!(app.shows("left:0"));
     assert!(app.shows("draft:beta"));
 
-    app.press("id:settings-dirty-bar-save").unwrap();
-    app.wait_for("Validation rejected").unwrap();
     app.press("Revert changes").unwrap();
     app.wait_for("text:draft:alpha").unwrap();
     assert!(!app.screen().matches("id:settings-dirty-bar").unwrap());
@@ -134,7 +137,7 @@ fn task_patterns_enforce_invariants_and_interactive_flows_in_quickjs() {
     app.wait_for("Upload timed out").unwrap();
     // Advance past 500ms min-hold so retry button is ready, then retry in-place.
     app.run_for(Duration::from_millis(500)).unwrap();
-    app.press("Retry").unwrap();
+    app.press("id:async-pattern-error >> Retry").unwrap();
     app.run_for(Duration::from_millis(400)).unwrap();
     app.wait_for("text:async:succeeded").unwrap();
     assert!(app.shows("async:succeeded"));
@@ -171,7 +174,21 @@ fn task_patterns_enforce_invariants_and_interactive_flows_in_quickjs() {
     app.wait_for("text:deleted:1").unwrap();
     assert!(!app.screen().matches("id:confirm-pattern-dialog").unwrap());
 
-    // 7. CollectionPattern: filter chips update tabular count & filtered-empty EmptyState.
+    // 7. CollectionPattern: non-destructive inline refresh error when totalCount > 0, retry clears it, then filter chips.
+    assert!(
+        app.screen()
+            .matches("id:collection-pattern-refresh-error")
+            .unwrap()
+    );
+    assert!(app.shows("Refresh timed out"));
+    app.press("id:collection-pattern-refresh-error >> Retry")
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:collection-pattern-refresh-error")
+            .unwrap()
+    );
     assert!(app.shows("3"));
     app.press("id:collection-pattern-filter-done").unwrap();
     app.wait_for("1 / 3").unwrap();

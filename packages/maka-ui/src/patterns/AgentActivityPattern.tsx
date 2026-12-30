@@ -123,6 +123,8 @@ export function AgentActivityPattern(props: AgentActivityPatternProps): JSX.Elem
               <StatusDot
                 testID={props.dotTestID ?? (props.testID ? `${props.testID}-dot` : undefined)}
                 tone={recipe().dotTone}
+                surface={surface()}
+                color={recipe().dotColor}
                 ring={recipe().dotRing}
                 accessibilityLabel={labelText()}
               />

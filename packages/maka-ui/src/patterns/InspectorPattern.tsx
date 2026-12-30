@@ -99,7 +99,7 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <If when={props.statusTone !== undefined}>
-                  <StatusDot tone={props.statusTone} />
+                  <StatusDot tone={props.statusTone} surface={surface()} />
                 </If>
                 <Text
                   role="header"
@@ -148,7 +148,7 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
               />
             </If>
           </View>
-          <Divider />
+          <Divider surface={surface()} />
         </View>
 
         <If when={visibleGroups().length > 0}>
@@ -156,19 +156,35 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
             <Each of={visibleGroups()} key={(group) => group.id}>
               {(group) => (
                 <View style={{ gap: 6 }}>
-                  <If when={surface() === 'canvas' && Boolean(group().title)}>
-                    <Text
-                      role="header"
-                      style={{
-                        fontSize: labelSize(),
-                        lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
-                        fontWeight: FONT_WEIGHTS.medium,
-                        color: recipe().subtitleColor,
-                        paddingHorizontal: 4,
-                      }}
-                    >
-                      {group().title}
-                    </Text>
+                  <If
+                    when={surface() === 'canvas' && Boolean(group().title || group().description)}
+                  >
+                    <View style={{ gap: 2, paddingHorizontal: 4 }}>
+                      <If when={Boolean(group().title)}>
+                        <Text
+                          role="header"
+                          style={{
+                            fontSize: labelSize(),
+                            lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: recipe().subtitleColor,
+                          }}
+                        >
+                          {group().title}
+                        </Text>
+                      </If>
+                      <If when={Boolean(group().description)}>
+                        <Text
+                          style={{
+                            fontSize: subSize(),
+                            lineHeight: proportionalLineHeight(subSize(), theme().terminal),
+                            color: recipe().subtitleColor,
+                          }}
+                        >
+                          {group().description}
+                        </Text>
+                      </If>
+                    </View>
                   </If>
                   <Section
                     title={surface() === 'canvas' ? undefined : group().title}
@@ -230,7 +246,7 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
                               </Text>
                             </View>
                             <If when={idx() < group().items.length - 1}>
-                              <Divider inset={theme().terminal ? 0 : 12} />
+                              <Divider surface={surface()} inset={theme().terminal ? 0 : 12} />
                             </If>
                           </View>
                         )}
@@ -247,7 +263,7 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
 
         <If when={Boolean(props.actions && props.actions.length > 0)}>
           <View style={{ gap: 10 }}>
-            <Divider />
+            <Divider surface={surface()} />
             <PatternActionBar
               pattern="InspectorPattern"
               surface={surface()}

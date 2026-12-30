@@ -294,6 +294,13 @@ export function resolveButtonRecipe(
     }
 
     const fg = primaryDisabledTerminal ? c.muted : c.onAction;
+    const primaryBg = primaryDisabledTerminal ? c.raised : c.action;
+    const needsDarkCanvasOutline =
+      !terminal &&
+      !primaryDisabledTerminal &&
+      surface === 'canvas' &&
+      darkBackground(surfaceRecipe.background) &&
+      contrast(primaryBg, surfaceRecipe.background) < 2.2;
     return {
       emphasis,
       tone,
@@ -303,12 +310,17 @@ export function resolveButtonRecipe(
       paddingHorizontal,
       paddingVertical,
       borderRadius,
-      backgroundColor: primaryDisabledTerminal ? c.raised : c.action,
+      backgroundColor: primaryBg,
       hoverBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionHover,
       pressBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionPress,
       terminalFocusBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionHover,
-      borderColor: undefined,
-      borderWidth: 0,
+      borderColor: needsDarkCanvasOutline
+        ? resolveOpaqueLayer(
+            withAlpha(surfaceRecipe.foregrounds.text, theme.highContrast ? 0.55 : 0.24),
+            surfaceRecipe.background,
+          )
+        : undefined,
+      borderWidth: needsDarkCanvasOutline ? theme.geometry.lineWidth : 0,
       foregroundColor: fg,
       iconColor: fg,
       boxShadow:
@@ -1241,6 +1253,46 @@ export function createDelayedLoadingController(options: DelayedLoadingController
     isVisible: () => visible,
     dispose: clearTimers,
   };
+}
+
+/**
+ * Resolves a WCAG-verified `StatusDot` color against the actual backing surface (or an explicit
+ * opaque background), guaranteeing >= 3.0:1 UI contrast (>= 4.5:1 under high contrast) across
+ * all 36 built-in themes and mixed-polarity dark sidebars (`surface="canvas"`).
+ */
+export function resolveStatusDotColor(
+  theme: ResolvedTheme,
+  tone: StatusDotTone = 'muted',
+  surface: SurfaceLevel = 'panel',
+  backgroundOverride?: string,
+): string {
+  const baseColor = resolveStatusDot(tone, theme.colors).color;
+  const backdrop = backgroundOverride ?? theme.surfaces[surface].background;
+  const minUiContrast = theme.highContrast ? 4.5 : 3.0;
+  return resolveReadableToneAcross(
+    baseColor,
+    [backdrop],
+    { dark: darkBackground(backdrop), highContrast: theme.highContrast },
+    minUiContrast,
+  );
+}
+
+/**
+ * Resolves a semantic hairline divider color scoped to `surface`, preventing light-theme opaque
+ * hairlines (e.g. Paper Light `#e5ddcc`) from flaring harshly on dark `canvas` sidebars.
+ */
+export function resolveDividerColor(
+  theme: ResolvedTheme,
+  options: { readonly surface?: SurfaceLevel; readonly strong?: boolean } = {},
+): string {
+  const surface = options.surface ?? 'panel';
+  if (surface === 'canvas') {
+    const canvas = theme.surfaces.canvas;
+    const isDark = darkBackground(canvas.background);
+    const alpha = isDark ? (options.strong ? 0.24 : 0.14) : options.strong ? 0.18 : 0.1;
+    return resolveOpaqueLayer(withAlpha(canvas.foregrounds.text, alpha), canvas.background);
+  }
+  return options.strong ? theme.colors.line : theme.colors.lineSoft;
 }
 
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

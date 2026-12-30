@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { cleanup, context, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  cleanup,
+  context,
+  signal,
+  untracked,
+  View,
+  type JSX,
+  type Signal,
+  type ViewStyle,
+} from 'nsh';
 import { Button } from '../components/Button.tsx';
 import {
   createPrimaryCtaTracker,
@@ -34,11 +43,16 @@ export type TaskPatternPolicy = {
   readonly onPrimaryCtaViolation?: (violation: SinglePrimaryCtaViolation) => void;
 };
 
+type ScopeEntry = {
+  readonly tracker: PrimaryCtaTracker;
+  readonly ownerVersion: Signal<number>;
+};
+
 const PolicyContext = context<TaskPatternPolicy>({
   primaryCtaPolicy: 'demote',
 });
 
-const ScopeContext = context<PrimaryCtaTracker | null>(null);
+const ScopeContext = context<ScopeEntry | null>(null);
 
 let nextRegionId = 0;
 
@@ -60,6 +74,11 @@ export function TaskPatternPolicyProvider(props: {
   return <Provider value={value}>{props.children}</Provider>;
 }
 
+/** Returns the active inherited Task Pattern enforcement policy. */
+export function useTaskPatternPolicy(): TaskPatternPolicy {
+  return PolicyContext();
+}
+
 /**
  * Establishes a Task Pattern container scope that enforces the Single Primary CTA invariant
  * across all action regions inside the container (never defensively inside `Button` itself).
@@ -73,6 +92,7 @@ export function TaskPatternScope(props: {
 }): JSX.Element {
   const inherited = PolicyContext();
   const policy = props.primaryCtaPolicy ?? inherited.primaryCtaPolicy;
+  const ownerVersion = signal(0);
   const tracker = createPrimaryCtaTracker({
     pattern: props.pattern,
     policy,
@@ -80,14 +100,17 @@ export function TaskPatternScope(props: {
       props.onPrimaryCtaViolation?.(violation);
       inherited.onPrimaryCtaViolation?.(violation);
     },
+    onOwnerChange: () => {
+      ownerVersion.set(untracked(ownerVersion) + 1);
+    },
   });
   const Provider = ScopeContext.Provider;
-  return <Provider value={tracker}>{props.children}</Provider>;
+  return <Provider value={{ tracker, ownerVersion }}>{props.children}</Provider>;
 }
 
 /** Returns the active container-scoped Single Primary CTA tracker, if mounted inside a pattern. */
 export function useTaskPatternScope(): PrimaryCtaTracker | null {
-  return ScopeContext();
+  return ScopeContext()?.tracker ?? null;
 }
 
 export type PatternActionBarProps = {
@@ -106,7 +129,8 @@ export type PatternActionBarProps = {
  * `emphasis="primary"` button across the entire enclosing `TaskPatternScope`).
  */
 export function PatternActionBar(props: PatternActionBarProps): JSX.Element {
-  const scope = ScopeContext();
+  const scopeEntry = ScopeContext();
+  const scope = scopeEntry?.tracker ?? null;
   const inheritedPolicy = PolicyContext();
   const regionId = `pattern-region-${++nextRegionId}`;
   const controlSurface = () => toControlSurface(props.surface ?? 'panel');
@@ -116,6 +140,10 @@ export function PatternActionBar(props: PatternActionBarProps): JSX.Element {
   });
 
   const resolvedActions = (): readonly TaskAction[] => {
+    // Subscribe to primary owner changes so sibling PatternActionBars recompute reactively
+    // when another bar mounts, unmounts, or drops its primary action.
+    scopeEntry?.ownerVersion();
+
     const patternName = props.pattern ?? scope?.pattern ?? 'TaskPattern';
     const policy = props.primaryCtaPolicy ?? scope?.policy ?? inheritedPolicy.primaryCtaPolicy;
     const existingOwner = scope?.owner() ?? null;
@@ -127,19 +155,21 @@ export function PatternActionBar(props: PatternActionBarProps): JSX.Element {
       hasExistingPrimary: ownedElsewhere,
       existingPrimaryLabel: existingOwner?.label,
       onViolation: (violation) => {
-        props.onPrimaryCtaViolation?.(violation);
-        if (scope) {
-          scope.reportViolation(violation);
-        } else {
-          inheritedPolicy.onPrimaryCtaViolation?.(violation);
-        }
+        untracked(() => {
+          props.onPrimaryCtaViolation?.(violation);
+          if (scope) {
+            scope.reportViolation(violation, policy);
+          } else {
+            inheritedPolicy.onPrimaryCtaViolation?.(violation);
+          }
+        });
       },
     });
 
     const primaryInRegion = firstPass.find((item) => item.emphasis === 'primary');
     if (scope) {
       if (primaryInRegion && !ownedElsewhere) {
-        scope.claim(regionId, primaryInRegion.label, 'primary');
+        scope.claim(regionId, primaryInRegion.label, 'primary', policy);
       } else if (!ownedElsewhere) {
         scope.release(regionId);
       }

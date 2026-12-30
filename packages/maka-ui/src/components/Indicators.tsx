@@ -26,6 +26,7 @@ import {
   proportionalLineHeight,
   resolveStatusDot,
   type StatusDotTone,
+  type SurfaceLevel,
 } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
@@ -33,12 +34,17 @@ import {
   resolveBadgeAnchor,
   resolveOnSolidColor,
   resolvePillRecipe,
+  resolveStatusDotColor,
   type BadgeAnchorKind,
   type PillTone,
 } from './recipes.ts';
 
 export type StatusDotProps = {
   tone?: StatusDotTone;
+  /** Backing surface used to guarantee >= 3.0:1 UI contrast (pass `'canvas'` on dark sidebars). */
+  surface?: SurfaceLevel;
+  /** Optional explicit contrast-solved color override (e.g. against a tinted card background). */
+  color?: string;
   /** Render a hollow ring instead of a solid dot (e.g., completed/idle status). */
   ring?: boolean;
   accessibilityLabel?: string;
@@ -48,11 +54,12 @@ export type StatusDotProps = {
 
 /**
  * Canonical 6 pt status indicator (`STATUS_DOT_SIZE = 6`, `STATUS_DOT_RADIUS = 3`)
- * resolving semantic tone colors from the active `ResolvedTheme`.
+ * resolving surface-aware semantic tone colors (>= 3.0:1 UI contrast) from `ResolvedTheme`.
  */
 export function StatusDot(props: StatusDotProps): JSX.Element {
   const theme = () => useResolvedTheme();
-  const recipe = () => resolveStatusDot(props.tone ?? 'muted', theme().colors);
+  const dotColor = () =>
+    props.color ?? resolveStatusDotColor(theme(), props.tone ?? 'muted', props.surface ?? 'panel');
 
   return (
     <View
@@ -65,11 +72,11 @@ export function StatusDot(props: StatusDotProps): JSX.Element {
           height: STATUS_DOT_SIZE,
           borderRadius: STATUS_DOT_RADIUS,
           flexShrink: 0,
-          backgroundColor: props.ring ? 'transparent' : recipe().color,
+          backgroundColor: props.ring ? 'transparent' : dotColor(),
           ...(props.ring
             ? {
                 borderWidth: 1.5,
-                borderColor: recipe().color,
+                borderColor: dotColor(),
               }
             : {}),
         },

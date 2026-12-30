@@ -51,6 +51,11 @@ import {
   validateSinglePrimaryActions,
 } from '../src/patterns/logic.ts';
 import {
+  resolveButtonRecipe,
+  resolveDividerColor,
+  resolveStatusDotColor,
+} from '../src/components/recipes.ts';
+import {
   resolveAgentActivityRecipe,
   resolveAsyncProgressRecipe,
   resolveChoiceOptionRecipe,
@@ -737,6 +742,263 @@ test('mixed dark-sidebar (#333333 and #101010 canvas on Paper Light) passes WCAG
       }
     }
   }
+});
+
+test('P1-1: createSettingsController guards concurrent save, mid-flight edits, confirmLeave, and instant syncCommitted', async () => {
+  // 1. Concurrent save() + mid-flight draft edit must NOT clobber newer user edits
+  let resolveSave = null;
+  let saveCalls = 0;
+  const draftCtrl = createSettingsController({
+    mode: 'draft',
+    initialValue: 'v1',
+    onSave: async () => {
+      saveCalls++;
+      await new Promise((res) => {
+        resolveSave = res;
+      });
+    },
+  });
+
+  await draftCtrl.update('v2');
+  const firstSave = draftCtrl.save();
+  // Concurrent save while in flight is rejected deterministically without re-entering onSave.
+  assert.equal(await draftCtrl.save(), false);
+  assert.equal(saveCalls, 1);
+
+  // User continues editing draft to 'v3' while 'v2' save is still in flight.
+  await draftCtrl.update('v3');
+  assert.equal(draftCtrl.snapshot().value, 'v3');
+  assert.equal(draftCtrl.snapshot().dirty, true);
+
+  resolveSave();
+  assert.equal(await firstSave, true);
+  assert.equal(draftCtrl.snapshot().committed, 'v2');
+  assert.equal(draftCtrl.snapshot().value, 'v3', 'newer mid-flight draft edit must be preserved');
+  assert.equal(draftCtrl.snapshot().dirty, true, 'must stay dirty because v3 != committed v2');
+  assert.equal(draftCtrl.snapshot().saving, false);
+
+  // 2. confirmLeave() while save() is in flight aborts stale settle and clears saving
+  let rejectStaleSave = null;
+  let leftCount = 0;
+  const leaveCtrl = createSettingsController({
+    mode: 'draft',
+    initialValue: 'initial',
+    onSave: async () => {
+      await new Promise((_, rej) => {
+        rejectStaleSave = () => rej(new Error('stale failure after leave'));
+      });
+    },
+  });
+  await leaveCtrl.update('edited');
+  assert.equal(
+    leaveCtrl.requestLeave(() => leftCount++),
+    false,
+  );
+  const inFlightSave = leaveCtrl.save();
+  assert.equal(leaveCtrl.snapshot().saving, true);
+
+  leaveCtrl.confirmLeave();
+  assert.equal(leftCount, 1);
+  assert.equal(leaveCtrl.snapshot().saving, false);
+  assert.equal(leaveCtrl.snapshot().value, 'initial');
+  assert.equal(leaveCtrl.snapshot().leavePromptOpen, false);
+
+  // Settling the stale save MUST NOT re-pollute error/rolledBack/value
+  rejectStaleSave();
+  assert.equal(await inFlightSave, false);
+  assert.equal(leaveCtrl.snapshot().error, null);
+  assert.equal(leaveCtrl.snapshot().rolledBack, false);
+  assert.equal(leaveCtrl.snapshot().value, 'initial');
+  assert.equal(leaveCtrl.snapshot().committed, 'initial');
+
+  // 3. saveAndLeave() must not navigate away if user edited draft while save was in flight
+  let resolveLeaveSave = null;
+  let navigated = 0;
+  const salCtrl = createSettingsController({
+    mode: 'draft',
+    initialValue: 'a',
+    onSave: async () => {
+      await new Promise((res) => {
+        resolveLeaveSave = res;
+      });
+    },
+  });
+  await salCtrl.update('b');
+  salCtrl.requestLeave(() => navigated++);
+  const salPromise = salCtrl.saveAndLeave();
+  await salCtrl.update('c');
+  resolveLeaveSave();
+  assert.equal(await salPromise, false);
+  assert.equal(navigated, 0);
+  assert.equal(salCtrl.snapshot().value, 'c');
+  assert.equal(salCtrl.snapshot().committed, 'b');
+  assert.equal(salCtrl.snapshot().dirty, true);
+
+  // 4. instant mode syncCommitted() invalidates in-flight optimistic update so failure never rolls back to stale value
+  let rejectOptimistic = null;
+  const instantCtrl = createSettingsController({
+    mode: 'instant',
+    initialValue: 'server-v1',
+    onApply: async () => {
+      await new Promise((_, rej) => {
+        rejectOptimistic = () => rej(new Error('old optimistic failure'));
+      });
+    },
+  });
+  const pendingApply = instantCtrl.update('optimistic-v2');
+  assert.equal(instantCtrl.snapshot().saving, true);
+  assert.equal(instantCtrl.snapshot().value, 'optimistic-v2');
+
+  // External authoritative update arrives while optimistic request is in flight.
+  instantCtrl.syncCommitted('server-v3');
+  assert.equal(instantCtrl.snapshot().committed, 'server-v3');
+  assert.equal(instantCtrl.snapshot().value, 'server-v3');
+  assert.equal(instantCtrl.snapshot().saving, false);
+
+  // Old optimistic request rejects later -> MUST NOT roll back to 'server-v1' or surface error.
+  rejectOptimistic();
+  assert.equal(await pendingApply, false);
+  assert.equal(instantCtrl.snapshot().committed, 'server-v3');
+  assert.equal(instantCtrl.snapshot().value, 'server-v3');
+  assert.equal(instantCtrl.snapshot().error, null);
+  assert.equal(instantCtrl.snapshot().rolledBack, false);
+});
+
+test('P1-4: createDestructiveActionController.dispose() blocks post-unmount undo timers and callbacks', async () => {
+  const clock = createManualClock();
+  let resolveExec = null;
+  let commitCount = 0;
+  let changeCount = 0;
+  let scheduledTimers = 0;
+
+  const ctrl = createDestructiveActionController({
+    path: 'undo',
+    undoDurationMs: 4000,
+    schedule: (fn, ms) => {
+      scheduledTimers++;
+      return clock.schedule(fn, ms);
+    },
+    cancel: clock.cancel,
+    onExecute: async () => {
+      await new Promise((res) => {
+        resolveExec = res;
+      });
+    },
+    onCommit: () => {
+      commitCount++;
+    },
+    onChange: () => {
+      changeCount++;
+    },
+  });
+
+  const triggerPromise = ctrl.trigger();
+  const changesBeforeDispose = changeCount;
+  // Component unmounts while onExecute is still awaiting.
+  ctrl.dispose();
+
+  resolveExec();
+  assert.equal(await triggerPromise, false);
+  assert.equal(scheduledTimers, 0, 'dispose() must prevent scheduling a new undo timer');
+  assert.equal(changeCount, changesBeforeDispose, 'dispose() must suppress post-unmount emits');
+
+  clock.advance(10000);
+  assert.equal(commitCount, 0, 'dispose() must prevent onCommit firing after unmount');
+});
+
+test('P1-3 & P2-7: StatusDot, Divider, and primary Button on mixed dark canvas (#333333 & #101010) meet WCAG & contrast hygiene', () => {
+  const ALL_DOT_TONES = ['muted', 'accent', 'success', 'warning', 'danger'];
+  for (const sidebarHex of ['#333333', '#101010']) {
+    const mixedPaperLook = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: {
+          ...presetLooks.paper.cssVars.light,
+          card: sidebarHex,
+        },
+      },
+    };
+    for (const highContrast of [false, true]) {
+      const minUi = highContrast ? 4.5 : 3.0;
+      const theme = resolveTheme({
+        look: mixedPaperLook,
+        environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+        accessibility: { highContrast },
+      });
+
+      // Every StatusDot tone must achieve >= 3.0:1 (>= 4.5:1 HC) on dark canvas.
+      for (const tone of ALL_DOT_TONES) {
+        const dotColor = resolveStatusDotColor(theme, tone, 'canvas');
+        const ratio = contrast(dotColor, sidebarHex);
+        assert.ok(
+          ratio >= minUi,
+          `StatusDot(${tone}) on ${sidebarHex} (hc=${highContrast}) below ${minUi}: ${ratio.toFixed(2)}`,
+        );
+      }
+
+      // AgentActivityRecipe.dotColor must achieve >= 3.0:1 against its actual tinted card fill.
+      for (const status of ALL_ACTIVITY_STATUSES) {
+        const act = resolveAgentActivityRecipe(theme, { status, surface: 'canvas' });
+        const ratio = contrast(act.dotColor, act.backgroundColor);
+        assert.ok(
+          ratio >= minUi,
+          `AgentActivity(${status}).dotColor on ${sidebarHex} (hc=${highContrast}) below ${minUi}: ${ratio.toFixed(2)}`,
+        );
+      }
+
+      // Canvas divider must be subtle (not glaring light-theme #e5ddcc at 13.5:1).
+      const softDivider = resolveDividerColor(theme, { surface: 'canvas', strong: false });
+      assert.ok(
+        contrast(softDivider, sidebarHex) < 3.0,
+        `Canvas soft Divider on ${sidebarHex} is too harsh: ${contrast(softDivider, sidebarHex).toFixed(2)}`,
+      );
+
+      // Dark primary button on dark mixed canvas gets a crisp hairline outline.
+      const primaryCanvas = resolveButtonRecipe(theme, {
+        emphasis: 'primary',
+        tone: 'neutral',
+        surface: 'canvas',
+      });
+      assert.ok(
+        primaryCanvas.borderWidth > 0,
+        `Primary canvas button on ${sidebarHex} needs outline`,
+      );
+      assert.ok(
+        primaryCanvas.borderColor,
+        `Primary canvas button on ${sidebarHex} needs borderColor`,
+      );
+    }
+  }
+});
+
+test('P2-1 & P2-3: tracker policyOverride + onOwnerChange and resolveNextChoiceIndex from -1 with ArrowUp', () => {
+  let ownerChanges = 0;
+  let violations = 0;
+  const strictTracker = createPrimaryCtaTracker({
+    pattern: 'ChoiceApprovalPattern',
+    policy: 'throw',
+    onViolation: () => violations++,
+    onOwnerChange: () => ownerChanges++,
+  });
+  strictTracker.claim('bar-1', 'Primary', 'primary');
+  // Explicit local 'demote' override must NOT throw even under a 'throw' scope.
+  assert.doesNotThrow(() => {
+    const claim = strictTracker.claim('bar-2', 'Second', 'primary', 'demote');
+    assert.equal(claim.allowed, false);
+    assert.equal(claim.effectiveEmphasis, 'default');
+  });
+  assert.equal(violations, 1);
+  strictTracker.release('bar-1');
+  assert.equal(ownerChanges, 1);
+  assert.equal(strictTracker.owner(), null);
+
+  // resolveNextChoiceIndex starting from -1: ArrowUp -> last enabled, ArrowDown -> first enabled.
+  const opts = [{ disabled: false }, { disabled: false }, { disabled: false }];
+  assert.equal(resolveNextChoiceIndex(opts, -1, 'ArrowUp'), 2);
+  assert.equal(resolveNextChoiceIndex(opts, -1, 'ArrowDown'), 0);
+  const trailingDisabled = [{ disabled: false }, { disabled: false }, { disabled: true }];
+  assert.equal(resolveNextChoiceIndex(trailingDisabled, -1, 'ArrowUp'), 1);
 });
 
 test('reducedMotion disables AgentActivity pulse and terminal mode flattens progress/skeleton radii', () => {

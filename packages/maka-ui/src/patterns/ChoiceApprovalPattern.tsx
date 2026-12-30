@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { Text, View, type JSX, type KeyEvent, type ViewRef, type ViewStyle } from 'nsh';
+import {
+  cleanup,
+  effect,
+  Text,
+  View,
+  type JSX,
+  type KeyEvent,
+  type ViewRef,
+  type ViewStyle,
+} from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from '../components/Button.tsx';
@@ -82,6 +91,19 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
   const optionDescSize = () => theme().typography.fontSizes.small;
 
   const optionRefs = new Map<string, ViewRef>();
+
+  effect(() => {
+    const activeIds = new Set((props.options ?? []).map((opt) => opt.id));
+    for (const id of optionRefs.keys()) {
+      if (!activeIds.has(id)) {
+        optionRefs.delete(id);
+      }
+    }
+  });
+
+  cleanup(() => {
+    optionRefs.clear();
+  });
 
   const selectedSet = () => new Set(props.selectedIds ?? []);
 
