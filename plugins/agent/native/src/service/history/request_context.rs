@@ -1495,6 +1495,7 @@ fn reconstruct_history_source<'a>(
                     | RunInput::ContextCompact { .. }
                     | RunInput::Continuation { .. }
                     | RunInput::CheckpointHandoff { .. }
+                    | RunInput::Realtime { .. }
                     | RunInput::HistorySource { .. } => {}
                 }
             }

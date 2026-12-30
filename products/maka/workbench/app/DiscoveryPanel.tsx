@@ -55,6 +55,7 @@ import {
   discoveryIntervalError,
   discoveryTasks,
   discoveryWorkerTools,
+  discoveryOutcome,
   isDiscoveryPlanEditable,
   isNonNativeDiscoveryBackend,
   pickFallbackNativeModel,
@@ -876,14 +877,6 @@ export function DiscoveryDialog(
   const editablePlan = () => isDiscoveryPlanEditable(detail());
   const deleteDisabled = () => busy() || stale() || firing();
   const time = (at: number | null | undefined) => (at == null ? tr('None') : timeFormat.format(at));
-  const outcome = (): MessageKey =>
-    last()?.outcome === 'failed'
-      ? 'Discovery failed'
-      : last()?.outcome === 'blocked'
-        ? 'Discovery blocked'
-        : last()?.message === 'No report'
-          ? 'Discovery no report'
-          : 'Discovery reported';
   const nextCheck = () => {
     const plan = detail();
     if (plan?.task.status !== 'active' || !plan.approved) return tr('None');
@@ -1155,7 +1148,9 @@ export function DiscoveryDialog(
               style={{ ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] }}
             >
               {tr('Discovery last check')}:{' '}
-              {last() ? time(last()?.at) + ' · ' + tr(outcome()) : tr('Discovery no history')}
+              {last()
+                ? time(last()?.at) + ' · ' + tr(discoveryOutcome(last()))
+                : tr('Discovery no history')}
             </Text>
             <If when={narrow()}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>

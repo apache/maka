@@ -485,6 +485,7 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
         incognito: false,
         parent_session_id: None,
         home_room: None,
+        schedule_id: None,
         backend: None,
         applied_role: None,
         collaboration_mode: CollaborationMode::default(),

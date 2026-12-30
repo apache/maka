@@ -21,8 +21,9 @@ use crate::{
     MediaFrame, MediaInput, MediaKind, MediaPacket, MediaTrackId, MediaUpdate, Track,
     VideoFrameStore,
     audio::{Mixer, level},
-    devices::{self, Capture, Output},
+    devices::{self, Capture},
 };
+use maka_audio_duplex::{OutputStreamId, Playout};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -159,9 +160,18 @@ impl DesktopMedia {
     }
 }
 
+pub(super) fn room_output() -> Result<Playout, String> {
+    Playout::start(
+        OutputStreamId(0),
+        maka_audio_duplex::SAMPLE_RATE as u32,
+        0,
+        5 * crate::PCM_SAMPLES,
+    )
+}
+
 struct Publication {
     capture: Capture,
-    active_since: Option<Instant>,
+    active_since: Option<devices::Position>,
     seq: u64,
 }
 
@@ -174,11 +184,15 @@ struct Session {
     tracks: Vec<Track>,
     captures: HashMap<MediaTrackId, Publication>,
     mixer: Mixer,
-    output: Option<(Output, tokio::time::Interval)>,
+    output: Option<(Playout, tokio::time::Interval)>,
     levels: HashMap<MediaTrackId, Instant>,
 }
 
-type CaptureTx = broadcast::Sender<(MediaTrackId, Instant, MediaFrame)>;
+#[derive(Clone)]
+struct CaptureTx {
+    frames: broadcast::Sender<(MediaTrackId, devices::Position, Instant, MediaFrame)>,
+    failed: mpsc::UnboundedSender<MediaTrackId>,
+}
 
 impl Session {
     async fn control(
@@ -203,17 +217,24 @@ impl Session {
                 let track_id = MediaTrackId::new();
                 let tx = frames.clone();
                 let capture = tokio::task::spawn_blocking(move || {
-                    Capture::start(kind, device_id.as_deref(), move |frame| {
-                        let _ = tx.send((track_id, Instant::now(), frame));
-                    })
+                    Capture::start(
+                        kind,
+                        device_id.as_deref(),
+                        move |position, frame| {
+                            let _ = tx.frames.send((track_id, position, Instant::now(), frame));
+                        },
+                        move || {
+                            let _ = tx.failed.send(track_id);
+                        },
+                    )
                 })
                 .await
                 .map_err(|e| e.to_string())??;
                 self.captures.insert(
                     track_id,
                     Publication {
+                        active_since: Some(capture.position()),
                         capture,
-                        active_since: Some(Instant::now()),
                         seq: 0,
                     },
                 );
@@ -223,7 +244,7 @@ impl Session {
                     .await
                     .is_err()
                 {
-                    self.stop_capture(track_id)?;
+                    self.stop_capture(track_id).ok_or("not track publisher")?;
                     return Err("media link closed".into());
                 }
                 self.wait_for(incoming, track_id, Some(false)).await?;
@@ -232,7 +253,7 @@ impl Session {
                 ));
             }
             UnpublishTrack { track_id } => {
-                self.stop_capture(track_id)?;
+                self.stop_capture(track_id).ok_or("not track publisher")?;
                 self.input
                     .send(MediaInput::Unpublish { track_id })
                     .await
@@ -240,10 +261,11 @@ impl Session {
                 self.wait_for(incoming, track_id, None).await?;
             }
             SetTrackMuted { track_id, muted } => {
-                self.captures
+                let publication = self
+                    .captures
                     .get_mut(&track_id)
-                    .ok_or("not track publisher")?
-                    .active_since = (!muted).then(Instant::now);
+                    .ok_or("not track publisher")?;
+                publication.active_since = (!muted).then(|| publication.capture.position());
                 self.input
                     .send(MediaInput::Mute { track_id, muted })
                     .await
@@ -261,7 +283,7 @@ impl Session {
                         return Err("cannot play microphone into itself".into());
                     }
                     if self.output.is_none() {
-                        let output = tokio::task::spawn_blocking(Output::start)
+                        let output = tokio::task::spawn_blocking(room_output)
                             .await
                             .map_err(|e| e.to_string())??;
                         let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -278,13 +300,10 @@ impl Session {
         Ok(Value::Null)
     }
 
-    fn stop_capture(&mut self, track_id: MediaTrackId) -> Result<(), String> {
-        let capture = self
-            .captures
-            .remove(&track_id)
-            .ok_or("not track publisher")?;
-        tokio::task::spawn_blocking(move || capture.capture.stop());
-        Ok(())
+    fn stop_capture(&mut self, track_id: MediaTrackId) -> Option<()> {
+        let publication = self.captures.remove(&track_id)?;
+        tokio::task::spawn_blocking(move || publication.capture.stop());
+        Some(())
     }
 
     async fn next_update(
@@ -297,8 +316,12 @@ impl Session {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Some(samples) = self.mixer.mix() {
-                        output.play(&samples);
+                    if let Some(samples) = self.mixer.mix()
+                        && output.queued_samples() <= 4 * crate::PCM_SAMPLES
+                        && let Err(error) = output.push(&samples)
+                    {
+                        log::error!("Room playback failed: {error}");
+                        return None;
                     }
                 }
                 update = incoming.recv() => return update,
@@ -386,6 +409,8 @@ impl Session {
             self.receive(initial);
         }
         let (frames, mut captured) = broadcast::channel(8);
+        let (failed, mut failures) = mpsc::unbounded_channel();
+        let frames = CaptureTx { frames, failed };
         let start = Instant::now();
         loop {
             tokio::select! {
@@ -397,10 +422,17 @@ impl Session {
                     let Some(update) = update else { break };
                     self.receive(update);
                 }
+                Some(track_id) = failures.recv() => {
+                    if self.stop_capture(track_id).is_some()
+                        && self.input.send(MediaInput::Unpublish { track_id }).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 sample = captured.recv() => {
-                    let Ok((id,at,frame)) = sample else { continue };
+                    let Ok((id,position,at,frame)) = sample else { continue };
                     let Some(publication) = self.captures.get_mut(&id) else { continue };
-                    if publication.active_since.is_none_or(|since| at < since) { continue; }
+                    if publication.active_since.is_none_or(|since| !since.accepts(position)) { continue; }
                     publication.seq+=1;
                     let packet = MediaPacket::new(id,publication.seq,at.duration_since(start).as_micros() as u64,frame);
                     self.meter(id,&packet.frame);

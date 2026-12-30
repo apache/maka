@@ -27,6 +27,7 @@ import {
   platform,
   Scroll,
   signal,
+  untracked,
   Text,
   View,
   type ViewRef,
@@ -54,8 +55,12 @@ import { useHost } from '../host';
 import { Icon } from '../Icon';
 import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
-import type { ImagePreview } from '../ImageThumbnail';
-import { createImageCanvas, type OpenImageViewer } from '../ImageViewer';
+import {
+  createImageCanvas,
+  galleryImageKey,
+  galleryResourceKey,
+  type OpenImageViewer,
+} from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
 import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
@@ -115,6 +120,7 @@ export function bindStageShortcuts(
         keymap.bind(
           'ctrl+`',
           () => {
+            if (hasOpenModalSurface()) return;
             if (options?.active && !options.active()) return;
             const sid = options?.sessionId ? options.sessionId() : null;
             run(() => resources.toggleTerminal(sid));
@@ -128,6 +134,7 @@ export function bindStageShortcuts(
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
           bindings.push(
             keymap.bind(item.declaration.shortcut, () => {
+              if (hasOpenModalSurface()) return;
               if (options?.active && !options.active()) return;
               const sid = options?.sessionId ? options.sessionId() : undefined;
               if (options?.sessionId && !sid) return;
@@ -1223,6 +1230,7 @@ export function ResourcePane(props: {
                 sessionId: current.sessionId,
                 instance: current.instance,
                 image,
+                ...(current.kind === 'image' ? { sourceUri: current.image.uri } : {}),
               },
               restoreFocus,
             );
@@ -1306,6 +1314,8 @@ export function ResourcePane(props: {
             <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
               <OriginalImage
                 image={current.image}
+                visible={visible}
+                focused={focused}
                 displayTitle={() => tabDisplayParts(current).full}
                 active={() =>
                   visible() &&
@@ -1345,53 +1355,84 @@ export function ResourcePane(props: {
   );
 }
 
+type StageImage = Extract<ResourceTab, { kind: 'image' }>['image'];
 function OriginalImageCanvas(props: {
-  uri: string;
+  image: StageImage;
+  focused(): boolean;
   displayTitle(): string;
   active(): boolean;
-  onError(message: string): void;
+  openExternal(): void;
   openImageViewer: OpenImageViewer;
 }) {
+  const error = signal('');
+  const page = props.image.page;
+  const index = () => page()?.index ?? 0;
+  const count = () => page()?.images.length ?? 1;
+  const image = () => page()?.item ?? { uri: props.image.uri, title: props.displayTitle() };
+  let previousButton: ViewRef | undefined;
+  let nextButton: ViewRef | undefined;
+  let focusedPager: -1 | 1 | undefined;
+  const go = (step: -1 | 1) => {
+    const target = index() + step;
+    const next = page()?.images[target];
+    if (!next) return;
+    // A pointer press can leave the pane unfocused. Never move focus away from another control.
+    const transfer = focusedPager === step || !props.focused();
+    props.image.selection.set(galleryImageKey(next));
+    if (transfer && target === 0) nextButton?.focus();
+    if (transfer && target === count() - 1) previousButton?.focus();
+  };
+  effect(() => {
+    if (!props.active() || !props.focused() || count() < 2 || hasOpenModalSurface()) return;
+    cleanup(
+      keymap.bind({ left: () => go(-1), right: () => go(1) }, { when: 'notEditing', repeat: true }),
+    );
+  });
   const resolvedUri = signal<string | null>(null);
   let mounted = true;
   let fullscreenButton: ViewRef | undefined;
   cleanup(() => {
     mounted = false;
   });
-  const canvas = createImageCanvas(() => ({ uri: props.uri, title: props.displayTitle() }), {
+  const canvas = createImageCanvas(image, {
     inline: true,
     loaded(_value, resolved) {
       if (!mounted) return;
-      if (resolved) resolvedUri.set(resolved);
+      if (resolved && !page()) resolvedUri.set(resolved);
     },
     failed(message) {
-      if (mounted) props.onError(message);
+      if (mounted) error.set(message);
     },
   });
   effect(() => {
     if (!props.active() || !canvas.size() || hasOpenModalSurface()) return;
-    const uri = props.uri;
+    const key = galleryImageKey(image());
     const unbind = keymap.bind(
       {
-        plus: () => canvas.control({ uri, kind: 'in' }),
-        'shift+plus': () => canvas.control({ uri, kind: 'in' }),
-        minus: () => canvas.control({ uri, kind: 'out' }),
-        '0': () => canvas.control({ uri, kind: 'fit' }),
-        '1': () => canvas.control({ uri, kind: 'actual' }),
+        plus: () => canvas.control({ key, kind: 'in' }),
+        'shift+plus': () => canvas.control({ key, kind: 'in' }),
+        minus: () => canvas.control({ key, kind: 'out' }),
+        '0': () => canvas.control({ key, kind: 'fit' }),
+        '1': () => canvas.control({ key, kind: 'actual' }),
       },
       { when: 'notEditing', repeat: true },
     );
     cleanup(unbind);
   });
+  const resourceKey = computed(() => galleryResourceKey(image()));
+  effect(() => {
+    resourceKey();
+    error.set('');
+    untracked(canvas.resetFit);
+  });
   const openFullscreen = () => {
     const dimensions = canvas.size();
-    if (!mounted || !dimensions) return;
+    if (!mounted || (!dimensions && !page())) return;
     const original = fullscreenButton;
     props.openImageViewer(
-      {
-        uri: resolvedUri() ?? props.uri,
-        width: dimensions.width,
-        height: dimensions.height,
+      page()?.item ?? {
+        uri: resolvedUri() ?? props.image.uri,
+        ...dimensions,
         title: props.displayTitle(),
       },
       () => {
@@ -1411,7 +1452,26 @@ function OriginalImageCanvas(props: {
   });
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <canvas.Canvas />
+      <View testID="stage-image-content" style={{ flex: 1, minHeight: 0 }}>
+        <If
+          when={!error()}
+          else={
+            <RegionEmptyError
+              tone="danger"
+              icon="image"
+              title={error()}
+              retry={() => error.set('')}
+              secondaryAction={
+                props.image.externalUrl
+                  ? { label: tr('Open in browser'), onPress: props.openExternal }
+                  : undefined
+              }
+            />
+          }
+        >
+          <canvas.Canvas />
+        </If>
+      </View>
       <View
         testID="image-preview-footer"
         style={{
@@ -1422,6 +1482,51 @@ function OriginalImageCanvas(props: {
           gap: 8,
         }}
       >
+        <If when={count() > 1}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+            <Button
+              pressScale="icon"
+              ref={(node) => {
+                previousButton = node;
+              }}
+              accessibilityLabel={tr('Previous image')}
+              tooltip={textTooltip(() => tr('Previous image · ←'))}
+              disabled={index() === 0}
+              onFocusIn={() => {
+                focusedPager = -1;
+              }}
+              onFocusOut={() => {
+                focusedPager = undefined;
+              }}
+              onPress={() => go(-1)}
+              style={controlButtonStyle()}
+            >
+              <Icon name="back" size={14} color={C.secondary} />
+            </Button>
+            <Text style={{ ...captionTextStyle, fontFamily: 'monospace', color: C.secondary }}>
+              {`${index() + 1}/${count()}`}
+            </Text>
+            <Button
+              pressScale="icon"
+              ref={(node) => {
+                nextButton = node;
+              }}
+              accessibilityLabel={tr('Next image')}
+              tooltip={textTooltip(() => tr('Next image · →'))}
+              disabled={index() === count() - 1}
+              onFocusIn={() => {
+                focusedPager = 1;
+              }}
+              onFocusOut={() => {
+                focusedPager = undefined;
+              }}
+              onPress={() => go(1)}
+              style={controlButtonStyle()}
+            >
+              <Icon name="right" size={14} color={C.secondary} />
+            </Button>
+          </View>
+        </If>
         <Text
           testID="image-preview-dimensions"
           style={[
@@ -1443,7 +1548,7 @@ function OriginalImageCanvas(props: {
             accessibilityLabel={tr('Zoom image out')}
             tooltip={textTooltip(() => shortcut(tr('Zoom image out'), 'minus'))}
             disabled={!canvas.size()}
-            onPress={() => canvas.control({ uri: props.uri, kind: 'out' })}
+            onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'out' })}
             style={controlButtonStyle()}
           >
             <Icon name="minus" size={14} color={C.secondary} />
@@ -1487,7 +1592,7 @@ function OriginalImageCanvas(props: {
             accessibilityLabel={tr('Zoom image in')}
             tooltip={textTooltip(() => shortcut(tr('Zoom image in'), 'plus'))}
             disabled={!canvas.size()}
-            onPress={() => canvas.control({ uri: props.uri, kind: 'in' })}
+            onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'in' })}
             style={controlButtonStyle()}
           >
             <Icon name="plus" size={14} color={C.secondary} />
@@ -1508,7 +1613,7 @@ function OriginalImageCanvas(props: {
             pressScale="icon"
             accessibilityLabel={tr('Open image full screen')}
             tooltip={textTooltip(() => tr('Open full screen'))}
-            disabled={!canvas.size()}
+            disabled={!canvas.size() && !page()}
             onPress={openFullscreen}
             style={controlButtonStyle()}
           >
@@ -1521,18 +1626,19 @@ function OriginalImageCanvas(props: {
 }
 
 function OriginalImage(props: {
-  image: Pick<ImagePreview, 'uri'> & {
-    title?: string;
-    externalUrl?: string;
-    hostname?: string;
-  };
+  visible(): boolean;
+  image: StageImage;
+  focused(): boolean;
   displayTitle(): string;
   active(): boolean;
   openImageViewer: OpenImageViewer;
 }) {
   const host = useHost();
-  const error = signal('');
-  const attempt = signal(0);
+  effect(() => {
+    if (!props.visible()) return;
+    props.image.visible.set(true);
+    cleanup(() => props.image.visible.set(false));
+  });
   const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
   const openExternal = () => {
     const url = props.image.externalUrl;
@@ -1588,37 +1694,14 @@ function OriginalImage(props: {
           </If>
         </View>
       </If>
-      <If
-        when={!error()}
-        else={
-          <RegionEmptyError
-            tone="danger"
-            icon="image"
-            title={error()}
-            retry={() => {
-              error.set('');
-              attempt.set(attempt() + 1);
-            }}
-            secondaryAction={
-              props.image.externalUrl
-                ? { label: tr('Open in browser'), onPress: openExternal }
-                : undefined
-            }
-          />
-        }
-      >
-        <Each of={[attempt()]} key={(n) => n}>
-          {() => (
-            <OriginalImageCanvas
-              uri={props.image.uri}
-              displayTitle={props.displayTitle}
-              active={props.active}
-              onError={(message) => error.set(message)}
-              openImageViewer={props.openImageViewer}
-            />
-          )}
-        </Each>
-      </If>
+      <OriginalImageCanvas
+        image={props.image}
+        focused={props.focused}
+        displayTitle={props.displayTitle}
+        active={props.active}
+        openExternal={openExternal}
+        openImageViewer={props.openImageViewer}
+      />
     </View>
   );
 }

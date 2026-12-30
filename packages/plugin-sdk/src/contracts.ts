@@ -705,11 +705,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -2751,6 +2770,17 @@ export const contracts: {
             title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
+              callId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RunId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               after: {
                 description:
                   'Return messages with a sequence greater than this cursor, oldest first.',
@@ -2790,12 +2820,36 @@ export const contracts: {
               },
             },
             additionalProperties: false,
+            $defs: {
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -2900,6 +2954,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -2972,6 +3089,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -3016,6 +3143,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -3232,10 +3363,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -3330,10 +3457,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -3625,6 +3748,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -3670,6 +3803,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
@@ -3708,6 +3845,12 @@ export const contracts: {
               rootsOnly: {
                 description:
                   'Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.',
+                type: 'boolean',
+                default: false,
+              },
+              excludeScheduled: {
+                description:
+                  'Leave out conversations a schedule started. Its run history lists them.',
                 type: 'boolean',
                 default: false,
               },
@@ -4092,11 +4235,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -5693,11 +5855,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -11228,11 +11409,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -14668,6 +14868,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -14712,6 +14922,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -17214,11 +17428,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -18168,11 +18401,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -22304,6 +22556,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -22324,6 +22588,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentHistoryChunk: {
                 type: 'object',
@@ -28299,11 +28578,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -29728,11 +30026,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -31848,6 +32165,12 @@ export const contracts: {
                 type: 'boolean',
                 default: false,
               },
+              excludeScheduled: {
+                description:
+                  'Leave out conversations a schedule started. Its run history lists them.',
+                type: 'boolean',
+                default: false,
+              },
               position: {
                 $ref: '#/$defs/AgentSessionPosition',
               },
@@ -32229,11 +32552,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -35237,6 +35579,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -35257,6 +35611,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentHistoryChunk: {
                 type: 'object',
@@ -38837,6 +39206,24 @@ export const contracts: {
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -38941,6 +39328,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -39013,6 +39463,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -39057,6 +39517,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -39273,10 +39737,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -39371,10 +39831,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -39642,11 +40098,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -40997,11 +41472,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -42562,11 +43056,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -48623,6 +49136,334 @@ export const contracts: {
           },
           resources: {},
         },
+        realtimeCall: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimeStart',
+            type: 'object',
+            properties: {
+              backend: {
+                type: 'string',
+              },
+              url: {
+                type: 'string',
+              },
+              screen: {
+                type: 'boolean',
+              },
+              test: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['backend', 'url', 'screen', 'test'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimeUpdate',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'audio',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'data', 'output'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stopAudio',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'awaitPlayout',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'output'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'caption',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  thinking: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'text', 'thinking'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'closed',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            $defs: {
+              Output: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      Fc: {
+                        type: 'object',
+                        properties: {
+                          generation: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                          unit: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                        },
+                        required: ['generation', 'unit'],
+                      },
+                    },
+                    required: ['Fc'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      Stream: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['Stream'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        realtimePush: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RealtimePush',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              command: {
+                $ref: '#/$defs/RealtimeCommand',
+              },
+            },
+            required: ['id', 'command'],
+            $defs: {
+              RealtimeCommand: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      audio: {
+                        type: 'string',
+                      },
+                      jpeg: {
+                        type: ['string', 'null'],
+                      },
+                      force_listen: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'audio', 'force_listen'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'playout',
+                      },
+                      report: {
+                        $ref: '#/$defs/Playout',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'report'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userEndpoint',
+                      },
+                      through_ms: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'through_ms'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interrupt',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'hangup',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              Playout: {
+                description:
+                  'Complete confirms continuous playback of the identified unit or stopped transcript.\nOpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.',
+                type: 'object',
+                properties: {
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                  transcript_id: {
+                    type: ['string', 'null'],
+                  },
+                  from_ms: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  through_ms: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  state: {
+                    $ref: '#/$defs/Playback',
+                  },
+                },
+                required: ['output', 'from_ms', 'through_ms', 'state'],
+              },
+              Output: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      Fc: {
+                        type: 'object',
+                        properties: {
+                          generation: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                          unit: {
+                            type: 'integer',
+                            format: 'uint64',
+                            minimum: 0,
+                          },
+                        },
+                        required: ['generation', 'unit'],
+                      },
+                    },
+                    required: ['Fc'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      Stream: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['Stream'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              Playback: {
+                type: 'string',
+                enum: ['Progress', 'Complete', 'Interrupted'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
         recall: {
           mode: 'subscription',
           input: {
@@ -48925,11 +49766,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -51536,6 +52396,17 @@ export const contracts: {
             description: "Submit the user's decision for a Baka inline choice card.",
             type: 'object',
             properties: {
+              utteranceId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/FactId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               sessionId: {
                 type: 'string',
                 minLength: 1,
@@ -51564,6 +52435,12 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['sessionId', 'sequence', 'choiceId'],
+            $defs: {
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -51661,6 +52538,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -51705,6 +52592,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -53439,6 +54330,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'set_muted',
+                      },
+                      muted: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'muted'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'add_members',
                       },
                       memberSessionIds: {
@@ -53946,6 +54851,20 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'muted_updated',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'muted'],
               },
               {
                 type: 'object',
@@ -56389,6 +57308,10 @@ export const contracts: {
               ownerAvatarId: {
                 type: ['string', 'null'],
               },
+              muted: {
+                type: 'boolean',
+                default: false,
+              },
               members: {
                 type: 'array',
                 items: {
@@ -56476,6 +57399,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -56496,6 +57431,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentRoomMessage: {
                 type: 'object',
@@ -61557,11 +62507,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -64476,11 +65445,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -67320,6 +68308,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'muted_updated',
+                      },
+                      muted: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'muted'],
                   },
                   {
                     type: 'object',
@@ -70570,6 +71572,18 @@ export const contracts: {
                   avatarId: {
                     type: ['string', 'null'],
                   },
+                  plan: {
+                    description:
+                      'Set on a check of a scheduled plan. All checks of one plan share one place in the roster.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomMemberPlan',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -70590,6 +71604,21 @@ export const contracts: {
               AgentRoomParticipantActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              AgentRoomMemberPlan: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  checkedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'checkedAt'],
               },
               AgentSessionTranscript: {
                 oneOf: [
@@ -72205,11 +73234,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -73206,11 +74254,30 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
+                  },
+                  roomAgents: {
+                    description: 'How many Agents are in this Room; absent for a conversation.',
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
                   },
                   tailMessageId: {
                     description:
@@ -77731,6 +78798,17 @@ export const contracts: {
             title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
+              callId: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RunId',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               after: {
                 description:
                   'Return messages with a sequence greater than this cursor, oldest first.',
@@ -77770,12 +78848,36 @@ export const contracts: {
               },
             },
             additionalProperties: false,
+            $defs: {
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
+              calls: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallSummary',
+                },
+              },
+              callRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                default: 0,
+              },
+              utterances: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/CallUtterance',
+                },
+              },
               enabled: {
                 type: 'boolean',
               },
@@ -77880,6 +78982,69 @@ export const contracts: {
             additionalProperties: false,
             required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
+              CallSummary: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  startedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  endedAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['callId', 'startedAt', 'count'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              CallUtterance: {
+                type: 'object',
+                properties: {
+                  callId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  occurredAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  speaker: {
+                    $ref: '#/$defs/CallSpeaker',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  interrupted: {
+                    type: 'boolean',
+                  },
+                  outboxRef: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['callId', 'sequence', 'occurredAt', 'speaker', 'text', 'interrupted'],
+              },
+              CallSpeaker: {
+                type: 'string',
+                enum: ['user', 'baka'],
+              },
               AgentBakaDiscoveryLink: {
                 description:
                   'Most recent discovery association added after a Baka message was published.',
@@ -77952,6 +79117,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -77996,6 +79171,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -78212,10 +79391,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['rootId', 'sessionId', 'runId', 'title', 'dispatchId', 'row', 'through'],
               },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
               HistoryRowAddress: {
                 description:
                   'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
@@ -78310,10 +79485,6 @@ export const contracts: {
                     required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
                   },
                 ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBakaAttachment: {
                 description:
@@ -78605,6 +79776,16 @@ export const contracts: {
                   'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
+                  utteranceId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/FactId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   selectedOptionIds: {
                     type: 'array',
                     items: {
@@ -78649,6 +79830,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
               },
               AgentBakaChoiceDismissActor: {
                 description: 'Who dismissed an open Baka choice card without submitting a choice.',
@@ -78762,6 +79947,126 @@ export const contracts: {
               AgentTodoStatus: {
                 type: 'string',
                 enum: ['pending', 'in_progress', 'completed'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchDesktopOverlay: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DesktopOverlayRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DesktopOverlayState',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'hidden',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'shown',
+                  },
+                  target: {
+                    $ref: '#/$defs/DesktopTarget',
+                  },
+                  attention: {
+                    $ref: '#/$defs/DesktopAttention',
+                  },
+                  placement: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DesktopPlacement',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'target', 'attention'],
+              },
+            ],
+            $defs: {
+              DesktopTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'message',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'sequence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stage',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'sequence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+              DesktopAttention: {
+                type: 'string',
+                enum: ['glance', 'expand'],
+              },
+              DesktopPlacement: {
+                type: 'string',
+                enum: ['nearby', 'left', 'right'],
               },
             },
           },
@@ -97051,6 +98356,10 @@ export const contracts: {
                   isLoopback: {
                     type: 'boolean',
                   },
+                  isBuiltinLocal: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   endpointHost: {
                     type: ['string', 'null'],
                   },
@@ -97062,6 +98371,7 @@ export const contracts: {
                   'providerName',
                   'modelId',
                   'isLoopback',
+                  'isBuiltinLocal',
                 ],
               },
             },
@@ -105680,6 +106990,19 @@ export const contracts: {
                   },
                 ],
               },
+              localLlmAcceleration: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsQwen3Acceleration',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              builtinLocalConnectionId: {
+                type: ['string', 'null'],
+              },
               assets: {
                 type: 'array',
                 items: {
@@ -105775,6 +107098,12 @@ export const contracts: {
                   },
                   kind: {
                     type: 'string',
+                  },
+                  modality: {
+                    type: ['string', 'null'],
+                  },
+                  tier: {
+                    type: ['string', 'null'],
                   },
                   displayName: {
                     type: 'string',

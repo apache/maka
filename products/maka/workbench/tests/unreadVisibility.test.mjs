@@ -104,6 +104,50 @@ test('collectUnread aligns badge count with non-archived sessions and Baka outbo
   assert.equal(bakaRead.baka, null);
 });
 
+test('muted Rooms keep unread visibility and the notification baseline without adding to the badge count', () => {
+  const sessions = [
+    makeSession('s-room-muted', {
+      hasUnread: true,
+      tailMessageId: 'm-1',
+      unreadCount: 5,
+      muted: true,
+      activity: 'idle',
+    }),
+    makeSession('s-chat', {
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      activity: 'idle',
+    }),
+  ];
+
+  const candidates = filterNotificationSessions(sessions, null);
+  assert.deepEqual(
+    candidates.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
+  );
+  assert.equal(candidates[0].muted, true);
+  const summary = collectUnread(sessions, null);
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
+  );
+});
+
+test('mergeUnreadSessions keeps Rooms out of the conversation list', () => {
+  const loaded = [makeSession('s-loaded')];
+  const unread = [
+    makeSession('s-room', { kind: 'room', hasUnread: true, unreadCount: 3 }),
+    makeSession('s-room-muted', { kind: 'room', hasUnread: true, unreadCount: 2, muted: true }),
+    makeSession('s-offpage', { hasUnread: true }),
+  ];
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['s-loaded', 's-offpage'],
+  );
+});
+
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 10 }, (_, index) =>

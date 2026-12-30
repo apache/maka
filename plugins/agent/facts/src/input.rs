@@ -42,6 +42,10 @@ pub use transcript::{ForwardedMessage, ForwardedRole, ForwardedTranscript, valid
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum RunInput {
+    Realtime {
+        provider: String,
+        model: String,
+    },
     HistorySource {
         source: crate::durable::ContentRef,
         /// Only a managed handoff projects discovery from the pinned source.
@@ -83,7 +87,10 @@ impl RunInput {
             | Self::ContextCompact {
                 request_fingerprint,
             } => Some(request_fingerprint),
-            Self::CheckpointHandoff { .. } | Self::Code { .. } | Self::HistorySource { .. } => None,
+            Self::Realtime { .. }
+            | Self::CheckpointHandoff { .. }
+            | Self::Code { .. }
+            | Self::HistorySource { .. } => None,
         }
     }
 

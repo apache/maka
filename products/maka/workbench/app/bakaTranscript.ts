@@ -57,6 +57,8 @@ export function createBakaTranscript(
     whenIdentified: bound.whenIdentified,
     outboxStatus: () => (version(), bound.outboxStatus()),
     forTurn: (turnId: string) => (version(), bound.forTurn(turnId)),
+    calls: () => (version(), bound.calls()),
+    callPage: bound.callPage,
     turns: () => (version(), bound.turns()),
     latest: () => (version(), bound.latest()),
     readThrough: () => (version(), bound.readThrough()),

@@ -31,7 +31,7 @@ use maka_agent_facts::{
     input::MessageInput,
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
-        RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
+        RoomMemberPlan, RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
         RoomSearchMatch, RoomSharedRoom, RoomState, is_valid_room_avatar_id,
     },
 };
@@ -128,6 +128,14 @@ impl RoomStore {
             owner: self.owner.clone(),
             session,
             topic,
+        }
+    }
+
+    pub fn set_muted_statement(&self, session: String, muted: bool) -> SetMutedStatement {
+        SetMutedStatement {
+            owner: self.owner.clone(),
+            session,
+            muted,
         }
     }
 
@@ -394,6 +402,21 @@ impl RoomStore {
         Ok(active_default_responder_tx(c, &owner, session)?.as_deref() == Some(target))
     }
 
+    /// The conversations that answer for these: a check of a plan goes to the seat of its plan.
+    pub async fn seats(
+        &self,
+        session: &str,
+        members: Vec<String>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.data
+            .query(SeatsQuery {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+                members,
+            })
+            .await
+    }
+
     pub async fn context_snapshot(
         &self,
         session: &str,
@@ -629,6 +652,12 @@ impl Statement for PostStatement {
             "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) VALUES(?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=excluded.last_sequence",
             params![owner, session, integer(message.sequence)?],
         )?;
+        if !matches!(&message.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=unread_count+1 WHERE owner=? AND session=?",
+                params![owner, session],
+            )?;
+        }
         crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
         // Auto-enroll active participants (agent author + accepted mention targets) into the Roster.
         let mut auto_members: Vec<&str> = Vec::new();
@@ -648,15 +677,14 @@ impl Statement for PostStatement {
             if member == session {
                 continue;
             }
-            let inserted = c.execute(
-                "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at)
-                 SELECT ?1,?2,?3,?4
-                 WHERE EXISTS(SELECT 1 FROM session_control s WHERE s.id=?3 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))
-                   AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=?3)",
-                params![owner, session, member, at.0],
+            let agent: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_control s WHERE s.id=?2 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))
+                    AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=?2)",
+                params![owner, member],
+                |row| row.get(0),
             )?;
-            if inserted > 0 && !enrolled_members.iter().any(|existing| existing == member) {
-                enrolled_members.push(member.to_owned());
+            if agent {
+                enrolled_members.extend(seat_member(c, &owner, &session, member, at)?);
             }
         }
         if let RoomAuthor::GuestAgent { owner_name, .. } = &mut message.author {
@@ -724,6 +752,9 @@ impl Statement for RemoteMemberStatement {
                 params![owner, self.room, self.root, self.session],
             )?,
         } != 0;
+        if changed {
+            invite::bump_catalog(db)?;
+        }
         Ok(Prepared {
             value: changed,
             changed,
@@ -793,6 +824,7 @@ impl Statement for RenameMemberStatement {
                 )
             }
             None => {
+                let member = seat_of(db, &owner, &self.room, &self.session_id)?;
                 let (current, session_title): (Option<String>, String) = db
                     .query_row(
                         "SELECT m.display_name, COALESCE(json_extract(s.configuration, '$.title'), s.id)
@@ -800,7 +832,7 @@ impl Statement for RenameMemberStatement {
                          JOIN session_control s ON s.id=m.member_session
                          WHERE m.owner=?1 AND m.session=?2 AND m.member_session=?3
                            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
-                        params![owner, &self.room, &self.session_id],
+                        params![owner, &self.room, &member],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?
@@ -810,7 +842,7 @@ impl Statement for RenameMemberStatement {
                 if changed {
                     db.execute(
                         "UPDATE agent_room_members SET display_name=? WHERE owner=? AND session=? AND member_session=?",
-                        params![next_alias, owner, &self.room, &self.session_id],
+                        params![next_alias, owner, &self.room, &member],
                     )?;
                     db.execute(
                         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
@@ -924,6 +956,43 @@ impl Statement for SetTopicStatement {
     }
 }
 
+pub struct SetMutedStatement {
+    owner: RunOwner,
+    session: String,
+    muted: bool,
+}
+
+impl Statement for SetMutedStatement {
+    type Value = bool;
+    type Output = bool;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        let changed = c.execute(
+            "UPDATE agent_rooms SET muted=?1 WHERE owner=?2 AND session=?3 AND muted<>?1",
+            params![self.muted, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: self.muted,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: bool) -> bool {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
 pub struct SetDefaultResponderStatement {
     owner: RunOwner,
     session: String,
@@ -1021,7 +1090,8 @@ impl Statement for SetDefaultResponderStatement {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+            .map(|value| seat_of(c, &owner, &self.session, value))
+            .transpose()?;
         if let Some(target) = next.as_deref()
             && !is_active_agent_member(c, &owner, &self.session, target)?
         {
@@ -1068,6 +1138,7 @@ impl Statement for AddMembersStatement {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let mut added = Vec::new();
+        let mut moved = Vec::new();
         let mut changed = false;
         for member in &self.member_sessions {
             if member == &self.session {
@@ -1086,19 +1157,17 @@ impl Statement for AddMembersStatement {
             if !valid_agent {
                 return Err(StoreError::SessionNotFound);
             }
-            let n = c.execute(
-                "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at) VALUES(?,?,?,?)",
-                params![owner, &self.session, member, self.at.0],
-            )?;
-            if n > 0 {
+            let seated = seat_member(c, &owner, &self.session, member, self.at)?;
+            if !seated.is_empty() {
                 changed = true;
                 added.push(member.clone());
+                moved.extend(seated);
             }
         }
         let notification = if changed {
             Notification::METADATA
                 .with_sessions([self.session.clone()])
-                .with_sessions(added.iter().cloned())
+                .with_sessions(moved)
         } else {
             Notification::NONE
         };
@@ -1133,9 +1202,11 @@ impl Statement for RemoveMembersStatement {
         ensure_room_writable(c, &owner, &self.session)?;
         let mut removed = Vec::new();
         for member in &self.member_sessions {
+            let mut member = member.clone();
             let changed = if let Some(id) = member.strip_prefix("guest_human_") {
                 invite::revoke_active(c, &owner, &self.session, id, true)?
             } else {
+                member = seat_of(c, &owner, &self.session, &member)?;
                 c.execute(
                     "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
                     params![owner, &self.session, member],
@@ -1419,6 +1490,14 @@ impl Statement for DeleteMessageStatement {
                 self.message_id,
             ],
         )?;
+        if !matches!(&existing.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=MAX(unread_count-1,0)
+                 WHERE owner=?1 AND session=?2
+                   AND ?3 > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)",
+                params![owner, self.session, integer(existing.sequence)?],
+            )?;
+        }
         c.execute(
             "DELETE FROM agent_room_pins WHERE owner=? AND session=? AND message=?",
             params![owner, self.session, self.message_id],
@@ -1974,6 +2053,12 @@ impl Statement for SetHomeAvatarStatement {
                 "Room avatar update requires matching artifact payload",
             ));
         }
+        let member = match &self.target {
+            HomeAvatarTarget::LocalMember { session_id } => {
+                Some(seat_of(c, &owner, &self.session, session_id)?)
+            }
+            _ => None,
+        };
         let current: Option<String> = match &self.target {
             HomeAvatarTarget::Owner => c
                 .query_row(
@@ -1983,10 +2068,10 @@ impl Statement for SetHomeAvatarStatement {
                 )
                 .optional()?
                 .ok_or(StoreError::SessionNotFound)?,
-            HomeAvatarTarget::LocalMember { session_id } => c
+            HomeAvatarTarget::LocalMember { .. } => c
                 .query_row(
                     "SELECT avatar_id FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
-                    params![owner, self.session, session_id],
+                    params![owner, self.session, member],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -2017,10 +2102,10 @@ impl Statement for SetHomeAvatarStatement {
                         params![self.avatar_id, owner, self.session],
                     )?;
                 }
-                HomeAvatarTarget::LocalMember { session_id } => {
+                HomeAvatarTarget::LocalMember { .. } => {
                     c.execute(
                         "UPDATE agent_room_members SET avatar_id=?1 WHERE owner=?2 AND session=?3 AND member_session=?4",
-                        params![self.avatar_id, owner, self.session, session_id],
+                        params![self.avatar_id, owner, self.session, member],
                     )?;
                 }
                 HomeAvatarTarget::RemoteMember {
@@ -2072,10 +2157,15 @@ impl Query for StateQuery {
         {
             return Err(invalid("Chat is not mounted in this Room"));
         }
-        let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
-            "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
+        let (topic, owner_display_name, owner_avatar_id, muted): (
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = c.query_row(
+            "SELECT topic, owner_display_name, owner_avatar_id, muted FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let default_responder = active_default_responder_tx(c, &owner, &self.session)?;
         let owner_display_name =
@@ -2101,6 +2191,7 @@ impl Query for StateQuery {
             default_responder,
             owner_display_name,
             owner_avatar_id,
+            muted,
             members,
             pinned,
             layout: Some(layout),
@@ -2119,6 +2210,28 @@ impl Query for DefaultResponderQuery {
     fn execute(self, c: &Connection) -> Result<Option<String>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         active_default_responder_tx(c, &owner, &self.session)
+    }
+}
+
+struct SeatsQuery {
+    owner: RunOwner,
+    session: String,
+    members: Vec<String>,
+}
+
+impl Query for SeatsQuery {
+    type Output = Vec<String>;
+
+    fn execute(self, c: &Connection) -> Result<Vec<String>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let mut seats = Vec::with_capacity(self.members.len());
+        for member in &self.members {
+            let seat = seat_of(c, &owner, &self.session, member)?;
+            if !seats.contains(&seat) {
+                seats.push(seat);
+            }
+        }
+        Ok(seats)
     }
 }
 
@@ -2162,6 +2275,7 @@ impl Query for ContextSnapshotQuery {
             collect_message_sessions(msg, &mut member_ids);
         }
         let (roster, _) = load_members(c, &owner, &self.session)?;
+        let roster_meta = load_roster_meta(c, &owner, &self.session)?;
         let mut known_ids: HashSet<String> = roster.iter().map(|m| m.session_id.clone()).collect();
         let mut members = roster;
         let extra: Vec<String> = member_ids
@@ -2169,7 +2283,7 @@ impl Query for ContextSnapshotQuery {
             .filter(|id| known_ids.insert(id.clone()))
             .collect();
         if !extra.is_empty() {
-            members.extend(resolve_participants(c, &owner, &extra, &HashMap::new())?.0);
+            members.extend(resolve_participants(c, &owner, &extra, &roster_meta)?.0);
         }
         Ok(RoomContextSnapshot {
             topic,
@@ -2413,10 +2527,108 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
     Ok(msg)
 }
 
+#[derive(Clone)]
 struct RosterMeta {
     added_at: u64,
     display_name: Option<String>,
     avatar_id: Option<String>,
+    plan_id: Option<String>,
+}
+
+/// The plan that opened this conversation for one of its checks.
+fn plan_of(c: &Connection, session: &str) -> Result<Option<String>, StoreError> {
+    Ok(
+        c.prepare_cached(
+            "SELECT configuration ->> '$.scheduleId' FROM session_control WHERE id=?",
+        )?
+        .query_row([session], |row| row.get(0))
+        .optional()?
+        .flatten(),
+    )
+}
+
+fn session_title(c: &Connection, session: &str) -> Result<Option<String>, StoreError> {
+    Ok(c.query_row(
+        "SELECT NULLIF(TRIM(configuration ->> '$.title'), '') FROM session_control WHERE id=?",
+        [session],
+        |row| row.get(0),
+    )
+    .optional()?
+    .flatten())
+}
+
+/// The conversation that holds this one's seat: itself, or the latest check of the same plan.
+fn seat_of(c: &Connection, owner: &str, room: &str, session: &str) -> Result<String, StoreError> {
+    let Some(plan) = plan_of(c, session)? else {
+        return Ok(session.to_owned());
+    };
+    Ok(c.query_row(
+        "SELECT m.member_session FROM agent_room_members m
+         WHERE m.owner=? AND m.session=? AND m.plan_id=?
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=m.member_session AND d.remove_session=1)",
+        params![owner, room, plan],
+        |row| row.get(0),
+    )
+    .optional()?
+    .unwrap_or_else(|| session.to_owned()))
+}
+
+/// Gives a conversation its seat and returns the conversations whose seat changed. The checks of
+/// one plan share a seat, and the latest check that is neither archived nor removed holds it.
+fn seat_member(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    member: &str,
+    at: UnixMillis,
+) -> Result<Vec<String>, StoreError> {
+    let plan = plan_of(c, member)?;
+    if let Some(plan) = &plan {
+        let seat: Option<(String, bool)> = c
+            .query_row(
+                "WITH checks(id, open, created_at) AS (
+                     SELECT s.id,
+                            s.archived=0 AND NOT EXISTS(SELECT 1 FROM session_retirements d
+                                WHERE d.session_id=s.id AND d.remove_session=1),
+                            s.created_at
+                     FROM session_control s)
+                 SELECT m.member_session,
+                        COALESCE((next.open, next.created_at, next.id) > (held.open, held.created_at, held.id), 1)
+                 FROM agent_room_members m
+                 JOIN checks next ON next.id=?4
+                 LEFT JOIN checks held ON held.id=m.member_session
+                 WHERE m.owner=?1 AND m.session=?2 AND m.plan_id=?3",
+                params![owner, room, plan, member],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((seat, takes_over)) = seat {
+            if !takes_over {
+                return Ok(Vec::new());
+            }
+            c.execute(
+                "UPDATE agent_room_members SET member_session=? WHERE owner=? AND session=? AND member_session=?",
+                params![member, owner, room, seat],
+            )?;
+            c.execute(
+                "UPDATE agent_rooms SET revision=revision+1,
+                     default_responder=CASE default_responder WHEN ?3 THEN ?4 ELSE default_responder END
+                 WHERE owner=?1 AND session=?2",
+                params![owner, room, seat, member],
+            )?;
+            invite::bump_catalog(c)?;
+            return Ok(vec![member.to_owned(), seat]);
+        }
+    }
+    let inserted = c.execute(
+        "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at,plan_id) VALUES(?,?,?,?,?)",
+        params![owner, room, member, at.0, plan],
+    )?;
+    Ok(if inserted > 0 {
+        vec![member.to_owned()]
+    } else {
+        Vec::new()
+    })
 }
 
 pub(crate) fn collect_message_guests(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
@@ -2455,7 +2667,7 @@ fn load_roster_meta(
 ) -> Result<HashMap<String, RosterMeta>, StoreError> {
     let mut map = HashMap::new();
     let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
+        "SELECT member_session, added_at, display_name, avatar_id, plan_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |row| {
         Ok((
@@ -2463,16 +2675,18 @@ fn load_roster_meta(
             row.get::<_, i64>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     for row in rows {
-        let (id, at, display_name, avatar_id) = row?;
+        let (id, at, display_name, avatar_id, plan_id) = row?;
         map.insert(
             id,
             RosterMeta {
                 added_at: unsigned(at)?,
                 display_name: display_name.and_then(|value| invite::non_empty_name(&value)),
                 avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+                plan_id,
             },
         );
     }
@@ -2517,6 +2731,7 @@ fn load_remote_members(
             unavailable: false,
             added_at: Some(unsigned(row.get(2)?)?),
             avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+            plan: None,
         });
     }
     Ok(members)
@@ -2640,7 +2855,7 @@ fn load_members(
     let mut ordered_ids = Vec::new();
     let mut roster_meta = HashMap::new();
     let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members
+        "SELECT member_session, added_at, display_name, avatar_id, plan_id FROM agent_room_members
          WHERE owner=? AND session=?
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
          ORDER BY added_at ASC, member_session ASC",
@@ -2651,10 +2866,11 @@ fn load_members(
             row.get::<_, i64>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     for row in rows {
-        let (id, at, display_name, avatar_id) = row?;
+        let (id, at, display_name, avatar_id, plan_id) = row?;
         ordered_ids.push(id.clone());
         roster_meta.insert(
             id,
@@ -2662,6 +2878,7 @@ fn load_members(
                 added_at: unsigned(at)?,
                 display_name: display_name.and_then(|value| invite::non_empty_name(&value)),
                 avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+                plan_id,
             },
         );
     }
@@ -2706,6 +2923,7 @@ fn resolve_participants(
     }
     let mut result = Vec::with_capacity(ids.len());
     let mut configs = HashMap::new();
+    let mut seats: HashMap<String, Option<RosterMeta>> = HashMap::new();
     let mut stmt = c.prepare_cached(
         "SELECT
             COALESCE(json_extract(s.configuration, '$.title'), s.id) AS title,
@@ -2716,18 +2934,20 @@ fn resolve_participants(
             s.configuration,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1) AS working,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1 AND w.blocked=1) AS blocked,
+            s.created_at,
             (SELECT COUNT(*) FROM agent_interaction_pending p
                 JOIN agent_interaction_requests q ON q.request=p.request
                 JOIN agent_run_specs spec ON spec.run=q.run
                 JOIN agent_catalog_runs r ON r.run=q.run
-                WHERE p.session=s.id AND spec.owner=?1 AND r.live=1) AS pending_count
+                WHERE p.session=s.id AND spec.owner=?1 AND r.live=1) AS pending_count,
+            s.configuration ->> '$.scheduleId' AS plan_id
          FROM session_control s
          LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration, '$.workspace.id')
          WHERE s.id=?2
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
     )?;
     for id in ids {
-        let meta = roster_meta.get(id);
+        let own = roster_meta.get(id);
         let row = stmt
             .query_row(params![owner, id], |r| {
                 Ok((
@@ -2740,9 +2960,35 @@ fn resolve_participants(
                     r.get::<_, bool>(6)?,
                     r.get::<_, bool>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })
             .optional()?;
+        let plan_id = match (own, &row) {
+            (Some(meta), _) => meta.plan_id.clone(),
+            (None, Some(row)) => row.10.clone(),
+            (None, None) => plan_of(c, id)?,
+        };
+        // An earlier check goes by the name and the picture of the seat its plan holds.
+        let meta = match (own, &plan_id) {
+            (None, Some(plan)) => {
+                if !seats.contains_key(plan) {
+                    let mut seat = roster_meta
+                        .iter()
+                        .find(|(_, meta)| meta.plan_id.as_ref() == Some(plan))
+                        .map(|(id, meta)| (id, meta.clone()));
+                    if let Some((id, meta)) = &mut seat
+                        && meta.display_name.is_none()
+                    {
+                        meta.display_name = session_title(c, id)?;
+                    }
+                    seats.insert(plan.clone(), seat.map(|(_, meta)| meta));
+                }
+                seats[plan].as_ref()
+            }
+            _ => own,
+        };
         if let Some((
             title,
             role_name,
@@ -2752,7 +2998,9 @@ fn resolve_participants(
             configuration,
             working,
             blocked,
+            created_at,
             pending,
+            _,
         )) = row
         {
             let pending_interactions = u32::try_from(pending.max(0)).unwrap_or(u32::MAX);
@@ -2765,7 +3013,7 @@ fn resolve_participants(
             };
             let display_title = meta
                 .and_then(|entry| entry.display_name.clone())
-                .unwrap_or(title);
+                .unwrap_or_else(|| title.clone());
             configs.insert(id.clone(), configuration);
             result.push(RoomMember {
                 root_id: None,
@@ -2784,6 +3032,13 @@ fn resolve_participants(
                 unavailable: false,
                 added_at: meta.map(|entry| entry.added_at),
                 avatar_id: meta.and_then(|entry| entry.avatar_id.clone()),
+                plan: match plan_id {
+                    Some(id) => Some(RoomMemberPlan {
+                        id,
+                        checked_at: unsigned(created_at)?,
+                    }),
+                    None => None,
+                },
             });
         } else {
             result.push(RoomMember {
@@ -2805,6 +3060,7 @@ fn resolve_participants(
                 unavailable: true,
                 added_at: meta.map(|entry| entry.added_at),
                 avatar_id: meta.and_then(|entry| entry.avatar_id.clone()),
+                plan: None,
             });
         }
     }
@@ -2872,7 +3128,7 @@ fn format_backend_spec(spec: &BackendSpec) -> Option<String> {
     match spec {
         BackendSpec::Model { binding, .. } => non_empty(Some(binding.model.as_str())),
         BackendSpec::Executor { selection, .. } => format_executor_selection(selection),
-        BackendSpec::Historical {} => None,
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
     }
 }
 

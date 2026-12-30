@@ -1,0 +1,581 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  STATUS_DOT_RADIUS,
+  STATUS_DOT_SIZE,
+  compositeOver,
+  contrast,
+  outerConcentricRadius,
+  presetLooks,
+  proportionalLineHeight,
+  resolveTheme,
+} from '@maka-agent/ui/tokens';
+import {
+  BADGE_ANCHOR_OFFSETS,
+  MODAL_WIDTHS,
+  createDelayedLoadingController,
+  resolveBadgeAnchor,
+  resolveButtonRecipe,
+  resolveCalloutRecipe,
+  resolveListRowDangerRecipe,
+  resolveMenuItemRecipe,
+  resolveOpaqueLayer,
+  resolvePillRecipe,
+  resolveSegmentedRecipe,
+  resolveSurfaceStyle,
+  resolveSwitchRecipe,
+  resolveTextFieldRecipe,
+} from '../src/components/recipes.ts';
+
+function allBuiltInThemes() {
+  const themes = [];
+  for (const [id, look] of Object.entries(presetLooks)) {
+    for (const systemColorScheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        themes.push({
+          label: `${id}/${systemColorScheme}/${highContrast ? 'hc' : 'std'}`,
+          theme: resolveTheme({
+            look: id === 'default' ? null : look,
+            environment: { systemColorScheme, os: 'macos', idiom: 'desktop' },
+            accessibility: { highContrast },
+          }),
+        });
+      }
+    }
+  }
+  return themes;
+}
+
+test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across all 36 built-in themes and 4 states', () => {
+  const emphases = ['primary', 'default', 'subtle', 'quiet', 'bare'];
+  const tones = ['neutral', 'danger'];
+
+  for (const { label, theme } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+
+    for (const emphasis of emphases) {
+      for (const tone of tones) {
+        const recipe = resolveButtonRecipe(theme, { emphasis, tone });
+        assert.equal(recipe.emphasis, emphasis);
+        assert.equal(recipe.tone, tone);
+
+        if (emphasis === 'primary' && tone === 'danger') {
+          assert.ok(recipe.backgroundColor, `${label} primary+danger needs solid fill`);
+          assert.ok(recipe.hoverBackgroundColor, `${label} primary+danger needs hover fill`);
+          assert.ok(recipe.pressBackgroundColor, `${label} primary+danger needs press fill`);
+          assert.ok(
+            contrast(recipe.foregroundColor, recipe.backgroundColor) >= minRatio,
+            `${label} primary+danger rest contrast below ${minRatio}: ${contrast(recipe.foregroundColor, recipe.backgroundColor).toFixed(2)}`,
+          );
+          assert.ok(
+            contrast(recipe.foregroundColor, recipe.hoverBackgroundColor) >= minRatio,
+            `${label} primary+danger hover contrast below ${minRatio}: ${contrast(recipe.foregroundColor, recipe.hoverBackgroundColor).toFixed(2)}`,
+          );
+          assert.ok(
+            contrast(recipe.foregroundColor, recipe.pressBackgroundColor) >= minRatio,
+            `${label} primary+danger press contrast below ${minRatio}: ${contrast(recipe.foregroundColor, recipe.pressBackgroundColor).toFixed(2)}`,
+          );
+        }
+
+        if (emphasis === 'primary' && tone === 'neutral') {
+          assert.equal(recipe.backgroundColor, theme.colors.action);
+          assert.equal(recipe.hoverBackgroundColor, theme.colors.actionHover);
+          assert.equal(recipe.pressBackgroundColor, theme.colors.actionPress);
+          assert.equal(recipe.foregroundColor, theme.colors.onAction);
+        }
+
+        if (emphasis === 'default' && tone === 'danger') {
+          const selectedRecipe = resolveButtonRecipe(theme, {
+            emphasis,
+            tone,
+            selected: true,
+          });
+          for (const [stateName, bg] of [
+            ['rest', recipe.backgroundColor],
+            ['selected', selectedRecipe.backgroundColor],
+            ['hover', recipe.hoverBackgroundColor],
+            ['press', recipe.pressBackgroundColor],
+          ]) {
+            assert.ok(bg, `${label} default+danger ${stateName} needs fill`);
+            const ratio = contrast(recipe.foregroundColor, bg);
+            assert.ok(
+              ratio >= minRatio,
+              `${label} default+danger ${stateName} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+            );
+          }
+        }
+
+        if ((emphasis === 'subtle' || emphasis === 'quiet') && tone === 'danger') {
+          const selectedRecipe = resolveButtonRecipe(theme, {
+            emphasis,
+            tone,
+            selected: true,
+          });
+          for (const backdrop of [
+            theme.surfaces.panel.background,
+            theme.surfaces.group.background,
+          ]) {
+            for (const [stateName, layer] of [
+              ['rest', recipe.backgroundColor],
+              ['selected', selectedRecipe.backgroundColor],
+              ['hover', recipe.hoverBackgroundColor],
+              ['press', recipe.pressBackgroundColor],
+            ]) {
+              const opaqueBg = resolveOpaqueLayer(layer, backdrop);
+              const ratio = contrast(recipe.foregroundColor, opaqueBg);
+              assert.ok(
+                ratio >= minRatio,
+                `${label} ${emphasis}+danger ${stateName} on ${backdrop} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
+        }
+
+        if (emphasis === 'bare') {
+          assert.equal(recipe.backgroundColor, undefined);
+          assert.equal(recipe.hoverBackgroundColor, undefined);
+          assert.equal(recipe.pressBackgroundColor, undefined);
+          assert.equal(recipe.pressScale, 'none');
+          if (tone === 'danger') {
+            for (const bg of [
+              theme.surfaces.panel.background,
+              theme.surfaces.group.background,
+              theme.surfaces.sheet.background,
+            ]) {
+              const ratio = contrast(recipe.foregroundColor, bg);
+              assert.ok(
+                ratio >= minRatio,
+                `${label} bare+danger on ${bg} contrast below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const loadingPrimary = resolveButtonRecipe(theme, {
+      emphasis: 'primary',
+      tone: 'neutral',
+      loading: true,
+    });
+    assert.equal(loadingPrimary.pressScale, 'none');
+  }
+});
+
+test('mixed dark-sidebar (Paper Light + #101010 / #333333 sidebar) maintains readable contrast on canvas controls, EmptyState, and Callout', () => {
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const mixedPaperLook = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: {
+          ...presetLooks.paper.cssVars.light,
+          card: sidebarHex,
+        },
+      },
+    };
+
+    for (const highContrast of [false, true]) {
+      const minRatio = highContrast ? 7.0 : 4.5;
+      const theme = resolveTheme({
+        look: mixedPaperLook,
+        environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+        accessibility: { highContrast },
+      });
+      const canvasBg = theme.surfaces.canvas.background;
+      assert.equal(canvasBg, sidebarHex);
+
+      for (const tone of ['neutral', 'info', 'warning', 'danger', 'success']) {
+        const c = resolveCalloutRecipe(theme, { tone, surface: 'canvas' });
+        assert.ok(
+          contrast(c.titleColor, canvasBg) >= minRatio,
+          `mixed canvas(${sidebarHex}) EmptyState title (${tone}) below ${minRatio}: ${contrast(c.titleColor, canvasBg).toFixed(2)}`,
+        );
+        assert.ok(
+          contrast(c.detailColor, canvasBg) >= minRatio,
+          `mixed canvas(${sidebarHex}) EmptyState detail (${tone}) below ${minRatio}: ${contrast(c.detailColor, canvasBg).toFixed(2)}`,
+        );
+        assert.ok(
+          contrast(c.textColor, c.backgroundColor) >= minRatio,
+          `mixed canvas(${sidebarHex}) Callout text (${tone}) below ${minRatio}: ${contrast(c.textColor, c.backgroundColor).toFixed(2)}`,
+        );
+      }
+
+      for (const emphasis of ['primary', 'quiet', 'subtle', 'default', 'bare']) {
+        for (const tone of ['neutral', 'danger']) {
+          for (const selected of [false, true]) {
+            const btn = resolveButtonRecipe(theme, {
+              emphasis,
+              tone,
+              surface: 'canvas',
+              selected,
+            });
+            const states =
+              emphasis === 'default' && tone === 'neutral' && highContrast
+                ? [
+                    ['rest', btn.backgroundColor],
+                    ['terminalFocus', btn.terminalFocusBackgroundColor],
+                  ]
+                : [
+                    ['rest', btn.backgroundColor],
+                    ['hover', btn.hoverBackgroundColor],
+                    ['press', btn.pressBackgroundColor],
+                    ['terminalFocus', btn.terminalFocusBackgroundColor],
+                  ];
+            for (const [stateName, layer] of states) {
+              const bg = resolveOpaqueLayer(layer, canvasBg);
+              const ratio = contrast(btn.foregroundColor, bg);
+              assert.ok(
+                ratio >= minRatio,
+                `mixed canvas(${sidebarHex}) Button ${emphasis}+${tone} (selected=${selected}, ${stateName}) below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test('terminal primary button focus/hover/press maintains WCAG contrast for neutral and danger tones', () => {
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  for (const tone of ['neutral', 'danger']) {
+    const btn = resolveButtonRecipe(term, { emphasis: 'primary', tone });
+    for (const [state, bg] of [
+      ['rest', btn.backgroundColor],
+      ['hover', btn.hoverBackgroundColor],
+      ['press', btn.pressBackgroundColor],
+      ['focus', btn.terminalFocusBackgroundColor],
+    ]) {
+      assert.ok(bg);
+      const ratio = contrast(btn.foregroundColor, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `terminal primary+${tone} ${state} contrast below 4.5: ${ratio.toFixed(2)}`,
+      );
+    }
+  }
+});
+
+test('Switch unchecked/checked, ListRow danger, MenuItem destructive, TextField error, and interactive Pill pass WCAG across all 36 themes', () => {
+  for (const { label, theme } of allBuiltInThemes()) {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+
+    for (const checked of [false, true]) {
+      const sw = resolveSwitchRecipe(theme, { checked });
+      for (const backdrop of [theme.surfaces.panel.background, theme.surfaces.group.background]) {
+        const opaqueTrack = resolveOpaqueLayer(sw.trackBackgroundColor, backdrop);
+        const ratio = contrast(sw.thumbBackgroundColor, opaqueTrack);
+        assert.ok(
+          ratio >= 3.0,
+          `${label} Switch(checked=${checked}) on ${backdrop} below 3.0: ${ratio.toFixed(2)}`,
+        );
+      }
+    }
+
+    const listDanger = resolveListRowDangerRecipe(theme).foregroundColor;
+    for (const bg of [
+      theme.surfaces.panel.background,
+      theme.surfaces.group.background,
+      theme.surfaces.sheet.background,
+      theme.surfaces.group.states.selected,
+      theme.surfaces.group.states.hover,
+      theme.surfaces.group.states.press,
+      compositeOver(
+        resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).hoverBackgroundColor,
+        theme.surfaces.group.background,
+      ),
+      compositeOver(
+        resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).pressBackgroundColor,
+        theme.surfaces.group.background,
+      ),
+    ]) {
+      const ratio = contrast(listDanger, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} ListRow danger below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+    assert.equal(
+      listDanger,
+      resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).foregroundColor,
+      `${label} ListRow danger must stay in sync with hosting subtle danger Button`,
+    );
+
+    // Callout: verify textColor, titleColor, and detailColor against the real tinted bg across all 360 combos.
+    for (const surface of ['panel', 'canvas']) {
+      for (const tone of ['info', 'warning', 'danger', 'success', 'neutral']) {
+        const callout = resolveCalloutRecipe(theme, { tone, surface });
+        for (const [role, fg] of [
+          ['textColor', callout.textColor],
+          ['titleColor', callout.titleColor],
+          ['detailColor', callout.detailColor],
+        ]) {
+          const ratio = contrast(fg, callout.backgroundColor);
+          assert.ok(
+            ratio >= minRatio,
+            `${label} Callout(${surface}/${tone}) ${role} below ${minRatio}: ${ratio.toFixed(2)}`,
+          );
+        }
+      }
+    }
+
+    const menuDanger = resolveMenuItemRecipe(theme, { destructive: true });
+    const floatingBg = theme.surfaces.floating.background;
+    for (const layer of [
+      undefined,
+      menuDanger.hoverBackgroundColor,
+      menuDanger.pressBackgroundColor,
+    ]) {
+      const bg = resolveOpaqueLayer(layer, floatingBg);
+      const ratio = contrast(menuDanger.labelColor, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} MenuItem destructive below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+
+    const tf = resolveTextFieldRecipe(theme, { invalid: true });
+    for (const bg of [
+      theme.surfaces.panel.background,
+      theme.surfaces.group.background,
+      theme.surfaces.sheet.background,
+    ]) {
+      const ratio = contrast(tf.errorTextColor, bg);
+      assert.ok(
+        ratio >= minRatio,
+        `${label} TextField error below ${minRatio}: ${ratio.toFixed(2)}`,
+      );
+    }
+
+    for (const tone of ['neutral', 'accent', 'success', 'warning', 'danger']) {
+      for (const selected of [false, true]) {
+        const pill = resolvePillRecipe(theme, { tone, selected });
+        for (const [stateName, bg] of [
+          ['rest', pill.backgroundColor],
+          ['hover', pill.hoverBackgroundColor],
+          ['press', pill.pressBackgroundColor],
+        ]) {
+          const ratio = contrast(pill.foregroundColor, bg);
+          assert.ok(
+            ratio >= minRatio,
+            `${label} Pill(${tone}, selected=${selected}) ${stateName} below ${minRatio}: ${ratio.toFixed(2)}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test('Switch recipe translates thumb on toggle for LTR, RTL, and reducedMotion', () => {
+  const std = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { reducedMotion: false },
+  });
+  const reduced = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { reducedMotion: true },
+  });
+
+  for (const theme of [std, reduced]) {
+    const off = resolveSwitchRecipe(theme, { checked: false, rtl: false });
+    const onLtr = resolveSwitchRecipe(theme, { checked: true, rtl: false });
+    const onRtl = resolveSwitchRecipe(theme, { checked: true, rtl: true });
+    assert.equal(off.thumbTranslateX, 0);
+    assert.equal(onLtr.thumbTranslateX, 16);
+    assert.equal(onRtl.thumbTranslateX, -16);
+    assert.notEqual(off.thumbTranslateX, onLtr.thumbTranslateX);
+  }
+});
+
+test('createDelayedLoadingController enforces 300ms reveal delay and 500ms minimum hold', () => {
+  let clock = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const transitions = [];
+
+  const advance = (ms) => {
+    const target = clock + ms;
+    while (true) {
+      let earliest = null;
+      for (const entry of timers.values()) {
+        if (entry.at <= target && (!earliest || entry.at < earliest.at)) {
+          earliest = entry;
+        }
+      }
+      if (!earliest) break;
+      clock = earliest.at;
+      timers.delete(earliest.id);
+      earliest.fn();
+    }
+    clock = target;
+  };
+
+  const ctrl = createDelayedLoadingController({
+    delay: 300,
+    minHold: 500,
+    now: () => clock,
+    schedule: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { id, at: clock + ms, fn });
+      return id;
+    },
+    cancel: (id) => timers.delete(id),
+    onChange: (visible) => transitions.push({ at: clock, visible }),
+  });
+
+  ctrl.setLoading(true);
+  advance(200);
+  assert.equal(ctrl.isVisible(), false);
+  ctrl.setLoading(false);
+  advance(500);
+  assert.deepEqual(transitions, []);
+
+  const start = clock;
+  ctrl.setLoading(true);
+  advance(299);
+  assert.equal(ctrl.isVisible(), false);
+  advance(1);
+  assert.equal(ctrl.isVisible(), true);
+  assert.deepEqual(transitions, [{ at: start + 300, visible: true }]);
+
+  advance(50);
+  ctrl.setLoading(false);
+  assert.equal(ctrl.isVisible(), true);
+  advance(449);
+  assert.equal(ctrl.isVisible(), true);
+  advance(1);
+  assert.equal(ctrl.isVisible(), false);
+  assert.deepEqual(transitions, [
+    { at: start + 300, visible: true },
+    { at: start + 800, visible: false },
+  ]);
+
+  ctrl.setLoading(true);
+  advance(300);
+  assert.equal(ctrl.isVisible(), true);
+  advance(100);
+  ctrl.setLoading(false);
+  advance(100);
+  ctrl.setLoading(true);
+  advance(400);
+  assert.equal(ctrl.isVisible(), true);
+  ctrl.dispose();
+  assert.equal(timers.size, 0);
+});
+
+test('SegmentedControl uses dedicated selected surface distinct from hover across all 36 themes', () => {
+  for (const { label, theme } of allBuiltInThemes()) {
+    const seg = resolveSegmentedRecipe(theme);
+    assert.notEqual(
+      seg.selectedBackgroundColor,
+      seg.hoverBackgroundColor,
+      `${label} SegmentedControl selected must never reuse hover fill`,
+    );
+    assert.equal(seg.wellRadius, outerConcentricRadius(seg.segmentRadius, seg.wellPadding));
+    assert.ok(
+      seg.selectedBoxShadow,
+      `${label} SegmentedControl selected thumb needs elevation/ring`,
+    );
+  }
+});
+
+test('StatusDot, BadgeAnchor, proportionalLineHeight, Surface, Callout, and Modal recipes hold invariants', () => {
+  assert.equal(STATUS_DOT_SIZE, 6);
+  assert.equal(STATUS_DOT_RADIUS, 3);
+  assert.deepEqual(resolveBadgeAnchor('dot'), { top: 2, end: 2 });
+  assert.deepEqual(resolveBadgeAnchor('count'), { top: -4, end: -4 });
+  assert.deepEqual(BADGE_ANCHOR_OFFSETS.dot, { top: 2, end: 2 });
+  assert.deepEqual(BADGE_ANCHOR_OFFSETS.count, { top: -4, end: -4 });
+
+  assert.equal(proportionalLineHeight(14, false), 20);
+  assert.equal(proportionalLineHeight(18, false), 25);
+  assert.ok(proportionalLineHeight(18, false) > 18);
+
+  const light = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const defaultLight = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: presetLooks.paper,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'terminal' },
+  });
+
+  for (const level of ['canvas', 'panel', 'group', 'sheet', 'inline', 'floating', 'modal']) {
+    assert.ok(resolveSurfaceStyle(light, { level }).backgroundColor.startsWith('#'));
+  }
+  assert.ok(resolveSurfaceStyle(defaultLight, { level: 'sheet', lifted: true }).boxShadow);
+  assert.equal(resolveSurfaceStyle(light, { level: 'sheet', lifted: true }).boxShadow, undefined);
+  assert.equal(resolveSurfaceStyle(term, { level: 'modal' }).borderRadius, 12);
+  assert.equal(resolveSurfaceStyle(term, { level: 'sheet' }).borderRadius, 0);
+  assert.deepEqual(MODAL_WIDTHS, { sm: 380, md: 480, lg: 640, xl: 780 });
+  assert.equal(compositeOver('#00000080', '#ffffff').length, 7);
+});
+
+test('pure component recipes stay zero-NSH, em-dash free, and pilots enforce boundary invariants', () => {
+  const recipesFile = fileURLToPath(new URL('../src/components/recipes.ts', import.meta.url));
+  const recipesSrc = readFileSync(recipesFile, 'utf8');
+  assert.equal(/from\s+['"]nsh(?:\/[^'"]*)?['"]/.test(recipesSrc), false);
+  assert.equal(
+    recipesSrc.includes('\u2014'),
+    false,
+    'recipes.ts should not contain em-dash characters',
+  );
+
+  const pilotFile = fileURLToPath(
+    new URL('../../../plugins/application/stage-browser/ui/BrowserToolCard.tsx', import.meta.url),
+  );
+  const pilotSrc = readFileSync(pilotFile, 'utf8');
+  assert.equal(/workbench\/app\//.test(pilotSrc), false);
+  assert.equal(/as\s+UiRuntimeContract/.test(pilotSrc), false);
+  assert.ok(/from\s+['"]@maka-agent\/ui['"]/.test(pilotSrc));
+
+  const runtimeViewSrc = readFileSync(
+    fileURLToPath(
+      new URL('../../../products/maka/workbench/app/plugins/RuntimeView.tsx', import.meta.url),
+    ),
+    'utf8',
+  );
+  assert.equal(/as\s+UiRuntimeContract/.test(runtimeViewSrc), false);
+
+  const layoutSrc = readFileSync(
+    fileURLToPath(new URL('../src/components/Layout.tsx', import.meta.url)),
+    'utf8',
+  );
+  const buttonSrc = readFileSync(
+    fileURLToPath(new URL('../src/components/Button.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(/fullWidth/.test(layoutSrc));
+  assert.ok(/own\.fullWidth \? \{ flexGrow: 1, width: '100%' \}/.test(buttonSrc));
+});

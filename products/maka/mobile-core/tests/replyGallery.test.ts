@@ -19,10 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { replyAttachment } from '../app/state/replyAttachment.ts';
-import { replyGallery } from '../app/state/replyImages.ts';
+import type { HistoryRow } from '../app/state/chat';
+import { attachmentReports, replyAttachment } from '../app/state/replyAttachment.ts';
+import { replyGallery, replyImageName } from '../app/state/replyImages.ts';
 import {
   collectReplyImages,
+  normalizeReplyImageAlts,
   fitReplyImage,
   replyMarkdownInput,
 } from '../app/screens/chats/replyGallery.ts';
@@ -253,4 +255,63 @@ test('iOS groups only adjacent standalone photos, preserving cells, captions and
   assert.deepEqual(document.blocks.slice(2), [caption, linked, single, unresolved]);
   assert.deepEqual(document.blocks[0], table);
   assert.equal(replyGallery(sources, groups[0][1].source).gallery?.index, 2);
+});
+
+test('a worker photo keeps its explicit preview target without exposing the tool name', () => {
+  const image = { type: 'image' as const, src: 'attachment:shot', alt: 'tool-result-image-0' };
+  const reports = attachmentReports([
+    {
+      first: {
+        position: { kind: 'live' },
+        turnId: 'turn',
+        foldedWork: { reportedAttachments: [{ sessionId: 'worker', attachmentId: 'shot' }] },
+      },
+      text: '',
+    } as HistoryRow,
+  ]);
+  const { sources } = collectReplyImages(
+    { blocks: [{ type: 'paragraph', content: [image] }] },
+    (url) => replyAttachment(url, 'home', 'turn', () => reports),
+  );
+  assert.deepEqual(sources, [{ kind: 'artifact', id: 'shot', sessionId: 'worker' }]);
+  assert.equal(replyImageName(sources[0]!, image.alt, 'Original image'), 'Original image');
+  assert.equal(replyImageName(sources[0]!, 'Layout B', 'Original image'), 'Layout B');
+});
+
+test('TextView outer labels use translated artifact names, including nested links', () => {
+  const photo = (src: string, alt = 'tool-result-image-0') => ({
+    type: 'image' as const,
+    src,
+    alt,
+  });
+  const single = photo('attachment:shot');
+  const linked = photo('maka://session/worker/attachments/shot');
+  const captioned = photo('attachment:shot', 'Design comparison');
+  const external = photo('https://example.org/file.png');
+  const document = {
+    blocks: [
+      { type: 'paragraph' as const, content: [single] },
+      {
+        type: 'paragraph' as const,
+        content: [
+          {
+            type: 'link' as const,
+            url: 'https://example.org',
+            content: [{ type: 'strong' as const, content: [linked] }],
+          },
+          captioned,
+          external,
+          text('tool-result-image-0'),
+        ],
+      },
+    ],
+  };
+  const resolve = (url: string) => replyAttachment(url, 'home', undefined, () => new Map());
+  const display = collectReplyImages(document, resolve, true).document;
+  normalizeReplyImageAlts(display, resolve, 'Localized original');
+  assert.deepEqual(single, photo('attachment:shot', 'Localized original'));
+  assert.deepEqual(linked, photo('maka://session/worker/attachments/shot', 'Localized original'));
+  assert.equal(captioned.alt, 'Design comparison');
+  assert.equal(external.alt, 'tool-result-image-0');
+  assert.deepEqual(document.blocks[1]!.content.at(-1), text('tool-result-image-0'));
 });

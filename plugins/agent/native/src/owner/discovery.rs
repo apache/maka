@@ -1030,6 +1030,7 @@ impl Owner {
                         incognito: source.configuration.incognito,
                         parent_session_id: Some(job.baka.clone()),
                         home_room: None,
+                        schedule_id: Some(job.task_id.clone()),
                         backend: Some(BackendPreference::model(
                             job.approval.model.clone(),
                             job.approval.thinking_level,

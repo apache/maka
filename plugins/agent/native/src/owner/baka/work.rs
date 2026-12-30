@@ -394,7 +394,7 @@ impl Owner {
                 || watch.mode == WorkMode::Delegated
                     && !member.archived
                     && match finished {
-                        Some(run) => watch.notified != Some(run) || watch.report == Report::Pending,
+                        Some(run) => !watch.is_settled(run),
                         None => !watch.adopted,
                     };
             if let Some(ts) = member_created_at {
@@ -904,7 +904,7 @@ impl Owner {
         Ok((item.id, write))
     }
 
-    pub(super) async fn require_work_baka(&self) -> Result<String, String> {
+    pub(in crate::owner) async fn require_work_baka(&self) -> Result<String, String> {
         self.baka.load().await.map_err(|e| e.to_string())?;
         self.active_baka_session(self.baka.session().as_deref())
             .await?
@@ -1000,22 +1000,31 @@ impl Owner {
                 let mut selection = self.work_record(&id).await?;
                 let explicit = selection.virtual_watch.is_none();
                 let members = std::mem::take(&mut selection.item.members);
+                let latest =
+                    if selection.item.mode == WorkMode::Direct && mode == WorkMode::Delegated {
+                        let local = members
+                            .iter()
+                            .filter(|worker| worker.root_id == self.data_source.state_domain)
+                            .map(|worker| worker.session_id.clone())
+                            .collect();
+                        self.durable
+                            .latest_runs(local)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        BTreeMap::new()
+                    };
                 for worker in &members {
                     let (revision, mut watch) = self.selected_watch(worker, &mut selection).await?;
                     if watch.mode == WorkMode::Direct && mode == WorkMode::Delegated {
-                        if let Some(remote) = &watch.remote {
+                        watch.notified = if let Some(remote) = &watch.remote {
                             let snapshot = &remote.snapshot;
-                            watch.notified = snapshot.terminal.as_ref().and(snapshot.run);
-                        } else if let (_, Some(cursor)) = self
-                            .baka
-                            .read::<Cursor>(&format!("{CURSORS}{}", worker.qualified_id()))
-                            .await
-                            .map_err(|e| e.to_string())?
-                            && cursor.mode == Some(WorkMode::Direct)
-                            && cursor.finished.is_some()
-                        {
-                            watch.notified = cursor.finished;
-                        }
+                            snapshot.terminal.as_ref().and(snapshot.run)
+                        } else {
+                            latest
+                                .get(&worker.session_id)
+                                .and_then(|r| r.terminal.as_ref().map(|_| r.run))
+                        };
                     }
                     watch.set_mode(mode);
                     write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
@@ -1416,6 +1425,27 @@ impl Owner {
             }
             text.push_str(&choices);
         }
+        let key = format!("call_cursor/{session}");
+        let (rev, through) = self
+            .baka
+            .read::<u64>(&key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some((sequence, delta)) = self
+            .durable
+            .call_delta(
+                self.run_owner(),
+                session.into(),
+                through.unwrap_or_default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            text.push_str(&format!(
+                "\n<sealed_call_history>\n{delta}\n</sealed_call_history>"
+            ));
+            write.put(key, rev, &sequence)?;
+        }
         Ok((!text.is_empty()).then_some((text, write)))
     }
 
@@ -1493,7 +1523,7 @@ impl Owner {
                     && let Some((run, terminal)) = update.finished
                 {
                     delta["result"] = json!(terminal);
-                    if watch.notified != Some(run) {
+                    if watch.notified != Some(run) || watch.report == Report::Idle {
                         let result = self.run_result(&worker.session_id, run, &terminal).await?;
                         delta["summary"] =
                             json!(result.reply.or(result.failure).map(|text| preview(&text)));

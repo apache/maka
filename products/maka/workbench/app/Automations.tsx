@@ -34,6 +34,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Popover, Tab } from 'nsh/base';
+import { StatusDot as MakaStatusDot, type StatusDotTone } from '@maka-agent/ui';
 import { RoomHomeLabel } from './RoomAgentLabels';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
@@ -249,25 +250,13 @@ export function StatusDot(props: {
   pending?: boolean;
 }) {
   const finished = () => isFinishedStatus(props.status);
-  const color = () => {
-    if (props.hasError) return C.danger;
-    if (props.pending) return C.accent;
-    if (props.status === 'active') return C.accent;
-    return C.muted;
+  const tone = (): StatusDotTone => {
+    if (props.hasError) return 'danger';
+    if (finished()) return 'muted';
+    if (props.pending || props.status === 'active') return 'accent';
+    return 'muted';
   };
-  return (
-    <View
-      style={{
-        width: 8,
-        height: 8,
-        borderRadius: 4,
-        flexShrink: 0,
-        backgroundColor: finished() ? 'transparent' : color(),
-        borderWidth: finished() ? 1.5 : 0,
-        borderColor: finished() ? (props.hasError ? C.danger : C.muted) : 'transparent',
-      }}
-    />
-  );
+  return <MakaStatusDot tone={tone()} ring={finished()} />;
 }
 
 function SegmentedBar<T extends string>(props: {
@@ -3799,7 +3788,7 @@ export function Automations(props: AutomationsProps) {
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
-                          <View style={{ paddingTop: 3 }}>
+                          <View style={{ paddingTop: 4 }}>
                             <StatusDot
                               status={task().status}
                               hasError={Boolean(task().lastError)}

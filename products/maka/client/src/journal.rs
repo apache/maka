@@ -1349,6 +1349,86 @@ mod v115_journal_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_relay_send_consumes_only_its_own_session_and_slot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("relay.sqlite"))
+            .await
+            .unwrap();
+        let host = DeploymentRef {
+            state_domain: "local".into(),
+            deployment: Uuid::new_v4(),
+            revision: 1,
+        };
+        let relay = DraftKey {
+            state_domain: host.state_domain.clone(),
+            deployment: host.deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+            export: "agent".into(),
+            session_id: "a".into(),
+            editor_id: "voice_relay".into(),
+        };
+        let a = DraftKey {
+            editor_id: "composer".into(),
+            ..relay.clone()
+        };
+        let b = DraftKey {
+            session_id: "b".into(),
+            ..a.clone()
+        };
+        let edit = |text: &str| DraftEdit {
+            text: text.into(),
+            ..Default::default()
+        };
+        let draft = journal
+            .save_draft(&relay, None, edit("relay"))
+            .await
+            .unwrap();
+        let send = Operation {
+            id: Uuid::new_v4(),
+            host,
+            endpoint: "agent".into(),
+            method: "send".into(),
+            session_id: Some(relay.session_id.clone()),
+            correlation: json!({"draft":draft,"selection":{"delivery":"steer"}}),
+            draft: Some(DraftReference {
+                key: relay.clone(),
+                revision: draft.revision,
+            }),
+            upload: None,
+            reference: None,
+            receipt: None,
+            abandoned: false,
+        };
+        let duplicate = Operation {
+            id: Uuid::new_v4(),
+            ..send.clone()
+        };
+        let (first, second, saved_a, saved_b) = tokio::join!(
+            journal.reserve_send(&send),
+            journal.reserve_send(&duplicate),
+            journal.save_draft(&a, None, edit("A unfinished")),
+            journal.save_draft(&b, None, edit("B unfinished")),
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert_eq!(journal.load_draft(&relay).await.unwrap().unwrap().text, "");
+        let next = journal
+            .save_draft(&relay, Some(draft.revision), edit("cancel me"))
+            .await
+            .unwrap();
+        journal
+            .save_draft(&relay, Some(next.revision), edit(""))
+            .await
+            .unwrap();
+        for (key, saved) in [(a, saved_a.unwrap()), (b, saved_b.unwrap())] {
+            let current = journal.load_draft(&key).await.unwrap().unwrap();
+            assert_eq!(
+                (current.text, current.revision),
+                (saved.text, saved.revision)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn draft_preserves_reply_auto_mention_separately_across_save_load_and_restore_send() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("draft-reply-mentions.sqlite");

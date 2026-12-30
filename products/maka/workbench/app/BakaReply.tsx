@@ -36,6 +36,7 @@ import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
@@ -363,6 +364,8 @@ export function BakaReplyHeader(
 
 /** Messages the Baka sent with `SendUser`, shown as its reply in the Chat view. */
 export function BakaReply(props: {
+  floating?: boolean;
+  editNote?: (note: string) => Promise<string | null>;
   messages: () => BakaTranscriptMessage[];
   bakaChat?(): boolean;
   hideFirstGroupHeader?(): boolean;
@@ -404,6 +407,7 @@ export function BakaReply(props: {
   highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: (sequence: number) => string | undefined;
   onSubmitChoice?: BakaChoiceSubmitHandler;
   onDismissChoice?: BakaChoiceDismissHandler;
   openChoices?: () => readonly BakaOpenChoiceLike[];
@@ -787,25 +791,49 @@ export function BakaReply(props: {
                                       }}
                                       renderImage={
                                         props.sessionId
-                                          ? (image, context) => (
-                                              <Each
-                                                of={[
-                                                  props.imageSession?.(image.src) ??
-                                                    props.sessionId!,
-                                                ]}
-                                                key={(id) => id}
-                                              >
-                                                {(id) => (
-                                                  <MarkdownImageView
-                                                    image={() => image}
-                                                    sessionId={id()}
-                                                    linked={context.link != null}
-                                                    flow={context.flow}
-                                                    lineHeight={context.lineHeight}
-                                                  />
-                                                )}
-                                              </Each>
-                                            )
+                                          ? (image, context) => {
+                                              const linked = context.link != null;
+                                              const imageIndex =
+                                                typeof context.index === 'number'
+                                                  ? context.index
+                                                  : -1;
+                                              const galleryId =
+                                                !linked && imageIndex >= 0
+                                                  ? () => {
+                                                      const owner = props.galleryOwner?.(
+                                                        message().sequence,
+                                                      );
+                                                      return owner
+                                                        ? markdownImageId(
+                                                            owner,
+                                                            segKey,
+                                                            imageIndex,
+                                                            image.src,
+                                                          )
+                                                        : undefined;
+                                                    }
+                                                  : undefined;
+                                              return (
+                                                <Each
+                                                  of={[
+                                                    props.imageSession?.(image.src) ??
+                                                      props.sessionId!,
+                                                  ]}
+                                                  key={(id) => id}
+                                                >
+                                                  {(id) => (
+                                                    <MarkdownImageView
+                                                      image={() => image}
+                                                      sessionId={id()}
+                                                      linked={linked}
+                                                      flow={context.flow}
+                                                      lineHeight={context.lineHeight}
+                                                      galleryId={galleryId}
+                                                    />
+                                                  )}
+                                                </Each>
+                                              );
+                                            }
                                           : undefined
                                       }
                                       codeBlockActions={codeBlockActions()}
@@ -1014,6 +1042,7 @@ export function BakaReply(props: {
                   <If when={!!props.sessionId && (message().attachments?.length ?? 0) > 0}>
                     <ArtifactAttachments
                       sessionId={props.sessionId!}
+                      galleryOwner={() => props.galleryOwner?.(message().sequence)}
                       attachments={message().attachments!}
                       preview={props.previewImage}
                       openAttachment={props.openAttachment}
@@ -1029,6 +1058,8 @@ export function BakaReply(props: {
                         bakaChoiceItemKey(message().sequence, message().choices!.id);
                       return (
                         <BakaChoiceCard
+                          floating={props.floating}
+                          editNote={props.editNote}
                           sessionId={props.sessionId}
                           sequence={message().sequence}
                           choices={() => message().choices!}

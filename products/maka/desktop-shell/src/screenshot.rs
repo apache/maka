@@ -51,16 +51,13 @@ use nsh_platform_macos::{
         NSTrackingAreaOptions, NSView, NSWindingRule,
     },
     objc2_foundation::{
-        NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
-        NSSize, NSString, NSURL,
+        NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+        NSString, NSURL,
     },
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGImage, CGWarpMouseCursorPosition};
-use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
-    SCStreamConfiguration, SCWindow,
-};
+use objc2_screen_capture_kit::{SCScreenshotManager, SCShareableContent};
 use paint::{Canvas, inset};
 use std::{
     cell::{Cell, RefCell},
@@ -444,7 +441,9 @@ impl Stage {
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 // SAFETY: ScreenCaptureKit passes content or an error, alive for the call.
                 let request = match unsafe { content.as_ref() } {
-                    Some(content) => request(content, display, scale),
+                    Some(content) => maka_desktop_shell::screen_capture::screenshot_request(
+                        content, display, scale,
+                    ),
                     None => Err(describe(error)),
                 };
                 let (filter, configuration) = match request {
@@ -1253,45 +1252,6 @@ fn describe(error: *mut NSError) -> String {
     match unsafe { error.as_ref() } {
         Some(error) => error.localizedDescription().to_string(),
         None => "ScreenCaptureKit returned no picture".into(),
-    }
-}
-
-fn request(
-    content: &SCShareableContent,
-    display: CGDirectDisplayID,
-    scale: f64,
-) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), String> {
-    // SAFETY: plain property reads of the content ScreenCaptureKit handed over.
-    unsafe {
-        let screen = content
-            .displays()
-            .iter()
-            .find(|candidate| candidate.displayID() == display)
-            .ok_or("ScreenCaptureKit does not list the display")?;
-        // Maka's floating windows: these stages and a launcher still fading out. Its
-        // ordinary windows stay, so Maka can be captured too.
-        let pid = std::process::id() as i32;
-        let own: Vec<Retained<SCWindow>> = content
-            .windows()
-            .iter()
-            .filter(|window| {
-                window.windowLayer() != 0
-                    && window
-                        .owningApplication()
-                        .is_some_and(|application| application.processID() == pid)
-            })
-            .collect();
-        let filter = SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            &screen,
-            &NSArray::from_retained_slice(&own),
-        );
-        let configuration = SCStreamConfiguration::new();
-        configuration.setWidth((screen.width() as f64 * scale).round() as usize);
-        configuration.setHeight((screen.height() as f64 * scale).round() as usize);
-        configuration.setShowsCursor(false);
-        configuration.setCaptureResolution(SCCaptureResolutionType::Best);
-        Ok((filter, configuration))
     }
 }
 

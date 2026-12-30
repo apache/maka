@@ -18,7 +18,6 @@
  */
 
 import { cleanup, effect, signal, Text, View, WebView } from 'nsh';
-import type { AgentAttachmentImageRead } from '../../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceFileTarget } from '../workspaceFileState';
 import { useHost, type MediaViewerRequest } from '../host';
 import { Icon } from '../Icon';
@@ -50,45 +49,6 @@ export function isMediaFileName(name: string): boolean {
   const dot = name.lastIndexOf('.');
   if (dot < 0 || dot === name.length - 1) return false;
   return MEDIA_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
-}
-
-export type MediaPreview = {
-  kind: 'attachment';
-  sessionId: string;
-  source: AgentAttachmentImageRead['source'];
-  name: string;
-  mimeType: string;
-  bytes: number;
-};
-
-type MediaOpener = (media: MediaPreview) => boolean;
-// Plugin UI bundles (composer, conversations, workspace-files) each bundle their own copy of
-// this module inside the shared workbench JS realm; key the registry on a global symbol so
-// attachment clicks in composer/history reach the Stage opener registered by workspace-files.
-const MEDIA_OPENERS_KEY = Symbol.for('maka.workbench.mediaOpeners');
-function mediaOpeners(): Set<MediaOpener> {
-  const hostGlobal = globalThis as Record<PropertyKey, unknown>;
-  let set = hostGlobal[MEDIA_OPENERS_KEY] as Set<MediaOpener> | undefined;
-  if (!set) {
-    set = new Set<MediaOpener>();
-    hostGlobal[MEDIA_OPENERS_KEY] = set;
-  }
-  return set;
-}
-
-export function registerMediaOpener(opener: MediaOpener): () => void {
-  const openers = mediaOpeners();
-  openers.add(opener);
-  return () => {
-    openers.delete(opener);
-  };
-}
-
-export function openMediaInStage(media: MediaPreview): boolean {
-  for (const opener of mediaOpeners()) {
-    if (opener(media)) return true;
-  }
-  return false;
 }
 
 const formatBytes = (bytes: number): string =>

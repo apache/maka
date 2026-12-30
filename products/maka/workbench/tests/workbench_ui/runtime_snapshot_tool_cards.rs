@@ -113,9 +113,9 @@ fn runtime_snapshot_tool_cards_render_summaries_sections_truncation_and_errors()
 
     let texts = app.screen().texts();
     assert!(!texts.iter().any(|t| t.contains("schemaVersion")));
-    assert!(!texts.iter().any(|t| *t == "{}"));
-    assert!(!texts.iter().any(|t| *t == "FETCHED_ARGS_WITHOUT_ORIGINAL"));
-    assert!(!texts.iter().any(|t| *t == "No additional details"));
+    assert!(!texts.contains(&"{}"));
+    assert!(!texts.contains(&"FETCHED_ARGS_WITHOUT_ORIGINAL"));
+    assert!(!texts.contains(&"No additional details"));
 
     app.press("text:Check runtime snapshot >> nth=0").unwrap();
     app.wait_for("text:Confirm staging release rollout")

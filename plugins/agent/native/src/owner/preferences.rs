@@ -214,7 +214,9 @@ impl Owner {
                     selection: accepted.selection,
                 })
             }
-            BackendSpec::Historical {} => Err("agent_message_backend_unavailable".into()),
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => {
+                Err("agent_message_backend_unavailable".into())
+            }
         }
     }
 
@@ -240,7 +242,7 @@ impl Owner {
                         .map_err(|error| error.to_string())?,
                 )
             }
-            BackendSpec::Historical {} => None,
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
         };
         Ok(Some(Self::decode_remembered_backend(
             &backend,

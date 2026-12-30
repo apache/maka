@@ -650,7 +650,7 @@ fn load_historical_guest_members(
                         avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
                     });
                 }
-            } else if member.archived
+            } else if (member.archived || member.plan.is_some())
                 && member.added_at.is_some()
                 && member.root_id.is_none()
                 && !is_guest
@@ -683,12 +683,13 @@ fn load_historical_guest_members(
              FROM agent_room_members m
              JOIN session_control s ON s.id = m.member_session
              WHERE m.owner = ?1 AND m.session = ?2 AND m.member_session = ?3
-               AND s.archived = 1
+               AND (s.archived = 1 OR ?4)
                AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)",
         )?;
         for session_id in missing_archived_hosts {
+            let seat = super::seat_of(db, owner, room, &session_id)?;
             if let Some((name, avatar_id)) = host_stmt
-                .query_row(params![owner, room, &session_id], |row| {
+                .query_row(params![owner, room, &seat, seat != session_id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })
                 .optional()?

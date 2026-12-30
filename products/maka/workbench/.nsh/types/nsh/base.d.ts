@@ -2699,6 +2699,8 @@ export interface TextViewImageContext {
   flow: TextViewImageFlow;
   /** Height of its surrounding text line, in points. */
   lineHeight: number;
+  /** 0-based index of this unlinked image in document reading order (`None` inside links). */
+  index?: number | null;
 }
 
 /** How an image participates in the document's text flow. */

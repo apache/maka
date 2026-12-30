@@ -1252,3 +1252,50 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
     .await;
     assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
 }
+
+#[tokio::test]
+async fn realtime_external_baka_trims_without_inference() {
+    use crate::owner::realtime::{Boundary as CallBoundary, FinalSpeech, Host};
+    use maka_agent_facts::durable::{FactId, UnixMillis};
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("unexpected") }).await;
+    let mut fx = Boundary::open_baka_with_external(mock, Some(codex_enabled())).await;
+    let session = open_baka(&fx).await;
+    seed_executor_history(&mut fx, async |history| {
+        commit_executor_run(&history, &session, "external", None, None).await
+    })
+    .await;
+    let scope = maka_capabilities::call::Issuer::default()
+        .issue(
+            maka_capabilities::call::Identity::Native,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let mut call = Host(Arc::downgrade(&fx.owner))
+        .open(&scope, "minicpm".into(), "o5".into())
+        .await
+        .unwrap();
+    let speech = FinalSpeech::User {
+        text: format!("{}last", "甲乙".repeat(2500)),
+        backchannel: false,
+    };
+    call.finalize(FactId::new(), UnixMillis(10), speech, false)
+        .await
+        .unwrap();
+    let first = call
+        .project("window", 16384, CallBoundary::Open)
+        .await
+        .unwrap();
+    let second = call
+        .project("window", 16384, CallBoundary::Window { used: 13000 })
+        .await
+        .unwrap();
+    assert_eq!(first.bootstrap, second.bootstrap);
+    assert!(first.bootstrap.recent.last().unwrap().ends_with("last"));
+    assert!(!first.bootstrap.digest.contains("甲乙"));
+    assert!(first.bootstrap.digest.len() <= 7200);
+    assert!(first.refresh.is_none() && second.refresh.is_none());
+    assert_eq!(script.calls.load(Ordering::SeqCst), 0);
+    call.close().await.unwrap();
+    fx.shutdown().await;
+}

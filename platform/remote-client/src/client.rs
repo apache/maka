@@ -691,7 +691,10 @@ impl RemoteHostConnection {
             return Err(RemoteClientError::EmptyField("client_instance"));
         }
         let handshake = async {
+            crate::DialStage::Channel.enter();
+            crate::DialStage::note_path(&link);
             let mut channel = link.open().await?;
+            crate::DialStage::SendConnect.enter();
             write_frame(
                 &mut channel,
                 &Opening {
@@ -702,6 +705,7 @@ impl RemoteHostConnection {
                 },
             )
             .await?;
+            crate::DialStage::WaitConnected.enter();
             let mut anchor = BufReader::new(channel);
             match read_frame::<_, WireResponse>(&mut anchor).await? {
                 WireResponse::Connected(connected) => Ok((connected, anchor)),
@@ -714,6 +718,7 @@ impl RemoteHostConnection {
         .await;
         let (connected, anchor) =
             handshake.map_err(|cause| link.access_denial().unwrap_or(cause))?;
+        crate::DialStage::Validate.enter();
         if connected.version != HOST_PROTOCOL_VERSION
             || connected.epoch.is_nil()
             || connected.session.is_nil()

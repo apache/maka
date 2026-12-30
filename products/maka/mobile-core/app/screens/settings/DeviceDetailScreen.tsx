@@ -59,6 +59,7 @@ import { hostSourceLabels } from './hostDisplay';
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenLog(): void;
   onOpenNotes: (rootId: string) => void;
   onOpenAutomations: (rootId: string) => void;
   settings?: JSX.Element;
@@ -401,6 +402,14 @@ export function DeviceDetailScreen(props: {
               </InsetGroup>
             </If>
             <InsetGroup header={tr('Diagnostics')}>
+              <If when={platform.os === 'ios'}>
+                <GroupRow
+                  title={tr('All connection records')}
+                  chevron
+                  divider
+                  onPress={props.onOpenLog}
+                />
+              </If>
               <GroupRow
                 title={tr('Connection details')}
                 value={showDiagnostics() ? tr('Hide') : tr('Show')}
