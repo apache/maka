@@ -60,15 +60,7 @@ import {
 } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { motion, spacing, type } from '../../theme/tokens';
-import { ConnectionProgress } from '../../ui/ConnectionProgress';
-import {
-  ActionButton,
-  EmptyState,
-  Icon,
-  StatusDot,
-  glassSurfaceStyle,
-  useLiquidGlass,
-} from '../../ui';
+import { ActionButton, Icon, StatusDot, glassSurfaceStyle, useLiquidGlass } from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
@@ -466,10 +458,20 @@ export function BakaHome(props: {
       ({ rootId }) => rootId !== current && hasAgentEndpoint(activeHostInfo(rootId)),
     );
   });
-  const actionTitle = () => {
-    if (!root()) return tr('Add Computer');
-    if (progress() || unavailable() || opening()) return;
-    return generation() !== undefined ? tr('Retry') : tr('Reconnect');
+  const busy = () => connecting(props.feedback);
+  const opacity = pulse(() => props.active() && busy(), 0.65, motion.avatarPulse);
+  const openFailed = () => failed() && generation() !== undefined;
+  const retryable = () =>
+    !root() ||
+    openFailed() ||
+    (props.feedback === 'offline' && !progress() && !activeHostInfo(root()!));
+  const showActions = () => retryable() || (!!alternative() && unavailable());
+  const status = () => {
+    if (!root()) return;
+    if (unavailable())
+      return tr('This computer is connected, and Agent conversations are not enabled on it.');
+    if (openFailed()) return tr('Could not open the conversation.');
+    return connectionLabel(props.feedback) ?? (opening() ? tr('Loading…') : undefined);
   };
   return (
     <NavPage
@@ -497,52 +499,87 @@ export function BakaHome(props: {
       }}
       style={{ flex: 1, backgroundColor: token('canvas') }}
     >
-      <View style={{ flex: 1, justifyContent: 'center' }}>
-        <EmptyState
-          icon="baka"
-          title={root() ? hostById(root()!)!.hostName : 'Baka'}
-          subtitle={
-            !root() || progress()
-              ? undefined
-              : unavailable()
-                ? tr('This computer is connected, and Agent conversations are not enabled on it.')
-                : opening()
-                  ? tr('Loading…')
-                  : failed() && generation() !== undefined
-                    ? tr('Could not open the conversation.')
-                    : hostStatusText(root()!)
-          }
+      <View
+        style={{
+          flex: 1,
+          justifyContent: 'center',
+          alignItems: 'center',
+          gap: 12,
+          paddingHorizontal: 32,
+        }}
+      >
+        <View
+          style={{
+            width: 56,
+            height: 56,
+            marginBottom: 4,
+            opacity: busy() ? (reduceMotion() ? 0.65 : opacity) : 1,
+          }}
         >
-          <If when={progress()}>
-            {(kind) => (
-              <View style={{ minHeight: type.subheadline.lineHeight, justifyContent: 'center' }}>
-                <ConnectionProgress kind={kind()} surface="canvas" />
-              </View>
-            )}
+          <If when={root()} else={<Icon name="baka" size={56} color={token('primary')} />}>
+            {(id) => <BakaAvatar rootId={id()} state="idle" size={56} />}
           </If>
-          <View
+        </View>
+        <Text
+          style={{
+            ...type.headline,
+            numberOfLines: 1,
+            color: token('foreground'),
+            textAlign: 'center',
+          }}
+        >
+          {root() ? hostById(root()!)!.hostName : 'Baka'}
+        </Text>
+        <View
+          style={{
+            height: unavailable() || openFailed() ? undefined : 22,
+            justifyContent: 'center',
+            maxWidth: 308,
+          }}
+        >
+          <Text
+            class={`transition-opacity duration-${motion.swapText} motion-reduce:transition-none`}
             style={{
-              marginTop: 8,
-              width: '100%',
-              maxWidth: 260,
-              gap: 12,
-              minHeight: alternative() ? 2 * spacing.buttonMinHeight + 12 : spacing.buttonMinHeight,
+              ...type.subheadline,
+              color: token('muted-foreground'),
+              textAlign: 'center',
+              numberOfLines: unavailable() || openFailed() ? undefined : 1,
+              opacity: status() ? 1 : 0,
             }}
           >
-            <If when={actionTitle()}>
-              {(title) => <ActionButton title={title()} onPress={retryOpening} />}
-            </If>
-            <If when={alternative()}>
-              {(host) => (
-                <ActionButton
-                  variant="secondary"
-                  title={tr('Switch to {name}', { name: host().hostName })}
-                  onPress={() => props.choose(host().rootId)}
-                />
-              )}
-            </If>
-          </View>
-        </EmptyState>
+            {status() ?? ''}
+          </Text>
+        </View>
+        <View
+          class={`transition-opacity duration-${motion.swapText} motion-reduce:transition-none`}
+          accessibilityElementsHidden={!showActions()}
+          style={{
+            marginTop: 8,
+            width: '100%',
+            maxWidth: 260,
+            gap: 12,
+            minHeight: 2 * spacing.buttonMinHeight + 12,
+            opacity: showActions() ? 1 : 0,
+            pointerEvents: showActions() ? 'auto' : 'none',
+          }}
+        >
+          <If when={!unavailable()}>
+            <ActionButton
+              disabled={!retryable()}
+              title={!root() ? tr('Add Computer') : openFailed() ? tr('Retry') : tr('Reconnect')}
+              onPress={retryOpening}
+            />
+          </If>
+          <If when={alternative()}>
+            {(host) => (
+              <ActionButton
+                variant="secondary"
+                title={tr('Switch to {name}', { name: host().hostName })}
+                onPress={() => props.choose(host().rootId)}
+              />
+            )}
+          </If>
+        </View>
       </View>
     </NavPage>
   );

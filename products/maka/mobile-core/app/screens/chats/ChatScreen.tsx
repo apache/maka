@@ -22,6 +22,7 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
   effect,
   fontScale,
   keyboardFrame,
@@ -131,7 +132,7 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
-import type { Feedback } from './bakaFeedback';
+import { connecting, type Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -4285,6 +4286,15 @@ export function ChatScreen(
   function ChatContent() {
     // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
     const insets = safeAreaInsets();
+    const arrival = props.bakaHome?.feedback();
+    const transcriptOpacity =
+      arrival && (connecting(arrival) || arrival === 'confirmed') && !reduceMotion()
+        ? createAnimatedValue(0)
+        : undefined;
+    if (transcriptOpacity) {
+      void transcriptOpacity.timing(1, { duration: motion.connectionFade, easing: 'easeOut' });
+      cleanup(() => transcriptOpacity.stop());
+    }
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
     const selectedPin = signal<ContextPin['id']>();
     const contextPins = computed(() => {
@@ -5545,7 +5555,7 @@ export function ChatScreen(
           each={transcript()}
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
-          style={{ flex: 1 }}
+          style={{ flex: 1, opacity: transcriptOpacity }}
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
