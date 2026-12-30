@@ -346,19 +346,34 @@ impl DictationTestHost {
                 .local_model_id
                 .as_deref()
                 .unwrap_or("whisper-base-int8");
-            let mut assets = vec![json!({
-                "id": "whisper-base-int8-encoder",
-                "kind": "asr_model",
-                "displayName": "Whisper Base Encoder",
-                "version": "1",
-                "license": "MIT",
-                "expectedBytes": 29_120_534u64,
-                "installedBytes": 29_120_534u64,
-                "downloadedBytes": 29_120_534u64,
-                "state": "installed",
-                "verified": true,
-                "error": null
-            })];
+            let mut assets = vec![
+                json!({
+                    "id": "whisper-base-int8-encoder",
+                    "kind": "asr_model",
+                    "displayName": "Whisper Base Encoder",
+                    "version": "1",
+                    "license": "MIT",
+                    "expectedBytes": 29_120_534u64,
+                    "installedBytes": 29_120_534u64,
+                    "downloadedBytes": 29_120_534u64,
+                    "state": "installed",
+                    "verified": true,
+                    "error": null
+                }),
+                json!({
+                    "id": "onnx-runtime",
+                    "kind": "onnx_runtime",
+                    "displayName": "ONNX Runtime",
+                    "version": "1.22.0",
+                    "license": "MIT",
+                    "expectedBytes": 13_917_000u64,
+                    "installedBytes": 13_917_000u64,
+                    "downloadedBytes": 13_917_000u64,
+                    "state": "installed",
+                    "verified": true,
+                    "error": null
+                }),
+            ];
             if state.qwen3_acceleration.is_some() {
                 for id in [
                     "qwen3-asr-0.6b-config",

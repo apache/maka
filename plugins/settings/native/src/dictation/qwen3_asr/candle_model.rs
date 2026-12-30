@@ -67,6 +67,27 @@ fn map_candle_err(context: &str, err: candle_core::Error) -> VoiceError {
     VoiceError::Backend(format!("Qwen3-ASR {context}: {err}"))
 }
 
+/// Open a read-only file handle with delete-sharing enabled on Windows
+/// (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) as defense-in-depth
+/// alongside synchronous `unload_and_wait()` before model removal or replacement.
+fn open_shared_read(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 /// Cross-platform positional exact read helper.
 ///
 /// Uses `pread` (`std::os::unix::fs::FileExt::read_exact_at`) on Unix and loops over
@@ -212,8 +233,9 @@ unsafe fn dequantize_q8_0_row_avx2(raw_row: &[u8], out: &mut [f32]) {
 
 /// Dequantize a single Q8_0 row (34 bytes per 32-element block) into `out`.
 ///
-/// Dispatches via runtime `is_x86_feature_detected!("avx2")` on `x86_64` so portable
-/// binaries benefit from AVX2 auto-vectorization without compile-time `SIGILL` risk.
+/// On `x86_64`, guards an LLVM auto-vectorizable safe loop behind runtime
+/// `is_x86_feature_detected!("avx2")` and `#[target_feature(enable = "avx2")]`
+/// (no hand-written SIMD intrinsics or compile-time `SIGILL` risk).
 pub(crate) fn dequantize_q8_0_row(raw_row: &[u8], out: &mut [f32]) {
     debug_assert_eq!(raw_row.len() % Q8_0_BLOCK_BYTES, 0);
     debug_assert_eq!(
@@ -1007,7 +1029,7 @@ impl EmbeddingTable {
             let hidden_size = info.shape.dims()[1];
             if hidden_size > 0 && hidden_size % Q8_0_BLOCK_ELEMS == 0 {
                 let row_bytes = (hidden_size / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
-                let file = File::open(gguf_path).map_err(|err| {
+                let file = open_shared_read(gguf_path).map_err(|err| {
                     VoiceError::Backend(format!(
                         "Failed opening Q8_0 GGUF for embedding lookup '{}': {err}",
                         gguf_path.display()
@@ -1842,7 +1864,7 @@ impl Qwen3CandleModel {
             return Err(VoiceError::SessionCancelled);
         }
 
-        let mut reader = BufReader::new(File::open(&paths.q8_gguf_path).map_err(|err| {
+        let mut reader = BufReader::new(open_shared_read(&paths.q8_gguf_path).map_err(|err| {
             VoiceError::Backend(format!(
                 "Failed opening Qwen3-ASR Q8_0 GGUF '{}': {err}",
                 paths.q8_gguf_path.display()

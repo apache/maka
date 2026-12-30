@@ -255,6 +255,45 @@ impl VoiceAssetsCoordinator {
         }
     }
 
+    /// Take any cached Qwen3-ASR engine and await worker-side unload so open GGUF
+    /// file handles are guaranteed closed before removing or replacing model files
+    /// (prevents Windows `ERROR_SHARING_VIOLATION`).
+    pub async fn unload_qwen3_engine_and_wait(&self) {
+        let existing = {
+            let mut qwen3 = self
+                .cached_qwen3_engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            qwen3.take()
+        };
+        if let Some(engine) = existing {
+            engine.unload_and_wait().await;
+        }
+    }
+
+    fn touches_qwen3_assets(target_id: &str, asset_ids: &[String]) -> bool {
+        target_id.trim() == QWEN3_ASR_0_6B_Q8_MODEL_ID
+            || asset_ids
+                .iter()
+                .any(|id| QWEN3_ASR_0_6B_ASSET_IDS.contains(&id.as_str()))
+    }
+
+    fn has_active_op_for_model_locked(
+        active_ops: &HashMap<String, ActiveAssetOp>,
+        model_id: &str,
+    ) -> bool {
+        if model_id == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+            QWEN3_ASR_0_6B_ASSET_IDS
+                .iter()
+                .any(|id| active_ops.contains_key(*id))
+        } else {
+            WHISPER_BASE_INT8_ASSET_IDS
+                .iter()
+                .any(|id| active_ops.contains_key(*id))
+                || active_ops.contains_key(ONNX_RUNTIME_ASSET_ID)
+        }
+    }
+
     pub fn unload_whisper_engine(&self) {
         let mut whisper = self
             .cached_whisper_engine
@@ -624,6 +663,26 @@ impl VoiceAssetsCoordinator {
         });
         cleanup.bridge_abort = Some(bridge_handle.abort_handle());
 
+        // Release any resident Qwen3-ASR engine and wait for open GGUF file handles to close
+        // BEFORE downloading or atomically renaming replaced Qwen3 assets (prevents Windows
+        // ERROR_SHARING_VIOLATION on reinstall/repair). Because `active_ops` is already
+        // reserved above, concurrent `transcribe_local_wav` calls cannot re-cache the engine.
+        if Self::touches_qwen3_assets(target_id, &asset_ids) {
+            tokio::select! {
+                biased;
+                _ = download_cancel.cancelled() => {
+                    drop(cleanup);
+                    return Ok(VoiceAssetActionResult {
+                        asset_id: target_id.trim().to_owned(),
+                        status: "cancelled".into(),
+                        freed_bytes: 0,
+                        message: Some("Download cancelled".into()),
+                    });
+                }
+                _ = self.unload_qwen3_engine_and_wait() => {}
+            }
+        }
+
         let mut installed_any = false;
         let mut outcome: Result<VoiceAssetActionResult, String> = Ok(VoiceAssetActionResult {
             asset_id: target_id.trim().to_owned(),
@@ -879,6 +938,14 @@ impl VoiceAssetsCoordinator {
             || ids_for_task
                 .iter()
                 .any(|id| id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID);
+        // Synchronously drop any cached Qwen3-ASR backend and wait for its worker thread to
+        // close open GGUF file handles BEFORE unlinking files on disk (critical on Windows).
+        if remove_qwen3_gguf || Self::touches_qwen3_assets(target_id, &ids_for_task) {
+            self.unload_qwen3_engine_and_wait().await;
+        }
+        if !remove_qwen3_gguf {
+            self.unload_whisper_engine();
+        }
         let freed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, String> {
             let mut total_freed = 0u64;
             for id in &ids_for_task {
@@ -981,10 +1048,6 @@ impl VoiceAssetsCoordinator {
                     "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
                         .to_owned()
                 }
-                Some("local_metal_unsupported") => {
-                    "Qwen3-ASR Metal requires Apple Silicon (macOS arm64). Switch to Whisper Base in Dictation settings."
-                        .to_owned()
-                }
                 _ => readiness
                     .detail
                     .unwrap_or_else(|| "Local voice transcription is not ready".into()),
@@ -1002,6 +1065,20 @@ impl VoiceAssetsCoordinator {
                     .cached_qwen3_engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Check active_ops while holding the engine cache lock so install/remove
+                // cannot race with a new engine reopening GGUF files on Windows.
+                let active = self
+                    .active_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if Self::has_active_op_for_model_locked(&active, effective_model) {
+                    return Err(TranscriptionError::Transport {
+                        code: "dictation_local_asr_unavailable",
+                        message: "Qwen3-ASR 0.6B is currently being updated or removed. Try again once the operation finishes."
+                            .to_owned(),
+                    });
+                }
+                drop(active);
                 if let Some(existing) = guard.as_ref()
                     && existing.is_healthy()
                 {
@@ -1033,6 +1110,18 @@ impl VoiceAssetsCoordinator {
                     .cached_whisper_engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let active = self
+                    .active_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if Self::has_active_op_for_model_locked(&active, effective_model) {
+                    return Err(TranscriptionError::Transport {
+                        code: "dictation_local_asr_unavailable",
+                        message: "Whisper Base is currently being updated or removed. Try again once the operation finishes."
+                            .to_owned(),
+                    });
+                }
+                drop(active);
                 if let Some(existing) = guard.as_ref() {
                     existing.clone()
                 } else {
@@ -2273,5 +2362,279 @@ mod tests {
             .unwrap();
         assert_eq!(item.state, VoiceAssetInstallState::Installed);
         assert!(item.verified);
+    }
+
+    #[tokio::test]
+    async fn remove_and_reinstall_qwen3_synchronously_unload_cached_engine_before_file_mutation() {
+        use super::super::qwen3_asr::{Qwen3AsrWorker, Qwen3InferenceBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OpenHandleBackend {
+            _held_file: std::fs::File,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for OpenHandleBackend {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for OpenHandleBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
+        let mut spec = test_spec(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+            crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+            &st_payload,
+        );
+        spec.license = "Apache-2.0".into();
+        spec.platform = None;
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let mut payloads = HashMap::new();
+        payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), st_payload);
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            catalog,
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+
+        // Helper to mount a warm cached Qwen3AsrEngine holding an open File handle to the GGUF.
+        let install_and_warm_cached_engine = |coord: &VoiceAssetsCoordinator,
+                                              path: std::path::PathBuf|
+         -> (Arc<AtomicBool>, Arc<Qwen3AsrEngine>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_w = dropped.clone();
+            let worker = Qwen3AsrWorker::spawn_with_loader(move |_| {
+                let file = std::fs::File::open(&path).expect("open derived GGUF");
+                Ok(OpenHandleBackend {
+                    _held_file: file,
+                    dropped: dropped_w.clone(),
+                })
+            });
+            let engine = Arc::new(Qwen3AsrEngine::with_worker(worker));
+            *coord.cached_qwen3_engine.lock().unwrap() = Some(engine.clone());
+            (dropped, engine)
+        };
+
+        // 1. Initial install produces derived Q8_0 GGUF.
+        let initial = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status, "installed");
+        assert!(gguf_path.exists());
+
+        // 2. Warm the cached engine (opening a live handle on gguf_path), corrupt the sidecar
+        //    so reinstall/repair must re-quantize and rename over gguf_path, and verify the
+        //    cached backend is synchronously dropped before reinstall finishes.
+        let (reinstall_dropped, reinstall_engine) =
+            install_and_warm_cached_engine(&coordinator, gguf_path.clone());
+        let mut wav = Vec::new();
+        // Minimal valid 16kHz mono PCM16 WAV (4 samples)
+        let data_bytes = 8u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            reinstall_engine
+                .transcribe_wav(wav.clone(), None, CancellationToken::new())
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(!reinstall_dropped.load(Ordering::SeqCst));
+
+        // Corrupt checksum sidecar to force full re-quantization + rename over gguf_path.
+        let gguf_sha_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH);
+        std::fs::write(
+            &gguf_sha_path,
+            "deadbeef
+",
+        )
+        .unwrap();
+
+        let repaired = coordinator
+            .install(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired.status, "installed");
+        assert!(
+            reinstall_dropped.load(Ordering::SeqCst),
+            "reinstall must synchronously unload cached Qwen3 backend before replacing GGUF"
+        );
+        assert!(coordinator.cached_qwen3_engine.lock().unwrap().is_none());
+
+        // 3. Warm a new cached engine holding gguf_path, then remove() and verify backend is
+        //    synchronously dropped and gguf_path is cleanly deleted.
+        let (remove_dropped, remove_engine) =
+            install_and_warm_cached_engine(&coordinator, gguf_path.clone());
+        assert_eq!(
+            remove_engine
+                .transcribe_wav(wav, None, CancellationToken::new())
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(!remove_dropped.load(Ordering::SeqCst));
+
+        let removed = coordinator
+            .remove(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .await
+            .unwrap();
+        assert_eq!(removed.status, "removed");
+        assert!(
+            remove_dropped.load(Ordering::SeqCst),
+            "remove must synchronously unload cached Qwen3 backend before unlinking GGUF"
+        );
+        assert!(!gguf_path.exists());
+    }
+
+    #[tokio::test]
+    async fn transcribe_local_wav_rejects_while_qwen3_active_op_is_reserved_without_recaching() {
+        let root = tempfile::tempdir().unwrap();
+        let st_payload = minimal_qwen3_safetensors_bytes();
+        let make_qwen_spec = |id: &str, rel: &str, bytes: &[u8]| {
+            let mut s = test_spec(id, rel, bytes);
+            s.license = "Apache-2.0".into();
+            s.platform = None;
+            s
+        };
+        let specs = [
+            make_qwen_spec(
+                crate::dictation::assets::QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_CONFIG_RELATIVE_PATH,
+                b"{}",
+            ),
+            make_qwen_spec(
+                crate::dictation::assets::QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_VOCAB_RELATIVE_PATH,
+                b"{}",
+            ),
+            make_qwen_spec(
+                crate::dictation::assets::QWEN3_ASR_0_6B_MERGES_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_MERGES_RELATIVE_PATH,
+                b"
+",
+            ),
+            make_qwen_spec(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+                &st_payload,
+            ),
+        ];
+        let mut payloads = HashMap::new();
+        payloads.insert(
+            crate::dictation::assets::QWEN3_ASR_0_6B_CONFIG_ASSET_ID.to_owned(),
+            b"{}".to_vec(),
+        );
+        payloads.insert(
+            crate::dictation::assets::QWEN3_ASR_0_6B_VOCAB_ASSET_ID.to_owned(),
+            b"{}".to_vec(),
+        );
+        payloads.insert(
+            crate::dictation::assets::QWEN3_ASR_0_6B_MERGES_ASSET_ID.to_owned(),
+            b"
+"
+            .to_vec(),
+        );
+        payloads.insert(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(), st_payload);
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            VoiceAssetCatalog::from_specs(specs).unwrap(),
+            Arc::new(ScriptedAssetSource::new(payloads)),
+        );
+        let installed = coordinator
+            .install(
+                QWEN3_ASR_0_6B_Q8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status, "installed");
+
+        // Simulate an in-progress remove/reinstall reservation on Qwen3 weights.
+        coordinator.active_ops.lock().unwrap().insert(
+            QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.to_owned(),
+            ActiveAssetOp::Removing,
+        );
+
+        let err = coordinator
+            .transcribe_local_wav(
+                vec![0u8; 44],
+                Some(QWEN3_ASR_0_6B_Q8_MODEL_ID),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            TranscriptionError::Transport { code, message } => {
+                assert_eq!(code, "dictation_local_asr_unavailable");
+                assert!(message.contains("currently being updated or removed"));
+            }
+            other => panic!("expected Transport unavailable error, got {other:?}"),
+        }
+        assert!(
+            coordinator.cached_qwen3_engine.lock().unwrap().is_none(),
+            "transcribe_local_wav must not re-cache Qwen3 engine while active_ops holds Qwen3"
+        );
     }
 }

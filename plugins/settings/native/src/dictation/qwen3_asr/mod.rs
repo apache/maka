@@ -902,7 +902,9 @@ enum WorkerCommand {
         reply: oneshot::Sender<Result<String, VoiceError>>,
     },
     DrainCloses,
-    Unload,
+    Unload {
+        reply: Option<oneshot::Sender<()>>,
+    },
     TranscribeBatch {
         samples: Vec<i16>,
         language_hint: Option<String>,
@@ -963,6 +965,7 @@ impl Qwen3AsrWorker {
         tokio::task::spawn_blocking(move || {
             let mut cached: Option<B> = None;
             let mut active_sessions: HashSet<u64> = HashSet::new();
+            let mut unload_waiters: Vec<oneshot::Sender<()>> = Vec::new();
 
             fn ensure_loaded<'a, B, F>(
                 cached: &'a mut Option<B>,
@@ -1017,6 +1020,9 @@ impl Qwen3AsrWorker {
                                 if active_sessions.is_empty() {
                                     cached = None;
                                     worker_pending_unload.store(false, Ordering::Release);
+                                    for waiter in unload_waiters.drain(..) {
+                                        let _ = waiter.send(());
+                                    }
                                 }
                                 continue;
                             }
@@ -1118,8 +1124,11 @@ impl Qwen3AsrWorker {
                         }
                     }
                     WorkerCommand::DrainCloses => {}
-                    WorkerCommand::Unload => {
+                    WorkerCommand::Unload { reply } => {
                         worker_pending_unload.store(true, Ordering::Release);
+                        if let Some(tx) = reply {
+                            unload_waiters.push(tx);
+                        }
                     }
                     WorkerCommand::TranscribeBatch {
                         samples,
@@ -1147,6 +1156,9 @@ impl Qwen3AsrWorker {
                 if active_sessions.is_empty() && worker_pending_unload.swap(false, Ordering::AcqRel)
                 {
                     cached = None;
+                    for waiter in unload_waiters.drain(..) {
+                        let _ = waiter.send(());
+                    }
                 }
             }
         });
@@ -1168,7 +1180,28 @@ impl Qwen3AsrWorker {
     /// lost even when the bounded command channel is temporarily full.
     pub fn unload(&self) {
         self.pending_unload.store(true, Ordering::Release);
-        let _ = self.tx.try_send(WorkerCommand::Unload);
+        let _ = self.tx.try_send(WorkerCommand::Unload { reply: None });
+    }
+
+    /// Ask the worker to drop its resident model weights (closing any open GGUF file
+    /// handles) and await confirmation once all in-flight operations and active sessions
+    /// have completed.
+    ///
+    /// Required before removing or atomically replacing `qwen3-asr-0.6b-q8_0.gguf` on
+    /// Windows so open `EmbeddingTable::GgufQ8` handles never trigger `ERROR_SHARING_VIOLATION`.
+    pub async fn unload_and_wait(&self) {
+        self.pending_unload.store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerCommand::Unload {
+                reply: Some(reply_tx),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
     }
 
     fn enqueue_close(&self, session_id: u64) {
@@ -1294,6 +1327,12 @@ impl Qwen3AsrEngine {
     /// Release resident GPU/CPU weights on the worker thread once idle.
     pub fn unload(&self) {
         self.worker.unload();
+    }
+
+    /// Release resident GPU/CPU weights and wait until the worker thread has dropped the
+    /// backend and closed any open GGUF file handles.
+    pub async fn unload_and_wait(&self) {
+        self.worker.unload_and_wait().await;
     }
 
     pub async fn transcribe_wav(
@@ -3160,5 +3199,207 @@ languag e
             .await
             .unwrap();
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unload_and_wait_blocks_until_active_session_closes_and_drops_backend() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropSignalBackend {
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for DropSignalBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for DropSignalBackend {
+            fn open_session(
+                &mut self,
+                _session_id: u64,
+                _language_hint: Option<String>,
+                _enable_second_pass: bool,
+            ) {
+            }
+            fn feed_session(
+                &mut self,
+                _session_id: u64,
+                _samples_pcm16: &[i16],
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _session_id: u64,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("done".into())
+            }
+            fn close_session(&mut self, _session_id: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _samples_pcm16: &[i16],
+                _language_hint: Option<&str>,
+                _cancel: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_w = drops.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader(move |_| {
+            Ok(DropSignalBackend {
+                drops: drops_w.clone(),
+            })
+        });
+        let engine = Qwen3AsrEngine::with_worker(worker);
+
+        let mut session = engine
+            .start_session(VoiceSessionConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let unload_done = Arc::new(AtomicBool::new(false));
+        let unload_done_bg = unload_done.clone();
+        let engine_bg = engine.clone();
+        let unload_task = tokio::spawn(async move {
+            engine_bg.unload_and_wait().await;
+            unload_done_bg.store(true, Ordering::SeqCst);
+        });
+
+        // While the session is active, unload_and_wait must wait and keep backend alive.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!unload_done.load(Ordering::SeqCst));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Finishing the session lets the worker drop the backend and wake unload_and_wait.
+        let _ = session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![10i16; 160], None).unwrap())
+            .await
+            .unwrap();
+        let _ = session.finish().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), unload_task)
+            .await
+            .expect("unload_and_wait must resolve once active session finishes")
+            .unwrap();
+        assert!(unload_done.load(Ordering::SeqCst));
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "backend must already be dropped before unload_and_wait returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn unload_and_wait_waits_for_in_flight_batch_and_drops_backend() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BlockingBatchBackend {
+            entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for BlockingBatchBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for BlockingBatchBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(String::new())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok("batch-done".into())
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let entered_holder = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_holder = Arc::new(Mutex::new(Some(release_rx)));
+        let drops_w = drops.clone();
+
+        let worker = Qwen3AsrWorker::spawn_with_loader(move |_| {
+            Ok(BlockingBatchBackend {
+                entered_tx: Mutex::new(entered_holder.lock().unwrap().take()),
+                release_rx: Mutex::new(release_holder.lock().unwrap().take()),
+                drops: drops_w.clone(),
+            })
+        });
+
+        let w_batch = worker.clone();
+        let batch_task = tokio::spawn(async move {
+            w_batch
+                .transcribe_pcm16(vec![1; 16], None, CancellationToken::new())
+                .await
+        });
+        entered_rx.await.unwrap();
+
+        let w_unload = worker.clone();
+        let unload_done = Arc::new(AtomicBool::new(false));
+        let unload_done_bg = unload_done.clone();
+        let unload_task = tokio::spawn(async move {
+            w_unload.unload_and_wait().await;
+            unload_done_bg.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!unload_done.load(Ordering::SeqCst));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(batch_task.await.unwrap().unwrap(), "batch-done");
+        tokio::time::timeout(Duration::from_secs(2), unload_task)
+            .await
+            .expect("unload_and_wait must resolve after in-flight batch completes")
+            .unwrap();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "backend must be dropped before unload_and_wait resolves"
+        );
     }
 }
