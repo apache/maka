@@ -79,6 +79,15 @@ const ROOM_ISSUE: &str = "(EXISTS(SELECT 1 FROM agent_catalog_runs w
  FROM agent_catalog_runs f WHERE f.owner=?1 AND f.session=s.id
  AND f.admission_sequence>COALESCE(source.sequence,0) ORDER BY f.admission_sequence DESC LIMIT 1))";
 
+const ROOM_AGENTS: &str = "CASE WHEN room.session IS NOT NULL THEN
+ (SELECT COUNT(*) FROM agent_room_members m JOIN session_control ms ON ms.id=m.member_session AND ms.archived=0
+  WHERE m.owner=?1 AND m.session=room.session
+    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=ms.id AND d.remove_session=1))
+ +(SELECT COUNT(*) FROM agent_room_remote_members m WHERE m.owner=?1 AND m.session=room.session)
+ +(SELECT COUNT(*) FROM agent_room_memberships m JOIN agent_room_actors a ON a.membership_id=m.membership_id
+  WHERE m.owner=?1 AND m.room=room.session AND m.status='active' AND m.mode='collaborate')
+ END";
+
 static NEEDS_YOU: LazyLock<String> =
     LazyLock::new(|| format!("({PENDING} OR ({ROOM_ISSUE} AND ({HOME_ROOM}) IS NOT NULL))"));
 
@@ -171,7 +180,8 @@ SELECT s.id,s.revision,s.created_at,
       ELSE 0 END,
  CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)
  ELSE 0 END,
- CASE WHEN room.session IS NOT NULL THEN room.muted ELSE 0 END
+ CASE WHEN room.session IS NOT NULL THEN room.muted ELSE 0 END,
+ {ROOM_AGENTS}
 FROM json_each(?4) AS wanted
 CROSS JOIN session_control s ON s.id=wanted.value
 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
@@ -991,6 +1001,7 @@ struct Raw {
     room_activity: RoomParticipantActivity,
     unread_count: i64,
     muted: bool,
+    room_agents: Option<u32>,
 }
 impl Raw {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -1036,6 +1047,7 @@ impl Raw {
             room_activity: read_member_activity(r, 38)?,
             unread_count: r.get(39)?,
             muted: r.get(40)?,
+            room_agents: r.get(41)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -1136,6 +1148,7 @@ impl Raw {
             is_room,
             home_room: self.home_room,
             room_activity: self.room_activity,
+            room_agents: self.room_agents,
             room_revision,
             muted: self.muted,
             has_active_children: self.has_active_children,

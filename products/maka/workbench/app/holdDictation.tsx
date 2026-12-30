@@ -45,6 +45,7 @@ import { toast } from './toastStore';
 import {
   createStreamingDictationTracker,
   emptyLiveDictationPreview,
+  elapsedDictationSeconds,
   slicePreviewTailForViewport,
   type LiveDictationPreview,
 } from './streamingDictationCore';
@@ -251,7 +252,7 @@ function createHoldDictationController() {
               if (token !== sessionToken || recorder !== native || overlayPhase() !== 'recording') {
                 return;
               }
-              seconds.set(Math.min(120, Math.floor((Date.now() - began) / 1000)));
+              seconds.set(elapsedDictationSeconds(began, Date.now()));
               if (level < 0) {
                 stopPolling();
                 machine.pointerUp();

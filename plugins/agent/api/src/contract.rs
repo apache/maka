@@ -1062,6 +1062,9 @@ pub struct Session {
     /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
+    /// How many Agents are in this Room; absent for a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_agents: Option<u32>,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,

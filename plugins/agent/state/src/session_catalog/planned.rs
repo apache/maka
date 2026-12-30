@@ -150,6 +150,7 @@ impl PlannedCatalog {
             is_room: false,
             home_room: None,
             room_activity: RoomParticipantActivity::Idle,
+            room_agents: None,
             room_revision: None,
             muted: false,
             has_active_children: false,

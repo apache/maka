@@ -2382,6 +2382,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </If>
           <If when={platform.idiom !== 'terminal'}>
             {props.fleet?.roomWorkspace?.()?.navigation({
+              visible: browserVisible,
               contentHeight: () => sectionHeights().rooms,
               contentStyle: listContentStyle,
               scrollbarInset: listScrollbarInset,

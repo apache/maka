@@ -7507,6 +7507,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "maka-audio-duplex"
+version = "0.4.0"
+dependencies = [
+ "cc",
+ "log",
+ "serde",
+ "windows",
+]
+
+[[package]]
 name = "maka-background-health"
 version = "0.4.0"
 dependencies = [
@@ -8707,6 +8717,7 @@ dependencies = [
  "bytes",
  "cc",
  "log",
+ "maka-audio-duplex",
  "serde",
  "serde_json",
  "tempfile",
@@ -9136,9 +9147,11 @@ dependencies = [
  "dirs",
  "image",
  "libc",
+ "log",
  "maka-agent-api",
  "maka-agent-facts",
  "maka-app-client",
+ "maka-audio-duplex",
  "maka-capabilities",
  "maka-event-log",
  "maka-host-runtime",

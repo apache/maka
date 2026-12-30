@@ -285,7 +285,6 @@ pub(crate) fn MarkdownFileEditor(
     let editor = component_ref::<RichEditor>();
     let start = props.initial_scroll_y.get_untracked();
     if start > 0.0 {
-        let editor = editor.clone();
         effect(move || {
             if let Some(api) = editor.api::<RichEditorApi>() {
                 api.set_scroll_offset(point(px(0.0), px(start as f32)));
