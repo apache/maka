@@ -212,15 +212,25 @@ pub enum RoomDeliveryState {
     Queued {
         session_id: String,
         message_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
     },
     Working {
         session_id: String,
         message_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopping: bool,
     },
     Waiting {
         session_id: String,
         message_id: String,
         pending_count: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopping: bool,
     },
     Replied {
         session_id: String,

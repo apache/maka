@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentRoomDeliveryState,
   AgentRoomHistoryPage,
   AgentRoomMember,
   AgentRoomMessage,
@@ -675,6 +676,25 @@ export function roomDeliveryReasonKey(reason: string): RoomDeliveryReasonKey | n
     default:
       return null;
   }
+}
+
+/** Deliveries a per-message stop can still act on: local queued / working / waiting flagged stoppable. */
+export function roomStoppableDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) =>
+      (s.kind === 'queued' || s.kind === 'working' || s.kind === 'waiting') && s.stoppable === true,
+  );
+}
+
+/** Deliveries a stopped Run is still winding down: working / waiting flagged stopping. */
+export function roomStoppingDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) => (s.kind === 'working' || s.kind === 'waiting') && s.stopping === true,
+  );
 }
 
 export interface RoomWatchState {

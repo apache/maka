@@ -2391,6 +2391,11 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       kind: 'set_guest_agent';
       localSessionId?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'stop_message';
+      messageId: string;
+      memberSessionId?: string | null;
     };
 export type AgentRoomManageInput_SpaceId = string;
 export type AgentRoomManageInput_PackageRef = string;
@@ -2512,17 +2517,22 @@ export type AgentRoomManageOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -2659,17 +2669,22 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -2786,17 +2801,22 @@ export type AgentRoomStateOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -3632,6 +3652,13 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       membershipId: string;
       localSessionId?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'message_stopped';
+      message: AgentSessionManageOutput_AgentRoomMessage;
+      retracted: string[];
+      stopped: string[];
+      skippedShared: string[];
     };
 export type AgentSessionManageOutput_SpaceId = string;
 export type AgentSessionManageOutput_PackageRef = string;
@@ -3723,17 +3750,22 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -4249,17 +4281,22 @@ export type AgentSessionReadOutput_AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -7496,6 +7533,13 @@ export interface ServiceMethods {
             membershipId: string;
             localSessionId?: string | null;
             agentTitle?: string | null;
+          }
+        | {
+            kind: 'message_stopped';
+            message: AgentRoomManageOutput_AgentRoomMessage;
+            retracted: string[];
+            stopped: string[];
+            skippedShared: string[];
           };
     };
     roomPost: {
