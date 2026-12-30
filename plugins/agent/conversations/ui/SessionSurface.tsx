@@ -304,6 +304,7 @@ import {
 } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
+  type ChatDropTarget,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
@@ -468,6 +469,8 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
+  /** The conversations on screen that take a reference to another one. */
+  chatDropTargets(): readonly ChatDropTarget[];
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -2702,21 +2705,14 @@ export function createConversationUi(
     });
   };
   const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
-  const draggedReferenceLabel = signal<string | null>(null);
-  effect(() => {
-    selected();
-    draggedReferenceLabel.set(null);
-  });
+  let pane: ViewRef | undefined;
+  // The whole conversation takes a reference: nobody has to aim at the message box.
+  const measureChat = async (): Promise<ComposerDropBounds | null> => {
+    const box = await pane?.measure().catch(() => null);
+    return box ? { ...box.pagePosition, ...box.bounds.size } : null;
+  };
   const referenceTarget: WorkspaceFileDropTarget = {
-    async measure() {
-      try {
-        return (await measureComposerCard()?.()) ?? null;
-      } catch (reason) {
-        report(reason);
-        return null;
-      }
-    },
-    highlight: (label) => draggedReferenceLabel.set(label),
+    measure: measureChat,
     insert(path) {
       if (holdingPrevious()) return;
       const name = decodeFilePath(path);
@@ -2738,6 +2734,20 @@ export function createConversationUi(
     measureComposerCard()
       ? referenceTarget
       : null;
+  const chatDropTarget = (): ChatDropTarget | null => {
+    const sessionId = selected();
+    if (sessionId === null || fileDropTarget() === null) return null;
+    return {
+      sessionId,
+      measure: measureChat,
+      insert(session) {
+        const { rootId, ...local } = session;
+        void composerEditor()
+          ?.insertReference?.(sessionInvocation(rootId === host.rootId ? local : session))
+          .catch(report);
+      },
+    };
+  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -4066,6 +4076,7 @@ export function createConversationUi(
   const bakaOpenChoicesCount = () => bakaOpenChoices().length + localWaitingBakaWorkersCount();
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
+    chats: () => window.chatDropTargets(),
     docked: navigationDocked,
     browsing,
     selected,
@@ -4830,6 +4841,7 @@ export function createConversationUi(
     },
     viewing,
     fileDropTarget,
+    chatDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -5280,7 +5292,6 @@ export function createConversationUi(
           for (const unbind of cleanups) unbind();
         };
       });
-      let pane: ViewRef | undefined;
       let previousInset = untracked(() => capsule()?.inset);
       effect(() => {
         const inset = capsule()?.inset;
@@ -5831,14 +5842,6 @@ export function createConversationUi(
                   }}
                   fileDragging={fileDragging}
                   measureComposerCard={measureComposerCard.set}
-                  dropHighlight={() => {
-                    const label = draggedReferenceLabel();
-                    if (!label) return null;
-                    return {
-                      active: true,
-                      label: tr('Drop to reference {label}', { label }),
-                    };
-                  }}
                   aboveTray={
                     <BakaComposerActions
                       pinnedTemplates={pinnedBakaTemplates}

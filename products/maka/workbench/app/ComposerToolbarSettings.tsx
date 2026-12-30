@@ -199,7 +199,7 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
             <DragGhostOverlay
               active={() => {
                 const s = drag();
-                return s ? { label: s.label, point: s.point } : null;
+                return s ? { label: s.label, point: s.point, lit: s.track } : null;
               }}
             />
             <View

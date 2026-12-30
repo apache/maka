@@ -208,8 +208,24 @@ pub fn ResizablePanelGroup(
                 };
                 band(axis, None, props.disabled, state, move |drag| match drag {
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
-                    Drag::Move(by) => dragged.edit(|m| m.drag(by)),
-                    Drag::End(_) => report(dragged.edit(Model::end_drag)),
+                    Drag::Move(by) => {
+                        let over = dragged.edit(|m| {
+                            m.drag(by);
+                            m.overdrag(by)
+                        });
+                        if let Some((emit, over)) = over {
+                            emit(over);
+                        }
+                    }
+                    Drag::End(_) => {
+                        // Also after a drag the group itself ended (it was
+                        // resized under the hand): the give is taken back.
+                        let over = dragged.edit(|m| m.over.take());
+                        if let Some((emit, _)) = over {
+                            emit(Points::ZERO);
+                        }
+                        report(dragged.edit(Model::end_drag));
+                    }
                 })
                 // A press listener would otherwise add a Tab stop on macOS.
                 // The terminal band and desktop key bindings set their own.
@@ -380,6 +396,11 @@ pub enum ResizablePanelEvent {
     /// changed this panel's size. Pass the new size back as `size` to keep it.
     #[args(size)]
     Resize(Points),
+    /// A drag of the handle after this panel went `by` points past where the
+    /// panel stops (negative: below its least size), and 0 once the hand is
+    /// back or lets go. The panel keeps its limit; an app can draw the give.
+    #[args(by)]
+    Overdrag(Points),
 }
 
 /// A panel of a [`ResizablePanelGroup`], one of its direct children
@@ -409,9 +430,14 @@ pub fn ResizablePanel(
         visible: props.visible.get(),
     };
     let emit: Rc<dyn Fn(Points)> = Rc::new(move |size| cx.emit(ResizablePanelEvent::Resize(size)));
+    let overdrag: Overdrag = Rc::new(move |by| cx.emit(ResizablePanelEvent::Overdrag(by)));
     {
         let first = untracked(read);
-        group.model.borrow_mut().register(id, first, emit);
+        let mut model = group.model.borrow_mut();
+        model.register(id, first, emit);
+        if let Some(entry) = model.entry_mut(id) {
+            entry.overdrag = Some(overdrag);
+        }
     }
     {
         let group = group.clone();
@@ -550,7 +576,11 @@ struct Entry {
     /// the app gives it another `size`.
     dragged: Option<Points>,
     emit: Rc<dyn Fn(Points)>,
+    overdrag: Option<Overdrag>,
 }
+
+/// Tells a panel how far the hand is past where it stops.
+type Overdrag = Rc<dyn Fn(Points)>;
 
 impl Entry {
     /// The size it wants: the user's, else the app's; `None`: it takes
@@ -671,6 +701,8 @@ struct Model {
     /// The group's frame, once laid out.
     container: Option<Bounds<Points>>,
     drag: Option<DragState>,
+    /// How far the hand is past where the dragged panel stops, as last told.
+    over: Option<(Overdrag, Points)>,
     pending_reset: Option<PendingReset>,
     summary: LayoutSummary,
 }
@@ -683,6 +715,7 @@ impl Default for Model {
             expected: None,
             container: None,
             drag: None,
+            over: None,
             pending_reset: None,
             summary: LayoutSummary::default(),
         }
@@ -705,6 +738,7 @@ impl Model {
             frame: None,
             dragged: None,
             emit,
+            overdrag: None,
         });
         self.sync();
     }
@@ -1080,6 +1114,20 @@ impl Model {
         self.summary.all_sized = all_sized;
     }
 
+    /// How far the hand is past where the dragged panel stops, when that
+    /// changed.
+    fn overdrag(&mut self, by: Points) -> Option<(Overdrag, Points)> {
+        let drag = self.drag.as_ref()?;
+        let over = drag.from + by - *self.expected.as_ref()?.get(drag.ix)?;
+        let was = self.over.as_ref().map_or(Points::ZERO, |(_, over)| *over);
+        if !over.is_finite() || over == was {
+            return None;
+        }
+        let emit = self.entries.get(drag.ix)?.overdrag.clone()?;
+        self.over = Some((emit.clone(), over));
+        Some((emit, over))
+    }
+
     /// The drag ended: every visible panel's size, and the panels whose
     /// size it changed with their new one; nothing when it changed none.
     fn end_drag(&mut self) -> Option<Report> {
@@ -1283,6 +1331,24 @@ mod tests {
         assert_eq!(at(&m), px(420.0));
         let (sizes, _) = m.end_drag().expect("the drag resized");
         assert_eq!(sizes, [px(420.0), px(480.0)]);
+    }
+
+    #[test]
+    fn a_drag_past_the_limit_tells_how_far_until_the_hand_is_back() {
+        let mut m = inspector();
+        m.entry_mut(0).unwrap().overdrag = Some(Rc::new(|_| {}));
+        let over = |m: &mut Model, by: f32| {
+            m.drag(px(by));
+            m.overdrag(px(by)).map(|(_, over)| over)
+        };
+        m.start_drag(0, None);
+        assert_eq!(over(&mut m, -100.0), None);
+        assert_eq!(over(&mut m, -400.0), Some(px(-220.0)));
+        assert_eq!(over(&mut m, -400.0), None);
+        assert_eq!(over(&mut m, -100.0), Some(px(0.0)));
+        assert_eq!(over(&mut m, -400.0), Some(px(-220.0)));
+        m.drag = None;
+        assert!(m.over.take().is_some());
     }
 
     #[test]

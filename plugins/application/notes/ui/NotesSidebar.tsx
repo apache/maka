@@ -680,6 +680,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             point: s.point,
             icon: dropSession.icon(),
             targetLabel: s.target?.label,
+            lit: s.target?.rect,
           };
         }}
       />

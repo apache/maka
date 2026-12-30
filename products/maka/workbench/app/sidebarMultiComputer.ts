@@ -60,7 +60,6 @@ export function isRemoteRowKey(key: string): boolean {
 }
 
 export type SessionSubtitleToken =
-  | { kind: 'waiting'; text: string }
   | {
       kind: 'computer';
       name: string;
@@ -78,9 +77,7 @@ export type SessionSubtitleInput = {
   inProject: boolean;
   /** True when the enclosing project header already uniquely names one computer. */
   projectHeaderShowsComputer: boolean;
-  waitingLabel?: string;
   projectLabel?: string;
-  branchLabel?: string;
   pinnedFromLabel?: string;
   mirrored?: boolean;
 };
@@ -96,9 +93,6 @@ export type SessionSubtitleInput = {
  */
 export function buildSessionSubtitle(input: SessionSubtitleInput): SessionSubtitleToken[] {
   const tokens: SessionSubtitleToken[] = [];
-  if (input.waitingLabel) {
-    tokens.push({ kind: 'waiting', text: input.waitingLabel });
-  }
   const showComputer =
     input.root !== null &&
     input.hasMultipleComputers &&
@@ -116,9 +110,6 @@ export function buildSessionSubtitle(input: SessionSubtitleInput): SessionSubtit
     tokens.push({ kind: 'text', text: input.pinnedFromLabel });
   } else if (!input.inProject && input.projectLabel) {
     tokens.push({ kind: 'text', text: input.projectLabel });
-  }
-  if (input.branchLabel) {
-    tokens.push({ kind: 'text', text: input.branchLabel });
   }
   return tokens;
 }
