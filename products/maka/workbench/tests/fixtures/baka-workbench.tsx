@@ -250,8 +250,9 @@ function Fixture() {
     notify({ sessionId: 'baka-root', items });
   });
   const remoteHost = {
+    hasMethod: async (_endpoint: string, method: string) => method !== 'watchBakaWorkItems',
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
-      if (endpoint === 'agent' && method === 'bakaOutbox') return { enabled: false };
+      if (endpoint === 'agent' && method === 'bakaOutbox') return { enabled: true };
       if (endpoint === 'agent' && method === 'observe' && input.sessionId === 'session-notes')
         throw new UiError('This conversation action is no longer current.');
       throw new Error(`Unexpected remote query ${endpoint}.${method}`);
@@ -268,6 +269,7 @@ function Fixture() {
   let preferences = { revision: 1, bakaAppearance: defaultBakaAppearance };
   let pushPreferences: ((value: typeof preferences | null) => void) | undefined;
   const stubHost = {
+    hasMethod: async () => true,
     rootId: 'local',
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
       if (endpoint === 'agent' && method === 'observe' && input.sessionId === 'session-notes')

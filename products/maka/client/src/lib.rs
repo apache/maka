@@ -39,7 +39,7 @@ use maka_host_runtime::application::{
 use maka_plugin_core::work::resources::Resources;
 use maka_plugin_core::{
     composition::InstanceId,
-    contract::text_resource_type,
+    contract::{Interface, text_resource_type},
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
@@ -588,6 +588,14 @@ impl Client {
             .catalogue()
             .describe(endpoint)?
             .clone())
+    }
+
+    pub async fn has_method(&self, endpoint: &str, method: &str) -> Result<bool> {
+        let host = self.0.host.lock().await;
+        let description = host.catalogue().describe(endpoint)?;
+        Ok(
+            matches!(&description.contract.interface, Interface::Service { methods } if methods.contains_key(method)),
+        )
     }
 
     pub async fn is_local_owner(&self) -> bool {
@@ -3187,6 +3195,8 @@ mod tests {
             .unwrap();
         let client = Client::new(host_client, journal, "receipts".into()).unwrap();
 
+        assert!(client.has_method("events", "watch").await.unwrap());
+        assert!(!client.has_method("events", "other").await.unwrap());
         assert!(client.query("events", "ping", json!({})).await.is_err());
         assert_eq!(
             client.pending_requests().await,

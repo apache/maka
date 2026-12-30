@@ -633,26 +633,3 @@ test('switching away keeps only ready runtimes on their original live admission'
   assert.equal(runtimeAdmission(replaced, false, visit, true), undefined);
   assert.equal(runtimeAdmission(replaced, true, visit, true), 'second');
 });
-
-test('a rejected Baka watch reports once and waits for a new admission', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const denied = new Error('Application method is not granted');
-  const errors = [];
-  const frames = [];
-  let opens = 0;
-  const stop = observeBakaStream(
-    async () => {
-      opens++;
-      throw denied;
-    },
-    (frame) => frames.push(frame),
-    (error) => errors.push(error),
-  );
-  t.after(stop);
-  await new Promise((resolve) => setImmediate(resolve));
-  t.mock.timers.tick(10000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(opens, 1);
-  assert.deepEqual(errors, [denied]);
-  assert.deepEqual(frames, [null]);
-});

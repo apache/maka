@@ -220,10 +220,14 @@ export function createBakaWorkCatalog(options: {
       async () => {
         const host = await options.resolveHost(root);
         if (closed) return null;
-        const head = await host.query('agent', 'bakaOutbox', { limit: 0 });
+        const supported = await host.hasMethod('agent', 'watchBakaWorkItems');
         if (closed) return null;
-        capabilities.update((old) => new Map(old).set(root, head.enabled));
-        if (head.enabled && !stopAppearance) {
+        const enabled =
+          supported && (await host.query('agent', 'bakaOutbox', { limit: 0 })).enabled;
+        if (closed) return null;
+        capabilities.update((old) => new Map(old).set(root, enabled));
+        if (!enabled) return null;
+        if (!stopAppearance) {
           stopAppearance = observeBakaStream(
             () => host.subscribe('settings', 'watchAssistantPreferences', {}),
             (value) => {
@@ -235,7 +239,7 @@ export function createBakaWorkCatalog(options: {
             report,
           );
         }
-        return head.enabled ? host.subscribe('agent', 'watchBakaWorkItems', {}) : null;
+        return host.subscribe('agent', 'watchBakaWorkItems', {});
       },
       (snapshot) => publish(root, snapshot),
       (error) => {

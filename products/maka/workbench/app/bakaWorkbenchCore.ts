@@ -18,7 +18,6 @@
  */
 
 import type { Output } from './host';
-import { errorMessage } from './text-value.ts';
 import { sessionKey, type ScopedSessionRef } from './scopedRoots.ts';
 
 export type WorkItem = Output<'agent', 'bakaWorkItems'>['items'][number];
@@ -410,13 +409,7 @@ export function observeBakaStream<T>(
         publish(value);
       }
     } catch (error) {
-      if (!disposed) {
-        if (errorMessage(error) === 'Application method is not granted') {
-          reconnect = false;
-          publish(null);
-        }
-        report(error);
-      }
+      if (!disposed) report(error);
     } finally {
       const active = stream;
       stream = undefined;
