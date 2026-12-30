@@ -32,7 +32,7 @@ import {
   View,
   type ScrollRef,
 } from 'nsh';
-import { AlertDialog, Input } from 'nsh/base';
+import { AlertDialog, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import type { AgentGoalDetail } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
@@ -246,6 +246,24 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
           count: current()!.consumed.known,
         });
   const done = () => current() !== null && terminalGoal(current()!);
+  const actions = computed((): MenuButtonItem[] => {
+    const record = current();
+    if (!goal.view()?.enabled || !record || terminalGoal(record)) return [];
+    const items: MenuButtonItem[] = [{ id: 'edit', label: tr('Edit Goal'), icon: 'pencil' }];
+    if (!limited()) items.push({ id: 'budget', label: tr('Edit Budget') });
+    if (!record.pending)
+      items.push({ id: 'complete', label: tr('Mark Complete'), icon: 'checkmark' });
+    items.push({ id: 'cancel', label: tr('Cancel Goal'), destructive: true });
+    // A native menu selection can arrive after the watched goal was replaced.
+    return items.map((item) => ({ ...item, id: item.id + ':' + record.id }));
+  });
+  const selectAction = ({ id }: { id: string }) => {
+    const expected = current();
+    if (!expected || disabled() || !actions().some((item) => item.id === id)) return;
+    const action = id.split(':', 1)[0];
+    if (action === 'edit' || action === 'budget') begin({ kind: action, expected });
+    else if (action === 'complete' || action === 'cancel') void finishGoal(action);
+  };
   const retryTime = () => {
     const record = current();
     return record?.status === 'active' && record.retryAt && record.retryAt > Date.now()
@@ -422,9 +440,30 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         <If when={!form() && current()}>
           <View style={{ gap: spacing.sectionGap }}>
             <View style={{ gap: 8 }}>
-              <Text style={{ ...type.headline, color: token('foreground') }}>
-                {goalStatus(current()!.status)}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Text style={{ ...type.headline, flex: 1, color: token('foreground') }}>
+                  {goalStatus(current()!.status)}
+                </Text>
+                <If when={actions().length > 0}>
+                  <MenuButton
+                    testID="goal-actions"
+                    accessibilityLabel={tr('More') + ' · ' + tr('Goal Details')}
+                    disabled={disabled()}
+                    items={actions()}
+                    onSelect={selectAction}
+                    class="rounded-full disabled:opacity-40"
+                    style={{
+                      width: 48,
+                      height: 48,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                    activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+                  >
+                    <Icon name="more" size={18} color={token('glass-muted')} />
+                  </MenuButton>
+                </If>
+              </View>
               <Text style={{ ...type.body, color: token('foreground') }}>
                 {current()!.objective}
               </Text>
@@ -504,50 +543,15 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 value={tr('{count} s', { count: current()!.elapsedSeconds })}
               />
             </View>
-            <If when={goal.view()?.enabled}>
-              <View style={{ gap: 8 }}>
-                <If when={!done()}>
-                  <GoalAction
-                    id="edit-goal"
-                    title={tr('Edit Goal')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'edit', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !limited()}>
-                  <GoalAction
-                    id="edit-budget"
-                    title={tr('Edit Budget')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'budget', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !current()!.pending}>
-                  <GoalAction
-                    id="complete"
-                    title={tr('Mark Complete')}
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('complete')}
-                  />
-                </If>
-                <If when={!done()}>
-                  <GoalAction
-                    id="cancel"
-                    title={tr('Cancel Goal')}
-                    destructive
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('cancel')}
-                  />
-                </If>
-                <If when={done() && !current()!.pending && !current()!.dismissed}>
-                  <GoalAction
-                    id="dismiss"
-                    title={tr('Dismiss Goal Summary')}
-                    disabled={disabled()}
-                    onPress={() => applyToCurrent('dismiss')}
-                  />
-                </If>
-              </View>
+            <If
+              when={goal.view()?.enabled && done() && !current()!.pending && !current()!.dismissed}
+            >
+              <GoalAction
+                id="dismiss"
+                title={tr('Dismiss Goal Summary')}
+                disabled={disabled()}
+                onPress={() => applyToCurrent('dismiss')}
+              />
             </If>
           </View>
         </If>
@@ -561,16 +565,13 @@ function GoalAction(props: {
   title: string;
   disabled: boolean;
   primary?: boolean;
-  destructive?: boolean;
   onPress: () => void;
 }) {
   return (
     <ActionButton
       testID={'goal-' + props.id}
       title={props.title}
-      variant={
-        props.primary ? 'glassPrimary' : props.destructive ? 'glassDestructive' : 'glassQuiet'
-      }
+      variant={props.primary ? 'glassPrimary' : 'glassQuiet'}
       compact={!props.primary}
       minHeight={spacing.rowMinHeight}
       disabled={props.disabled}
