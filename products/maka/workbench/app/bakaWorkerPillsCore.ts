@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import type { BakaWorkerPillsMode } from './bakaAppearance.ts';
 import type { ActiveWorker } from './bakaTranscriptCore.ts';
 import {
   distinctWorkItemPreview,
@@ -25,13 +24,12 @@ import {
   workMember,
   type WorkItem,
 } from './bakaWorkbenchCore.ts';
+import type { BakaWorkerPillsMode } from './composerToolbar.ts';
 import type { ScopedSessionRef } from './scopedRoots.ts';
 
 export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
-export const RECENT_DONE_WINDOW_MS = 30 * 60 * 1000;
-export const MAX_RECENT_IDLE_PILLS = 3;
 
-export type BakaWorkerPillState = 'waiting' | 'failed' | 'working' | 'completed' | 'idle';
+export type BakaWorkerPillState = 'waiting' | 'failed' | 'working';
 
 export type WorkerPillTitle = {
   readonly shortLabel: string;
@@ -46,22 +44,20 @@ export type BakaWorkerPillItem = {
   readonly detailTitle: string;
   readonly state: BakaWorkerPillState;
   readonly statusDetail?: string;
+  readonly canOpen: boolean;
   readonly target: ScopedSessionRef | null;
   readonly workItem?: WorkItem;
-  readonly updatedAt: number;
 };
 
-export function shouldShowBakaWorkerPills(input: {
-  mode: BakaWorkerPillsMode;
-  sidebarShown: boolean;
-  pillCount: number;
-}): boolean {
-  if (input.pillCount <= 0) return false;
-  switch (input.mode) {
+export function shouldShowBakaWorkerPillsForMode(
+  mode: BakaWorkerPillsMode,
+  sidebarShown: boolean,
+): boolean {
+  switch (mode) {
     case 'off':
       return false;
     case 'when_sidebar_closed':
-      return !input.sidebarShown;
+      return !sidebarShown;
     case 'always':
       return true;
   }
@@ -128,135 +124,101 @@ export function parseWorkerPillTitle(title: string): WorkerPillTitle {
   };
 }
 
-function localWorkerState(activity: ActiveWorker['activity']): {
-  state: BakaWorkerPillState;
-  priority: number;
-} {
+function activeLocalWorkerState(activity: ActiveWorker['activity']): BakaWorkerPillState | null {
   switch (activity) {
     case 'failed':
     case 'blocked':
-      return { state: 'failed', priority: 0 };
+      return 'failed';
     case 'waiting':
     case 'retrying':
     case 'awaitingAccess':
-      return { state: 'waiting', priority: 0 };
+      return 'waiting';
     case 'working':
-      return { state: 'working', priority: 1 };
+      return 'working';
     case 'completed':
-      return { state: 'completed', priority: 2 };
     case 'cancelled':
-      return { state: 'idle', priority: 2 };
+      return null;
   }
 }
 
 export function deriveBakaWorkerPills(input: {
   workItems?: readonly WorkItem[];
+  isOnline?: (rootId: string) => boolean;
+  managerEnabled?: boolean;
   localWorkers?: readonly ActiveWorker[];
   localRootId?: string;
-  now?: number;
 }): BakaWorkerPillItem[] {
-  const now = input.now ?? Date.now();
   const localBySessionId = new Map<string, ActiveWorker>();
   for (const worker of input.localWorkers ?? []) {
     localBySessionId.set(worker.id, worker);
   }
 
   if (input.workItems !== undefined) {
-    const active: Array<{ priority: number; pill: BakaWorkerPillItem }> = [];
-    const recentDone: Array<{ priority: number; pill: BakaWorkerPillItem }> = [];
+    const isOnline = input.isOnline ?? (() => true);
+    const managerEnabled = input.managerEnabled ?? true;
+    const needsYou: BakaWorkerPillItem[] = [];
+    const inProgress: BakaWorkerPillItem[] = [];
 
     for (const item of input.workItems) {
-      const target = workMember(item);
+      if (item.bucket !== 'needs_you' && item.bucket !== 'in_progress') continue;
+      const canOpen = item.members.length
+        ? item.members.some((member) => isOnline(member.rootId))
+        : managerEnabled;
+      const onlineTarget = workMember(item, undefined, (member) => isOnline(member.rootId));
       const localMatch =
-        (target && (!input.localRootId || target.rootId === input.localRootId)
-          ? localBySessionId.get(target.sessionId)
-          : undefined) ??
-        item.members
-          .map((member) =>
-            !input.localRootId || member.rootId === input.localRootId
-              ? localBySessionId.get(member.sessionId)
-              : undefined,
-          )
-          .find((found): found is ActiveWorker => found !== undefined);
-
-      let state: BakaWorkerPillState;
-      let priority: number;
-      if (item.bucket === 'needs_you') {
-        state = item.members.some((member) => member.failed) ? 'failed' : 'waiting';
-        priority = 0;
-      } else if (item.bucket === 'in_progress') {
-        state = 'working';
-        priority = 1;
-      } else {
-        const hasLiveMember = item.members.some((member) => !member.archived);
-        const withinWindow = item.updatedAt > 0 && now - item.updatedAt <= RECENT_DONE_WINDOW_MS;
-        if (!localMatch && (!hasLiveMember || !withinWindow)) continue;
-        state =
-          localMatch?.activity === 'failed'
+        onlineTarget && (!input.localRootId || onlineTarget.rootId === input.localRootId)
+          ? localBySessionId.get(onlineTarget.sessionId)
+          : undefined;
+      const state: BakaWorkerPillState =
+        item.bucket === 'needs_you'
+          ? item.members.some((member) => member.failed)
             ? 'failed'
-            : localMatch?.activity === 'completed'
-              ? 'completed'
-              : 'idle';
-        priority = 2;
-      }
-
+            : 'waiting'
+          : 'working';
       const parsed = parseWorkerPillTitle(item.title);
       const preview = distinctWorkItemPreview(item.title, workItemPreview(item));
       const detail = localMatch?.progress?.detail?.trim() || preview;
-      const entry = {
-        priority,
-        pill: {
-          id: item.id,
-          title: item.title,
-          shortLabel: parsed.shortLabel,
-          detailTitle: parsed.detail,
-          state,
-          ...(detail ? { statusDetail: detail } : {}),
-          target,
-          workItem: item,
-          updatedAt: item.updatedAt,
-        } satisfies BakaWorkerPillItem,
-      };
-      if (priority === 2) recentDone.push(entry);
-      else active.push(entry);
-    }
-
-    recentDone.sort(
-      (a, b) => b.pill.updatedAt - a.pill.updatedAt || a.pill.id.localeCompare(b.pill.id),
-    );
-    const combined = [...active, ...recentDone.slice(0, MAX_RECENT_IDLE_PILLS)];
-    combined.sort(
-      (a, b) =>
-        a.priority - b.priority ||
-        b.pill.updatedAt - a.pill.updatedAt ||
-        a.pill.id.localeCompare(b.pill.id),
-    );
-    return combined.map((entry) => entry.pill);
-  }
-
-  const fallback = (input.localWorkers ?? []).map((worker, index) => {
-    const { state, priority } = localWorkerState(worker.activity);
-    const parsed = parseWorkerPillTitle(worker.title);
-    const detail = worker.progress?.detail?.trim();
-    return {
-      priority,
-      order: index,
-      pill: {
-        id: worker.id,
-        title: worker.title,
+      const pill: BakaWorkerPillItem = {
+        id: item.id,
+        title: item.title,
         shortLabel: parsed.shortLabel,
         detailTitle: parsed.detail,
         state,
         ...(detail ? { statusDetail: detail } : {}),
-        target: input.localRootId
-          ? { rootId: input.localRootId, sessionId: worker.id, kind: 'agent' as const }
-          : null,
-        updatedAt: 0,
-      } satisfies BakaWorkerPillItem,
+        canOpen,
+        target: onlineTarget,
+        workItem: item,
+      };
+      if (item.bucket === 'needs_you') needsYou.push(pill);
+      else inProgress.push(pill);
+    }
+
+    return [...needsYou, ...inProgress];
+  }
+
+  const attention: BakaWorkerPillItem[] = [];
+  const running: BakaWorkerPillItem[] = [];
+  for (const worker of input.localWorkers ?? []) {
+    const state = activeLocalWorkerState(worker.activity);
+    if (!state) continue;
+    const parsed = parseWorkerPillTitle(worker.title);
+    const detail = worker.progress?.detail?.trim();
+    const pill: BakaWorkerPillItem = {
+      id: worker.id,
+      title: worker.title,
+      shortLabel: parsed.shortLabel,
+      detailTitle: parsed.detail,
+      state,
+      ...(detail ? { statusDetail: detail } : {}),
+      canOpen: Boolean(input.localRootId),
+      target: input.localRootId
+        ? { rootId: input.localRootId, sessionId: worker.id, kind: 'agent' as const }
+        : null,
     };
-  });
-  fallback.sort((a, b) => a.priority - b.priority || a.order - b.order);
-  return fallback.map((entry) => entry.pill);
+    if (state === 'working') running.push(pill);
+    else attention.push(pill);
+  }
+  return [...attention, ...running];
 }
 
 export function visibleWorkerPills<T>(

@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "태그(선택 사항, 쉼표로 구분)",
   "Save and open": "저장하고 열기",
   "Note saved, but it could not be opened.": "노트가 저장되었지만 열 수 없습니다.",
-  "Worker pills above composer": "입력창 위 Worker 필",
-  "Show a compact row of active Baka workers above the composer.": "입력창 위에 활성 Baka Worker를 간결한 한 줄로 표시합니다.",
-  "When sidebar is hidden": "사이드바가 숨겨진 경우"
+  "When sidebar is hidden": "사이드바가 숨겨진 경우",
+  "Show tasks above composer": "입력창 위에 작업 표시",
+  "Show active Baka tasks in a compact row above the composer.": "입력창 위에 활성 Baka 작업을 간결한 한 줄로 표시합니다."
 }

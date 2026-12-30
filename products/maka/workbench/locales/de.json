@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "Optionale Tags (durch Kommas getrennt)",
   "Save and open": "Speichern und öffnen",
   "Note saved, but it could not be opened.": "Notiz gespeichert, konnte aber nicht geöffnet werden.",
-  "Worker pills above composer": "Worker-Pills über dem Eingabefeld",
-  "Show a compact row of active Baka workers above the composer.": "Eine kompakte Reihe aktiver Baka-Worker über dem Eingabefeld anzeigen.",
-  "When sidebar is hidden": "Wenn Seitenleiste ausgeblendet"
+  "When sidebar is hidden": "Wenn Seitenleiste ausgeblendet",
+  "Show tasks above composer": "Aufgaben über dem Eingabefeld anzeigen",
+  "Show active Baka tasks in a compact row above the composer.": "Aktive Baka-Aufgaben in einer kompakten Zeile über dem Eingabefeld anzeigen."
 }

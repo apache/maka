@@ -35,6 +35,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['usage-limits', 'Usage limits', '使用额度'],
     ['role-picker', 'Role selector', '角色选择器 agent role'],
     ['context-usage', 'Context usage', '上下文占用'],
+    [
+      'baka-worker-pills',
+      'Show tasks above composer',
+      'baka tasks pills composer sidebar hidden active 输入框上方 显示任务 侧栏 活跃 任务',
+    ],
     ['appearance-language', 'Appearance & language', '外观 语言'],
     ['appearance', 'Appearance', '外观 亮色 深色'],
     ['theme', 'Theme', '主题 配色'],
@@ -60,11 +65,6 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
       'auto-dismiss-pending-choices',
       'Auto-dismiss pending choices',
       'baka baka choice expire dismiss auto close 选择卡 过期 自动关闭',
-    ],
-    [
-      'baka-worker-pills',
-      'Worker pills above composer',
-      'baka worker pills composer tasks sidebar hidden active 胶囊 输入框上方 侧栏 活跃 任务',
     ],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],

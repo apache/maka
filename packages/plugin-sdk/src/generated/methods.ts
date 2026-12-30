@@ -4571,10 +4571,6 @@ export type SettingsAssistantPreferencesOutput_BakaAvatarColor =
   | 'teal'
   | 'berry'
   | 'slate';
-export type SettingsAssistantPreferencesOutput_BakaWorkerPillsMode =
-  | 'off'
-  | 'when_sidebar_closed'
-  | 'always';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -5209,10 +5205,6 @@ export type SettingsWatchAssistantPreferencesOutput_BakaAvatarColor =
   | 'teal'
   | 'berry'
   | 'slate';
-export type SettingsWatchAssistantPreferencesOutput_BakaWorkerPillsMode =
-  | 'off'
-  | 'when_sidebar_closed'
-  | 'always';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -13767,7 +13759,6 @@ export interface SettingsAssistantPreferencesOutput_BakaAppearance {
   displayName?: string | null;
   avatar: SettingsAssistantPreferencesOutput_BakaAvatar;
   showCapsuleAvatar: boolean;
-  workerPillsMode?: SettingsAssistantPreferencesOutput_BakaWorkerPillsMode;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -14512,7 +14503,6 @@ export interface SettingsWatchAssistantPreferencesOutput_BakaAppearance {
   displayName?: string | null;
   avatar: SettingsWatchAssistantPreferencesOutput_BakaAvatar;
   showCapsuleAvatar: boolean;
-  workerPillsMode?: SettingsWatchAssistantPreferencesOutput_BakaWorkerPillsMode;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;

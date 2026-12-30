@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "Optional tags (comma-separated)",
   "Save and open": "Save and open",
   "Note saved, but it could not be opened.": "Note saved, but it could not be opened.",
-  "Worker pills above composer": "Worker pills above composer",
-  "Show a compact row of active Baka workers above the composer.": "Show a compact row of active Baka workers above the composer.",
-  "When sidebar is hidden": "When sidebar is hidden"
+  "When sidebar is hidden": "When sidebar is hidden",
+  "Show tasks above composer": "Show tasks above composer",
+  "Show active Baka tasks in a compact row above the composer.": "Show active Baka tasks in a compact row above the composer."
 }

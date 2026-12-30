@@ -21,10 +21,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
-  RECENT_DONE_WINDOW_MS,
   deriveBakaWorkerPills,
   parseWorkerPillTitle,
-  shouldShowBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
   visibleWorkerPills,
 } from '../app/bakaWorkerPillsCore.ts';
 
@@ -55,97 +54,128 @@ function makeWorkItem(id, title, bucket, overrides = {}) {
   };
 }
 
-test('shouldShowBakaWorkerPills honors off, when_sidebar_closed, and always modes', () => {
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'off', sidebarShown: false, pillCount: 2 }),
-    false,
-  );
-  assert.equal(shouldShowBakaWorkerPills({ mode: 'off', sidebarShown: true, pillCount: 2 }), false);
+test('shouldShowBakaWorkerPillsForMode honors off, when_sidebar_closed, and always', () => {
+  assert.equal(shouldShowBakaWorkerPillsForMode('off', false), false);
+  assert.equal(shouldShowBakaWorkerPillsForMode('off', true), false);
 
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'when_sidebar_closed', sidebarShown: true, pillCount: 2 }),
-    false,
-  );
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'when_sidebar_closed', sidebarShown: false, pillCount: 2 }),
-    true,
-  );
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'when_sidebar_closed', sidebarShown: false, pillCount: 0 }),
-    false,
-  );
+  assert.equal(shouldShowBakaWorkerPillsForMode('when_sidebar_closed', true), false);
+  assert.equal(shouldShowBakaWorkerPillsForMode('when_sidebar_closed', false), true);
 
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'always', sidebarShown: true, pillCount: 2 }),
-    true,
-  );
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'always', sidebarShown: false, pillCount: 2 }),
-    true,
-  );
-  assert.equal(
-    shouldShowBakaWorkerPills({ mode: 'always', sidebarShown: true, pillCount: 0 }),
-    false,
-  );
+  assert.equal(shouldShowBakaWorkerPillsForMode('always', true), true);
+  assert.equal(shouldShowBakaWorkerPillsForMode('always', false), true);
 });
 
-test('deriveBakaWorkerPills prioritizes waiting/failed, working, then recent idle items', () => {
-  const now = 10_000_000;
+test('deriveBakaWorkerPills keeps authoritative creation order and excludes done items', () => {
   const items = [
-    makeWorkItem('done-old', 'Old archived build', 'done', {
-      updatedAt: now - RECENT_DONE_WINDOW_MS - 1_000,
+    makeWorkItem('done-recent', 'Lint check: all clear', 'done', { updatedAt: 9_999_999 }),
+    makeWorkItem('working-first', 'First task: created earlier', 'in_progress', { updatedAt: 100 }),
+    makeWorkItem('waiting-first', 'Deploy staging: approve rollout', 'needs_you', {
+      updatedAt: 50,
     }),
-    makeWorkItem('done-recent', 'Lint check: all clear', 'done', {
-      updatedAt: now - 5 * 60 * 1000,
-    }),
-    makeWorkItem('working-1', 'Release notes: draft changelog', 'in_progress', {
-      updatedAt: now - 10_000,
-    }),
-    makeWorkItem('waiting-1', 'Deploy staging: approve rollout', 'needs_you', {
-      updatedAt: now - 20_000,
+    makeWorkItem('working-second', 'Second task: streaming now', 'in_progress', {
+      updatedAt: 9_000_000,
     }),
   ];
   const pills = deriveBakaWorkerPills({
     workItems: items,
     localWorkers: [
       {
-        id: 'session-working-1',
-        title: 'Release notes',
+        id: 'session-working-first',
+        title: 'First task',
         activity: 'working',
         progress: { kind: 'tool', detail: 'Running tests' },
       },
+      {
+        id: 'session-done-recent',
+        title: 'Lint check',
+        activity: 'completed',
+      },
     ],
     localRootId: 'local',
-    now,
   });
 
   assert.deepEqual(
-    pills.map((p) => [p.id, p.shortLabel, p.state, p.target?.sessionId]),
+    pills.map((p) => [p.id, p.shortLabel, p.state, p.canOpen]),
     [
-      ['waiting-1', 'Deploy staging', 'waiting', 'session-waiting-1'],
-      ['working-1', 'Release notes', 'working', 'session-working-1'],
-      ['done-recent', 'Lint check', 'idle', 'session-done-recent'],
+      ['waiting-first', 'Deploy staging', 'waiting', true],
+      ['working-first', 'First task', 'working', true],
+      ['working-second', 'Second task', 'working', true],
     ],
   );
   assert.equal(pills[1].statusDetail, 'Running tests');
 });
 
-test('deriveBakaWorkerPills falls back cleanly to local ActiveWorker list', () => {
+test('deriveBakaWorkerPills disables offline cross-Host items and only reads online member progress', () => {
+  const offlineRemote = makeWorkItem('remote-offline', 'Remote build: compile', 'in_progress', {
+    rootId: 'peer-offline',
+  });
+  const mixedOnline = makeWorkItem('mixed', 'Deploy cluster: verify', 'in_progress', {
+    members: [
+      {
+        rootId: 'peer-offline',
+        sessionId: 'session-offline',
+        title: 'Offline node',
+        adopted: false,
+        archived: false,
+        working: true,
+        waiting: false,
+        failed: false,
+        updatedAt: 500,
+      },
+      {
+        rootId: 'local',
+        sessionId: 'session-online',
+        title: 'Local node',
+        adopted: false,
+        archived: false,
+        working: true,
+        waiting: false,
+        failed: false,
+        updatedAt: 100,
+      },
+    ],
+  });
+
+  const pills = deriveBakaWorkerPills({
+    workItems: [offlineRemote, mixedOnline],
+    isOnline: (rootId) => rootId === 'local',
+    localWorkers: [
+      {
+        id: 'session-online',
+        title: 'Local node',
+        activity: 'working',
+        progress: { kind: 'tool', detail: 'Checking health' },
+      },
+    ],
+    localRootId: 'local',
+  });
+
+  assert.equal(pills[0].id, 'remote-offline');
+  assert.equal(pills[0].canOpen, false);
+  assert.equal(pills[0].target, null);
+
+  assert.equal(pills[1].id, 'mixed');
+  assert.equal(pills[1].canOpen, true);
+  assert.equal(pills[1].target?.sessionId, 'session-online');
+  assert.equal(pills[1].statusDetail, 'Checking health');
+});
+
+test('deriveBakaWorkerPills local fallback includes only active workers without ended receipts', () => {
   const pills = deriveBakaWorkerPills({
     localWorkers: [
       { id: 'w-run', title: 'CI: build package', activity: 'working' },
       { id: 'w-wait', title: 'Deploy: needs approval', activity: 'waiting' },
       { id: 'w-done', title: 'Format check', activity: 'completed' },
+      { id: 'w-cancel', title: 'Old run', activity: 'cancelled' },
     ],
     localRootId: 'local',
   });
 
   assert.deepEqual(
-    pills.map((p) => [p.id, p.state, p.target?.sessionId]),
+    pills.map((p) => [p.id, p.state, p.canOpen, p.target?.sessionId]),
     [
-      ['w-wait', 'waiting', 'w-wait'],
-      ['w-run', 'working', 'w-run'],
-      ['w-done', 'completed', 'w-done'],
+      ['w-wait', 'waiting', true, 'w-wait'],
+      ['w-run', 'working', true, 'w-run'],
     ],
   );
 });

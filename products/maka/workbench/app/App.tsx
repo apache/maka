@@ -3107,7 +3107,6 @@ function App(
       !sidebarShown() &&
       work.isBakaSelected() &&
       work.items().some((item) => item.bucket === 'needs_you'),
-    sidebarShown,
     showSidebar: shell.showSidebar,
   };
   const topChromeSidebar = createTopChromeSidebar({

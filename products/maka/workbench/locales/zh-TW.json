@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "選填標籤（以逗號分隔）",
   "Save and open": "儲存並開啟",
   "Note saved, but it could not be opened.": "筆記已儲存，但暫時無法開啟。",
-  "Worker pills above composer": "輸入框上方 Worker 膠囊",
-  "Show a compact row of active Baka workers above the composer.": "在輸入框上方顯示一排精簡的活躍 Baka Worker 膠囊。",
-  "When sidebar is hidden": "側邊欄隱藏時顯示"
+  "When sidebar is hidden": "側邊欄隱藏時顯示",
+  "Show tasks above composer": "輸入框上方顯示任務",
+  "Show active Baka tasks in a compact row above the composer.": "在輸入框上方精簡顯示進行中的 Baka 任務。"
 }

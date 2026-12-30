@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "Tag facoltativi (separati da virgola)",
   "Save and open": "Salva e apri",
   "Note saved, but it could not be opened.": "Nota salvata, ma non è stato possibile aprirla.",
-  "Worker pills above composer": "Pillole dei worker sopra il campo di input",
-  "Show a compact row of active Baka workers above the composer.": "Mostra una riga compatta di worker Baka attivi sopra il campo di input.",
-  "When sidebar is hidden": "Quando la barra laterale è nascosta"
+  "When sidebar is hidden": "Quando la barra laterale è nascosta",
+  "Show tasks above composer": "Mostra attività sopra il campo di input",
+  "Show active Baka tasks in a compact row above the composer.": "Mostra le attività Baka attive in una riga compatta sopra il campo di input."
 }

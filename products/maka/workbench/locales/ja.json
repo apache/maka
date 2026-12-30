@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "タグ（任意、カンマ区切り）",
   "Save and open": "保存して開く",
   "Note saved, but it could not be opened.": "ノートは保存されましたが、開けませんでした。",
-  "Worker pills above composer": "入力欄の上の Worker ピル",
-  "Show a compact row of active Baka workers above the composer.": "入力欄の上にアクティブな Baka Worker をコンパクトに表示します。",
-  "When sidebar is hidden": "サイドバー非表示時のみ"
+  "When sidebar is hidden": "サイドバー非表示時のみ",
+  "Show tasks above composer": "入力欄の上にタスクを表示",
+  "Show active Baka tasks in a compact row above the composer.": "入力欄の上にアクティブな Baka タスクをコンパクトに表示します。"
 }

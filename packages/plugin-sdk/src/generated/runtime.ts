@@ -2017,7 +2017,6 @@ export type BakaAvatarColor =
   | 'teal'
   | 'berry'
   | 'slate';
-export type BakaWorkerPillsMode = 'off' | 'when_sidebar_closed' | 'always';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -7764,7 +7763,6 @@ export interface BakaAppearance {
   displayName?: string | null;
   avatar: BakaAvatar;
   showCapsuleAvatar: boolean;
-  workerPillsMode?: BakaWorkerPillsMode;
 }
 export interface MemoryPolicy {
   enabled: boolean;

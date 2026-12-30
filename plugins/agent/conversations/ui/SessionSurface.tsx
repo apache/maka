@@ -307,16 +307,14 @@ import {
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
-import {
-  resolveBakaWorkerPillsMode,
-  type BakaWorkerPillsMode,
-} from '../../../../products/maka/workbench/app/bakaAppearance';
 import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
   type BakaWorkerPillItem,
 } from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
+import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -894,7 +892,6 @@ export function createConversationUi(
   const pendingPicker = signal(false);
   const pendingAccess = computed(() => pending()?.access ?? null);
   const defaultAccess = signal<AgentWorkspaceAccess | null>(null);
-  const fallbackWorkerPillsMode = signal<BakaWorkerPillsMode>('off');
   // Reads and writes of the Host default run in order, so an earlier read
   // never replaces a later choice.
   let defaultAccessTask = Promise.resolve();
@@ -906,7 +903,6 @@ export function createConversationUi(
     )) as SettingsAssistantPreferences;
     if (alive) {
       promptTemplates.observe(value, host.rootId);
-      fallbackWorkerPillsMode.set(resolveBakaWorkerPillsMode(value?.bakaAppearance));
       if (value?.predictions) observePredictionPreferences(value, host.rootId);
     }
     return value;
@@ -917,10 +913,7 @@ export function createConversationUi(
         host.query('settings', 'assistantPreferences', {}) as Promise<SettingsAssistantPreferences>,
       host.rootId,
     );
-    if (alive) {
-      promptTemplates.observe(value, host.rootId);
-      fallbackWorkerPillsMode.set(resolveBakaWorkerPillsMode(value?.bakaAppearance));
-    }
+    if (alive) promptTemplates.observe(value, host.rootId);
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -2601,41 +2594,6 @@ export function createConversationUi(
   const localWaitingBakaWorkersCount = computed(
     () => allActiveBakaWorkers().filter((worker) => worker.activity === 'waiting').length,
   );
-  const bakaWorkerPillsMode = computed<BakaWorkerPillsMode>(() => {
-    const work = effectiveFleet()?.bakaWorkbench;
-    return work
-      ? resolveBakaWorkerPillsMode(work.appearance(host.rootId))
-      : fallbackWorkerPillsMode();
-  });
-  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
-    if (!isBakaSession()) return [];
-    const work = effectiveFleet()?.bakaWorkbench;
-    return deriveBakaWorkerPills({
-      workItems: work ? work.items() : undefined,
-      localWorkers: allActiveBakaWorkers(),
-      localRootId: host.rootId,
-    });
-  });
-  const openBakaWorkerPill = (pill: BakaWorkerPillItem) => {
-    const work = effectiveFleet()?.bakaWorkbench;
-    if (work) {
-      if (pill.target) {
-        void work.openMember(pill.target);
-        return;
-      }
-      if (pill.workItem) {
-        work.openBoard();
-        return;
-      }
-    }
-    if (!pill.target) return;
-    const beside = shell()?.openBeside;
-    if (beside) {
-      beside(pill.target.sessionId);
-      return;
-    }
-    void shell()?.openSession(pill.target.sessionId).catch(report);
-  };
   const locallySettledChoices = signal<ReadonlySet<string>>(new Set());
   const markBakaChoiceSettled = (targetSessionId: string, sequence: number, choiceId: string) => {
     const key = `${targetSessionId}:${bakaChoiceItemKey(sequence, choiceId)}`;
@@ -3605,6 +3563,45 @@ export function createConversationUi(
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
+  const bakaWorkerPillsVisible = computed(() => {
+    if (side || !isBakaSession()) return false;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && host.rootId !== work.managerRootId()) return false;
+    return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
+  });
+  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
+    if (!bakaWorkerPillsVisible()) return [];
+    const work = effectiveFleet()?.bakaWorkbench;
+    return deriveBakaWorkerPills({
+      workItems: work ? work.items() : undefined,
+      isOnline: work ? work.online : undefined,
+      managerEnabled: work ? work.enabled() : true,
+      localWorkers: allActiveBakaWorkers(),
+      localRootId: host.rootId,
+    });
+  });
+  const openBakaWorkerPill = (pill: BakaWorkerPillItem, modifiers: { alt: boolean }) => {
+    if (!pill.canOpen) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && pill.workItem) {
+      if (modifiers.alt) {
+        const beside = work.besideTarget(pill.workItem);
+        if (beside) {
+          work.openBeside(beside);
+          return;
+        }
+      }
+      work.openItem(pill.workItem);
+      return;
+    }
+    if (!pill.target) return;
+    const beside = shell()?.openBeside;
+    if (beside) {
+      beside(pill.target.sessionId);
+      return;
+    }
+    void shell()?.openSession(pill.target.sessionId).catch(report);
+  };
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -5841,9 +5838,9 @@ export function createConversationUi(
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      workerPillsVisible={bakaWorkerPillsVisible}
                       workerPills={bakaWorkerPills}
-                      workerPillsMode={bakaWorkerPillsMode}
-                      sidebarShown={() => shell()?.sidebarShown() ?? false}
+                      workerPillsScopeKey={() => host.rootId}
                       onOpenWorkerPill={openBakaWorkerPill}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,

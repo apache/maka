@@ -26,7 +26,6 @@ import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js'
 import type {
   AgentGlobalInstructionsView,
   BakaChoiceAutoExpire,
-  BakaWorkerPillsMode,
   LanguagePreference,
   MessagePredictionSettings,
   ModelSelection,
@@ -919,18 +918,6 @@ export function createGeneralSettings(
     }) {
       if (request.kind !== 'root' || (facts()?.bakaChoiceAutoExpire ?? 'off') === value) return;
       return mutate(request, { kind: 'baka_choice_auto_expire', value });
-    },
-    bakaWorkerPillsMode({ request, mode }: { request: GeneralAction; mode: BakaWorkerPillsMode }) {
-      const saved = facts();
-      if (!saved || request.kind !== 'root') return;
-      if ((saved.bakaAppearance.workerPillsMode ?? 'off') === mode) return;
-      return mutate(request, {
-        kind: 'baka_appearance',
-        bakaAppearance: {
-          ...saved.bakaAppearance,
-          workerPillsMode: mode,
-        },
-      });
     },
     editShell({
       request,

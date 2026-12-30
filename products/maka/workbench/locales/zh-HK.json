@@ -672,6 +672,6 @@
   "Title, body, folder, and tags": "標題、內容、檔案夾與標籤",
   "Invalid folder path.": "檔案夾路徑無效。",
   "Folders": "檔案夾",
-  "Show a compact row of active Baka workers above the composer.": "喺輸入框上方顯示一排精簡嘅活躍 Baka Worker 膠囊。",
-  "When sidebar is hidden": "側欄隱藏時顯示"
+  "When sidebar is hidden": "側欄隱藏時顯示",
+  "Show active Baka tasks in a compact row above the composer.": "喺輸入框上方精簡顯示進行中嘅 Baka 任務。"
 }

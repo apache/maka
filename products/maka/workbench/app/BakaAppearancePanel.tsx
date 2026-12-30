@@ -179,13 +179,11 @@ export function BakaAppearancePanel(props: {
   const state = signal<BakaVisualState>(props.initialState);
   const preview = computed<BakaAppearance | null>(() => {
     const avatar = mode() === 'preset' ? preset() : custom();
-    const current = work.appearance(rootId);
     return (
       avatar && {
         avatar,
         displayName: name().trim() || null,
-        showCapsuleAvatar: current.showCapsuleAvatar,
-        ...(current.workerPillsMode ? { workerPillsMode: current.workerPillsMode } : {}),
+        showCapsuleAvatar: work.appearance(rootId).showCapsuleAvatar,
       }
     );
   });

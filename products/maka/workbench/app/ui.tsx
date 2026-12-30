@@ -2290,7 +2290,6 @@ type BakaNavigation = {
   work: BakaWorkbench;
   canOpenBeside(ref: ScopedSessionRef): boolean;
   needsYou(): boolean;
-  sidebarShown?(): boolean;
   showSidebar(): void;
 };
 const bakaNavigationKey = Symbol.for('maka.workbench.bakaNavigation');

@@ -5356,7 +5356,7 @@
   "Optional tags (comma-separated)": "Étiquettes facultatives (séparées par des virgules)",
   "Save and open": "Enregistrer et ouvrir",
   "Note saved, but it could not be opened.": "Note enregistrée, mais impossible de l’ouvrir.",
-  "Worker pills above composer": "Pastilles de workers au-dessus de la zone de saisie",
-  "Show a compact row of active Baka workers above the composer.": "Afficher une ligne compacte des workers Baka actifs au-dessus de la zone de saisie.",
-  "When sidebar is hidden": "Lorsque la barre latérale est masquée"
+  "When sidebar is hidden": "Lorsque la barre latérale est masquée",
+  "Show tasks above composer": "Afficher les tâches au-dessus de la zone de saisie",
+  "Show active Baka tasks in a compact row above the composer.": "Afficher les tâches Baka actives sur une ligne compacte au-dessus de la zone de saisie."
 }
