@@ -8738,19 +8738,20 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=117", [])
+                .unwrap();
+            if version == 117 {
+                maka_event_log::migration::run(&db, &maka_product_native::root_migrations())
+                    .unwrap();
+            }
             revert_room_agent_migration(&db);
             db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
                 .unwrap();
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120,121,122)",
+                "DELETE FROM _sqlx_migrations WHERE version IN (118,120,121,122)",
                 [],
             )
             .unwrap();
-            if version == 117 {
-                let mut migrations = maka_product_native::root_migrations();
-                migrations.retain(|m| m.version <= 117);
-                maka_event_log::migration::run(&db, &migrations).unwrap();
-            }
         }
 
         let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();

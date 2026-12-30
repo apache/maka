@@ -770,6 +770,9 @@ impl Owner {
         let from_channel = is_baka && channel_origin.is_some();
         let delivery = if is_baka {
             match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
                 Some(MessageOrigin::Session { .. }) => delivery.unwrap_or(SendDelivery::Queue),
                 _ => delivery.unwrap_or(SendDelivery::Steer),
             }
