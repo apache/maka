@@ -135,7 +135,6 @@ impl PreparedSendCopies {
 
 pub(super) struct PreparedAgentSend {
     pub independent_append: bool,
-    pub delivered: Option<Box<super::baka::WorkWrite>>,
     pub copies: Option<Box<PreparedSendCopies>>,
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
@@ -229,7 +228,6 @@ impl Statement for PreparedAgentSend {
 
     fn allows_optimistic_batch(&self) -> bool {
         self.copies.is_none()
-            && self.delivered.is_none()
             && self.queue.allows_optimistic_batch()
             && self
                 .completion
@@ -261,12 +259,6 @@ impl Statement for PreparedAgentSend {
                 None => (false, maka_event_log::writeback::Notification::NONE),
             };
             let mut queued = self.queue.execute(connection)?;
-            if queued.changed
-                && let Some(delivered) = &self.delivered
-            {
-                let consumed = delivered.execute(connection)?;
-                queued.notification = queued.notification.combine(consumed.notification);
-            }
             queued.changed |= copy_changed;
             queued.notification = queued.notification.combine(copy_notification);
             if let Some(completion) = &self.completion {
@@ -1159,7 +1151,6 @@ impl Owner {
         );
         let statement = PreparedAgentSend {
             independent_append,
-            delivered: None,
             copies: None,
             queue: PreparedEnqueue {
                 session: id.clone(),

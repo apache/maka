@@ -2663,7 +2663,6 @@ mod tests {
                 .expect("data writer")
                 .write(crate::owner::send::PreparedAgentSend {
                     independent_append: false,
-                    delivered: None,
                     copies: None,
                     queue: maka_agent_state::queue::PreparedEnqueue {
                         session: q_session.clone(),

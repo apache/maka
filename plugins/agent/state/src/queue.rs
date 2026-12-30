@@ -179,6 +179,25 @@ pub struct Consume {
     pub requests: Vec<RequestId>,
     pub expected_revision: u64,
 }
+pub trait SteeringUpdate: Send + Sync {
+    fn apply(&self, connection: &Connection) -> Result<Notification, StoreError>;
+}
+
+#[derive(Clone)]
+pub enum SteeringAdmission {
+    Model {
+        cut: Consume,
+        update: Option<Arc<dyn SteeringUpdate>>,
+    },
+    External(Arc<dyn SteeringUpdate>),
+}
+
+impl From<Consume> for SteeringAdmission {
+    fn from(cut: Consume) -> Self {
+        Self::Model { cut, update: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyCursor {
     pub session: String,

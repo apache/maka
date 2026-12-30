@@ -149,15 +149,21 @@ async fn worker_delivery_keeps_the_original_answer_across_reactivation_without_w
 
 #[tokio::test]
 async fn worker_delivery_during_another_turn_does_not_steer_and_keeps_a_readable_source() {
-    read_during_other_turn(false).await;
+    read_during_other_turn(None).await;
 }
 
 #[tokio::test]
 async fn worker_delivery_is_available_to_a_busy_user_steer_once() {
-    read_during_other_turn(true).await;
+    read_during_other_turn(Some("steer")).await;
 }
 
-async fn read_during_other_turn(steer: bool) {
+#[tokio::test]
+async fn worker_delivery_survives_withdrawal_and_an_edited_promoted_steer() {
+    read_during_other_turn(Some("queue")).await;
+}
+
+async fn read_during_other_turn(delivery: Option<&str>) {
+    let steer = delivery.is_some();
     let (script, started, release) = Script::new();
     let (busy, entered, resume) = Script::new();
     let expected = format!(
@@ -317,14 +323,29 @@ async fn read_during_other_turn(steer: bool) {
     assert_eq!(page["messages"][0]["text"], expected);
     assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
     assert_eq!(script.calls.load(Ordering::SeqCst), calls);
-    let follow = if steer {
-        Some(
-            fx.send(
-                &baka,
-                json!({"message":"read the original", "delivery":"steer"}),
-            )
-            .await,
-        )
+    let follow = if let Some(mode) = delivery {
+        let edit = async |action: Value| {
+            let revision = queue.revision(baka.clone()).await.unwrap();
+            let result = fx
+                .mutate(
+                    "editQueue",
+                    json!({"sessionId":baka,"expectedRevision":revision,"edit":action}),
+                )
+                .await;
+            assert_eq!(result["kind"], "committed", "{result}");
+        };
+        if mode == "queue" {
+            let withdrawn = fx
+                .send(&baka, json!({"message":"discard this","delivery":"steer"}))
+                .await;
+            edit(json!({"kind":"retract","messageId":withdrawn["messageId"]})).await;
+        }
+        let sent=fx.send(&baka,json!({"message":if mode=="queue"{"placeholder"}else{"read the original"},"delivery":mode})).await;
+        if mode == "queue" {
+            edit(json!({"kind":"promote","messageId":sent["messageId"]})).await;
+            edit(json!({"kind":"update","messageId":sent["messageId"],"message":"read the original"})).await;
+        }
+        Some(sent)
     } else {
         None
     };

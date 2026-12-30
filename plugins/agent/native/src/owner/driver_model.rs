@@ -904,7 +904,7 @@ impl DriverModel {
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
-        let (cut, notifications, prefetched_step, prefetched_calibration) = if !summary
+        let (mut cut, notifications, prefetched_step, prefetched_calibration) = if !summary
             && view.run == self.execution.run_id
             && !matches!(input.as_ref(), RunInput::Continuation { .. })
             && view.replans.is_empty()
@@ -1016,6 +1016,14 @@ impl DriverModel {
             steering_thinking_level,
             notification_sources,
         ) = box_future(|| async {
+            let delivery = if let Some(cut) = &mut cut {
+                driver.owner
+                    .prepare_steering_delivery(&view.spec.session_id, cut)
+                    .await
+                    .map_err(RunError::InvalidInput)?
+            } else {
+                None
+            };
             let mut steering_refs = Vec::new();
             let mut steering_contents = Vec::new();
             let mut steering_evidence = Vec::new();
@@ -1029,20 +1037,20 @@ impl DriverModel {
                         "steering workspace basis changed".into(),
                     ));
                 }
-                let source_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.source.clone(),
-                    )
-                    .await?;
-                let input_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.spec.input.clone(),
-                    )
-                    .await?;
+                let source_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.source,
+                    delivery.as_deref(),
+                )
+                .await?;
+                let input_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.spec.input,
+                    delivery.as_deref(),
+                )
+                .await?;
                 let resource_bytes = queue
                     .content(
                         view.spec.session_id.clone(),
@@ -1120,6 +1128,10 @@ impl DriverModel {
                         .iter()
                         .map(|entry| entry.request.id.clone())
                         .collect(),
+                })
+                .map(|cut| maka_agent_state::queue::SteeringAdmission::Model {
+                    cut,
+                    update: delivery.map(|d| d as Arc<dyn maka_agent_state::queue::SteeringUpdate>),
                 });
             let notification_through = view.revision;
             let mut notification_sources = Vec::with_capacity(notifications.len());
