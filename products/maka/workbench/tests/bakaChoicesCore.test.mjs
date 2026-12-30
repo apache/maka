@@ -104,14 +104,14 @@ test('single choice draft supports selection switch, optional deselect with allo
   assert.deepEqual(draft.selectedIds, []);
   assert.equal(canSubmitChoice(singlePrompt, draft), false);
 
-  draft = setChoiceNote(draft, '  Wait until tomorrow morning  ');
+  draft = setChoiceNote(draft, '  Wait until tomorrow morning.\nThen start the rollout.  ');
   assert.equal(canSubmitChoice(singlePrompt, draft), true);
   assert.deepEqual(buildChoiceRespondInput('s-baka', 12, singlePrompt, draft), {
     sessionId: 's-baka',
     sequence: 12,
     choiceId: 'D12',
     selectedOptionIds: [],
-    note: 'Wait until tomorrow morning',
+    note: 'Wait until tomorrow morning.\nThen start the rollout.',
   });
 
   const afterBad = toggleChoiceOption(singlePrompt, draft, 'unknown');
