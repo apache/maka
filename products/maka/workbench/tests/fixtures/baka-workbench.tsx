@@ -483,8 +483,11 @@ function Fixture() {
         },
       }),
     newTask: () => select(taskDraft),
+    openTarget(item) {
+      return workMember(item, undefined, (member) => work.online(member.rootId));
+    },
     openItem(item) {
-      const ref = workMember(item, undefined, (member) => work.online(member.rootId));
+      const ref = work.openTarget(item);
       if (ref) void work.openMember(ref);
       else if (!item.members.length) work.openBaka();
     },
@@ -789,6 +792,7 @@ function Fixture() {
                   deriveBakaWorkerPills({
                     workItems: work.items(),
                     isOnline: work.online,
+                    resolveTarget: work.openTarget,
                     managerEnabled: work.enabled(),
                     localRootId: 'local',
                   })
@@ -798,10 +802,8 @@ function Fixture() {
                   if (!pill.canOpen || !pill.workItem) return;
                   if (alt) {
                     const beside = work.besideTarget(pill.workItem);
-                    if (beside) {
-                      work.openBeside(beside);
-                      return;
-                    }
+                    if (beside) work.openBeside(beside);
+                    return;
                   }
                   work.openItem(pill.workItem);
                 }}

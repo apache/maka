@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, effect, platform, Scroll, signal, Text, untracked, View } from 'nsh';
+import { computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Tooltip } from 'nsh/base';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
@@ -75,6 +75,7 @@ function pillStatusColor(state: BakaWorkerPillState): string {
 export function BakaWorkerPills(props: {
   pills: () => readonly BakaWorkerPillItem[];
   scopeKey?: () => string | null;
+  visible?: () => boolean;
   onOpen(pill: BakaWorkerPillItem, modifiers: { alt: boolean }): void;
 }) {
   const expanded = signal(false);
@@ -91,145 +92,156 @@ export function BakaWorkerPills(props: {
   });
 
   const sliced = computed(() => visibleWorkerPills(props.pills(), expanded()));
-  const terminal = platform.idiom === 'terminal';
-  const pillHeight = () => (terminal ? undefined : isTouchIdiom() ? 36 : 28);
-  const workerPillRadius = () => radius(terminal ? 6 : isTouchIdiom() ? PILL : 12);
-  const expandedMaxHeight = () => (terminal ? 96 : isTouchIdiom() ? 124 : 98);
+  const pillHeight = () => (isTouchIdiom() ? 36 : 28);
+  const workerPillRadius = () => radius(isTouchIdiom() ? PILL : 12);
+  const expandedMaxHeight = () => (isTouchIdiom() ? 124 : 98);
   const toggleLabel = () =>
     expanded()
       ? tr('Collapse tasks')
       : tr('Show {count} more tasks', { count: sliced().hiddenCount });
 
-  const renderContent = () => (
-    <>
-      <Each of={sliced().shown} key={(pill) => pill.id}>
-        {(pill) => {
-          const status = () => pillStatusLabel(pill().state);
-          const label = () => pill().shortLabel || status();
-          const hasDistinctTitle = () =>
-            pill().shortLabel.length > 0 && pill().shortLabel !== status();
-          const detail = () => pill().statusDetail;
-          const tooltipTitle = () =>
-            pill().detailTitle && pill().detailTitle !== status() ? pill().detailTitle : '';
-          const accessibleName = () => (hasDistinctTitle() ? `${label()}, ${status()}` : status());
+  const renderPills = (allowShrink: boolean) => (
+    <Each of={sliced().shown} key={(pill) => pill.id}>
+      {(pill) => {
+        const status = () => pillStatusLabel(pill().state);
+        const label = () => pill().shortLabel || status();
+        const hasDistinctTitle = () =>
+          pill().shortLabel.length > 0 && pill().shortLabel !== status();
+        const detail = () => pill().statusDetail;
+        const tooltipTitle = () =>
+          pill().detailTitle && pill().detailTitle !== status() ? pill().detailTitle : '';
+        const tooltipMeta = () => {
+          const parts = [status()];
+          if (!pill().canOpen) parts.push(tr('Offline'));
+          const text = detail();
+          if (text) parts.push(text);
+          return parts.join(' · ');
+        };
+        const accessibleName = () => {
+          const parts = hasDistinctTitle() ? [label(), status()] : [status()];
+          if (!pill().canOpen) parts.push(tr('Offline'));
+          return parts.join(', ');
+        };
 
-          return (
-            <View
-              role="button"
-              focusable
-              accessibilityLabel={accessibleName()}
-              disabled={!pill().canOpen}
-              tooltip={
-                <Tooltip
-                  offset={6}
-                  margin={8}
-                  {...tooltipMotionProps('top')}
-                  style={richTooltipStyle()}
-                >
-                  <View style={{ gap: 2, maxWidth: 260 }}>
-                    <If when={tooltipTitle().length > 0}>
-                      <Text
-                        style={[
-                          tooltipTextStyle(),
-                          { fontWeight: fontWeights.medium, numberOfLines: 2 },
-                        ]}
-                      >
-                        {tooltipTitle()}
-                      </Text>
-                    </If>
-                    <Text style={[tooltipTextStyle(), { color: C.secondary, numberOfLines: 3 }]}>
-                      {detail() ? `${status()} · ${detail()}` : status()}
+        return (
+          <View
+            role="button"
+            focusable
+            accessibilityLabel={accessibleName()}
+            disabled={!pill().canOpen}
+            tooltip={
+              <Tooltip
+                offset={6}
+                margin={8}
+                {...tooltipMotionProps('top')}
+                style={richTooltipStyle()}
+              >
+                <View style={{ gap: 2, maxWidth: 260 }}>
+                  <If when={tooltipTitle().length > 0}>
+                    <Text
+                      style={[
+                        tooltipTextStyle(),
+                        { fontWeight: fontWeights.medium, numberOfLines: 2 },
+                      ]}
+                    >
+                      {tooltipTitle()}
                     </Text>
-                  </View>
-                </Tooltip>
-              }
-              onPress={({ modifiers }) => {
-                if (!pill().canOpen) return;
-                props.onOpen(pill(), { alt: modifiers.alt });
-              }}
-              style={{
-                height: pillHeight(),
-                paddingHorizontal: terminal ? 6 : 10,
-                paddingVertical: terminal ? 2 : 0,
-                borderRadius: workerPillRadius(),
-                backgroundColor: C.card,
-                borderWidth: lineWidth(),
-                borderColor: terminal ? C.line : C.lineSoft,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                maxWidth: terminal ? 220 : 240,
-                minWidth: 0,
-                flexShrink: 1,
-                cursor: pill().canOpen ? 'pointer' : 'default',
-              }}
-              hoverStyle={filledHoverStyle(C.card)}
-              activeStyle={filledActiveStyle(C.card)}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <SidebarStatusDot kind={() => pill().state} />
-              <If when={hasDistinctTitle()}>
-                <Text
-                  style={[
-                    {
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.text,
-                      flexShrink: 1,
-                      minWidth: 0,
-                    },
-                    singleLineText,
-                  ]}
-                >
-                  {label()}
-                </Text>
-              </If>
+                  </If>
+                  <Text style={[tooltipTextStyle(), { color: C.secondary, numberOfLines: 3 }]}>
+                    {tooltipMeta()}
+                  </Text>
+                </View>
+              </Tooltip>
+            }
+            onPress={({ modifiers }) => {
+              if (!pill().canOpen) return;
+              props.onOpen(pill(), { alt: modifiers.alt });
+            }}
+            style={{
+              height: pillHeight(),
+              paddingHorizontal: 10,
+              paddingVertical: 0,
+              borderRadius: workerPillRadius(),
+              backgroundColor: C.card,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              maxWidth: 240,
+              minWidth: 0,
+              flexShrink: allowShrink ? 1 : 0,
+              cursor: pill().canOpen ? 'pointer' : 'default',
+            }}
+            hoverStyle={filledHoverStyle(C.card)}
+            activeStyle={filledActiveStyle(C.card)}
+            focusStyle={quietFocusStyle()}
+            disabledStyle={controlDisabledStyle}
+          >
+            <SidebarStatusDot kind={() => pill().state} visible={props.visible} />
+            <If when={hasDistinctTitle()}>
               <Text
                 style={[
                   {
                     ...captionTextStyle,
-                    fontWeight: hasDistinctTitle() ? fontWeights.regular : fontWeights.medium,
-                    color: hasDistinctTitle() ? pillStatusColor(pill().state) : C.text,
-                    flexShrink: 0,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                    flexShrink: 1,
+                    minWidth: 0,
                   },
                   singleLineText,
                 ]}
               >
-                {status()}
+                {label()}
               </Text>
-            </View>
-          );
+            </If>
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  fontWeight: hasDistinctTitle() ? fontWeights.regular : fontWeights.medium,
+                  color: hasDistinctTitle() ? pillStatusColor(pill().state) : C.text,
+                  flexShrink: 0,
+                },
+                singleLineText,
+              ]}
+            >
+              {status()}
+            </Text>
+          </View>
+        );
+      }}
+    </Each>
+  );
+
+  const renderToggle = () => (
+    <If when={sliced().canToggle}>
+      <Button
+        testID="baka-worker-pills-toggle"
+        accessibilityLabel={toggleLabel()}
+        tooltip={textTooltip(toggleLabel)}
+        onPress={() => expanded.set(!expanded())}
+        style={{
+          height: pillHeight(),
+          paddingHorizontal: 10,
+          paddingVertical: 0,
+          borderRadius: workerPillRadius(),
+          backgroundColor: 'transparent',
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
+          justifyContent: 'center',
+          alignItems: 'center',
+          flexShrink: 0,
         }}
-      </Each>
-      <If when={sliced().canToggle}>
-        <Button
-          testID="baka-worker-pills-toggle"
-          accessibilityLabel={toggleLabel()}
-          tooltip={textTooltip(toggleLabel)}
-          onPress={() => expanded.set(!expanded())}
-          style={{
-            height: pillHeight(),
-            paddingHorizontal: 10,
-            paddingVertical: terminal ? 2 : 0,
-            borderRadius: workerPillRadius(),
-            backgroundColor: 'transparent',
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
-            justifyContent: 'center',
-            alignItems: 'center',
-            flexShrink: 0,
-          }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
-        >
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
-            {expanded() ? tr('Collapse tasks') : `+${sliced().hiddenCount}`}
-          </Text>
-        </Button>
-      </If>
-    </>
+        hoverStyle={quietHoverStyle()}
+        activeStyle={quietActiveStyle()}
+        focusStyle={quietFocusStyle()}
+      >
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          {expanded() ? tr('Collapse tasks') : `+${sliced().hiddenCount}`}
+        </Text>
+      </Button>
+    </If>
   );
 
   return (
@@ -241,14 +253,33 @@ export function BakaWorkerPills(props: {
           accessibilityLabel={tr('Active Baka tasks')}
           style={{
             flexDirection: 'row',
-            flexWrap: 'wrap',
             alignItems: 'center',
             gap: 6,
+            height: pillHeight(),
+            maxHeight: pillHeight(),
             marginBottom: CARD_GAP,
             flexShrink: 0,
           }}
         >
-          {renderContent()}
+          <Scroll
+            horizontal
+            scrollbar={false}
+            focusable={false}
+            fadingEdgeLength={12}
+            style={{ flex: 1, minWidth: 0, height: pillHeight() }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'nowrap',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              {renderPills(false)}
+            </View>
+          </Scroll>
+          {renderToggle()}
         </View>
       }
     >
@@ -268,7 +299,8 @@ export function BakaWorkerPills(props: {
           gap: 6,
         }}
       >
-        {renderContent()}
+        {renderPills(true)}
+        {renderToggle()}
       </Scroll>
     </If>
   );

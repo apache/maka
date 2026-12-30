@@ -222,12 +222,8 @@ function createComposerToolbarOwner() {
           if (!dirty.has('rolePicker') && typeof parsed.rolePicker === 'boolean') {
             rolePicker.set(parsed.rolePicker);
           }
-          if (
-            !dirty.has('bakaWorkerPills') &&
-            typeof parsed.bakaWorkerPills === 'string' &&
-            VALID_BAKA_WORKER_PILLS_MODES.has(parsed.bakaWorkerPills)
-          ) {
-            bakaWorkerPills.set(parsed.bakaWorkerPills as BakaWorkerPillsMode);
+          if (!dirty.has('bakaWorkerPills') && 'bakaWorkerPills' in parsed) {
+            bakaWorkerPills.set(normalizeBakaWorkerPillsMode(parsed.bakaWorkerPills));
           }
         })
         .catch(() => undefined)

@@ -3564,17 +3564,19 @@ export function createConversationUi(
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
   const bakaWorkerPillsVisible = computed(() => {
-    if (side || !isBakaSession()) return false;
+    if (side || !isBakaSession() || !paneVisible()) return false;
     const work = effectiveFleet()?.bakaWorkbench;
     if (work && host.rootId !== work.managerRootId()) return false;
     return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
   });
+  const bakaWorkerPillsDotVisible = () => paneVisible() && foreground();
   const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
     if (!bakaWorkerPillsVisible()) return [];
     const work = effectiveFleet()?.bakaWorkbench;
     return deriveBakaWorkerPills({
       workItems: work ? work.items() : undefined,
       isOnline: work ? work.online : undefined,
+      resolveTarget: work ? work.openTarget : undefined,
       managerEnabled: work ? work.enabled() : true,
       localWorkers: allActiveBakaWorkers(),
       localRootId: host.rootId,
@@ -3586,18 +3588,15 @@ export function createConversationUi(
     if (work && pill.workItem) {
       if (modifiers.alt) {
         const beside = work.besideTarget(pill.workItem);
-        if (beside) {
-          work.openBeside(beside);
-          return;
-        }
+        if (beside) work.openBeside(beside);
+        return;
       }
       work.openItem(pill.workItem);
       return;
     }
     if (!pill.target) return;
-    const beside = shell()?.openBeside;
-    if (beside) {
-      beside(pill.target.sessionId);
+    if (modifiers.alt) {
+      shell()?.openBeside?.(pill.target.sessionId);
       return;
     }
     void shell()?.openSession(pill.target.sessionId).catch(report);
@@ -5839,6 +5838,7 @@ export function createConversationUi(
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
                       workerPillsVisible={bakaWorkerPillsVisible}
+                      workerPillsDotVisible={bakaWorkerPillsDotVisible}
                       workerPills={bakaWorkerPills}
                       workerPillsScopeKey={() => host.rootId}
                       onOpenWorkerPill={openBakaWorkerPill}

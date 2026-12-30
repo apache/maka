@@ -62,6 +62,7 @@ export function BakaComposerActions(props: {
   pinnedSendBlockMessage?(): string | null;
   choiceStrip?: BakaChoiceViewportStripProps;
   workerPillsVisible?: () => boolean;
+  workerPillsDotVisible?: () => boolean;
   workerPills?: () => readonly BakaWorkerPillItem[];
   workerPillsScopeKey?: () => string | null;
   onOpenWorkerPill?(pill: BakaWorkerPillItem, modifiers: { alt: boolean }): void;
@@ -245,6 +246,7 @@ export function BakaComposerActions(props: {
         <BakaWorkerPills
           pills={activeWorkerPills}
           scopeKey={props.workerPillsScopeKey}
+          visible={props.workerPillsDotVisible}
           onOpen={props.onOpenWorkerPill!}
         />
       </If>

@@ -160,6 +160,94 @@ test('deriveBakaWorkerPills disables offline cross-Host items and only reads onl
   assert.equal(pills[1].statusDetail, 'Checking health');
 });
 
+test('deriveBakaWorkerPills aligns progress detail with resolveTarget and filters offline previews', () => {
+  const multiMember = makeWorkItem('multi', 'Release train: verify', 'in_progress', {
+    members: [
+      {
+        rootId: 'local',
+        sessionId: 'session-a',
+        title: 'Member A',
+        preview: 'Member A preview',
+        adopted: false,
+        archived: false,
+        working: true,
+        waiting: false,
+        failed: false,
+        updatedAt: 900,
+      },
+      {
+        rootId: 'local',
+        sessionId: 'session-b',
+        title: 'Member B',
+        preview: 'Member B preview',
+        adopted: false,
+        archived: false,
+        working: true,
+        waiting: false,
+        failed: false,
+        updatedAt: 100,
+      },
+    ],
+  });
+  const offlineWithPreview = makeWorkItem(
+    'offline-preview',
+    'Remote sync: migrate',
+    'in_progress',
+    {
+      members: [
+        {
+          rootId: 'peer-offline',
+          sessionId: 'session-remote',
+          title: 'Remote worker',
+          preview: 'Stale offline preview',
+          adopted: false,
+          archived: false,
+          working: true,
+          waiting: false,
+          failed: false,
+          updatedAt: 500,
+        },
+      ],
+    },
+  );
+
+  const pills = deriveBakaWorkerPills({
+    workItems: [multiMember, offlineWithPreview],
+    isOnline: (rootId) => rootId === 'local',
+    resolveTarget: (item) =>
+      item.id === 'multi' ? { rootId: 'local', sessionId: 'session-b', kind: 'agent' } : null,
+    localWorkers: [
+      {
+        id: 'session-a',
+        title: 'Member A',
+        activity: 'working',
+        progress: { kind: 'tool', detail: 'Running A' },
+      },
+      {
+        id: 'session-b',
+        title: 'Member B',
+        activity: 'working',
+        progress: { kind: 'tool', detail: 'Running B' },
+      },
+    ],
+    localRootId: 'local',
+  });
+
+  assert.equal(pills[0].target?.sessionId, 'session-b');
+  assert.equal(pills[0].statusDetail, 'Running B');
+  assert.equal(pills[1].canOpen, false);
+  assert.equal(pills[1].target, null);
+  assert.equal(pills[1].statusDetail, undefined);
+
+  // Without live localWorkers progress, preview also tracks resolveTarget (Member B, not Member A).
+  const previewOnly = deriveBakaWorkerPills({
+    workItems: [multiMember],
+    isOnline: () => true,
+    resolveTarget: () => ({ rootId: 'local', sessionId: 'session-b', kind: 'agent' }),
+  });
+  assert.equal(previewOnly[0].statusDetail, 'Member B preview');
+});
+
 test('deriveBakaWorkerPills local fallback includes only active workers without ended receipts', () => {
   const pills = deriveBakaWorkerPills({
     localWorkers: [

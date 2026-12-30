@@ -1780,13 +1780,25 @@ fn worker_pills_respect_default_when_sidebar_closed_always_and_off_modes() {
     .unwrap();
     assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
 
-    // Overflow expansion is height-bounded in a Scroll container when many tasks exist.
+    // Collapsed state stays a compact single row (strictly <= expanded height), and overflow
+    // expansion is height-bounded in a Scroll container when many tasks exist.
     app.send_host_event("worker-pills-mode", serde_json::json!("always"))
         .unwrap();
     app.wait_for("id:baka-worker-pills").unwrap();
     app.send_host_event("many-tasks", serde_json::json!(true))
         .unwrap();
     app.wait_for("id:baka-worker-pills-toggle").unwrap();
+    let collapsed_bounds = app
+        .screen()
+        .layout("id:baka-worker-pills")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        collapsed_bounds.size.height <= px(30.0),
+        "collapsed worker pills strip must stay single-row height-bounded, got {:?}",
+        collapsed_bounds.size.height
+    );
     app.press("id:baka-worker-pills-toggle").unwrap();
     let expanded_bounds = app
         .screen()
@@ -1797,6 +1809,12 @@ fn worker_pills_respect_default_when_sidebar_closed_always_and_off_modes() {
     assert!(
         expanded_bounds.size.height <= px(102.0),
         "expanded worker pills container must stay height-bounded, got {:?}",
+        expanded_bounds.size.height
+    );
+    assert!(
+        collapsed_bounds.size.height <= expanded_bounds.size.height,
+        "collapsed height ({:?}) must never exceed expanded height ({:?})",
+        collapsed_bounds.size.height,
         expanded_bounds.size.height
     );
 

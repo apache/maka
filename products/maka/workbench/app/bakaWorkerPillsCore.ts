@@ -18,12 +18,7 @@
  */
 
 import type { ActiveWorker } from './bakaTranscriptCore.ts';
-import {
-  distinctWorkItemPreview,
-  workItemPreview,
-  workMember,
-  type WorkItem,
-} from './bakaWorkbenchCore.ts';
+import { distinctWorkItemPreview, workMember, type WorkItem } from './bakaWorkbenchCore.ts';
 import type { BakaWorkerPillsMode } from './composerToolbar.ts';
 import type { ScopedSessionRef } from './scopedRoots.ts';
 
@@ -144,6 +139,7 @@ function activeLocalWorkerState(activity: ActiveWorker['activity']): BakaWorkerP
 export function deriveBakaWorkerPills(input: {
   workItems?: readonly WorkItem[];
   isOnline?: (rootId: string) => boolean;
+  resolveTarget?: (item: WorkItem) => ScopedSessionRef | null;
   managerEnabled?: boolean;
   localWorkers?: readonly ActiveWorker[];
   localRootId?: string;
@@ -161,10 +157,16 @@ export function deriveBakaWorkerPills(input: {
 
     for (const item of input.workItems) {
       if (item.bucket !== 'needs_you' && item.bucket !== 'in_progress') continue;
-      const canOpen = item.members.length
-        ? item.members.some((member) => isOnline(member.rootId))
-        : managerEnabled;
-      const onlineTarget = workMember(item, undefined, (member) => isOnline(member.rootId));
+      const onlineTarget = input.resolveTarget
+        ? input.resolveTarget(item)
+        : workMember(item, undefined, (member) => isOnline(member.rootId));
+      const canOpen = item.members.length ? onlineTarget !== null : managerEnabled;
+      const targetMember = onlineTarget
+        ? item.members.find(
+            (member) =>
+              member.rootId === onlineTarget.rootId && member.sessionId === onlineTarget.sessionId,
+          )
+        : undefined;
       const localMatch =
         onlineTarget && (!input.localRootId || onlineTarget.rootId === input.localRootId)
           ? localBySessionId.get(onlineTarget.sessionId)
@@ -176,7 +178,8 @@ export function deriveBakaWorkerPills(input: {
             : 'waiting'
           : 'working';
       const parsed = parseWorkerPillTitle(item.title);
-      const preview = distinctWorkItemPreview(item.title, workItemPreview(item));
+      const targetPreview = targetMember?.preview?.replace(/\s+/g, ' ').trim();
+      const preview = distinctWorkItemPreview(item.title, targetPreview);
       const detail = localMatch?.progress?.detail?.trim() || preview;
       const pill: BakaWorkerPillItem = {
         id: item.id,
