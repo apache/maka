@@ -87,9 +87,22 @@ fn standalone_design_gallery_mounts_switches_themes_and_verifies_patterns_in_qui
 
     app.press("id:gallery-high-contrast-toggle").unwrap();
     app.wait_for("text:HC On").unwrap();
+    app.wait_for("text:AAA 7:1").unwrap();
     assert!(app.shows("WCAG PASS"));
     app.press("id:gallery-high-contrast-toggle").unwrap();
     app.wait_for("text:HC Off").unwrap();
+    app.wait_for("text:AA 4.5:1").unwrap();
+
+    // Selecting the contrast Look with manual HC toggle OFF must still surface HC On + AAA 7:1.
+    app.press("id:overview-look-contrast").unwrap();
+    app.wait_for("text:contrast · light").unwrap();
+    app.wait_for("text:HC On").unwrap();
+    app.wait_for("text:AAA 7:1").unwrap();
+    assert!(app.shows("WCAG PASS"));
+    app.press("id:overview-look-paper").unwrap();
+    app.wait_for("text:paper · light").unwrap();
+    app.wait_for("text:HC Off").unwrap();
+    app.wait_for("text:AA 4.5:1").unwrap();
 
     // 2. Foundations section: per-surface contrast matrix & concentric radius geometry.
     app.press("id:gallery-nav-foundations").unwrap();
@@ -196,12 +209,62 @@ fn standalone_design_gallery_mounts_switches_themes_and_verifies_patterns_in_qui
         "Gallery AsyncActionPattern button width must stay locked during loading"
     );
 
+    // Live Inspector audit readout reflects actual audited pairs (not a stale constant).
+    assert!(app.shows("84 PASS"));
+    assert!(!app.shows("64 PASS"));
+
     app.press("id:gallery-undo-trigger").unwrap();
     app.wait_for("id:gallery-undo-bar").unwrap();
     assert!(app.shows("Thread archived"));
+    assert!(app.shows("Archived (Undo active)"));
+
+    // Once the Undo window expires, the trigger button must sync out of the active Undo label.
+    app.run_for(Duration::from_millis(6500)).unwrap();
+    app.wait_for("text:Archive Thread (Committed)").unwrap();
+    assert!(!app.shows("Archived (Undo active)"));
+
+    // Unsaved draft navigation guard: attempting to leave Patterns opens the leave modal.
+    app.press("id:gallery-nav-overview").unwrap();
+    app.wait_for("id:gallery-settings-leave-dialog").unwrap();
+    assert!(
+        app.screen().matches("id:gallery-section-patterns").unwrap(),
+        "Leave guard must keep Patterns mounted while confirmation dialog is open"
+    );
+
+    // Keep editing closes the modal (after overlayExit transition) and preserves the staged dirty draft.
+    app.press("id:gallery-settings-leave-dialog-stay").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:gallery-settings-leave-dialog")
+            .unwrap(),
+        "Keep editing must close the leave dialog"
+    );
+    assert!(app.screen().matches("id:gallery-section-patterns").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:gallery-settings-dirty-bar")
+            .unwrap(),
+        "Keep editing must preserve staged draft changes"
+    );
+
+    // Discard changes confirms navigation to Overview.
+    app.press("id:gallery-nav-overview").unwrap();
+    app.wait_for("id:gallery-settings-leave-dialog").unwrap();
+    app.press("id:gallery-settings-leave-dialog-discard")
+        .unwrap();
+    app.wait_for("id:gallery-section-overview").unwrap();
+
+    // Save and leave commits staged changes and proceeds to Anti-Patterns.
+    app.press("id:gallery-nav-patterns").unwrap();
+    app.wait_for("id:gallery-section-patterns").unwrap();
+    app.press("id:gallery-settings-stage-edit").unwrap();
+    app.wait_for("id:gallery-settings-dirty-bar").unwrap();
+    app.press("id:gallery-nav-antipatterns").unwrap();
+    app.wait_for("id:gallery-settings-leave-dialog").unwrap();
+    app.press("id:gallery-settings-leave-dialog-save").unwrap();
 
     // 6. Layer 5 Anti-Patterns Lab: verify live Single Primary CTA violation telemetry.
-    app.press("id:gallery-nav-antipatterns").unwrap();
     app.wait_for("id:gallery-section-antipatterns").unwrap();
     app.wait_for("text:Caught: demoted:Export Copy").unwrap();
     assert!(app.shows("Caught: demoted:Export Copy"));

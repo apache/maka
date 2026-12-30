@@ -151,6 +151,37 @@ export function GalleryApp(): JSX.Element {
     }, 2800);
   };
 
+  const effectiveHighContrast = () => resolvedTheme().highContrast;
+  const lookEnforcesHighContrast = () =>
+    effectiveHighContrast() &&
+    resolveTheme({
+      look: resolveGalleryLook(lookId(), scheme(), sidebarPolarity()),
+      environment: {
+        systemColorScheme: scheme(),
+        colorSchemePreference: scheme(),
+        os: platform.os,
+        idiom: platform.idiom,
+      },
+      accessibility: {
+        highContrast: false,
+        reducedMotion: reducedMotion(),
+        uiScale: GALLERY_DENSITY_SCALES[density()],
+      },
+    }).highContrast;
+
+  let sectionLeaveGuard: ((onProceed: () => void) => boolean) | null = null;
+  const registerLeaveGuard = (guard: ((onProceed: () => void) => boolean) | null) => {
+    sectionLeaveGuard = guard;
+  };
+  const navigateSection = (next: GallerySectionId) => {
+    if (next === activeSection()) return;
+    if (sectionLeaveGuard) {
+      sectionLeaveGuard(() => activeSection.set(next));
+      return;
+    }
+    activeSection.set(next);
+  };
+
   const uiRuntime: UiRuntimeContract<JSX.Element> = {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,
     theme: createUiThemeAdapter(resolvedTheme),
@@ -172,7 +203,7 @@ export function GalleryApp(): JSX.Element {
     shared: {
       locale: () => 'en',
       isRtl: () => false,
-      highContrast: () => highContrast(),
+      highContrast: () => effectiveHighContrast(),
       reducedMotion: () => reducedMotion(),
       uiScale: () => GALLERY_DENSITY_SCALES[density()],
       isTouchIdiom: () => platform.idiom === 'phone' || platform.idiom === 'pad',
@@ -205,7 +236,7 @@ export function GalleryApp(): JSX.Element {
             section: activeSection(),
             lookId: lookId(),
             scheme: scheme(),
-            highContrast: highContrast(),
+            highContrast: effectiveHighContrast(),
             sidebarPolarity: sidebarPolarity(),
           });
         } catch {
@@ -303,7 +334,7 @@ export function GalleryApp(): JSX.Element {
                     fullWidth
                     size="md"
                     selected={isSelected()}
-                    onPress={() => activeSection.set(sec.id)}
+                    onPress={() => navigateSection(sec.id)}
                     style={{ justifyContent: 'space-between', paddingHorizontal: 10 }}
                   >
                     <View
@@ -413,9 +444,18 @@ export function GalleryApp(): JSX.Element {
                   color: resolvedTheme().surfaces.canvas.foregrounds.muted,
                 }}
               >
-                {highContrast() ? 'AAA 7:1' : 'AA 4.5:1'}
+                {effectiveHighContrast() ? 'AAA 7:1' : 'AA 4.5:1'}
               </Text>
             </View>
+            <Text
+              style={{
+                fontSize: resolvedTheme().typography.scaledFontSizes.caption - 1,
+                color: resolvedTheme().surfaces.canvas.foregrounds.muted,
+                paddingHorizontal: 4,
+              }}
+            >
+              7 surfaces · excl. disabled
+            </Text>
           </View>
         </Surface>
 
@@ -480,10 +520,21 @@ export function GalleryApp(): JSX.Element {
 
               <Button
                 testID="gallery-high-contrast-toggle"
-                label={highContrast() ? 'HC On' : 'HC Off'}
+                label={effectiveHighContrast() ? 'HC On' : 'HC Off'}
                 size="sm"
-                emphasis={highContrast() ? 'primary' : 'default'}
-                onPress={() => highContrast.set(!highContrast())}
+                emphasis={effectiveHighContrast() ? 'primary' : 'default'}
+                disabled={lookEnforcesHighContrast()}
+                accessibilityLabel={
+                  lookEnforcesHighContrast()
+                    ? 'High contrast enforced by active Look'
+                    : effectiveHighContrast()
+                      ? 'High contrast enabled'
+                      : 'High contrast disabled'
+                }
+                onPress={() => {
+                  if (lookEnforcesHighContrast()) return;
+                  highContrast.set(!highContrast());
+                }}
               />
 
               <SegmentedControl
@@ -538,7 +589,7 @@ export function GalleryApp(): JSX.Element {
                 <OverviewSection
                   lookId={lookId}
                   onSelectLook={(next) => lookId.set(next)}
-                  onNavigateSection={(sec) => activeSection.set(sec)}
+                  onNavigateSection={(sec) => navigateSection(sec)}
                   sidebarPolarity={sidebarPolarity}
                 />
               ) : null}
@@ -550,7 +601,9 @@ export function GalleryApp(): JSX.Element {
                 />
               ) : null}
               {activeSection() === 'components' ? <ComponentsSection /> : null}
-              {activeSection() === 'patterns' ? <PatternsSection /> : null}
+              {activeSection() === 'patterns' ? (
+                <PatternsSection registerLeaveGuard={registerLeaveGuard} />
+              ) : null}
               {activeSection() === 'antipatterns' ? <AntiPatternsSection /> : null}
             </View>
           </Scroll>

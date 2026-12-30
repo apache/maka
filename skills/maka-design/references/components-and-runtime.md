@@ -9,7 +9,7 @@ All Layer 3 primitives live in `@maka-agent/ui` and read active theme, icons, ov
   - `useResolvedTheme()` — live `ResolvedTheme` snapshot
   - `useUiRuntime()` — full runtime contract
   - `useUiOverlays()` — toasts, modal tracking, sidebar hover hold
-  - `useUiIcon()` / `<UiIcon name="..." />` — host vector icons
+  - `useUiIcon(name, props?)` / `<UiIcon name="..." />` — host vector icons
   - `useUiShared()` — `locale`, `isRtl`, `highContrast`, `reducedMotion`, `uiScale`, `isTouchIdiom`
 - Never import private internals from `products/maka/workbench/app/`.
 

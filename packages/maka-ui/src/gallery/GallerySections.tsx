@@ -1294,7 +1294,14 @@ export function ComponentsSection(): JSX.Element {
   );
 }
 
-export function PatternsSection(): JSX.Element {
+export type PatternsSectionProps = {
+  readonly registerLeaveGuard?: (guard: ((onProceed: () => void) => boolean) | null) => void;
+};
+
+export function PatternsSection(props: PatternsSectionProps = {}): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const audit = () => auditThemeContrast(theme());
+
   // 1. SettingsPattern (instant + draft)
   const instantEnabled = signal(true);
   const draftState = signal({
@@ -1316,6 +1323,10 @@ export function PatternsSection(): JSX.Element {
       }
     },
     onChange: (snap) => draftState.set({ ...snap }),
+  });
+  props.registerLeaveGuard?.((onProceed) => draftCtrl.requestLeave(onProceed));
+  cleanup(() => {
+    props.registerLeaveGuard?.(null);
   });
 
   // 2. ChoiceApprovalPattern
@@ -1348,7 +1359,7 @@ export function PatternsSection(): JSX.Element {
   const asyncLog = signal('idle');
 
   // 4. DestructiveActionPattern
-  const archived = signal(false);
+  const archiveState = signal<'idle' | 'undo-active' | 'committed'>('idle');
   const deletedCount = signal(0);
 
   // 5. CollectionPattern
@@ -1418,6 +1429,7 @@ export function PatternsSection(): JSX.Element {
               }}
               testID="gallery-settings-draft"
               dirtyBarTestID="gallery-settings-dirty-bar"
+              leaveDialogTestID="gallery-settings-leave-dialog"
             >
               <View style={{ gap: 8 }}>
                 <TextField
@@ -1543,13 +1555,20 @@ export function PatternsSection(): JSX.Element {
               triggerTestID="gallery-undo-trigger"
               undoBarTestID="gallery-undo-bar"
               path="undo"
-              triggerLabel={archived() ? 'Archived (Undo active)' : 'Archive Thread (Reversible)'}
+              triggerLabel={
+                archiveState() === 'undo-active'
+                  ? 'Archived (Undo active)'
+                  : archiveState() === 'committed'
+                    ? 'Archive Thread (Committed)'
+                    : 'Archive Thread (Reversible)'
+              }
               triggerEmphasis="default"
               triggerIcon="archive"
               undoMessage="Thread archived"
               undoDetail="You can restore it immediately without a modal interruption."
-              onExecute={() => archived.set(true)}
-              onUndo={() => archived.set(false)}
+              onExecute={() => archiveState.set('undo-active')}
+              onUndo={() => archiveState.set('idle')}
+              onCommit={() => archiveState.set('committed')}
             />
             <Divider />
             <DestructiveActionPattern
@@ -1663,7 +1682,14 @@ export function PatternsSection(): JSX.Element {
                       value: '2.0x Retina',
                       tabularNums: true,
                     },
-                    { id: 'tokens', label: 'Audited Pairs', value: '64 PASS', tabularNums: true },
+                    {
+                      id: 'tokens',
+                      label: 'Audited Pairs',
+                      value: audit().pass
+                        ? `${audit().entries.length} PASS`
+                        : `${audit().failures.length} FAIL`,
+                      tabularNums: true,
+                    },
                   ],
                 },
                 {

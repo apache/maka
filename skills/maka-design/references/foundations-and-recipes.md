@@ -10,7 +10,7 @@ Import pure, zero-NSH helpers from `@maka-agent/ui/tokens` (or re-exported from 
 
 ## 2. Per-Surface Contrast Validation (`ds.foundation.surface-contrast`, `rule`)
 
-- Validate every `(foreground x actual surface x state overlay)` combination using `auditThemeContrast(theme)` and `auditLookContrast(look)`.
+- Validate every `(foreground x actual surface x state overlay)` combination using `auditThemeContrast(theme)` and `auditLookContrast(look, appearance, accessibility?, options?)`.
 - Never dim text with arbitrary `opacity` over tinted surfaces. Solve contrast against the actual composited fill via `compositeOver`, `compositeSurfaceState`, `readable`, `readableAcross`, and `contrast`.
 - Minimum thresholds:
   - Body / secondary / muted text on any interactive surface: **>= 4.5:1** (**>= 7.0:1** when `accessibility.highContrast` is enabled).

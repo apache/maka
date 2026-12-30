@@ -69,7 +69,7 @@
         "headings and captions use arbitrary pixel sizes that break UI scaling",
         "line height clips descenders when font size increases"
       ],
-      "decision": "Read font sizes from theme.typography.fontSizes (FONT_SIZES) and proportionalLineHeight(), never hardcode unscaled pixel font ladders. Apply tabular-nums styling on all changing numbers: timers, progress percentages, badge counts, contrast ratios, and aligned numeric columns.",
+      "decision": "Read font sizes from theme.typography.fontSizes (FONT_SIZES) and proportionalLineHeight(fontSize), never hardcode unscaled pixel font ladders. Apply tabular-nums styling on all changing numbers: timers, progress percentages, badge counts, contrast ratios, and aligned numeric columns.",
       "signals": [
         "Animated or polling timers/counters rendered without tabular-nums",
         "Hardcoded fontSize numbers disconnected from theme.typography.fontSizes or uiScale"
