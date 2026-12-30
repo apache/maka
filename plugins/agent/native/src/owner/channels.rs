@@ -6490,9 +6490,10 @@ mod tests {
             "{t1}"
         );
         assert!(
-            t1.contains("1. Canary 10% — Bake for 30 minutes first"),
+            t1.contains("1. Canary 10% - Bake for 30 minutes first"),
             "{t1}"
         );
+        assert!(!t1.contains('\u{2014}'), "{t1}");
         assert!(t1.contains("2. Full rollout"), "{t1}");
         assert!(
             t1.contains(
@@ -6527,7 +6528,7 @@ mod tests {
         assert!(t2.contains("1. Unit tests"), "{t2}");
         assert!(t2.contains("2. End-to-end tests"), "{t2}");
         assert!(t2.contains("3. Lint & format"), "{t2}");
-        assert!(!t2.contains("—"), "{t2}");
+        assert!(!t2.contains(" - ") && !t2.contains('\u{2014}'), "{t2}");
         assert!(t2.contains(r#"Reply "D2 1,2" to choose."#), "{t2}");
         h.ack(ch, generation, items2[0].id, None).await;
         h.ack_feedback(ch, generation, seq2).await;
@@ -6553,7 +6554,8 @@ mod tests {
             "{t3}"
         );
         assert!(!t3.contains("wechat_preview_1230"), "{t3}");
-        assert!(t3.contains("1. 川菜 — 辣度适中，离公司近"), "{t3}");
+        assert!(t3.contains("1. 川菜：辣度适中，离公司近"), "{t3}");
+        assert!(!t3.contains('\u{2014}'), "{t3}");
         assert!(t3.contains("2. 日料"), "{t3}");
         assert!(
             t3.contains(

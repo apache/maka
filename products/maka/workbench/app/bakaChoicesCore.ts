@@ -293,11 +293,6 @@ export function formatChoiceResolutionSummary(
 const CJK_HAN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
 const KANA_OR_HANGUL_RE = /[\u3040-\u30FF\u31F0-\u31FF\uAC00-\uD7AF\u1100-\u11FF]/;
 
-function isChineseLocale(locale: string): boolean {
-  const normalized = locale.trim().toLowerCase();
-  return normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_');
-}
-
 function promptLooksChinese(prompt: BakaChoicePromptLike): boolean {
   const parts: string[] = [prompt.prompt];
   for (const option of prompt.options) {
@@ -316,14 +311,6 @@ function promptLooksChinese(prompt: BakaChoicePromptLike): boolean {
   return hasHan;
 }
 
-function resolveChoicePlainTextZh(prompt: BakaChoicePromptLike, locale?: string | null): boolean {
-  const trimmed = locale?.trim() ?? '';
-  if (trimmed && trimmed.toLowerCase() !== 'auto') {
-    return isChineseLocale(trimmed);
-  }
-  return promptLooksChinese(prompt);
-}
-
 function choiceSequenceCode(sequence?: number): string | null {
   if (typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 1) {
     return `D${sequence}`;
@@ -331,12 +318,8 @@ function choiceSequenceCode(sequence?: number): string | null {
   return null;
 }
 
-export function formatBakaChoicePlainText(
-  prompt: BakaChoicePromptLike,
-  sequence?: number,
-  locale?: string | null,
-): string {
-  const zh = resolveChoicePlainTextZh(prompt, locale);
+export function formatBakaChoicePlainText(prompt: BakaChoicePromptLike, sequence?: number): string {
+  const zh = promptLooksChinese(prompt);
   const code = choiceSequenceCode(sequence);
   const header = zh
     ? code
@@ -350,7 +333,9 @@ export function formatBakaChoicePlainText(
     const option = prompt.options[i]!;
     const label = collapseSingleLine(option.label);
     const description = option.description ? collapseSingleLine(option.description) : '';
-    lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
+    lines.push(
+      description ? `${i + 1}. ${label}${zh ? '：' : ' - '}${description}` : `${i + 1}. ${label}`,
+    );
   }
   const footer: string[] = [];
   if (prompt.resolution) {
@@ -393,17 +378,14 @@ export function formatBakaChoicePlainText(
   return lines.join('\n');
 }
 
-export function formatBakaMessagePlainText(
-  message: {
-    readonly sequence?: number;
-    readonly text: string;
-    readonly choices?: BakaChoicePromptLike | null;
-  },
-  locale?: string | null,
-): string {
+export function formatBakaMessagePlainText(message: {
+  readonly sequence?: number;
+  readonly text: string;
+  readonly choices?: BakaChoicePromptLike | null;
+}): string {
   const trimmed = message.text.trim();
   if (!message.choices) return message.text;
-  const formattedChoices = formatBakaChoicePlainText(message.choices, message.sequence, locale);
+  const formattedChoices = formatBakaChoicePlainText(message.choices, message.sequence);
   return trimmed ? `${trimmed}\n\n---\n\n${formattedChoices}` : formattedChoices;
 }
 

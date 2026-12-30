@@ -174,7 +174,7 @@ test('plain-text export projection hides internal slug, localizes cleanly, and p
       '[Choice · D12 · Single choice]',
       'How should we roll out v2?',
       '',
-      '1. Canary 10% — Bake for 30 minutes first',
+      '1. Canary 10% - Bake for 30 minutes first',
       '2. Full rollout',
       '',
       'Reply "D12 1" to choose (add a note like "D12 1 note", or reply "D12 other your reply").',
@@ -229,19 +229,15 @@ test('plain-text export projection hides internal slug, localizes cleanly, and p
       '【请选择 · D3285 · 单选】',
       '明天中午想吃什么？',
       '',
-      '1. 川菜 — 辣度适中，离公司近',
+      '1. 川菜：辣度适中，离公司近',
       '2. 日料',
       '',
       '直接回复「D3285 1」即可（附备注回「D3285 1 备注」；自定义回「D3285 其他 内容」）。',
     ].join('\n'),
   );
   assert.equal(zhText.includes('wechat_preview_1230'), false);
-  assert.ok(
-    formatBakaChoicePlainText(singlePrompt, 12, 'zh-CN').startsWith('【请选择 · D12 · 单选】'),
-  );
-  assert.ok(
-    formatBakaChoicePlainText(zhPrompt, 3285, 'en').startsWith('[Choice · D3285 · Single choice]'),
-  );
+  assert.equal(zhText.includes('\u2014'), false);
+  assert.equal(singleText.includes('\u2014'), false);
 
   const resolvedText = formatBakaChoicePlainText(
     {
@@ -287,7 +283,7 @@ test('plain-text export projection hides internal slug, localizes cleanly, and p
   );
   assert.equal(mlText.split('\n').length, 7);
   assert.ok(mlText.includes('[Choice · D12 · Single choice]\nHow should we roll out v2?'));
-  assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
+  assert.ok(mlText.includes('1. Canary 10% - Bake 30 min'));
 });
 
 test('mapBakaChoiceErrorKey maps known backend and rejection reasons cleanly', () => {

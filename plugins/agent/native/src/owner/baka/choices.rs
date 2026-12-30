@@ -381,9 +381,12 @@ pub(in crate::owner) fn format_baka_choice_prompt_plain_text(
     lines.push(String::new());
     for (idx, option) in prompt.options.iter().enumerate() {
         let num = idx + 1;
-        match option.description.as_deref().map(str::trim) {
-            Some(desc) if !desc.is_empty() => {
-                lines.push(format!("{num}. {} — {desc}", option.label));
+        match (lang, option.description.as_deref().map(str::trim)) {
+            (ChoicePlainTextLang::Zh, Some(desc)) if !desc.is_empty() => {
+                lines.push(format!("{num}. {}：{desc}", option.label));
+            }
+            (ChoicePlainTextLang::En, Some(desc)) if !desc.is_empty() => {
+                lines.push(format!("{num}. {} - {desc}", option.label));
             }
             _ => lines.push(format!("{num}. {}", option.label)),
         }
@@ -693,34 +696,18 @@ fn match_explicit_option_token<'a>(
         .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
 }
 
-fn is_numeric_selector_token(token: &str) -> bool {
-    let normalized = token.replace(['、', '，'], ",");
-    let parts: Vec<&str> = normalized.split(',').collect();
-    !parts.is_empty()
-        && parts.iter().all(|part| {
-            let p = part.trim();
-            !p.is_empty() && p.chars().all(|ch| ch.is_ascii_digit())
-        })
+fn is_ascii_or_fullwidth_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || ('０'..='９').contains(&ch)
 }
 
-fn parse_option_list_token(prompt: &BakaChoicePrompt, token: &str) -> Option<Vec<String>> {
-    let normalized = token.replace(['、', '，'], ",");
-    let parts: Vec<&str> = normalized.split(',').collect();
-    if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
-        return None;
-    }
-    let mut ids = Vec::with_capacity(parts.len());
-    let mut seen = HashSet::new();
-    for part in parts {
-        let opt = match_explicit_option_token(prompt, part)?;
-        if seen.insert(opt.id.clone()) {
-            ids.push(opt.id.clone());
-        }
-    }
-    if ids.is_empty() {
-        return None;
-    }
-    Some(ids)
+fn is_pure_digit_selector(token: &str) -> bool {
+    !token.is_empty() && token.chars().all(is_ascii_or_fullwidth_digit)
+}
+
+fn strip_trailing_sentence_punct(token: &str) -> &str {
+    token.trim_end_matches(|ch: char| {
+        matches!(ch, '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；')
+    })
 }
 
 fn is_option_list_separator(ch: char) -> bool {
@@ -735,11 +722,38 @@ fn is_other_subcommand(head: &str) -> bool {
     head.eq_ignore_ascii_case("other") || head == "其他" || head == "其它"
 }
 
+fn is_malformed_comma_tail_item(prompt: &BakaChoicePrompt, token: &str) -> bool {
+    let Some(first) = token.chars().next() else {
+        return true;
+    };
+    if is_ascii_or_fullwidth_digit(first) {
+        return true;
+    }
+    let stripped = strip_trailing_sentence_punct(token);
+    stripped != token
+        && (is_pure_digit_selector(stripped)
+            || match_explicit_option_token(prompt, stripped).is_some())
+}
+
+fn is_malformed_space_selector_token(prompt: &BakaChoicePrompt, token: &str) -> bool {
+    if is_pure_digit_selector(token) {
+        return true;
+    }
+    let stripped = strip_trailing_sentence_punct(token);
+    stripped != token
+        && (is_pure_digit_selector(stripped)
+            || match_explicit_option_token(prompt, stripped).is_some())
+}
+
 /// Strictly classify the body after `D<sequence>`:
-/// - Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand (only valid when `allow_other` is true and note is non-empty);
-/// - Explicit option number(s) (`1`, `1,2`, `1，2`, `1、2`, `1, 2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
-/// - Recognizable invalid numeric/option syntax (e.g. `99`, `1, 99`, or `1,2` on single mode) -> `InvalidSyntax`;
-/// - Any other ordinary text (e.g. `"怎么画柱状图"`, `"其他人怎么看"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
+/// - Explicit option number(s) (`1`, `1,2`, `1，2`, `1、2`, `1 2`) or explicit option `id`(s)
+///   (checked BEFORE `other` / `其他` / `其它` so real option IDs are never shadowed),
+///   optionally followed by a natural-language note when `allow_other` is true;
+/// - Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand when no option ID matches;
+/// - Recognizable invalid/malformed selection syntax (e.g. `99`, `1 99`, `1 2` on single mode,
+///   `1，，2`, `1、2。`, `1、２`, `1、2都要`) -> `InvalidSyntax`;
+/// - Any other ordinary text (e.g. `"怎么画柱状图"`, `"其他人怎么看"`) -> `NotAChoiceReply` so
+///   normal IM chat is never swallowed.
 pub(in crate::owner) fn parse_baka_choice_im_selection(
     prompt: &BakaChoicePrompt,
     body: &str,
@@ -749,40 +763,44 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
         return BakaChoiceImSelection::NotAChoiceReply;
     }
 
-    let head_split = trimmed
-        .find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
-        .unwrap_or(trimmed.len());
-    let head = &trimmed[..head_split];
-    let head_tail = trimmed[head_split..]
-        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
-        .trim();
-
-    // 1. Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand for note-only submissions.
-    if is_other_subcommand(head) {
-        if !prompt.allow_other
-            || head_tail.is_empty()
-            || head_tail.chars().count() > MAX_CHOICE_NOTE_CHARS
-        {
-            return BakaChoiceImSelection::InvalidSyntax;
-        }
-        return BakaChoiceImSelection::Valid {
-            selected_option_ids: Vec::new(),
-            note: Some(head_tail.to_owned()),
-        };
-    }
-
-    // 2. Leading explicit option token (number or option id), optionally followed by
-    //    comma / full-width comma / enumeration comma separated options (allowing spaces
-    //    like "1, 2", "1，2 备注", "1、2 备注") and an optional trailing note.
+    // 1. Match explicit option numbers / option IDs first so card-defined IDs such as
+    //    `id: "其他"` or `id: "other"` are never shadowed by the free-text note command.
     let first_end = trimmed
         .find(is_option_token_delimiter)
         .unwrap_or(trimmed.len());
     let first_tok = &trimmed[..first_end];
-    if first_tok.is_empty() {
-        return BakaChoiceImSelection::NotAChoiceReply;
-    }
-    let Some(first_opt) = match_explicit_option_token(prompt, first_tok) else {
-        if is_numeric_selector_token(first_tok) {
+    let first_opt = if first_tok.is_empty() {
+        None
+    } else {
+        match_explicit_option_token(prompt, first_tok)
+    };
+
+    let Some(first_opt) = first_opt else {
+        let head_split = trimmed
+            .find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+            .unwrap_or(trimmed.len());
+        let head = &trimmed[..head_split];
+        let head_tail = trimmed[head_split..]
+            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+            .trim();
+
+        // 2. Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand for note-only submissions.
+        if is_other_subcommand(head) {
+            if !prompt.allow_other
+                || head_tail.is_empty()
+                || head_tail.chars().count() > MAX_CHOICE_NOTE_CHARS
+            {
+                return BakaChoiceImSelection::InvalidSyntax;
+            }
+            return BakaChoiceImSelection::Valid {
+                selected_option_ids: Vec::new(),
+                note: Some(head_tail.to_owned()),
+            };
+        }
+
+        if is_pure_digit_selector(first_tok)
+            || is_pure_digit_selector(strip_trailing_sentence_punct(first_tok))
+        {
             return BakaChoiceImSelection::InvalidSyntax;
         }
         return BakaChoiceImSelection::NotAChoiceReply;
@@ -792,44 +810,80 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
     let mut seen: HashSet<String> = HashSet::from([first_opt.id.clone()]);
     let mut rest = &trimmed[first_end..];
 
+    // 3. Unified selection loop covering commas, Chinese commas/enumeration commas, and
+    //    whitespace-separated option tokens across both `allow_other: true` and `false`,
+    //    falling through to a trailing note only once clear natural-language text begins.
     loop {
+        if rest.is_empty() {
+            break;
+        }
         let after_ws = rest.trim_start();
-        let Some(sep) = after_ws.chars().next() else {
+        let Some(next_ch) = after_ws.chars().next() else {
+            rest = "";
             break;
         };
-        if !is_option_list_separator(sep) {
+
+        // Explicit colon `:` / `：` begins the trailing note directly.
+        if matches!(next_ch, ':' | '：') {
+            rest = after_ws[next_ch.len_utf8()..].trim_start();
             break;
         }
-        let after_sep = after_ws[sep.len_utf8()..].trim_start();
-        if after_sep.is_empty() {
-            return BakaChoiceImSelection::InvalidSyntax;
+
+        if is_option_list_separator(next_ch) {
+            let sep = next_ch;
+            let after_sep = after_ws[sep.len_utf8()..].trim_start();
+            if after_sep.is_empty() {
+                return BakaChoiceImSelection::InvalidSyntax;
+            }
+            let next_end = after_sep
+                .find(is_option_token_delimiter)
+                .unwrap_or(after_sep.len());
+            let next_tok = &after_sep[..next_end];
+            // Consecutive separators (e.g. "1,,2", "1，，2") are always invalid.
+            if next_tok.is_empty() {
+                return BakaChoiceImSelection::InvalidSyntax;
+            }
+            if let Some(next_opt) = match_explicit_option_token(prompt, next_tok) {
+                if seen.insert(next_opt.id.clone()) {
+                    ids.push(next_opt.id.clone());
+                }
+                rest = &after_sep[next_end..];
+                continue;
+            }
+            // Enumeration comma `、` is strictly a list separator, never a note introducer.
+            if sep == '、' || is_malformed_comma_tail_item(prompt, next_tok) {
+                return BakaChoiceImSelection::InvalidSyntax;
+            }
+            // Clear non-digit-leading natural-language text after a comma (e.g. "1，下午三点后再发")
+            // transitions cleanly to the trailing note.
+            rest = after_sep;
+            break;
         }
-        let next_end = after_sep
+
+        // Whitespace-separated next token (e.g. "1 2", "1 2 优先跑", "1 99", "1 check metrics").
+        let next_end = after_ws
             .find(is_option_token_delimiter)
-            .unwrap_or(after_sep.len());
-        let next_tok = &after_sep[..next_end];
+            .unwrap_or(after_ws.len());
+        let next_tok = &after_ws[..next_end];
         if let Some(next_opt) = match_explicit_option_token(prompt, next_tok) {
             if seen.insert(next_opt.id.clone()) {
                 ids.push(next_opt.id.clone());
             }
-            rest = &after_sep[next_end..];
-        } else if is_numeric_selector_token(next_tok) {
-            return BakaChoiceImSelection::InvalidSyntax;
-        } else {
-            // Non-option text after a Chinese/ASCII comma (e.g. "1，下午三点后再发")
-            // becomes the trailing note so mobile users are not rejected on natural punctuation.
-            rest = after_sep;
-            break;
+            rest = &after_ws[next_end..];
+            continue;
         }
+        if is_malformed_space_selector_token(prompt, next_tok) {
+            return BakaChoiceImSelection::InvalidSyntax;
+        }
+        rest = after_ws;
+        break;
     }
 
     if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
         return BakaChoiceImSelection::InvalidSyntax;
     }
 
-    let tail = rest
-        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
-        .trim();
+    let tail = rest.trim();
     if tail.is_empty() {
         return BakaChoiceImSelection::Valid {
             selected_option_ids: ids,
@@ -837,34 +891,7 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
         };
     }
 
-    if !prompt.allow_other {
-        // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
-        if matches!(prompt.mode, BakaChoiceMode::Multi) {
-            let mut all_ids = ids;
-            let mut all_matched = true;
-            for extra in tail.split_whitespace() {
-                if let Some(extra_ids) = parse_option_list_token(prompt, extra) {
-                    for id in extra_ids {
-                        if seen.insert(id.clone()) {
-                            all_ids.push(id);
-                        }
-                    }
-                } else {
-                    all_matched = false;
-                    break;
-                }
-            }
-            if all_matched {
-                return BakaChoiceImSelection::Valid {
-                    selected_option_ids: all_ids,
-                    note: None,
-                };
-            }
-        }
-        return BakaChoiceImSelection::InvalidSyntax;
-    }
-
-    if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+    if !prompt.allow_other || tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
         return BakaChoiceImSelection::InvalidSyntax;
     }
     BakaChoiceImSelection::Valid {
@@ -924,7 +951,7 @@ pub(in crate::owner) fn format_baka_choice_im_already_resolved(
             } else {
                 format!(
                     "Choice D{sequence} is already resolved ({}).",
-                    parts.join(" — ")
+                    parts.join("; ")
                 )
             }
         }
@@ -2494,7 +2521,7 @@ mod tests {
                 "[Choice · D12 · Single choice]\n",
                 "Deploy to production?\n",
                 "\n",
-                "1. Staging first — Verify migration on staging\n",
+                "1. Staging first - Verify migration on staging\n",
                 "2. Direct to production\n",
                 "\n",
                 "Reply \"D12 1\" to choose (add a note like \"D12 1 note\", or reply \"D12 other your reply\")."
@@ -2611,7 +2638,7 @@ mod tests {
                 "【请选择 · D3285 · 单选】\n",
                 "明天中午想吃什么？\n",
                 "\n",
-                "1. 川菜 — 辣度适中，离公司近\n",
+                "1. 川菜：辣度适中，离公司近\n",
                 "2. 日料\n",
                 "\n",
                 "直接回复「D3285 1」即可（附备注回「D3285 1 备注」；自定义回「D3285 其他 内容」）。"
@@ -2714,6 +2741,23 @@ mod tests {
             format_baka_choice_im_already_resolved(3285, &zh_single, &zh_dismissed, None),
             "选择项 D3285 已关闭（已过期）。"
         );
+        let en_res = BakaChoiceResolution {
+            selected_option_ids: vec!["staging".into()],
+            selected_labels: vec!["Staging first".into()],
+            note: Some("Check p99 latency".into()),
+            resolved_at: 1_700_000_000_004,
+            message_id: Some("msg-en".into()),
+            turn_id: None,
+            dismissed_by: None,
+        };
+        let en_already = format_baka_choice_im_already_resolved(12, &single, &en_res, None);
+        assert_eq!(
+            en_already,
+            "Choice D12 is already resolved (Staging first; Note: Check p99 latency)."
+        );
+        assert!(!rendered.contains('\u{2014}'), "{rendered}");
+        assert!(!zh_rendered.contains('\u{2014}'), "{zh_rendered}");
+        assert!(!en_already.contains('\u{2014}'), "{en_already}");
     }
 
     #[test]
@@ -3075,6 +3119,150 @@ mod tests {
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into(), "prod".into()],
                 note: Some("watch p99".into()),
+            }
+        );
+
+        // P1-1: space-separated multi-select works under allow_other=true, and extra/out-of-range
+        // indices are rejected rather than swallowed into `note`.
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2 优先跑"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("优先跑".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 99"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1 2"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1 99"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+
+        // P1-2: consecutive separators and malformed multi-select tails reject settlement
+        // instead of partially settling with the remainder stuffed into `note`.
+        for malformed in [
+            "1，，2",
+            "1,,2",
+            "1、2。",
+            "1、２",
+            "1、2都要",
+            "1，2。",
+            "1，２",
+            "1，2都要",
+            "1 2。",
+            "1 ２",
+            "1，prod。",
+            "1、下午三点后再发",
+        ] {
+            assert_eq!(
+                parse_baka_choice_im_selection(&multi_with_other, malformed),
+                BakaChoiceImSelection::InvalidSyntax,
+                "malformed tail '{malformed}' must not settle partially"
+            );
+            assert_eq!(
+                parse_baka_choice_im_selection(&single, malformed),
+                BakaChoiceImSelection::InvalidSyntax,
+                "malformed tail '{malformed}' must not settle single card"
+            );
+        }
+
+        // Natural-language note after Chinese comma remains allowed on allow_other=true cards.
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1，2，下午三点后再发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("下午三点后再发".into()),
+            }
+        );
+
+        // P1-3: card-defined explicit option IDs `其他` and `other` take precedence over the
+        // free-text note subcommand so valid options are never shadowed.
+        let zh_other_id_prompt = BakaChoicePrompt {
+            id: "D8".into(),
+            prompt: "选择渠道".into(),
+            mode: BakaChoiceMode::Single,
+            options: vec![
+                BakaChoiceOption {
+                    id: "wechat".into(),
+                    label: "微信".into(),
+                    description: None,
+                },
+                BakaChoiceOption {
+                    id: "其他".into(),
+                    label: "其他渠道".into(),
+                    description: None,
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        assert_eq!(
+            parse_baka_choice_im_selection(&zh_other_id_prompt, "其他"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["其他".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&zh_other_id_prompt, "其他 备注"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["其他".into()],
+                note: Some("备注".into()),
+            }
+        );
+        // Non-matching alias `other` / `其它` still falls back to note-only when not an option ID.
+        assert_eq!(
+            parse_baka_choice_im_selection(&zh_other_id_prompt, "other 飞书"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("飞书".into()),
+            }
+        );
+
+        let en_other_id_prompt = BakaChoicePrompt {
+            id: "D9".into(),
+            prompt: "Pick target".into(),
+            mode: BakaChoiceMode::Single,
+            options: vec![
+                BakaChoiceOption {
+                    id: "prod".into(),
+                    label: "Production".into(),
+                    description: None,
+                },
+                BakaChoiceOption {
+                    id: "other".into(),
+                    label: "Other environment".into(),
+                    description: None,
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        assert_eq!(
+            parse_baka_choice_im_selection(&en_other_id_prompt, "other"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["other".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&en_other_id_prompt, "other staging-eu"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["other".into()],
+                note: Some("staging-eu".into()),
             }
         );
     }
