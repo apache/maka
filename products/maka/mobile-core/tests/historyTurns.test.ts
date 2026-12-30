@@ -21,6 +21,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { HistoryRow } from '../app/state/chat';
 import {
+  firstVisibleReplyKey,
+  outlineBodyKey,
+  outlineTurnIndex,
+} from '../app/screens/chats/readingDrag.ts';
+import {
   groupHistoryTurns,
   workerReceipt,
   detailsKey,
@@ -142,4 +147,21 @@ See [report](${path}), ![preview](${runtime}) and [notes](${local})
   assert.equal(workerReceipt(notice)?.excerpt, 'Disconnected');
   notice.text = 'SessionRead(...)';
   assert.equal(workerReceipt(notice)?.excerpt, undefined);
+});
+
+test('a reply with two headings and a trailing citation resolves its body and turn', () => {
+  const body = row('reply', '1');
+  body.text = '# First\n\nText [link](https://example.org)\n\n## Second\n\nMore text';
+  const original = body.text;
+  const citation = row('source', '1', 'assistant', true);
+  const turns = groupHistoryTurns([body, citation]);
+  const top = firstVisibleReplyKey(turns, [0, 0]);
+  assert.equal(top, 'source');
+  assert.equal(outlineBodyKey(turns[0], top), 'reply');
+  assert.equal(outlineTurnIndex(turns, top!), 0);
+  assert.equal(outlineBodyKey(turns[0], 'another-turn'), undefined);
+  assert.equal(outlineTurnIndex(turns, 'reply'), -1);
+  assert.equal(body.text, original);
+  const multiple = groupHistoryTurns([body, row('extra', '1'), citation])[0];
+  assert.equal(outlineBodyKey(multiple, multiple.key), undefined);
 });
