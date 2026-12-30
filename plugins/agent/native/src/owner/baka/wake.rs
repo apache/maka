@@ -58,8 +58,8 @@ pub(super) struct Watch {
     pub(super) created_at: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) reviews: Vec<(RunId, Terminal)>,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub(super) reviewing: BTreeSet<RunId>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) reviewing: BTreeMap<RunId, Terminal>,
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -246,16 +246,25 @@ impl Baka {
         mut watch: Watch,
         run: RunId,
     ) -> Result<(), StoreError> {
-        if watch
-            .reviews
-            .last()
-            .is_some_and(|(pending, _)| *pending == run)
+        if let Some(remote) = &watch.remote
+            && watch.mode == WorkMode::Delegated
         {
-            watch.reviews.pop();
-        }
-        // A later version may replace the snapshot before this wake is consumed.
-        if watch.remote.is_some() && watch.mode == WorkMode::Delegated {
-            watch.reviewing.insert(run);
+            let status = if watch
+                .reviews
+                .last()
+                .is_some_and(|(pending, _)| *pending == run)
+            {
+                watch.reviews.pop().map(|(_, status)| status)
+            } else {
+                remote
+                    .snapshot
+                    .terminal
+                    .clone()
+                    .filter(|_| remote.snapshot.run == Some(run))
+            };
+            if let Some(status) = status {
+                watch.reviewing.insert(run, status);
+            }
         }
         if watch
             .remote
@@ -522,10 +531,10 @@ impl Owner {
         let mut awaiting = Vec::new();
         for (worker, _, watch) in &watches {
             let Ok(watch) = watch else { continue };
-            awaiting.extend(watch.reviewing.iter().map(|run| (worker.clone(), *run)));
+            awaiting.extend(watch.reviewing.keys().map(|run| (worker.clone(), *run)));
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
-                && !watch.reviewing.contains(&run)
+                && !watch.reviewing.contains_key(&run)
             {
                 awaiting.push((worker.clone(), run));
             }
@@ -587,7 +596,7 @@ impl Owner {
                 consumed.insert(run);
             }
             let previous = watch.reviewing.len();
-            watch.reviewing.retain(|run| !consumed.contains(run));
+            watch.reviewing.retain(|run, _| !consumed.contains(run));
             let reviewed = previous != watch.reviewing.len();
             if let Some(remote) = &watch.remote {
                 if remote.manager_session_id != baka {
@@ -625,7 +634,16 @@ impl Owner {
                     }
                     continue;
                 }
-                if let Some((run, terminal)) = watch.reviews.last() {
+                let retry = watch
+                    .reviewing
+                    .iter()
+                    .find(|(run, _)| orphaned.contains(run));
+                if let Some((run, terminal)) = watch
+                    .reviews
+                    .last()
+                    .map(|(run, status)| (run, status))
+                    .or(retry)
+                {
                     terminal_candidates.push(TerminalWake {
                         source: WakeSource {
                             worker,
@@ -885,7 +903,19 @@ impl Owner {
                 Terminal::Failed => WorkerResult::Failed,
                 Terminal::Cancelled => WorkerResult::Cancelled,
             };
-            let identity = maka_agent_facts::message::worker_wake_identity(worker, run);
+            let wake_id = maka_agent_facts::message::worker_wake_identity(worker, run);
+            let identity = if watch.reviewing.contains_key(&run)
+                && self
+                    .durable
+                    .queue()
+                    .has_effective_entry(baka.clone(), RequestId(wake_id.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                crate::owner::completions::finished_run_identity(worker, run)
+            } else {
+                wake_id
+            };
             let (source, route) = match self
                 .baka_wake_source_and_route(&baka, &baka_session.configuration)
                 .await
@@ -1192,7 +1222,11 @@ impl Owner {
         } else {
             Report::Idle
         };
-        if watch.notified == Some(wake.run) && watch.report == expected_report {
+        if watch.reviewing.contains_key(&wake.run)
+            || (watch.notified == Some(wake.run)
+                && watch.report == expected_report
+                && watch.reviews.is_empty())
+        {
             return Ok(true);
         }
         match self
@@ -3111,6 +3145,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_older_remote_review_requeues_once_and_settles_after_success() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let member = maka_agent_api::contract::WorkMemberRef {
+            root_id: "a".repeat(64),
+            session_id: fx.session_id("remote"),
+        };
+        let worker = member.qualified_id();
+        let binding = Uuid::new_v4();
+        fx.owner
+            .begin_remote_creation(&baka, &member.root_id, binding, WorkMode::Delegated)
+            .await
+            .unwrap();
+        fx.owner
+            .register_remote_creation(
+                &baka,
+                binding,
+                maka_agent_api::contract::cross_root::WorkSnapshot {
+                    member: WorkMember {
+                        root_id: member.root_id,
+                        session_id: member.session_id,
+                        title: "Remote build".into(),
+                        adopted: false,
+                        archived: false,
+                        working: false,
+                        waiting: false,
+                        failed: false,
+                        preview: None,
+                        updated_at: now(),
+                    },
+                    output_sequence: 0,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let key = watch_key(&worker);
+        let review = RunId::new();
+        let latest = RunId::new();
+        let wake = wake_request_id(&worker, review);
+        let reader = fx
+            .admit_queued_message(&baka, &wake.0, &format!("m_{}", wake.0), 100)
+            .await;
+        fx.finish_run(reader, Terminal::Failed, 101).await;
+        let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let mut watch = watch.unwrap();
+        let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+        snapshot.run = Some(latest);
+        snapshot.terminal = Some(Terminal::Completed);
+        watch.notified = Some(latest);
+        watch.report = Report::Pending;
+        watch.reviews.push((review, Terminal::Failed));
+        fx.owner
+            .baka
+            .mark_notified(&worker, rev, watch, review)
+            .await
+            .unwrap();
+        let message_id = delivery::delivery_id(&worker, latest);
+        fx.owner
+            .baka
+            .storage
+            .batch(vec![
+                Baka::mutation(
+                    call_key(&baka, &message_id),
+                    None,
+                    &Call {
+                        message_id,
+                        first: 1,
+                        count: 1,
+                        fingerprint: "published".into(),
+                        proactive: false,
+                    },
+                )
+                .unwrap(),
+            ])
+            .await
+            .unwrap();
+        let queue = fx.owner.durable.queue();
+        let _ordered = fx.owner.runs.ordered(&baka).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = RequestId(crate::owner::completions::finished_run_identity(
+            &worker, review,
+        ));
+        let entry = queue
+            .entry(baka.clone(), retry.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+        let accepted = fx
+            .owner
+            .durable
+            .admit(
+                Admission::new(entry.request.spec, UnixMillis(110), vec![]).with_queue(
+                    maka_agent_state::queue::Consume {
+                        session: baka.clone(),
+                        requests: vec![retry],
+                        expected_revision: revision,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .facts[0]
+            .run;
+        fx.finish_run(accepted, Terminal::Completed, 111).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let (_, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let watch = watch.unwrap();
+        assert!(watch.reviewing.is_empty());
+        assert!(watch.report == Report::Idle);
+        assert_eq!(watch.notified, Some(latest));
+        drop(_ordered);
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
     async fn remote_watch_reports_pending_and_terminal_snapshots_once_only_while_delegated() {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
@@ -3291,7 +3449,7 @@ mod tests {
         let stored = stored.unwrap();
         assert_eq!(stored.notified, Some(published));
         assert!(stored.reviews.is_empty());
-        assert!(stored.reviewing.contains(&missed));
+        assert_eq!(stored.reviewing.get(&missed), Some(&Terminal::Failed));
         fx.owner.wake_baka_pass().await.unwrap();
         let items = fx.owner.baka_work_items().await.unwrap();
         assert!(

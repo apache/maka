@@ -1419,7 +1419,16 @@ pub(super) fn orphaned_worker_reports(
         ") AND NOT EXISTS(
              SELECT 1 FROM agent_queue_items
              WHERE session=?1 AND request=?4
-         )"
+         ) OR (EXISTS(
+             SELECT 1 FROM agent_queue_items w JOIN agent_runs r ON r.run=w.accepted_run
+             WHERE w.session=?1 AND w.request=?4 AND w.state='delivered'
+               AND r.terminal IN (json_quote('failed'), json_quote('cancelled'))
+               AND r.stop_request IS NULL
+               AND NOT EXISTS (SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+               AND NOT EXISTS (SELECT 1 FROM agent_queue_items WHERE session=?1 AND interrupted_run=r.run)
+         ) AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items WHERE session=?1 AND request=?2
+         ))"
     ))?;
     let mut orphaned = BTreeSet::new();
     for (worker, run) in workers {
