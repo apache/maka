@@ -455,13 +455,7 @@ async function main(action) {
             readFileSync('.github/actions/ci-setup/action.yml'),
             readFileSync('.github/actions/ci-cache/action.yml'),
             Buffer.from(katexLock),
-            Buffer.from(
-              [
-                process.env.CARGO_INCREMENTAL ?? '',
-                process.env.CARGO_PROFILE_DEV_DEBUG ?? '',
-                process.env.CARGO_PROFILE_TEST_DEBUG ?? '',
-              ].join('|'),
-            ),
+            readFileSync(new URL(import.meta.url)),
           ]),
         );
         const nshPrefix = `nsh-target-${process.env.RUNNER_OS}-${process.env.RUNNER_ARCH}-${hash(compiler)}-${nshConfiguration}`;

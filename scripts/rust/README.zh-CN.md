@@ -30,16 +30,6 @@
 - **Windows** — 需要 Visual Studio Build Tools（MSVC）、Git for Windows（`sh` 加入 `PATH`）以及 LLVM（支持 `wasm32` 目标的 `clang` 加入 `PATH` 并提供 `libclang`，如 `LIBCLANG_PATH=C:\Program Files\LLVM\bin`，用于 `maka-server-web` 构建内嵌 NSH Web 资源与 `bindgen`）。
 - **V8 缓存** — Release 构建按 [`v8-prebuilts.json`](v8-prebuilts.json) 下载关闭了 LGPL glibc 数学库的预编译 V8 静态库并缓存至 `target/v8`（或 `$CARGO_TARGET_DIR/v8`），校验 SHA-256 摘要后复用；若未命中锁定配置则会回退到耗时的 V8 源码编译（需 Python、Git 与 Clang/libclang 19+）。
 
-## 共享嵌套 NSH 构建目录
-
-内嵌 NSH Web 构建默认写入 `third-party/nsh/target`（含调试信息时约 7 GB）。如需跨 worktree 共享，可在构建前指定一个绝对路径：
-
-```sh
-export MAKA_NSH_TARGET_DIR="$HOME/.cache/maka-nsh-target"
-```
-
-`MAKA_NSH_TARGET_DIR` 不能与 `NSH_BIN` 同时使用；不设置时仍使用每个 checkout 默认的 target 目录。
-
 ## 依赖与许可证清单
 
 增删改 Cargo 依赖或前端打包依赖后，重新生成并校验许可证与 Notice 清单：

@@ -34,7 +34,6 @@ fn main() {
     let web_nsh_dir = repo_root.join("products/maka/web-nsh");
 
     println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
-    println!("cargo:rerun-if-env-changed=MAKA_NSH_TARGET_DIR");
     println!("cargo:rerun-if-env-changed=NSH_BIN");
     println!("cargo:rerun-if-env-changed=NSH_RUNTIME");
     println!("cargo:rerun-if-env-changed=KATEX_FONTS");
