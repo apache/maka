@@ -714,26 +714,45 @@ fn is_option_list_separator(ch: char) -> bool {
     matches!(ch, ',' | '，' | '、')
 }
 
-/// Return the byte offset where the leading option token ends.
-/// Whitespace and list separators (`,`, `，`, `、`) always terminate a token; colons (`:`, `：`)
-/// terminate a token only when not immediately followed by an ASCII or full-width digit, so
-/// time expressions like `2:30` remain intact instead of splitting out option `2`.
-fn find_option_token_end(input: &str) -> usize {
-    let mut iter = input.char_indices().peekable();
-    while let Some((idx, ch)) = iter.next() {
-        if ch.is_whitespace() || is_option_list_separator(ch) {
-            return idx;
-        }
-        if matches!(ch, ':' | '：') {
-            let next_is_digit = iter
-                .peek()
-                .is_some_and(|&(_, next_ch)| is_ascii_or_fullwidth_digit(next_ch));
-            if !next_is_digit {
-                return idx;
-            }
-        }
+fn is_option_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || is_option_list_separator(ch) || matches!(ch, ':' | '：')
+}
+
+/// Return true when `input` begins with an ASCII clock time expression (`H:MM`, `HH:MM`,
+/// `H:MM:SS`, or `HH:MM:SS`, e.g. `2:30`, `14:30`, `2:30pm`, `2:30:00`) so whitespace-separated
+/// time notes do not split out option `2`, while digit-prefixed colon notes such as `2：3点发`
+/// or `2:10分钟后` still split normally at the colon.
+fn starts_with_ascii_time_token(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let hour_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=2).contains(&hour_len) || bytes.get(hour_len) != Some(&b':') {
+        return false;
     }
-    input.len()
+    let min_start = hour_len + 1;
+    let min_len = bytes[min_start..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if min_len != 2 {
+        return false;
+    }
+    let mut end = min_start + min_len;
+    if bytes.get(end) == Some(&b':') {
+        let sec_start = end + 1;
+        let sec_len = bytes[sec_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if sec_len != 2 {
+            return false;
+        }
+        end = sec_start + sec_len;
+    }
+    input[end..].chars().next().is_none_or(|ch| {
+        !is_ascii_or_fullwidth_digit(ch)
+            && !is_cjk_han(ch)
+            && !is_japanese_kana_or_korean_hangul(ch)
+    })
 }
 
 fn is_other_subcommand(head: &str) -> bool {
@@ -796,7 +815,9 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
 
     // 1. Match explicit option numbers / option IDs first so card-defined IDs such as
     //    `id: "其他"` or `id: "other"` are never shadowed by the free-text note command.
-    let first_end = find_option_token_end(trimmed);
+    let first_end = trimmed
+        .find(is_option_token_delimiter)
+        .unwrap_or(trimmed.len());
     let first_tok = &trimmed[..first_end];
     let first_opt = if first_tok.is_empty() {
         None
@@ -864,7 +885,9 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
             if after_sep.is_empty() {
                 return BakaChoiceImSelection::InvalidSyntax;
             }
-            let next_end = find_option_token_end(after_sep);
+            let next_end = after_sep
+                .find(is_option_token_delimiter)
+                .unwrap_or(after_sep.len());
             let next_tok = &after_sep[..next_end];
             // Consecutive separators (e.g. "1,,2", "1，，2") are always invalid.
             if next_tok.is_empty() {
@@ -888,7 +911,13 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
         }
 
         // Whitespace-separated next token (e.g. "1 2", "1 2 优先跑", "1 99", "1 2:30 PM", "1 check metrics").
-        let next_end = find_option_token_end(after_ws);
+        if starts_with_ascii_time_token(after_ws) {
+            rest = after_ws;
+            break;
+        }
+        let next_end = after_ws
+            .find(is_option_token_delimiter)
+            .unwrap_or(after_ws.len());
         let next_tok = &after_ws[..next_end];
         if let Some(next_opt) = match_explicit_option_token(prompt, next_tok) {
             if seen.insert(next_opt.id.clone()) {
@@ -3215,13 +3244,29 @@ mod tests {
             }
         );
 
-        // Time-like notes (e.g. "2:30 PM") keep the colon intact instead of splitting option 2,
-        // while explicit colon note separators ("1: 2:30 PM", "1：备注", "1 2:备注") still work.
+        // Time-like notes (e.g. "2:30 PM", "2:30", "14:30", "2:30pm", "2:30:00") keep their ASCII
+        // colon intact instead of splitting option 2, while digit-prefixed colon notes on the first
+        // or subsequent option ("1：3点发", "1：10分钟后", "1:3点发", "1 2：3点发", "1 2:3点发")
+        // still split cleanly at the colon.
         assert_eq!(
             parse_baka_choice_im_selection(&multi_with_other, "1 2:30 PM"),
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into()],
                 note: Some("2:30 PM".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:30"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("2:30".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:30:00"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("2:30:00".into()),
             }
         );
         assert_eq!(
@@ -3243,6 +3288,48 @@ mod tests {
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into()],
                 note: Some("备注".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1：3点发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("3点发".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1：10分钟后"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("10分钟后".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1:3点发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("3点发".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2：3点发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("3点发".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:3点发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("3点发".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:10分钟后"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("10分钟后".into()),
             }
         );
         assert_eq!(
