@@ -3040,6 +3040,10 @@ export type AgentScheduleRead =
       cursor?: string | null;
       expectedRevision?: number | null;
       sessionId?: string | null;
+      /**
+       * When true, list Room message schedules instead of ordinary automations.
+       */
+      room?: boolean | null;
     }
   | {
       kind: 'get';

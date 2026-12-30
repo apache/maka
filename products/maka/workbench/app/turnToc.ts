@@ -142,6 +142,7 @@ export function createTurnToc(opts: {
   readonly rowOutputSources: (rowKey: string) => readonly LogicalOutputSource[];
   readonly scrollToRow: (rowKey: string) => boolean;
   readonly onBeforeJump: () => void;
+  readonly onAfterJump?: (settled: boolean) => void;
 }): TurnTocController {
   // Virtualized Lists can keep an orphaned spare cell mounted while another
   // live cell already renders the same rowKey. Tracking each mounted row
@@ -515,12 +516,17 @@ export function createTurnToc(opts: {
         if (pendingJump !== target) return;
         if (ok) {
           pendingJump = null;
+          opts.onAfterJump?.(true);
         } else {
           target.inFlight = false;
+          opts.onAfterJump?.(false);
         }
       },
       () => {
-        if (pendingJump === target) target.inFlight = false;
+        if (pendingJump === target) {
+          target.inFlight = false;
+          opts.onAfterJump?.(false);
+        }
       },
     );
   };
@@ -689,7 +695,11 @@ export function createTurnToc(opts: {
         inFlight: false,
       };
     }
-    opts.scrollToRow(entry.rowKey);
+    if (!opts.scrollToRow(entry.rowKey)) {
+      pendingJump = null;
+      opts.onAfterJump?.(false);
+      return;
+    }
     tryResolvePendingJump(entry.rowKey);
   };
 
@@ -705,7 +715,11 @@ export function createTurnToc(opts: {
     if (visibleRowKeySet.has(entry.rowKey) && part?.ref && part.headingsLoaded) {
       void scrollPartToBlock(part, entry.blockIndex).then(
         (ok) => {
-          if (ok || epoch !== jumpEpoch) return;
+          if (epoch !== jumpEpoch) return;
+          if (ok) {
+            opts.onAfterJump?.(true);
+            return;
+          }
           armPendingJump(epoch, turnKey, entry);
         },
         () => {
@@ -721,6 +735,7 @@ export function createTurnToc(opts: {
   const cancelPendingJump = () => {
     jumpEpoch += 1;
     pendingJump = null;
+    opts.onAfterJump?.(false);
   };
 
   effect(() => {
@@ -731,6 +746,7 @@ export function createTurnToc(opts: {
   cleanup(() => {
     measureEpoch += 1;
     pendingJump = null;
+    opts.onAfterJump?.(false);
     rowsByKey.clear();
     outlineCache.clear();
   });

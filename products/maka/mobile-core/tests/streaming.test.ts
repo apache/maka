@@ -19,8 +19,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AgentObservation, AgentPreviewPage } from '../app/bridge';
-import { LivePreviewAccumulator } from '../app/streaming.ts';
+import type { AgentHistoryChunk, AgentObservation, AgentPreviewPage } from '../app/bridge';
+import { historyBodyKey, LivePreviewAccumulator } from '../app/streaming.ts';
 
 const observation = (
   runId: string,
@@ -84,6 +84,7 @@ test('reconnecting to a different run hides the old preview before history arriv
     runId: 'B',
     thinking: '',
     body: '',
+    bodyParts: [],
     tools: [],
     activity: [],
   });
@@ -120,4 +121,27 @@ test('same-run reconnect keeps model bytes and a seeded tool until history takes
   );
   assert.equal(live.publish().body, 'textA');
   assert.equal(live.history([], 12).body, '');
+});
+
+test('a committed prefix hands its exact part identity to history without renumbering other cards', () => {
+  const live = new LivePreviewAccumulator();
+  const page = cut('A', 10);
+  if (page.kind !== 'cut') throw Error('Expected preview');
+  const text = page.parts[1]!;
+  const [first, second] = live.applyPreviewPage({
+    ...page,
+    parts: [text, { ...text, ordinal: 2, messageId: 'another' }],
+  }).bodyParts;
+  const history = {
+    runId: page.runId,
+    modelPart: { stepId: page.stepId, attemptId: page.attemptId, ordinal: text.ordinal },
+    position: { kind: 'live' },
+    role: 'assistant',
+    field: 'body',
+    offset: 0,
+    text: text.text,
+  } as AgentHistoryChunk;
+  assert.equal(historyBodyKey(history), first.key);
+  assert.notEqual(first.key, second.key);
+  assert.deepEqual(live.history([history], 11).bodyParts, [second]);
 });

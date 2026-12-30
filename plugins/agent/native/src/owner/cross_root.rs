@@ -823,6 +823,7 @@ impl Owner {
                 session_id,
                 event_id,
             } => resource::read_tool_result(
+                &resource::ArchiveStreams::default(),
                 self.root_writer()?,
                 self.run_owner(),
                 session_id,

@@ -2286,6 +2286,12 @@ async fn sigkill_reopens_original_external_transcript_without_resubmission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    tokio::fs::write(
+        rig.sandbox.workspace.join("restart-video.mp4"),
+        include_bytes!("../../../../third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4"),
+    )
+    .await
+    .expect("stage the original video fixture");
     let outcome =
         AssertUnwindSafe(async {
             let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
@@ -2382,6 +2388,12 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             )
             .await?;
             assert_eq!(resumed["thread"], original["thread"]);
+            phase(
+                "read pre-restart archive and mixed video through EOF",
+                rig.controller
+                    .event("ACP-followup", "restart_archives_verified"),
+            )
+            .await?;
             phase(
                 "follow-up completes",
                 terminal_state(&recovery, &session, &next, "completed"),
@@ -4787,7 +4799,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
                 launch(
                     &sdk,
                     &rig.sandbox.workspace,
-                    "ACP-followup",
+                    "ACP-wake",
                     "Background update 1",
                     false,
                     "antigravity",
@@ -4820,7 +4832,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
             }
             let second_run = phase(
                 "run second Antigravity turn while Host stays alive",
-                send_native(&sdk, &session, "ACP-followup", "Background update 2", false),
+                send_native(&sdk, &session, "ACP-wake", "Background update 2", false),
             )
             .await?;
             phase(
@@ -4831,7 +4843,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
             if expect_update {
                 let third_run = phase(
                     "run third Antigravity turn to ensure second turn exited before observing log",
-                    send_native(&sdk, &session, "ACP-followup", "Background update 3", false),
+                    send_native(&sdk, &session, "ACP-wake", "Background update 3", false),
                 )
                 .await?;
                 phase(

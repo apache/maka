@@ -434,7 +434,7 @@ export function MessageRow(props: {
       ? origin
       : null;
   };
-  const renderActivity = () => {
+  const ActivityMessageRow = () => {
     const remoteLabel = (rootId: string, id: string) =>
       id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
     const title = () => {
@@ -627,7 +627,7 @@ export function MessageRow(props: {
       </View>
     );
   };
-  const renderStandard = () => {
+  const StandardMessageRow = () => {
     const text = computed(() => row().text);
     const thinking = () => row().field === 'thinking' || row().role === 'thinking';
     const firstLine = computed(() => (thinking() ? /\S[^\r\n]*/.exec(text()) : null));
@@ -694,7 +694,7 @@ export function MessageRow(props: {
     const menu = baseMenu;
     const selection = createMessageSelection();
     if (scrollTick) {
-      let lastTick = scrollTick();
+      let lastTick = untracked(scrollTick);
       effect(() => {
         const nextTick = scrollTick();
         if (nextTick !== lastTick) {
@@ -1552,8 +1552,8 @@ export function MessageRow(props: {
             <If
               when={rowKind() === 'failure'}
               else={
-                <If when={rowKind() === 'activity'} else={renderStandard()}>
-                  {renderActivity()}
+                <If when={rowKind() === 'activity'} else={<StandardMessageRow />}>
+                  <ActivityMessageRow />
                 </If>
               }
             >

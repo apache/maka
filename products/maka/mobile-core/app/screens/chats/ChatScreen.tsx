@@ -262,6 +262,7 @@ import {
   sentQuoteSource,
   type SentQuote,
 } from './quoteSelection';
+import { createSpecSessions } from '../../spec/SpecView';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -270,6 +271,7 @@ import {
   QuoteReturnButton,
   MessageBody,
   ReplyMarkdown,
+  replyExtensions,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -1005,6 +1007,7 @@ export function ChatScreen(
 ) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
+  const specSessions = createSpecSessions();
   const pageKey = 'chat-' + ++nextChatPage;
   const familySource = pageKey + ':family';
   const sidesSource = pageKey + ':sides';
@@ -2374,6 +2377,7 @@ export function ChatScreen(
   });
 
   const visibleRows = signal<readonly { key: string; index: number }[]>([]);
+  const visibleRowKeys = computed(() => new Set(visibleRows().map(({ key }) => key)));
   const visibleRange = (): readonly [number, number] | undefined => {
     const rows = visibleRows();
     if (rows.length) return [rows[0].index, rows.at(-1)!.index];
@@ -2922,6 +2926,7 @@ export function ChatScreen(
       style={{ gap: 2 }}
     >
       <MessageBody
+        sessions={specSessions}
         publishOutline={
           props.publishOutline &&
           isCompleteHistoryRow(props.row) &&
@@ -3215,7 +3220,7 @@ export function ChatScreen(
                 : []),
               ...bodies().tail,
             ],
-            (text, extensions) => TextView.parse(text, undefined, extensions),
+            (text, extensions) => TextView.parse(text, undefined, replyExtensions(extensions)),
           )
         : undefined,
     );
@@ -3399,6 +3404,7 @@ export function ChatScreen(
                 }}
               >
                 <MessageBody
+                  sessions={specSessions}
                   onLink={onLink}
                   onShareFile={shareWorkspaceFile}
                   row={row()}
@@ -3428,6 +3434,14 @@ export function ChatScreen(
                   }
                 }}
                 onPreview={openRemotePreview}
+                thumbnails={
+                  platform.os === 'ios'
+                    ? {
+                        visible: visibleRowKeys().has(props.turn.key),
+                        inlineAttachment: attachmentPreview.inlineAttachment,
+                      }
+                    : undefined
+                }
               />
             )}
           </If>
@@ -5427,6 +5441,8 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
+                        part={ctrl.livePreview().bodyParts}
+                        sessions={specSessions}
                         body={ctrl.livePreview().body}
                         options={{
                           streaming: isRunning(),
@@ -5560,18 +5576,18 @@ export function ChatScreen(
                           when={turn().goalObjective !== undefined}
                           else={
                             <If
-                              when={turn().bakaText}
+                              when={turn().baka}
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
-                              {(text) => (
+                              {(publication) => (
                                 <>
-                                  <If when={turn().workerTitle}>
+                                  <If when={publication().workerTitle}>
                                     {(title) => (
                                       <Button
-                                        disabled={!turn().replyToMessageId}
+                                        disabled={!publication().replyToMessageId}
                                         style={{ alignSelf: 'flex-start', marginBottom: 4 }}
                                         onPress={() => {
-                                          const requestId = turn().replyToMessageId;
+                                          const requestId = publication().replyToMessageId;
                                           if (requestId) void locateQuote({ requestId });
                                         }}
                                       >
@@ -5582,13 +5598,15 @@ export function ChatScreen(
                                           }}
                                         >
                                           {tr('Agent')} · {title()}
-                                          {turn().replyToMessageId ? ' ↩' : ''}
+                                          {publication().replyToMessageId ? ' ↩' : ''}
                                         </Text>
                                       </Button>
                                     )}
                                   </If>
                                   <ReplyMarkdown
-                                    body={text()}
+                                    sessions={specSessions}
+                                    part={publication().part}
+                                    body={publication().text}
                                     selectable
                                     options={{ preserveLineBreaks: true }}
                                     styles={{

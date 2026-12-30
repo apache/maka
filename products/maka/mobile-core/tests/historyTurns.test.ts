@@ -104,6 +104,7 @@ test('Baka publications follow the last live segment once, without moving reply 
         [
           {
             key: 'baka/7/3',
+            part: 'baka/3',
             text: 'Published',
             workerTitle: 'Build',
             replyToMessageId: 'request-1',
@@ -117,8 +118,8 @@ test('Baka publications follow the last live segment once, without moving reply 
     ['before', 'steer', 'after', 'baka/7/3', 'imported'],
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
-  assert.equal(turns[3].bakaText, 'Published');
-  assert.equal(turns[3].replyToMessageId, 'request-1');
+  assert.equal(turns[3].baka?.text, 'Published');
+  assert.equal(turns[3].baka?.replyToMessageId, 'request-1');
 });
 
 test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {

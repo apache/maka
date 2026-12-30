@@ -18,10 +18,17 @@
  */
 
 import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
-import type { BakaReplyRow } from '../../state/historyTurns';
 
 export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 type Message = BakaOutbox['messages'][number];
+
+export type BakaPublication = {
+  key: string;
+  part: string;
+  text: string;
+  workerTitle?: string;
+  replyToMessageId?: string;
+};
 
 export function bakaRows(
   generation: number,
@@ -30,7 +37,7 @@ export function bakaRows(
     'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult' | 'replyToMessageId'
   >[],
 ) {
-  const byTurn = new Map<string, BakaReplyRow[]>();
+  const byTurn = new Map<string, BakaPublication[]>();
   for (const message of messages) {
     if (!message.turnId) continue;
     const text = [
@@ -45,6 +52,7 @@ export function bakaRows(
     const worker = message.workerResult;
     rows.push({
       key: bakaRowKey(generation, message.sequence),
+      part: `baka/${message.sequence}`,
       text,
       ...(worker && message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
       ...(worker ? { workerTitle: worker.title.trim() || worker.sessionId } : {}),

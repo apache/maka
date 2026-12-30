@@ -362,6 +362,8 @@ export interface QuickPanelInput {
   close?(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri?(uri: string): Promise<boolean>;
 }
 
 export interface QuickToolInput {

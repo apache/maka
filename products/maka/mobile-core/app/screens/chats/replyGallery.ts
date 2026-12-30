@@ -31,9 +31,9 @@ export type ReplyGalleryResult = {
 
 export function replyMarkdownInput(
   body: string,
-  gallery: ReplyGalleryResult | undefined,
+  parsed: Pick<ReplyGalleryResult, 'document'> | undefined,
 ): { markdown: string | undefined; document: TextViewDocument | undefined } {
-  if (gallery) return { markdown: undefined, document: gallery.document };
+  if (parsed) return { markdown: undefined, document: parsed.document };
   return { markdown: body, document: undefined };
 }
 
