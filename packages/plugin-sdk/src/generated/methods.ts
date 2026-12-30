@@ -4588,6 +4588,23 @@ export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceMode = 'single' | 'mult
  * Who dismissed an open Baka choice card without submitting a choice.
  */
 export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
+export type AgentWatchDesktopOverlayOutput_DesktopTarget =
+  | {
+      kind: 'message';
+      sessionId: string;
+      sequence: number;
+    }
+  | {
+      kind: 'stage';
+      sessionId: string;
+      sequence: number;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+export type AgentWatchDesktopOverlayOutput_DesktopAttention = 'glance' | 'expand';
+export type AgentWatchDesktopOverlayOutput_DesktopPlacement = 'nearby' | 'left' | 'right';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -8563,6 +8580,20 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: Runtime.AgentChecklistRead;
       output: Runtime.AgentChecklist;
+    };
+    watchDesktopOverlay: {
+      mode: 'subscription';
+      input: {};
+      output:
+        | {
+            kind: 'hidden';
+          }
+        | {
+            kind: 'shown';
+            target: AgentWatchDesktopOverlayOutput_DesktopTarget;
+            attention: AgentWatchDesktopOverlayOutput_DesktopAttention;
+            placement?: AgentWatchDesktopOverlayOutput_DesktopPlacement | null;
+          };
     };
     watchDiagnostics: {
       mode: 'subscription';

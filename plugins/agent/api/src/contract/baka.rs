@@ -21,6 +21,50 @@
 //! uses a Host-owned outbox for user-facing replies. Ordinary model output stays internal.
 use super::*;
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOverlayRead {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopPlacement {
+    Nearby,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopAttention {
+    Glance,
+    Expand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DesktopTarget {
+    Message { session_id: String, sequence: u64 },
+    Stage { session_id: String, sequence: u64 },
+    Session { session_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DesktopOverlayState {
+    Hidden,
+    Shown {
+        target: DesktopTarget,
+        attention: DesktopAttention,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<DesktopPlacement>,
+    },
+}
+
 /// Open this installation's Baka Session, creating it on first use.
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

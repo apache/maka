@@ -357,6 +357,7 @@ impl Shell {
             });
         }
         crate::status_items::register(&config.host, host_runtime.clone());
+        crate::window_list::register(&config.host, host_runtime.clone());
         crate::system_metrics::register(&config.host, host_runtime);
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.host.clone());
         config
