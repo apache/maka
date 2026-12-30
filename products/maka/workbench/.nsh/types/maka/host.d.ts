@@ -789,6 +789,8 @@ export declare class MessageDictation {
   private constructor();
   start(connection?: unknown | null, quickLauncher?: boolean | null): Promise<boolean>;
   level(): Promise<number>;
+  /** Pull the next ordered streaming dictation event (`session_started`, `speech_started`, `partial`, `vad_endpoint`, `endpoint`, `final`, `cancelled`, `failed`), or `null` when this session is non-streaming (cloud batch fallback) or the stream has closed. */
+  nextEvent(): Promise<unknown | null>;
   cancel(): void;
   finish(): Promise<string>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */

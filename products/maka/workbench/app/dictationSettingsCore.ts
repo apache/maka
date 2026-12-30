@@ -35,7 +35,7 @@ export type VoiceAssetsStatus = Output<'settings', 'voiceAssetsStatus'>;
 export type VoiceAssetItemSummary = VoiceAssetsStatus['assets'][number];
 export type DictationRecordingTarget =
   | ConnectionVersionBasis
-  | { localNative: true; modelId: string };
+  | { localNative: true; modelId: string; language?: string };
 
 export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
 
@@ -863,7 +863,9 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         case 'ready':
           return outcome.basis;
         case 'local_native':
-          return { localNative: true, modelId: outcome.modelId };
+          return latest.policy.language
+            ? { localNative: true, modelId: outcome.modelId, language: latest.policy.language }
+            : { localNative: true, modelId: outcome.modelId };
         case 'legacy':
           return undefined;
         case 'blocked':

@@ -40,6 +40,12 @@ import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
+import {
+  createStreamingDictationTracker,
+  emptyLiveDictationPreview,
+  slicePreviewTailForViewport,
+  type LiveDictationPreview,
+} from './streamingDictationCore';
 
 type Attachment = {
   quickLauncher?: boolean;
@@ -93,8 +99,12 @@ export function localizeDictationError(reason: unknown): unknown {
   return reason;
 }
 
-type Recording = Pick<ReturnType<typeof host.messageDictation>, 'level' | 'cancel' | 'finish'> & {
+export type Recording = Pick<
+  ReturnType<typeof host.messageDictation>,
+  'level' | 'cancel' | 'finish'
+> & {
   start(): Promise<boolean>;
+  nextEvent?: () => Promise<unknown | null>;
 };
 export function attachDictation(
   id: string,
@@ -105,6 +115,7 @@ export function attachDictation(
       start: async () =>
         native.start(await dictationPreferences.recordingConnection(), attachment.quickLauncher),
       level: () => native.level(),
+      nextEvent: () => native.nextEvent(),
       cancel: () => native.cancel(),
       finish: () => native.finish(),
     };
@@ -137,14 +148,20 @@ function controller(id: string, open: () => Recording) {
   let expected = '';
   let range = { start: 0, end: 0 };
   const pendingText = signal('');
+  const livePreview = signal<LiveDictationPreview>(emptyLiveDictationPreview());
+  const streamTracker = createStreamingDictationTracker();
+  let streamGeneration = 0;
   const stopTimer = () => {
     clearInterval(timer);
     timer = undefined;
   };
   const cancel = () => {
+    streamGeneration += 1;
     stopTimer();
     recorder?.cancel();
     recorder = null;
+    streamTracker.rollback();
+    livePreview.set(streamTracker.reset());
     pendingText.set('');
     error.set('');
     permission.set(null);
@@ -155,6 +172,10 @@ function controller(id: string, open: () => Recording) {
     phase,
     listening: () => phase() !== 'idle' && phase() !== 'retry',
     levels,
+    livePreview,
+    hasLivePreview: () =>
+      (phase() === 'recording' || phase() === 'paused' || phase() === 'upload') &&
+      livePreview().hasText,
     pendingText,
     seconds,
     error,
@@ -238,9 +259,30 @@ function controller(id: string, open: () => Recording) {
           return;
         }
         const began = Date.now();
+        const generation = ++streamGeneration;
+        livePreview.set(streamTracker.reset());
         seconds.set(0);
         levels.set(Array<number>(28).fill(0));
         phase.set('recording');
+        if (native.nextEvent) {
+          void (async () => {
+            while (recorder === native && streamGeneration === generation) {
+              let raw: unknown;
+              try {
+                raw = await native.nextEvent!();
+              } catch {
+                break;
+              }
+              if (recorder !== native || streamGeneration !== generation) break;
+              if (raw === null || raw === undefined) break;
+              const updated = streamTracker.applyRaw(raw);
+              if (updated) {
+                livePreview.set(updated);
+                if (updated.finalized || updated.cancelled) break;
+              }
+            }
+          })();
+        }
         const endpoint = view?.quickLauncher ? speechEndpoint(began) : null;
         let sampling = false;
         timer = setInterval(async () => {
@@ -379,6 +421,76 @@ export function dictationRetryStatus(
     },
     onDismiss: state.cancel,
   };
+}
+
+export function DictationLivePreview(props: {
+  state: Pick<ReturnType<typeof attachDictation>, 'phase' | 'livePreview'>;
+  compact?: boolean;
+}) {
+  const preview = () => props.state.livePreview();
+  const finalizing = () => props.state.phase() === 'upload';
+  const fontSize = props.compact ? fontSizes.small : fontSizes.secondary;
+  const maxLines = props.compact ? 2 : 3;
+  const horizontalPadding = 2;
+  const textWidth = signal(props.compact ? 440 : 540);
+  const visible = () =>
+    slicePreviewTailForViewport(preview().stableText, preview().unstableTail, {
+      widthPx: textWidth(),
+      fontSizePx: fontSize,
+      maxLines,
+    });
+  return (
+    <View
+      testID="dictation-live-preview"
+      accessibilityLabel={tr('Live transcript')}
+      onLayout={({ bounds }) => {
+        const available = bounds.size.width - horizontalPadding * 2 - (finalizing() ? 22 : 0);
+        if (available > 120) textWidth.set(available);
+      }}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        paddingHorizontal: horizontalPadding,
+        paddingVertical: props.compact ? 2 : 4,
+      }}
+    >
+      <If when={finalizing()}>
+        <View
+          style={{
+            width: 14,
+            height: 20,
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          <LoadingIndicator size={11} label={tr('Transcribing…')} />
+        </View>
+      </If>
+      <Text
+        testID="dictation-live-text"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          fontSize,
+          lineHeight: props.compact ? 18 : 20,
+          color: C.text,
+        }}
+      >
+        <If when={visible().stableText.length > 0}>
+          <Text testID="dictation-preview-stable" style={{ color: C.text }}>
+            {visible().stableText}
+          </Text>
+        </If>
+        <If when={visible().unstableTail.length > 0}>
+          <Text testID="dictation-preview-unstable" style={{ color: C.muted }}>
+            {visible().unstableTail}
+          </Text>
+        </If>
+      </Text>
+    </View>
+  );
 }
 
 export function DictationBar(props: { state: ReturnType<typeof attachDictation> }) {
