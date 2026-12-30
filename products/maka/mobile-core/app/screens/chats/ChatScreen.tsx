@@ -131,6 +131,7 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
+import type { Feedback } from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -966,6 +967,7 @@ export function ChatScreen(
     item: ScopedSession;
     backToChat?: boolean;
     bakaHome?: {
+      feedback: Accessor<Feedback>;
       settings: () => void;
       switchComputer: (rootId: string) => void;
       pending: () => void;
@@ -1395,7 +1397,9 @@ export function ChatScreen(
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
-    const retrying = hostConnectionProgress(rootId) === 'reconnecting';
+    const retrying =
+      (props.bakaHome ? props.bakaHome.feedback() : hostConnectionProgress(rootId)) ===
+      'reconnecting';
     if (retrying === reconnecting) return;
     if (retrying) announce(tr('Reconnecting…'));
     else if (hostOnline()) announce(tr('Connected'));
@@ -3987,7 +3991,7 @@ export function ChatScreen(
     }
   };
   const titleStatus = computed(() => {
-    if (!hostOnline()) return hostStatusText(rootId);
+    if (!hostOnline()) return props.bakaHome ? null : hostStatusText(rootId);
     if (props.bakaHome && (choices().length || inlineInteractions().length))
       return tr('Waiting for your response');
     const run = ctrl.runTarget();
@@ -4210,6 +4214,7 @@ export function ChatScreen(
       headerTitle={
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
+            feedback={props.bakaHome.feedback()}
             rightItems={nativeHeader().headerRightItems.length}
             avatarState={avatarState()}
             rootId={rootId}
@@ -5093,7 +5098,8 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (canReconnect() && (props.bakaHome || manualHostConnection(rootId)))
+        return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -5234,6 +5240,7 @@ export function ChatScreen(
           : []),
       ];
     };
+    const quietPrimary = () => glyph() === 'mic' || (!!props.bakaHome && glyph() === 'refresh');
     const primaryButton = () => (
       <Button
         testID="chat-primary-action"
@@ -5254,7 +5261,7 @@ export function ChatScreen(
         }}
         onPress={pressPrimary}
         activeStyle={
-          glyph() === 'mic'
+          quietPrimary()
             ? glassContentPressStyle()
             : {
                 backgroundColor: token(
@@ -5270,7 +5277,7 @@ export function ChatScreen(
           justifyContent: 'center',
           flexShrink: 0,
           backgroundColor:
-            glyph() === 'mic'
+            quietPrimary()
               ? 'transparent'
               : token(
                   disabled()
@@ -5286,13 +5293,13 @@ export function ChatScreen(
           color={token(
             disabled()
               ? 'glass-muted'
-              : glyph() === 'mic'
+              : quietPrimary()
                 ? 'glass-foreground'
                 : glyph() === 'stop'
                   ? 'glass-destructive'
                   : 'glass-primary-fg',
           )}
-          size={glyph() === 'mic' ? 20 : 18}
+          size={quietPrimary() ? 20 : 18}
           strokeWidth={2.3}
         />
       </Button>
@@ -6573,7 +6580,13 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!hostOnline() && (!showContext() || (tuckedPin() && !fitsTitleStatus()))}>
+                <If
+                  when={
+                    !props.bakaHome &&
+                    !hostOnline() &&
+                    (!showContext() || (tuckedPin() && !fitsTitleStatus()))
+                  }
+                >
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}

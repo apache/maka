@@ -19,6 +19,8 @@
 
 import {
   cleanup,
+  createAnimatedValue,
+  reduceMotion,
   computed,
   effect,
   fontScale,
@@ -32,6 +34,7 @@ import {
 } from 'nsh';
 import { hasLiquidGlass } from 'nsh/mobile';
 import { NavPage, MenuButton } from 'nsh/base';
+import { connecting, connectionFeedback, type Feedback } from './bakaFeedback';
 import { BakaAvatar } from './BakaAvatar';
 import type { BakaAvatarState } from '../../../../workbench/app/bakaAvatarState';
 import { hasAgentEndpoint } from '../../bridge';
@@ -56,9 +59,16 @@ import {
   type ScopedSession,
 } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
-import { ActionButton, EmptyState, Icon, StatusDot, glassSurfaceStyle } from '../../ui';
+import {
+  ActionButton,
+  EmptyState,
+  Icon,
+  StatusDot,
+  glassSurfaceStyle,
+  useLiquidGlass,
+} from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
@@ -86,7 +96,38 @@ export function bakaRoot(id?: string) {
   return (hosts.find((h) => hasAgentEndpoint(activeHostInfo(h.rootId))) ?? hosts[0])?.rootId;
 }
 
+export function createBakaFeedback(root: () => string | undefined) {
+  const feedback = signal<Feedback>('online');
+  effect(() => {
+    const id = root();
+    if (!id) return;
+    const update = connectionFeedback(feedback.set, motion);
+    const state = computed(
+      () => hostConnectionProgress(id) ?? (isHostConnected(id) ? 'online' : 'offline'),
+    );
+    effect(() => update(state()));
+  });
+  return feedback;
+}
+
+function connectionLabel(value: Feedback) {
+  if (value === 'connecting') return tr('Connecting…');
+  if (value === 'reconnecting') return tr('Reconnecting…');
+  if (value === 'offline') return tr('Currently offline');
+}
+
+function pulse(active: () => boolean, low: number, duration: number) {
+  const opacity = createAnimatedValue(1);
+  effect(() => {
+    if (!active() || reduceMotion()) return;
+    void opacity.keyframes([1, low, 1], { duration, easing: 'easeInOut', iterations: 'infinite' });
+    cleanup(() => opacity.stop());
+  });
+  return opacity;
+}
+
 export function BakaTitle(props: {
+  feedback: Feedback;
   rootId: string;
   onOpenAutomations: (rootId: string) => void;
   avatarState: BakaAvatarState;
@@ -109,12 +150,35 @@ export function BakaTitle(props: {
     titleWidth() >= 104 &&
     (type.subheadlineMedium.lineHeight + 14) * fontScale() <= 44;
   const activity = () => {
-    if (!isHostConnected(props.rootId)) return 'offline';
+    if (props.feedback === 'offline') return 'offline';
+    if (props.feedback === 'confirmed') return 'online';
     if (props.avatarState === 'failed') return 'error';
     if (props.avatarState === 'waiting-for-you') return 'waiting';
     if (props.avatarState === 'thinking') return 'working';
     return 'online';
   };
+  const busyConnection = () => connecting(props.feedback);
+  const label = () => connectionLabel(props.feedback);
+  const opacity = pulse(busyConnection, 0.35, motion.connectionPulse);
+  const scale = createAnimatedValue(1);
+  effect(() => {
+    if (props.feedback !== 'confirmed' || reduceMotion()) return;
+    void scale.keyframes([0.85, 1.08, 1], { duration: motion.swapIcon });
+    cleanup(() => scale.set(1));
+  });
+  const avatarOpacity = () => (busyConnection() ? (reduceMotion() ? 0.65 : 0.6) : 1);
+  const subtitle = () => ({
+    ...type.caption,
+    fontSize: 10.5,
+    lineHeight: 14,
+    letterSpacing: -0.25,
+    color: token('glass-muted'),
+    numberOfLines: 1,
+    textOverflow: 'ellipsis-middle' as const,
+    position: 'absolute' as const,
+    width: '100%' as const,
+    textAlign: 'center' as const,
+  });
   const unreadElsewhere = computed(() => {
     const roots = new Set<string>();
     for (const { host, generation, outbox, unread } of connectedBakas()) {
@@ -151,7 +215,11 @@ export function BakaTitle(props: {
   return (
     <MenuButton
       title={tr('Computer')}
-      accessibilityLabel={['Baka', tr('Computer: {name}', { name: name() }), props.status]
+      accessibilityLabel={[
+        'Baka',
+        tr('Computer: {name}', { name: name() }),
+        label() ?? props.status,
+      ]
         .filter(Boolean)
         .join(' · ')}
       accessibilityHint={unreadElsewhere().size ? tr('Has unread chats') : undefined}
@@ -212,7 +280,17 @@ export function BakaTitle(props: {
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length === 1}>
-                <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
+                <View
+                  class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
+                  style={{ opacity: avatarOpacity() }}
+                >
+                  <BakaAvatar
+                    rootId={props.rootId}
+                    state={props.avatarState}
+                    size={21}
+                    retain={props.feedback !== 'offline'}
+                  />
+                </View>
               </If>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length > 1}>
                 <Text
@@ -235,9 +313,9 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <If when={props.status}>
+            <If when={label() || props.status}>
               <Text style={{ ...type.caption, color: token('glass-muted'), numberOfLines: 1 }}>
-                {props.status}
+                {label() ?? props.status}
               </Text>
             </If>
           </View>
@@ -254,7 +332,17 @@ export function BakaTitle(props: {
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-            <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
+            <View
+              class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
+              style={{ opacity: avatarOpacity() }}
+            >
+              <BakaAvatar
+                rootId={props.rootId}
+                state={props.avatarState}
+                size={21}
+                retain={props.feedback !== 'offline'}
+              />
+            </View>
             <Text
               style={{
                 ...type.subheadlineMedium,
@@ -270,24 +358,48 @@ export function BakaTitle(props: {
             </If>
             <Icon name="chevronDown" size={13} color={token('glass-muted')} />
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, maxWidth: '100%' }}>
-            <StatusDot kind={activity()} size={5} />
-            <Text
-              adjustsFontSizeToFit
-              minimumFontScale={0.78}
-              style={{
-                ...type.caption,
-                fontSize: 10.5,
-                lineHeight: 14,
-                letterSpacing: -0.25,
-                color: token('glass-muted'),
-                numberOfLines: 1,
-                textOverflow: 'ellipsis-middle',
-                flexShrink: 1,
-              }}
-            >
-              {name()}
-            </Text>
+          <View
+            style={{
+              height: 14,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 3,
+              maxWidth: '100%',
+            }}
+          >
+            <View style={{ scale }}>
+              <If when={busyConnection()} else={<StatusDot kind={activity()} size={5} />}>
+                <View
+                  style={{
+                    width: 5,
+                    height: 5,
+                    borderRadius: 2.5,
+                    backgroundColor: token('glass-accent'),
+                    opacity: reduceMotion() ? 0.65 : opacity,
+                    borderWidth: reduceMotion() ? 1 : 0,
+                    borderColor: token('glass-muted'),
+                  }}
+                />
+              </If>
+            </View>
+            <View style={{ width: Math.min(100, titleWidth() - 20), height: 14 }}>
+              {(['online', 'connecting', 'reconnecting', 'offline'] as const).map((phase) => (
+                <Text
+                  class={`transition-opacity duration-${motion.swapText}`}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.78}
+                  style={{
+                    ...subtitle(),
+                    opacity:
+                      (props.feedback === 'confirmed' ? 'online' : props.feedback) === phase
+                        ? 1
+                        : 0,
+                  }}
+                >
+                  {connectionLabel(phase) ?? name()}
+                </Text>
+              ))}
+            </View>
           </View>
         </View>
       </If>
@@ -296,6 +408,7 @@ export function BakaTitle(props: {
 }
 
 export function BakaHome(props: {
+  feedback: Feedback;
   rootId?: string;
   active: () => boolean;
   settings: () => void;
@@ -362,9 +475,13 @@ export function BakaHome(props: {
     <NavPage
       title="Baka"
       animation="none"
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
+      headerShadowVisible={false}
       headerTitle={
         root() ? (
           <BakaTitle
+            feedback={props.feedback}
             rightItems={2}
             avatarState="idle"
             rootId={root()!}
