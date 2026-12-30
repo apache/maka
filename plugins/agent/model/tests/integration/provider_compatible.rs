@@ -348,6 +348,10 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
             json!({"error":{"code":503,"message":"The model is overloaded."}}),
             "provider failed (ProviderUnavailable): The model is overloaded.",
         ),
+        (
+            json!({"error":{"code":"usage_limit_reached","message":"stop","resets_at":4_000_000_000_u64}}),
+            "provider failed (RateLimit): stop (retry at Unix 4000000000000 ms)",
+        ),
         // Zhipu reports these as finish reasons.
         (
             finish("network_error"),
@@ -389,6 +393,38 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
         let ((step, reported), ()) = tokio::join!(collect_with_usage(&executor, &url), serve);
         assert_eq!(step.unwrap_err(), expected);
         assert_eq!(reported.as_ref(), usage, "{expected}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_up_budget_is_not_taken_for_a_rate_limit() {
+    let cases = [
+        ("rate_limit_exceeded", "RateLimit"),
+        ("credit_balance_exhausted", "QuotaExhausted"),
+        ("organization_spend_limit_exceeded", "QuotaExhausted"),
+        ("project_spend_limit_exceeded", "QuotaExhausted"),
+        ("api_key_spend_limit_exceeded", "QuotaExhausted"),
+        ("organization_usage_limit_exceeded", "QuotaExhausted"),
+        // ChatGPT plans: one without Codex, and a used-up one that doesn't say when it resets.
+        ("usage_not_included", "QuotaExhausted"),
+        ("usage_limit_reached", "QuotaExhausted"),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (code, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            let error = json!({"error":{"code":code,"message":"stop"}});
+            response(&mut socket, 429, &error.to_string()).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        assert_eq!(
+            step.unwrap_err(),
+            format!("provider failed ({expected}): stop"),
+            "{code}"
+        );
     }
 }
 
