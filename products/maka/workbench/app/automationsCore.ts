@@ -31,7 +31,7 @@ import type {
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { pathBasename } from './pathUtils.ts';
-import { extractRoomMentionIdsForDelivery, formatRoomPreviewText } from './roomMessage.ts';
+import { formatRoomPreviewText } from './roomMessage.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -1076,9 +1076,7 @@ export function validateAndBuildRoomInput(
   if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !roomId.trim()) {
     return { input: null, errors };
   }
-  const mentions = [
-    ...new Set([...draft.mentions, ...extractRoomMentionIdsForDelivery(draft.intentBody)]),
-  ];
+  const mentions = [...new Set(draft.mentions)];
   return {
     input: {
       timezone: draft.timezone.trim(),

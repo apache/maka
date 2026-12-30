@@ -5361,5 +5361,6 @@
   "Write the message to post in this Room": "Scrivi il messaggio da pubblicare in questa stanza",
   "Scheduled message required": "Inserisci il messaggio da inviare.",
   "Scheduled message failed.": "Impossibile recapitare il messaggio pianificato.",
-  "Defaults to the message preview": "Per impostazione predefinita, l'anteprima del messaggio"
+  "Defaults to the message preview": "Per impostazione predefinita, l'anteprima del messaggio",
+  "Room schedules are managed in their Room": "I messaggi pianificati di un gruppo si gestiscono nel gruppo"
 }

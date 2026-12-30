@@ -5361,5 +5361,6 @@
   "Write the message to post in this Room": "Введите сообщение для публикации в этой комнате",
   "Scheduled message required": "Введите сообщение для отправки.",
   "Scheduled message failed.": "Не удалось доставить запланированное сообщение.",
-  "Defaults to the message preview": "По умолчанию — предпросмотр сообщения"
+  "Defaults to the message preview": "По умолчанию — предпросмотр сообщения",
+  "Room schedules are managed in their Room": "Запланированные сообщения группы управляются в самой группе"
 }

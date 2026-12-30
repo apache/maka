@@ -27,7 +27,6 @@ import {
   Scroll,
   signal,
   Text,
-  untracked,
   View,
   windowSize,
   type JSX,
@@ -336,7 +335,7 @@ export function StatusDot(props: {
 }) {
   const finished = () => isFinishedStatus(props.status);
   const color = () => {
-    if (props.hasError && !finished()) return C.danger;
+    if (props.hasError) return C.danger;
     if (props.pending) return C.accent;
     if (props.status === 'active') return C.accent;
     return C.muted;
@@ -350,7 +349,7 @@ export function StatusDot(props: {
         flexShrink: 0,
         backgroundColor: finished() ? 'transparent' : color(),
         borderWidth: finished() ? 1.5 : 0,
-        borderColor: finished() ? C.muted : 'transparent',
+        borderColor: finished() ? (props.hasError ? C.danger : C.muted) : 'transparent',
       }}
     />
   );
@@ -1010,19 +1009,26 @@ export function AutomationEditor(props: {
 
   const roomMentionIds = () =>
     new Set([...draft().mentions, ...extractRoomMentionIdsForDelivery(draft().intentBody)]);
-  const roomMentionMembers = () =>
-    props.room
-      ? untracked(() => props.room!.members()).filter(
-          (member) =>
-            !member.unavailable &&
-            !member.archived &&
-            !isHumanRoomMember(member) &&
-            roomMemberId(member) !== props.room!.id,
-        )
-      : [];
-  const toggleRoomMention = (member: AgentRoomMember) => {
+  const roomMentionOptions = () => {
+    if (!props.room) return [];
+    const seen = new Set<string>();
+    const options: { id: string; label: string }[] = [];
+    for (const member of props.room.members()) {
+      if (member.unavailable || member.archived || isHumanRoomMember(member)) continue;
+      const id = roomMemberId(member);
+      if (id === props.room.id || seen.has(id)) continue;
+      seen.add(id);
+      options.push({ id, label: props.room.name(id) || member.title });
+    }
+    for (const id of roomMentionIds()) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      options.push({ id, label: props.room.name(id) || id });
+    }
+    return options;
+  };
+  const toggleRoomMention = (id: string) => {
     if (props.pending()) return;
-    const id = roomMemberId(member);
     const body = draft().intentBody;
     if (roomMentionIds().has(id)) {
       const mentionedInline = extractRoomMentionIdsForDelivery(body).includes(id);
@@ -1344,26 +1350,22 @@ export function AutomationEditor(props: {
             >
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                 <If
-                  when={roomMentionMembers().length > 0}
+                  when={roomMentionOptions().length > 0}
                   else={
                     <Text style={{ ...captionTextStyle, color: C.muted }}>
                       {tr('No members to mention')}
                     </Text>
                   }
                 >
-                  <Each of={roomMentionMembers()} key={roomMemberId}>
-                    {(member) => {
-                      const id = () => roomMemberId(member());
-                      const label = () => props.room?.name(id()) || member().title;
-                      return (
-                        <QuickChip
-                          label={'@' + label()}
-                          active={roomMentionIds().has(id())}
-                          disabled={props.pending()}
-                          onPress={() => toggleRoomMention(member())}
-                        />
-                      );
-                    }}
+                  <Each of={roomMentionOptions()} key={(option) => option.id}>
+                    {(option) => (
+                      <QuickChip
+                        label={'@' + option().label}
+                        active={roomMentionIds().has(option().id)}
+                        disabled={props.pending()}
+                        onPress={() => toggleRoomMention(option().id)}
+                      />
+                    )}
                   </Each>
                 </If>
               </View>
@@ -3444,7 +3446,7 @@ export function Automations(props: AutomationsProps) {
                 change={(nextTab) => tab.set(nextTab)}
               />
 
-              <If when={counts().all > 5 || search().trim().length > 0}>
+              <If when={counts().all + roomTasks().length > 5 || search().trim().length > 0}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Input
                     accessibilityLabel={tr('Search automations…')}
@@ -4073,7 +4075,9 @@ export function Automations(props: AutomationsProps) {
                   {tr(
                     counts().all === 0 && !roomSectionVisible()
                       ? 'No automations yet'
-                      : 'Select an automation',
+                      : counts().all === 0
+                        ? 'Room schedules are managed in their Room'
+                        : 'Select an automation',
                   )}
                 </Text>
                 <If when={counts().all === 0 && !roomSectionVisible()}>

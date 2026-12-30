@@ -2543,7 +2543,7 @@
   "Reading…": "正在讀取…",
   "Reason hop limit": "已達自動互 @ 輪次上限，需人工介入",
   "Reason model unavailable": "目標對話未設定可用模型",
-  "Reason reply tool unavailable": "目標對話未啟用 SessionSend，無法回房發言",
+  "Reason reply tool unavailable": "目標對話未啟用 SessionSend，無法在群組中回覆",
   "Reason room has no backend": "不能 @ 另一個群組",
   "Reason self mention": "不能 @ 自己",
   "Reason session unavailable": "目標對話已封存或不存在",
@@ -4947,7 +4947,7 @@
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "分享記錄已建立，但一次性連結未能送達。請重新簽發以產生新的連結。",
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "舊連結已作廢，但新的一次性連結未能送達。請重新簽發以產生新的連結。",
   "Remove avatar": "清除頭像",
-  "Room owner": "房主",
+  "Room owner": "群組擁有者",
   "Avatar image must be 5 MiB or smaller.": "頭像圖片不能超過 5 MiB。",
   "Add my Agent": "新增我的 Agent",
   "Change Agent": "更換 Agent",
@@ -5361,5 +5361,6 @@
   "Write the message to post in this Room": "輸入要發到群組的訊息",
   "Scheduled message required": "請輸入要傳送的訊息。",
   "Scheduled message failed.": "排程訊息傳送失敗。",
-  "Defaults to the message preview": "留空時使用訊息預覽"
+  "Defaults to the message preview": "留空時使用訊息預覽",
+  "Room schedules are managed in their Room": "群組排程訊息請在對應群組中管理"
 }

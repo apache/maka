@@ -5361,5 +5361,6 @@
   "Write the message to post in this Room": "Write the message to post in this Room",
   "Scheduled message required": "Enter the message to send.",
   "Scheduled message failed.": "Could not deliver the scheduled message.",
-  "Defaults to the message preview": "Defaults to the message preview"
+  "Defaults to the message preview": "Defaults to the message preview",
+  "Room schedules are managed in their Room": "Room schedules are managed in their Room"
 }

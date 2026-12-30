@@ -5361,5 +5361,6 @@
   "Write the message to post in this Room": "Écrivez le message à publier dans cette salle",
   "Scheduled message required": "Saisissez le message à envoyer.",
   "Scheduled message failed.": "Impossible d’envoyer le message programmé.",
-  "Defaults to the message preview": "Par défaut, l’aperçu du message"
+  "Defaults to the message preview": "Par défaut, l’aperçu du message",
+  "Room schedules are managed in their Room": "Les messages programmés d’un groupe se gèrent dans ce groupe"
 }

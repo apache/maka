@@ -106,11 +106,11 @@ export function watchSchedulePages(
             retry = failures < MAX_RECONNECTS;
             break;
           }
-          failures = 0;
           if (page.kind !== 'page') continue;
           const rows = await collectScheduleRows(host, page, filter, isActive, keep);
           if (!isActive()) return;
           if (rows === null) continue;
+          failures = 0;
           handlers.onRows(rows, page.revision);
         }
       } catch (reason) {
