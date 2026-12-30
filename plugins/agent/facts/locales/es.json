@@ -88,7 +88,8 @@
     "failed_turn_note_with_reason": "[Host] Este turno falló y terminó aquí: {reason}",
     "delegated_task_needs_attention": "Tu tarea delegada (messageId: {message_id}) requiere atención y no ha terminado. Inspecciona {instruction} dentro de tu autoridad actual; pregunta al usuario si se requiere intervención humana. No vuelvas a enviar la tarea. Igualmente recibirás una notificación cuando termine.",
     "delegated_task_ended": "Tu tarea delegada (messageId: {message_id}) terminó con el estado {status}. Para ver el contexto completo o las salidas de las herramientas, llama a {read_uri} o {session_read}.{inline_result}",
-    "operation_result_unknown": "Se desconoce el resultado de la operación. Comprueba el estado actual y continúa desde ahí."
+    "operation_result_unknown": "Se desconoce el resultado de la operación. Comprueba el estado actual y continúa desde ahí.",
+    "required_tool_fallback_cue": "Tu respuesta anterior fue texto sin formato y sin ninguna llamada a herramienta, por lo que no es visible para el usuario. Usa la herramienta de entrega adecuada para esta conversación (como SendUser o SessionSend) si tienes un mensaje que enviar, o llama a sleep para terminar el turno."
   },
   "baka": {
     "list_separator": ", ",

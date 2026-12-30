@@ -1408,23 +1408,43 @@ mod tests {
                             }
                         }),
                     ),
-                    1 => reply("applied"),
+                    1 => tool_call(
+                        "s1".into(),
+                        crate::owner::baka::SLEEP,
+                        json!({ "reply": { "messageId": "m1", "messages": [{ "text": "applied" }] } }),
+                    ),
                     2 => tool_call("b2".into(), UPDATE, json!({ "clipboardHistoryLimit": 200 })),
-                    3 => reply("rejected"),
+                    3 => tool_call(
+                        "s2".into(),
+                        crate::owner::baka::SLEEP,
+                        json!({ "reply": { "messageId": "m2", "messages": [{ "text": "rejected" }] } }),
+                    ),
                     4 => tool_call(
                         "b3".into(),
                         UPDATE,
                         json!({ "screenshot": { "size": "large" } }),
                     ),
-                    5 => reply("conflict"),
+                    5 => tool_call(
+                        "s3".into(),
+                        crate::owner::baka::SLEEP,
+                        json!({ "reply": { "messageId": "m3", "messages": [{ "text": "conflict" }] } }),
+                    ),
                     6 => tool_call(
                         "b4".into(),
                         UPDATE,
                         json!({ "launcherShortcut": "cmd+shift+k" }),
                     ),
-                    7 => reply("shortcut-failed"),
+                    7 => tool_call(
+                        "s4".into(),
+                        crate::owner::baka::SLEEP,
+                        json!({ "reply": { "messageId": "m4", "messages": [{ "text": "shortcut-failed" }] } }),
+                    ),
                     8 => tool_call("b5".into(), UPDATE, json!({ "quickQaSyncQuestions": true })),
-                    _ => reply("apply-failed"),
+                    _ => tool_call(
+                        "s5".into(),
+                        crate::owner::baka::SLEEP,
+                        json!({ "reply": { "messageId": "m5", "messages": [{ "text": "apply-failed" }] } }),
+                    ),
                 }
             })
             .await;

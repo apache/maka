@@ -88,7 +88,8 @@
     "failed_turn_note_with_reason": "[Host] 這一輪失敗，在此結束：{reason}",
     "delegated_task_needs_attention": "你派發的任務（messageId: {message_id}）需要介入，尚未結束。用 {instruction} 查看待處理的提問或審批並在權限內處理，需要人工決策時轉告使用者；不要重複派發。任務結束後仍會通知你。",
     "delegated_task_ended": "你派發的任務（messageId: {message_id}）已結束，狀態：{status}。如需完整記錄可呼叫 {read_uri} 或 {session_read}。{inline_result}",
-    "operation_result_unknown": "操作結果尚未確認，請檢查目前狀態後繼續。"
+    "operation_result_unknown": "操作結果尚未確認，請檢查目前狀態後繼續。",
+    "required_tool_fallback_cue": "你剛才的回覆是未呼叫工具的純文字，使用者看不到。如果有訊息要傳送，請使用目前對話對應的傳送工具（如 SendUser 或 SessionSend），否則請呼叫 sleep 結束本回合。"
   },
   "baka": {
     "list_separator": "、",
