@@ -1154,7 +1154,10 @@ export const composerFieldStyle = (focused = false, standalone = false) => ({
 export const floatingStyle = () => ({
   padding: 4,
   minHeight: 0,
-  maxWidth: Math.max(0, windowSize().width - 16),
+  maxWidth:
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
   borderColor: C.lineSoft,
