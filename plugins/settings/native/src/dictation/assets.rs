@@ -752,7 +752,7 @@ impl VoiceAssetSpec {
         }
     }
 
-    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B weights descriptor (Apple Silicon Metal).
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B weights descriptor (cross-platform: Metal GPU / CPU).
     pub fn qwen3_asr_0_6b_weights() -> Self {
         Self {
             id: QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.into(),
@@ -764,12 +764,12 @@ impl VoiceAssetSpec {
             download_url: QWEN3_ASR_0_6B_WEIGHTS_URL.into(),
             sha256: QWEN3_ASR_0_6B_WEIGHTS_SHA256.into(),
             expected_bytes: QWEN3_ASR_0_6B_WEIGHTS_BYTES,
-            platform: Some(AssetPlatform::MacosArm64),
+            platform: None,
             archive_extract: None,
         }
     }
 
-    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B model config descriptor (Apple Silicon Metal).
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B model config descriptor (cross-platform: Metal GPU / CPU).
     pub fn qwen3_asr_0_6b_config() -> Self {
         Self {
             id: QWEN3_ASR_0_6B_CONFIG_ASSET_ID.into(),
@@ -781,12 +781,12 @@ impl VoiceAssetSpec {
             download_url: QWEN3_ASR_0_6B_CONFIG_URL.into(),
             sha256: QWEN3_ASR_0_6B_CONFIG_SHA256.into(),
             expected_bytes: QWEN3_ASR_0_6B_CONFIG_BYTES,
-            platform: Some(AssetPlatform::MacosArm64),
+            platform: None,
             archive_extract: None,
         }
     }
 
-    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B vocabulary descriptor (Apple Silicon Metal).
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B vocabulary descriptor (cross-platform: Metal GPU / CPU).
     pub fn qwen3_asr_0_6b_vocab() -> Self {
         Self {
             id: QWEN3_ASR_0_6B_VOCAB_ASSET_ID.into(),
@@ -798,12 +798,12 @@ impl VoiceAssetSpec {
             download_url: QWEN3_ASR_0_6B_VOCAB_URL.into(),
             sha256: QWEN3_ASR_0_6B_VOCAB_SHA256.into(),
             expected_bytes: QWEN3_ASR_0_6B_VOCAB_BYTES,
-            platform: Some(AssetPlatform::MacosArm64),
+            platform: None,
             archive_extract: None,
         }
     }
 
-    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B BPE merges descriptor (Apple Silicon Metal).
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B BPE merges descriptor (cross-platform: Metal GPU / CPU).
     pub fn qwen3_asr_0_6b_merges() -> Self {
         Self {
             id: QWEN3_ASR_0_6B_MERGES_ASSET_ID.into(),
@@ -815,7 +815,7 @@ impl VoiceAssetSpec {
             download_url: QWEN3_ASR_0_6B_MERGES_URL.into(),
             sha256: QWEN3_ASR_0_6B_MERGES_SHA256.into(),
             expected_bytes: QWEN3_ASR_0_6B_MERGES_BYTES,
-            platform: Some(AssetPlatform::MacosArm64),
+            platform: None,
             archive_extract: None,
         }
     }

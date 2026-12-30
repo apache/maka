@@ -5297,6 +5297,7 @@ export type SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind =
   | 'asset'
   | 'env_override'
   | 'missing';
+export type SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration = 'metal' | 'cpu';
 export type SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetInstallState =
   | 'not_installed'
   | 'downloading'
@@ -9473,6 +9474,7 @@ export interface ServiceMethods {
         stagingBytes: number;
         ortRuntime: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus;
         localAsr: SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus;
+        qwen3Acceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
         assets: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary[];
       };
     };

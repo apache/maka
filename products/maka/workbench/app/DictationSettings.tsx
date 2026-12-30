@@ -39,6 +39,10 @@ import {
   isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
   WHISPER_BASE_BUNDLE_IDS,
   WHISPER_SMALL_BUNDLE_IDS,
@@ -446,6 +450,7 @@ export function DictationSettings(props: {
 
   const selectedLocalModelId = () => selectedLocalVoiceModelId(policy().target);
   const qwen3Supported = () => hasQwen3AsrAssets(voiceAssets());
+  const qwen3Acceleration = () => resolveQwen3Acceleration(voiceAssets());
 
   const localModelChoices = () => {
     const list = [
@@ -461,7 +466,7 @@ export function DictationSettings(props: {
     if (qwen3Supported() || selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
       list.push({
         value: QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
-        title: tr('Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'),
+        title: tr(qwen3ModelOptionTitleKey(qwen3Acceleration())),
       });
     }
     return list;
@@ -470,7 +475,7 @@ export function DictationSettings(props: {
   const localModelDescription = () => {
     const modelId = selectedLocalModelId();
     if (modelId === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
-      return tr('High-quality offline recognition accelerated by Apple Silicon Metal GPU.');
+      return tr(qwen3ModelDescriptionKey(qwen3Acceleration()));
     }
     if (modelId === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID) {
       return tr(
@@ -1327,9 +1332,12 @@ export function DictationSettings(props: {
                   <SettingsRow
                     label={tr('Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)')}
                     description={joinMeta(
-                      qwen3Group().state === 'not_installed'
-                        ? tr('Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)')
-                        : tr('Apple Silicon Metal GPU high-quality recognition'),
+                      tr(
+                        qwen3AssetDescriptionKey(
+                          qwen3Acceleration(),
+                          qwen3Group().state === 'not_installed',
+                        ),
+                      ),
                       formatAssetStatus(qwen3Group()),
                     )}
                     trailing={

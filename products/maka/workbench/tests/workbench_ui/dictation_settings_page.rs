@@ -45,6 +45,7 @@ struct DictationHostState {
     prompt: Option<String>,
     target_is_local: bool,
     target_local_model_id: Option<String>,
+    qwen3_acceleration: Option<String>,
     ort_not_installed: bool,
     polish_enabled: bool,
     polish_connection_id: Option<String>,
@@ -380,6 +381,7 @@ impl DictationTestHost {
                     "engine": "whisper",
                     "modelId": model_id
                 },
+                "qwen3Acceleration": state.qwen3_acceleration,
                 "assets": [
                     {
                         "id": "whisper-base-int8-encoder",
@@ -453,6 +455,45 @@ impl DictationTestHost {
                         "version": "openai-whisper-small-int8-8f3c18b3",
                         "license": "MIT",
                         "expectedBytes": 816_730u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-config",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Config",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_255u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-vocab",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Vocab",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 2_776_833u64,
+                        "installedBytes": 0u64,
+                        "downloadedBytes": 0u64,
+                        "state": "not_installed",
+                        "verified": false,
+                        "error": null
+                    },
+                    {
+                        "id": "qwen3-asr-0.6b-merges",
+                        "kind": "asr_model",
+                        "displayName": "Qwen3-ASR 0.6B Merges",
+                        "version": "qwen3-asr-0.6b-5eb14417",
+                        "license": "Apache-2.0",
+                        "expectedBytes": 1_671_853u64,
                         "installedBytes": 0u64,
                         "downloadedBytes": 0u64,
                         "state": "not_installed",
@@ -1692,6 +1733,59 @@ fn dictation_polish_disabled_selected_model_refresh_downgrades_dropdown_and_call
         .unwrap();
     app.wait_for("text:· Unavailable").unwrap();
     assert!(!app.shows("GPT-4o mini"));
+}
+
+#[test]
+fn dictation_settings_distinguishes_qwen3_metal_gpu_and_cross_platform_cpu_modes() {
+    // 1. Apple Silicon Metal GPU view
+    let metal_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-metal-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        qwen3_acceleration: Some("metal".into()),
+        ..Default::default()
+    }));
+    let mut metal_app = dictation_settings_app(metal_state);
+    metal_app.wait_for("text:Enable dictation").unwrap();
+    metal_app.press("role:switch[Enable dictation]").unwrap();
+    metal_app
+        .wait_for("text:Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)")
+        .unwrap();
+    metal_app
+        .wait_for("text:High-quality offline recognition accelerated by Apple Silicon Metal GPU.")
+        .unwrap();
+    metal_app
+        .wait_for(
+            "text:Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk) · Not installed",
+        )
+        .unwrap();
+
+    // 2. Cross-platform CPU view (Windows / Linux / Intel Mac)
+    let cpu_state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("qwen3-cpu-ui:".into()),
+        revision: 1,
+        target_is_local: true,
+        target_local_model_id: Some("qwen3-asr-0.6b-q8".into()),
+        qwen3_acceleration: Some("cpu".into()),
+        ..Default::default()
+    }));
+    let mut cpu_app = dictation_settings_app_for_os(cpu_state, Os::Windows);
+    cpu_app.wait_for("text:Enable dictation").unwrap();
+    cpu_app.press("role:switch[Enable dictation]").unwrap();
+    cpu_app
+        .wait_for("text:Qwen3-ASR 0.6B (CPU · High quality, slower)")
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.",
+        )
+        .unwrap();
+    cpu_app
+        .wait_for(
+            "text:Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended) · Not installed",
+        )
+        .unwrap();
 }
 
 #[test]

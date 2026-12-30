@@ -221,8 +221,8 @@ maka-web = { path = "plugins/workspace/workspace-web/native" }
 maka-server-web = { path = "products/maka/web" }
 maka-workbench = { path = "products/maka/workbench" }
 maka-wsl-bridge = { path = "products/maka/wsl-bridge" }
-candle-core = { version = "=0.9.2", default-features = false, features = ["metal"] }
-candle-nn = { version = "=0.9.2", default-features = false, features = ["metal"] }
+candle-core = { version = "=0.9.2", default-features = false }
+candle-nn = { version = "=0.9.2", default-features = false }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1"
