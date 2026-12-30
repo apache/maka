@@ -611,10 +611,12 @@ export function ReplyMarkdown(
       /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body),
   );
   const parsed = computed(() => {
+    // Supplying a document resets TextView's incremental Markdown reader and reveal state.
+    if (props.options?.streaming) return;
     const part = props.part;
     const historySpec =
       specExtensions && typeof part === 'string' && /[\x60~]{3,}[ \t]*spec\b/i.test(props.body);
-    const images = candidate() && !props.options?.streaming;
+    const images = candidate();
     if (!images && !historySpec) return;
     const document = TextView.parse(props.body, props.options, extensions());
     if (historySpec) {
@@ -654,6 +656,8 @@ export function ReplyMarkdown(
         }
       }
     }
+    if (images && props.body.includes('tool-result-image-'))
+      normalizeReplyImageAlts(document, resolve, tr('Original image'));
     const gallery = images
       ? collectReplyImages(document, resolve, platform.os === 'ios')
       : undefined;
@@ -680,15 +684,9 @@ export function ReplyMarkdown(
         })
       : null;
   const markdown = (body: () => string, wholeReply: () => boolean) => {
-    const markdownInput = computed(() => {
-      const text = body();
-      const parsedReply = wholeReply() ? parsed() : undefined;
-      if (!candidate() || !text.includes('tool-result-image-'))
-        return replyMarkdownInput(text, parsedReply);
-      const document = parsedReply?.document ?? TextView.parse(text, props.options, extensions());
-      normalizeReplyImageAlts(document, resolve, tr('Original image'));
-      return replyMarkdownInput(text, { document });
-    });
+    const markdownInput = computed(() =>
+      replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
+    );
     const view = signal<TextViewRef>();
     const hasPassages = computed(() => !!props.passages?.length && wholeReply());
     const plain = computed(() =>
