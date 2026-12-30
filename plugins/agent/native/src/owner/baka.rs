@@ -17,9 +17,9 @@
  * under the License.
  */
 
-//! Baka mode: one persistent Session per installation. The model reaches its user
-//! only through `SendUser`; recorded messages form a Host-owned outbox kept apart
-//! from Run state, so a crash neither loses nor repeats a recorded message.
+//! Baka mode keeps one persistent Session per installation. Baka replies and
+//! authorized worker results share a Host-owned outbox separate from Run state,
+//! so a crash neither loses nor repeats a recorded message.
 //!
 //! The registered Baka record is the only source of Baka identity. Tool grants,
 //! recovery and `SendUser` all consult it, so forks and Sessions derived from the
@@ -239,6 +239,7 @@ enum Appended {
 }
 
 struct AppendBakaOutbox {
+    delivery: Option<delivery::Publication>,
     storage: Arc<maka_host_runtime::storage::Storage>,
     changed: tokio::sync::watch::Sender<()>,
     writer: maka_event_log::root_store::DataWriter,
@@ -365,6 +366,28 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                 data: Data::Present(serde_json::to_value(&call)?),
             },
         ];
+        if let Some(publication) = &self.delivery {
+            self.check_delivery(db, publication)?;
+            if publication.remote {
+                mutations.push(Mutation {
+                    key: delivery::remote_receipt(&self.session, &publication.source.dispatch_id),
+                    expected_revision: None,
+                    data: Data::Present(serde_json::to_value(publication.source.run_id)?),
+                });
+            }
+            // Independent of model context consumption. A read cursor can seek
+            // directly to the next worker even when the UI only loaded the tail.
+            mutations.push(Mutation {
+                key: format!("outbox/{}/worker/{:020}", self.session, call.first),
+                expected_revision: None,
+                data: Data::Present(serde_json::json!(call.first)),
+            });
+            mutations.push(Mutation {
+                key: format!("{}{}/{:020}", delivery::PENDING, self.session, call.first),
+                expected_revision: None,
+                data: Data::Present(serde_json::json!(call.first)),
+            });
+        }
         for (index, item) in self.messages.iter().enumerate() {
             if let Some(handoff) = &item.handoff {
                 self.check_handoff(db, handoff)?;
@@ -391,6 +414,7 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
                 data: Data::Present(serde_json::to_value(&BakaMessage {
+                    worker_result: self.delivery.as_ref().map(|d| d.source.clone()),
                     discovery: self.discovery.clone(),
                     sequence,
                     message_id: self.message_id.clone(),
@@ -513,9 +537,11 @@ fn message_key(session: &str, sequence: u64) -> String {
 
 mod choices;
 pub(super) use choices::is_baka_choice_expired;
+pub(super) mod delivery;
 mod publication;
 mod wake;
 mod work;
+pub(in crate::owner) use work::WorkWrite;
 
 pub(in crate::owner) use choices::{
     BakaChoiceImSelection, combine_baka_message_text_and_choices,
@@ -933,6 +959,7 @@ impl Baka {
         }
         writer
             .write(AppendBakaOutbox {
+                delivery: None,
                 storage: self.storage.clone(),
                 changed: self.changed.clone(),
                 writer: writer.clone(),
@@ -1461,6 +1488,9 @@ fn prepare_baka_reply(
     automation: bool,
 ) -> Result<PreparedBakaReply, ToolRejection> {
     let message_id = message_id.trim().to_owned();
+    if message_id.starts_with(delivery::MESSAGE_PREFIX) {
+        return Err(invalid("Reserved Host message ID"));
+    }
     if message_id.is_empty() {
         return Err(invalid("messageId must not be empty"));
     }
@@ -3117,6 +3147,25 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let first_unread_worker_sequence = if let Some(session) = target.as_deref()
+            && read_through < through
+        {
+            let prefix = format!("outbox/{session}/worker/");
+            self.baka
+                .storage
+                .live_scan(Scan {
+                    after: Some(format!("{prefix}{read_through:020}")),
+                    prefix,
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .entries
+                .first()
+                .and_then(|entry| entry.record.data.value()?.as_u64())
+                .filter(|seq| *seq <= through)
+        } else {
+            None
+        };
         let choice_resolutions = if !head.choice_resolutions.is_empty() {
             head.choice_resolutions
         } else {
@@ -3141,6 +3190,7 @@ impl Owner {
             active_session_id,
             is_baka,
             read_through,
+            first_unread_worker_sequence,
             preview,
             through,
             discovery_link: head.discovery_link,
@@ -3327,19 +3377,19 @@ pub(super) fn baka_prompt(
             Language::ZH_CN => concat!(
                 "单个独立事项用 SessionCreate 创建一个 worker，自动形成 1:1 任务。用 SessionManage 更新对话标题。对话和任务标题要简短自然，按用户所用语言浓缩成几个词的短语。细节放在对话、选择卡或预览里。遇到阻塞或需要决策时，直接写出要做的事，例如「确认发布方案」。\n",
                 "为同一目标派出两个及以上 worker 时，无论并行还是接力，都要立即用 GroupWork 合并为一项任务。写清 title，传入完整的 memberSessionIds。后续用返回的 id 更新，每次都传全部成员和仍有效的 choiceIds。\n",
-                "普通结果直接用 SendUser 汇报。需要用户决策或确认时，用 SendUser 的 messages[].choices 发选择卡，再用 GroupWork 把卡片 id 绑定到对应任务的 choiceIds。选择卡会自动提醒用户。只有卡片之外还需要用户处理的事才设 blocked，解决后清除。处理完 worker 的结果且没有待办时，任务自动完成。\n",
+                "需要你复核的结果，确认后再用 SendUser 汇报。Host 已直接投递的结果无需重复发送，除非用户要求汇总。需要用户决策或确认时，用 SendUser 的 messages[].choices 发选择卡，再用 GroupWork 把卡片 id 绑定到对应任务的 choiceIds。选择卡会自动提醒用户。只有卡片之外还需要用户处理的事才设 blocked，解决后清除。处理完 worker 的结果且没有待办时，任务自动完成。\n",
                 "用户要直聊 Agent 或亲自接手时，带上背景用 SessionCreate(workMode:\"direct\") 创建对话，同一轮用 SendUser 的 messages[].handoff 递交对话卡片，跨机时带上 rootId 和 sessionId，停止转发。\n"
             ),
             Language::ZH_TW | Language::ZH_HK => concat!(
                 "單一獨立事項用 SessionCreate 建立一個 worker，自動形成 1:1 任務。用 SessionManage 更新對話標題。對話和任務標題要簡短自然，依使用者所用的語言濃縮成幾個詞的短語。細節放在對話、選擇卡或預覽裡。遇到阻礙或需要決策時，直接寫出要做的事，例如「確認發布方案」。\n",
                 "為同一目標派出兩個以上的 worker 時，無論平行還是接力，都要立即用 GroupWork 合併為一項任務。寫清 title，傳入完整的 memberSessionIds。後續用回傳的 id 更新，每次都傳入全部成員和仍有效的 choiceIds。\n",
-                "一般結果直接用 SendUser 回報。需要使用者決策或確認時，用 SendUser 的 messages[].choices 發送選擇卡，再用 GroupWork 把卡片 id 綁定到對應任務的 choiceIds。選擇卡會自動提醒使用者。只有卡片之外還需要使用者處理的事才設 blocked，解決後清除。處理完 worker 的結果且沒有待辦時，任務自動完成。\n",
+                "需要你複核的結果，確認後再用 SendUser 回報。Host 已直接投遞的結果無需重複傳送，除非使用者要求彙整。需要使用者決策或確認時，用 SendUser 的 messages[].choices 發送選擇卡，再用 GroupWork 把卡片 id 綁定到對應任務的 choiceIds。選擇卡會自動提醒使用者。只有卡片之外還需要使用者處理的事才設 blocked，解決後清除。處理完 worker 的結果且沒有待辦時，任務自動完成。\n",
                 "使用者要直聊 Agent 或親自接手時，帶上背景用 SessionCreate(workMode:\"direct\") 建立對話，同一輪用 SendUser 的 messages[].handoff 遞交對話卡片，跨機時帶上 rootId 和 sessionId，停止轉發。\n"
             ),
             _ => concat!(
                 "For an independent piece of work, create one worker with SessionCreate. This automatically creates a 1:1 task. Use SessionManage to keep the conversation title current. Keep conversation and task titles short and natural, using a concise phrase of a few words in the user's language. Keep details in the conversation, choice card or preview. When blocked or awaiting a decision, name the action directly, such as \"Confirm deployment plan\".\n",
                 "As soon as two or more workers share a goal, group them into one task with GroupWork, whether they work in parallel or in sequence. Supply the title and the full memberSessionIds list. Reuse the returned id for updates, always including all members and all relevant open choiceIds.\n",
-                "Report routine results directly with SendUser. When the user needs to decide or confirm, send a card via SendUser messages[].choices, then link its id to the task via GroupWork choiceIds. Open cards already alert the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. Tasks finish automatically once you handle the worker results and no action remains.\n",
+                "Use SendUser to report results that require your review once you have verified them. Do not repeat answers already delivered by the Host unless the user requests a summary. When the user needs to decide or confirm, send a card via SendUser messages[].choices, then link its id to the task via GroupWork choiceIds. Open cards already alert the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. Tasks finish automatically once you handle the worker results and no action remains.\n",
                 "For direct chat or takeover, include context in SessionCreate(workMode:\"direct\"). In the same turn, send its sessionId via SendUser messages[].handoff, include rootId for another machine, and stop relaying.\n"
             ),
         });
@@ -3449,6 +3499,9 @@ pub(super) fn prompt_settings() -> Configuration {
     }))
     .unwrap()
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod prompt_tests {
@@ -4253,6 +4306,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "su-1".into(),
@@ -4473,6 +4527,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -4524,6 +4579,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -4586,6 +4642,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "mb1".into(),
@@ -5143,6 +5200,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -5163,6 +5221,7 @@ mod prompt_tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -5419,6 +5478,7 @@ mod prompt_tests {
         let mut mutations = Vec::with_capacity(251);
         for seq in 1..=250u64 {
             let msg = BakaMessage {
+                worker_result: None,
                 sequence: seq,
                 message_id: format!("m-{seq}"),
                 index: 0,
@@ -5498,6 +5558,7 @@ mod prompt_tests {
         let mut sparse_mutations = Vec::new();
         for seq in [1u64, 50, 200] {
             let msg = BakaMessage {
+                worker_result: None,
                 sequence: seq,
                 message_id: format!("sm-{seq}"),
                 index: 0,
@@ -5706,6 +5767,7 @@ mod prompt_tests {
                 expected_revision: None,
                 data: Data::Present(
                     serde_json::to_value(BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -5939,6 +6001,7 @@ mod prompt_tests {
                 expected_revision: None,
                 data: Data::Present(
                     serde_json::to_value(BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -6167,7 +6230,7 @@ mod prompt_tests {
         }
     }
 
-    async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
         let opened = fx
             .mutate(
                 "openBaka",
@@ -6178,7 +6241,7 @@ mod prompt_tests {
         opened["sessionId"].as_str().expect("baka session").into()
     }
 
-    async fn send_baka(
+    pub(super) async fn send_baka(
         fx: &super::settings_test_support::Boundary,
         baka_id: &str,
         message: &str,
@@ -6800,6 +6863,15 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn work_items_direct_suppresses_in_flight_notify_caller() {
+        check_in_flight_notify_caller(true).await;
+    }
+
+    #[tokio::test]
+    async fn worker_delivery_progress_does_not_retire_a_concurrent_review() {
+        check_in_flight_notify_caller(false).await;
+    }
+
+    async fn check_in_flight_notify_caller(takeover: bool) {
         use super::settings_test_support::Script;
         use crate::owner::completions::{BEFORE_COMPLETION_ENQUEUE, finished_run_identity};
         use maka_agent_state::queue::RequestId;
@@ -6847,22 +6919,42 @@ mod prompt_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            fx.mutate(
-                "changeBakaWorkItem",
-                json!({"kind":"set_mode","id":worker,"mode":"direct"}),
-            )
-            .await;
+            if takeover {
+                fx.mutate(
+                    "changeBakaWorkItem",
+                    json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+                )
+                .await;
+            } else {
+                // Another run published directly while the review was being prepared.
+                fx.owner
+                    .baka
+                    .mark_completion(&worker, maka_agent_facts::durable::RunId::new(), true, None)
+                    .await
+                    .unwrap();
+            }
             release.send(()).unwrap();
         };
         let (delivered, ()) = tokio::join!(delivery, switch);
         delivered.unwrap();
         assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
-        assert!(
+        if !takeover {
+            assert!(
+                fx.owner
+                    .store
+                    .has_message_completions(&fx.owner.prefix, &worker, &baka)
+                    .await
+                    .unwrap()
+            );
+            fx.owner.deliver_completions_at(now()).await.unwrap();
+        }
+        assert_eq!(
             queue
                 .entry(baka.clone(), RequestId(finished_run_identity(&worker, run)))
                 .await
                 .unwrap()
-                .is_none()
+                .is_none(),
+            takeover
         );
         assert!(
             !fx.owner

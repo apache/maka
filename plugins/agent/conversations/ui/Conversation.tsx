@@ -388,6 +388,8 @@ import {
   quoteBakaMessage,
   replyToBakaMessage,
   reportedImageSession,
+  nextBakaReadTarget,
+  nextWorkerReply,
   shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
@@ -3088,9 +3090,10 @@ export function Conversation(props: ConversationProps) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
-        if (alive && ticket === chatVisits) bakaReadThrough.set(outbox.readThrough);
-        if (outbox.through > outbox.readThrough)
-          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+        if (!alive || ticket !== chatVisits) return;
+        if (outbox.readThrough > bakaReadThrough()) localBakaReadThrough.set(outbox.readThrough);
+        const through = bakaReadThrough();
+        if (outbox.through > through) raw = { kind: 'reply', through, latest: outbox.through };
       } catch {
         // Without the outbox position the visit shows no line.
       }
@@ -6000,6 +6003,7 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (node) {
       bakaMessageNodes.set(sequence, node);
+      if (untracked(unreadWorker)?.sequence === sequence) scheduleChoiceVisibilityMeasure();
       if (
         pendingBakaReplyRefine !== null &&
         pendingBakaReplyRefine.sequence === sequence &&
@@ -8547,6 +8551,11 @@ export function Conversation(props: ConversationProps) {
   };
 
   const choiceCardNodes = new Map<string, ViewRef>();
+  const localBakaReadThrough = signal(0);
+  const bakaReadThrough = computed(() => Math.max(localBakaReadThrough(), baka.readThrough()));
+  const unreadWorker = computed(() =>
+    bakaView() === 'baka' ? nextWorkerReply(stableBakaTurns(), bakaReadThrough()) : undefined,
+  );
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
   const measuredChoicePlacement = signal<ReadonlyMap<string, BakaChoiceViewportPlacement>>(
@@ -8660,7 +8669,8 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const open = untracked(bakaOpenChoices).filter((item) => !item.choices.resolution);
-    if (open.length === 0) {
+    const pending = untracked(unreadWorker);
+    if (open.length === 0 && !pending) {
       if (untracked(measuredChoicePlacement).size > 0) {
         measuredChoicePlacement.set(new Map());
       }
@@ -8668,6 +8678,12 @@ export function Conversation(props: ConversationProps) {
     }
     const visible = untracked(visibleRows);
     const targets: Array<{ key: string; node: ViewRef }> = [];
+    // A single visible turn can contain multiple long results. Reuse the throttled
+    // card measurement to acknowledge only the worker message actually on screen.
+    if (pending?.turnId && visible.has(bakaTurnRowKey(pending.turnId))) {
+      const node = bakaMessageNodes.get(pending.sequence);
+      if (node) targets.push({ key: `worker/${pending.sequence}`, node });
+    }
     for (const item of open) {
       const turnId = item.turnId?.trim();
       if (!turnId || !visible.has(bakaChoiceEntryKey(turnId))) continue;
@@ -8734,6 +8750,7 @@ export function Conversation(props: ConversationProps) {
     readingSize();
     reading();
     choiceCardNodesVersion();
+    unreadWorker();
     choiceScrollTick();
     scheduleChoiceVisibilityMeasure();
   });
@@ -10106,7 +10123,37 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  const bakaReadThrough = signal(0);
+  const workerVisible = (sequence: number) =>
+    platform.idiom === 'terminal' ||
+    measuredChoicePlacement().get(`worker/${sequence}`) === 'visible';
+  const workerJump = () => {
+    const message = unreadWorker();
+    if (
+      !message?.turnId ||
+      reading() !== 'chat' ||
+      (visibleRows().has(bakaTurnRowKey(message.turnId)) && workerVisible(message.sequence))
+    )
+      return;
+    return {
+      visible: true,
+      label: `${tr('Agent')} · ${summarizeTextExcerpt(message.workerResult!.title || tr('Task'), 18)}`,
+      result: true,
+      activate: () => {
+        const target = replyToBakaMessage(message, sessionId, tr('Agent'), Date.now());
+        if (target) void jumpToQuoteTarget(target);
+      },
+    };
+  };
+  const bakaReadTarget = computed(() =>
+    nextBakaReadTarget(
+      stableBakaTurns(),
+      bakaReadThrough(),
+      unreadWorker(),
+      baka.latest(),
+      baka.firstUnreadWorker(),
+      baka.continuousFrom(),
+    ),
+  );
   let bakaReadInFlight = 0;
   let bakaReadFailedThrough = 0;
   let bakaReadVisit = 0;
@@ -10117,7 +10164,7 @@ export function Conversation(props: ConversationProps) {
       bakaReadFailedThrough = 0;
       return;
     }
-    const latest = baka.latest();
+    const latest = bakaReadTarget();
     if (
       latest === null ||
       latest.sequence <= bakaReadThrough() ||
@@ -10134,6 +10181,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !shouldAcknowledgeBakaReply({
         latest,
+        workerVisible: latest.workerResult ? workerVisible(latest.sequence) : undefined,
         displayKeys: displayKeys(),
         visibleRows: visibleRows(),
         reading: reading(),
@@ -10161,7 +10209,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > bakaReadThrough()) bakaReadThrough.set(through);
+      if (through > bakaReadThrough()) localBakaReadThrough.set(through);
       if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
@@ -12032,7 +12080,7 @@ export function Conversation(props: ConversationProps) {
                 const distance = historyEnd.onScroll(event);
                 const movement = historyScrollMovement(offset, event.delta.y, historyEnd.maxOffset);
                 historyAbove.set(offset > 1);
-                if (untracked(bakaOpenChoices).length > 0) {
+                if (untracked(bakaOpenChoices).length > 0 || untracked(unreadWorker)) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }
                 if (event.delta.y !== 0 && historyScrollInput === 'pending')
@@ -12178,11 +12226,11 @@ export function Conversation(props: ConversationProps) {
                 returnPrevious={
                   platform.idiom === 'terminal'
                     ? undefined
-                    : {
+                    : (workerJump() ?? {
                         visible: returnJumpTarget() !== null,
                         label: tr('Return to previous position'),
                         activate: () => void restoreReturnJumpTarget(),
-                      }
+                      })
                 }
               />
             </View>

@@ -291,6 +291,9 @@ import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../stat
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
+  pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
   watchBakaTail,
@@ -1279,6 +1282,44 @@ export function ChatScreen(
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
+  });
+  const missingWorker = computed(() => {
+    const page = baka();
+    if (page && page.generation === bakaConnection()) return missingWorkerSequence(page.outbox);
+  });
+  effect(() => {
+    const sequence = missingWorker();
+    const connection = bakaConnection();
+    if (sequence == null || connection == null) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void untracked(() =>
+      hostQuery<BakaOutbox>(
+        'agent',
+        'bakaOutbox',
+        { sessionId, after: sequence - 1, limit: 1 },
+        rootId,
+        connection,
+      ),
+    )
+      .then((single) => {
+        const page = baka();
+        const answer = single.messages[0];
+        if (
+          !current ||
+          page?.generation !== connection ||
+          single.sessionId !== sessionId ||
+          !answer
+        )
+          return;
+        const outbox = insertWorkerReply(page.outbox, answer);
+        if (outbox !== page.outbox) bakaPage.set({ generation: connection, outbox });
+      })
+      .catch((cause) => {
+        if (current) console.warn('Could not load unread worker reply', cause);
+      });
   });
   const bakaCursor = computed(() => {
     const page = baka();
@@ -4322,7 +4363,15 @@ export function ChatScreen(
     const queueCount = () => ctrl.queuedMessages().length;
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
+    const unreadWorker = computed(() => {
+      const page = baka();
+      if (!page || !isBaka() || !ctrl.historyLoaded()) return;
+      const target = pendingWorkerReply(page.generation, page.outbox);
+      if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
+    });
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const workerJump = () =>
+      !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
       const through = awaySince();
       if (through === null) return 0;
@@ -4349,7 +4398,11 @@ export function ChatScreen(
     const showJumps = () =>
       !searching() &&
       !selection.active() &&
-      (quoteJump() || sectionOrigin() || sections() || latestControl() !== 'absent') &&
+      (quoteJump() ||
+        sectionOrigin() ||
+        sections() ||
+        workerJump() ||
+        latestControl() !== 'absent') &&
       !suggestions.visible();
     const latestLabel = () =>
       newMessages()
@@ -4537,46 +4590,65 @@ export function ChatScreen(
       )
         cancelJump();
     });
-    const locateQuote = async (target: DraftQuote | SentTarget) => {
+    const locateQuote = async (
+      target:
+        | DraftQuote
+        | SentTarget
+        | { turnId: string; workerKey: string }
+        | { requestId: string },
+    ) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
       const draft = 'reference' in target ? target : undefined;
       const anchor = draft?.anchor;
-      const quote: SentQuote =
-        'quote' in target
-          ? target.quote
-          : {
-              text: target.reference.text,
-              sourceMessageId: target.reference.sourceMessageId,
-              sourceTurnId: target.reference.sourceTurnId,
-              sourceSessionId: target.reference.source?.sessionId,
-              truncated: !!target.reference.source?.truncated,
-            };
-      const publication =
-        platform.os === 'ios' && quote.sourceMessageId?.startsWith('baka/')
-          ? quote.sourceMessageId
-          : undefined;
-      if (quote.sourceSessionId != null && quote.sourceSessionId !== sessionId)
-        return unavailable();
-      const before = (row: AgentHistoryChunk) =>
-        !('from' in target) || compareHistoryRows(row, target.from) < 0;
       let matches: (row: AgentHistoryChunk) => boolean;
-      if (publication) {
+      let findSource: () => number;
+      let publication: string | undefined;
+      if ('workerKey' in target) {
+        matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
+        findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
+      } else if ('requestId' in target) {
         matches = (row) =>
-          row.position.kind === 'live' &&
-          (!quote.sourceTurnId || row.turnId === quote.sourceTurnId) &&
-          before(row);
-      } else if (anchor) {
-        const address = historyAddressKey(anchor.position);
-        matches = (row) =>
-          row.offset === 0 &&
-          compareHistoryRows(row, anchor) === 0 &&
-          historyAddressKey(row.position) === address;
+          row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
+        findSource = () =>
+          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
       } else {
-        const source = sentQuoteSource(quote, sessionId);
-        if (!source) return unavailable();
-        matches = (row) => source(row) && before(row);
+        const quote: SentQuote =
+          'quote' in target
+            ? target.quote
+            : {
+                text: target.reference.text,
+                sourceMessageId: target.reference.sourceMessageId,
+                sourceTurnId: target.reference.sourceTurnId,
+                sourceSessionId: target.reference.source?.sessionId,
+                truncated: !!target.reference.source?.truncated,
+              };
+        publication =
+          platform.os === 'ios' && quote.sourceMessageId?.startsWith('baka/')
+            ? quote.sourceMessageId
+            : undefined;
+        if (quote.sourceSessionId != null && quote.sourceSessionId !== sessionId)
+          return unavailable();
+        const before = (row: AgentHistoryChunk) =>
+          !('from' in target) || compareHistoryRows(row, target.from) < 0;
+        if (publication) {
+          matches = (row) =>
+            row.position.kind === 'live' &&
+            (!quote.sourceTurnId || row.turnId === quote.sourceTurnId) &&
+            before(row);
+        } else if (anchor) {
+          const address = historyAddressKey(anchor.position);
+          matches = (row) =>
+            row.offset === 0 &&
+            compareHistoryRows(row, anchor) === 0 &&
+            historyAddressKey(row.position) === address;
+        } else {
+          const source = sentQuoteSource(quote, sessionId);
+          if (!source) return unavailable();
+          matches = (row) => source(row) && before(row);
+        }
+        findSource = () => quoteTurnIndex(turns(), matches, publication);
       }
       closeSearch();
       clearHighlight();
@@ -4610,7 +4682,6 @@ export function ChatScreen(
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
-        const findSource = () => quoteTurnIndex(turns(), matches, publication);
         let index = findSource();
         const turnLoaded = index < 0 && publication && turns().some(({ first }) => matches(first));
         if (index < 0 && !turnLoaded && head && hasMoreBefore() && !reached(head)) {
@@ -4639,7 +4710,8 @@ export function ChatScreen(
         highlighted.set(turns()[index].key);
         if (platform.os === 'ios') {
           if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
-          else {
+          else if ('quote' in target) {
+            const { quote } = target;
             const sourceKey = resolvePassage()(quote, sessionId);
             if (sourceKey) focusPassage.set({ kind: 'history', sourceKey, text: quote.text });
           }
@@ -5750,7 +5822,57 @@ export function ChatScreen(
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
                               {(publication) => (
-                                <PublicationBody turn={turn()} publication={publication()} />
+                                <>
+                                  <If when={publication().workerTitle}>
+                                    {(title) => (
+                                      <If
+                                        when={publication().replyToMessageId}
+                                        else={
+                                          <Text
+                                            style={{
+                                              ...type.footnote,
+                                              color: token('muted-foreground'),
+                                              marginBottom: 4,
+                                            }}
+                                          >
+                                            {tr('Agent')} · {title()}
+                                          </Text>
+                                        }
+                                      >
+                                        {(requestId) => (
+                                          <Button
+                                            style={{
+                                              alignSelf: 'flex-start',
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              gap: 4,
+                                              marginBottom: 4,
+                                            }}
+                                            onPress={() =>
+                                              void locateQuote({ requestId: requestId() })
+                                            }
+                                          >
+                                            <Text
+                                              style={{
+                                                ...type.footnote,
+                                                color: token('muted-foreground'),
+                                                flexShrink: 1,
+                                              }}
+                                            >
+                                              {tr('Agent')} · {title()}
+                                            </Text>
+                                            <Icon
+                                              name="reply"
+                                              size={14}
+                                              color={token('muted-foreground')}
+                                            />
+                                          </Button>
+                                        )}
+                                      </If>
+                                    )}
+                                  </If>
+                                  <PublicationBody turn={turn()} publication={publication()} />
+                                </>
                               )}
                             </If>
                           }
@@ -6055,6 +6177,31 @@ export function ChatScreen(
                         <Icon name="sections" color={token('glass-foreground')} size={20} />
                       </View>
                     </MenuButton>
+                  )}
+                </If>
+                <If when={workerJump()}>
+                  {(target) => (
+                    <Button
+                      testID="chat-unread-worker"
+                      accessibilityLabel={
+                        tr('Agent') + ' · ' + tr('New messages: {count}', { count: target().count })
+                      }
+                      onPress={() => void locateQuote(target())}
+                      style={{
+                        ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                        minHeight: spacing.rowMinHeight,
+                        paddingHorizontal: 10,
+                        flexDirection: 'row',
+                        gap: 6,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
+                        {formatCount(target().count)}
+                      </Text>
+                      <Icon name="chat" color={token('glass-foreground')} size={20} />
+                    </Button>
                   )}
                 </If>
                 <If when={!!quoteJump() || !!sectionOrigin()}>

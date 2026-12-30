@@ -591,6 +591,7 @@ export function ReturnToLatest(props: {
   paused?: boolean;
   activate(): void;
   returnPrevious?: {
+    result?: boolean;
     visible: boolean;
     label: string;
     activate(): void;
@@ -681,7 +682,11 @@ export function ReturnToLatest(props: {
             surface="filled"
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="undo" size={13} color={C.secondary} />
+            <Icon
+              name={props.returnPrevious?.result ? 'conversation' : 'undo'}
+              size={13}
+              color={C.secondary}
+            />
             <Text style={{ ...captionTextStyle, color: C.text }}>
               {props.returnPrevious?.label ?? tr('Return to previous position')}
             </Text>

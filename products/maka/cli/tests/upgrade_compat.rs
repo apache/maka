@@ -9546,7 +9546,15 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         let msgs = outbox["messages"].as_array().expect("messages");
         assert_eq!(msgs.len(), 2, "{outbox}");
         assert_eq!(msgs[0]["text"], "Legacy open choice");
+        assert!(
+            outbox.get("firstUnreadWorkerSequence").is_none(),
+            "{outbox}"
+        );
         assert!(msgs[0].get("workerSessionId").is_none(), "{outbox}");
+        assert!(
+            msgs.iter().all(|m| m.get("workerResult").is_none()),
+            "{outbox}"
+        );
         assert_eq!(
             msgs[1]["choices"]["resolution"]["dismissedBy"],
             json!("baka"),
