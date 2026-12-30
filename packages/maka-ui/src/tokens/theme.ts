@@ -389,19 +389,17 @@ export function resolveNshThemePayload(
   environment: Pick<ThemeEnvironment, 'os' | 'idiom'>,
   accessibility?: Pick<ThemeAccessibility, 'highContrast'>,
 ): NshThemePayload | null {
-  const normalizedLook = look && look.base === 'default' && unchanged(look) ? null : look;
-  const font = resolveSansFont(
-    normalizedLook,
-    environment.os ?? 'macos',
-    environment.idiom ?? 'desktop',
-  );
-  const forceHigh = Boolean(accessibility?.highContrast);
-  if (!normalizedLook && !font && !forceHigh) return null;
-  const effective = normalizedLook ?? presetLooks.default;
+  const effectiveLook = look ?? presetLooks.default;
+  const hasCustomColors =
+    look !== null && !(look.base === 'default' && sameLookColors(look, presetLooks.default));
+  const font = resolveSansFont(look, environment.os ?? 'macos', environment.idiom ?? 'desktop');
+  const forceHigh =
+    Boolean(accessibility?.highContrast) || lookChoice(effectiveLook, 'contrast') === 'high';
+  if (!hasCustomColors && !font && !forceHigh) return null;
   return {
     cssVars: {
-      light: resolveNshCssVars(effective.cssVars.light, effective, forceHigh),
-      dark: resolveNshCssVars(effective.cssVars.dark, effective, forceHigh),
+      light: resolveNshCssVars(effectiveLook.cssVars.light, effectiveLook, forceHigh),
+      dark: resolveNshCssVars(effectiveLook.cssVars.dark, effectiveLook, forceHigh),
       ...(font ? { theme: { 'font-sans': font } } : {}),
     },
   };

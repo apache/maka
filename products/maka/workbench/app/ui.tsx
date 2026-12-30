@@ -69,7 +69,6 @@ import {
   resolveFilledAccentText,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
-  STATE_OVERLAY_ALPHAS,
   stateOverlayAlpha,
   type StateOverlay,
 } from '@maka-agent/ui/tokens';
@@ -796,7 +795,6 @@ export const filledButtonAccentColor = (fill: string) =>
   platform.idiom === 'terminal'
     ? C.accentText
     : resolveFilledAccentText(C.accentText, fill, C.text, isDark(), highContrast());
-void STATE_OVERLAY_ALPHAS;
 /** A selected row: the selected layer and a 1-point ring of ink inside its edge. */
 export const selectedRowStyle = () =>
   platform.idiom === 'terminal'

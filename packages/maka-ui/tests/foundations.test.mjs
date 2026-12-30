@@ -96,6 +96,8 @@ test('resolveTheme normalizes unchanged default look and keeps colors identical 
     assert.deepEqual(resolvedRadiusOnly.colors, defaultNull.colors);
     assert.equal(resolvedRadiusOnly.geometry.controlRadius, 14);
     assert.equal(resolvedRadiusOnly.geometry.lineWidth, 2);
+    assert.equal(resolveNshThemePayload(radiusOnly, { os: 'macos', idiom: 'desktop' }), null);
+    assert.equal(resolvedRadiusOnly.nshTheme, null);
   }
 
   const forcedLight = resolveTheme({

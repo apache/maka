@@ -54,9 +54,20 @@ export type ContrastAuxiliaryEntry = {
   pass: boolean;
 };
 
+const STATIC_SURFACE_STATES: readonly ContrastSurfaceState[] = ['rest'];
+
+function defaultStatesForRole(role: ContrastForegroundRole): readonly ContrastSurfaceState[] {
+  return role === 'text' || role === 'secondary' ? CONTRAST_SURFACE_STATES : STATIC_SURFACE_STATES;
+}
+
 export type ContrastAuditOptions = {
   foregrounds?: readonly ContrastForegroundRole[];
   surfaces?: readonly SurfaceLevel[];
+  /**
+   * Override states audited per foreground role. When omitted, `text` and `secondary` are audited
+   * across all 5 states (`rest`/`quiet`/`hover`/`selected`/`press`), while `muted` and `accentText`
+   * are audited at static `rest` (interactive accent controls are covered in `auxiliary`).
+   */
   states?: readonly ContrastSurfaceState[];
   /** Override minimum WCAG contrast ratio; defaults to 7 in high contrast and 4.5 otherwise. */
   minimum?: number;
@@ -78,6 +89,9 @@ export type ContrastAuditReport = {
  * Evaluates foreground tokens against every semantic surface using each surface's own foreground
  * polarity (so mixed-polarity custom chrome never poisons panel checks), plus production-matching
  * OKLab filled-button hover/press states (including light-mode `C.raised`) and `actionPress`.
+ *
+ * By default (when `options.states` is omitted), `text` and `secondary` are checked across all 5
+ * surface states while `muted` and `accentText` are checked at static `rest`.
  */
 export function auditThemeContrast(
   theme: ResolvedTheme,
@@ -85,16 +99,16 @@ export function auditThemeContrast(
 ): ContrastAuditReport {
   const foregrounds = options.foregrounds ?? CONTRAST_FOREGROUND_ROLES;
   const surfaces = options.surfaces ?? SURFACE_LEVELS;
-  const states = options.states ?? CONTRAST_SURFACE_STATES;
   const minimum = options.minimum ?? (theme.highContrast ? 7 : 4.5);
   const tolerance = options.tolerance ?? 0.005;
 
   const entries: ContrastAuditEntry[] = [];
   for (const foregroundRole of foregrounds) {
+    const roleStates = options.states ?? defaultStatesForRole(foregroundRole);
     for (const surfaceLevel of surfaces) {
       const recipe = theme.surfaces[surfaceLevel];
       const foreground = recipe.foregrounds[foregroundRole];
-      for (const state of states) {
+      for (const state of roleStates) {
         const effectiveSurface = recipe.states[state];
         const ratio = contrast(foreground, effectiveSurface);
         entries.push({

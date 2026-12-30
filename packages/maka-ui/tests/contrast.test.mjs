@@ -82,7 +82,10 @@ test('all built-in Looks keep static muted and accentText >= 4.5:1 on C.surface 
   }
 });
 
-test('all built-in Looks pass static surfaces, transparent sRGB states, OKLab filled buttons, and actionPress (standard & highContrast)', () => {
+test('default auditThemeContrast locks all 36 built-in Look combinations (standard & highContrast)', () => {
+  const expectedEntries =
+    2 * SURFACE_LEVELS.length * CONTRAST_SURFACE_STATES.length + 2 * SURFACE_LEVELS.length;
+
   for (const forceHigh of [false, true]) {
     for (const id of lookIds) {
       const look = presetLooks[id];
@@ -94,34 +97,25 @@ test('all built-in Looks pass static surfaces, transparent sRGB states, OKLab fi
         });
         const min = theme.highContrast ? 7 : 4.5;
 
-        // 1. All 4 text roles on all 7 static surfaces + OKLab filled buttons (surface & raised) + actionPress.
-        const restAndControls = auditThemeContrast(theme, {
-          surfaces: SURFACE_LEVELS,
-          states: ['rest'],
-          tolerance: 0,
-        });
-        assert.equal(restAndControls.minimum, min);
+        const report = auditThemeContrast(theme, { tolerance: 0 });
+        assert.equal(report.minimum, min);
+        assert.equal(report.entries.length, expectedEntries);
         assert.equal(
-          restAndControls.pass,
+          report.pass,
           true,
-          `${id} (${appearance}, hc=${forceHigh}) rest/controls failures: ${JSON.stringify([...restAndControls.failures, ...restAndControls.auxiliaryFailures])}`,
-        );
-
-        // 2. Primary & secondary text across all 7 surfaces x all 5 sRGB transparent state layers.
-        const interactive = auditThemeContrast(theme, {
-          foregrounds: ['text', 'secondary'],
-          surfaces: SURFACE_LEVELS,
-          states: CONTRAST_SURFACE_STATES,
-          tolerance: 0,
-        });
-        assert.equal(
-          interactive.pass,
-          true,
-          `${id} (${appearance}, hc=${forceHigh}) interactive failures: ${JSON.stringify(interactive.failures)}`,
+          `${id} (${appearance}, hc=${forceHigh}) failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
         );
       }
     }
   }
+
+  // Explicit options.states slices every selected foreground to the requested states.
+  const restSlice = auditLookContrast(presetLooks.paper, 'light', undefined, {
+    states: ['rest'],
+    tolerance: 0,
+  });
+  assert.equal(restSlice.entries.length, 4 * SURFACE_LEVELS.length);
+  assert.equal(restSlice.pass, true);
 });
 
 test('Blueprint light with button-fill: accent keeps actionPress readable >= 4.5:1', () => {
@@ -132,11 +126,12 @@ test('Blueprint light with button-fill: accent keeps actionPress readable >= 4.5
       theme: { ...presetLooks.blueprint.cssVars.theme, 'button-fill': 'accent' },
     },
   };
-  const report = auditLookContrast(blueprintAccent, 'light', undefined, {
-    states: ['rest'],
-    tolerance: 0,
-  });
-  assert.equal(report.pass, true, JSON.stringify(report.auxiliaryFailures));
+  const report = auditLookContrast(blueprintAccent, 'light', undefined, { tolerance: 0 });
+  assert.equal(
+    report.pass,
+    true,
+    JSON.stringify([...report.failures, ...report.auxiliaryFailures]),
+  );
   const actionPress = report.auxiliary.find((entry) => entry.label === 'onAction/actionPress');
   assert.ok(actionPress && actionPress.ratio >= 4.5, `actionPress ratio = ${actionPress?.ratio}`);
 });
@@ -176,11 +171,11 @@ test('mixed-polarity custom sidebar (Paper light + #101010 sidebar) never collap
     assert.ok(contrast(theme.surfaces.canvas.foregrounds.muted, '#101010') >= min);
     assert.ok(contrast(theme.surfaces.canvas.foregrounds.accentText, '#101010') >= min);
 
-    const restReport = auditThemeContrast(theme, { states: ['rest'], tolerance: 0 });
+    const report = auditThemeContrast(theme, { tolerance: 0 });
     assert.equal(
-      restReport.pass,
+      report.pass,
       true,
-      `mixed sidebar hc=${highContrast} failures: ${JSON.stringify([...restReport.failures, ...restReport.auxiliaryFailures])}`,
+      `mixed sidebar hc=${highContrast} failures: ${JSON.stringify([...report.failures, ...report.auxiliaryFailures])}`,
     );
   }
 });
@@ -211,4 +206,31 @@ test('hardToRead, pickedColorContrast, and fixPickedColor agree across both back
   };
   assert.equal(hardToRead(repaired), false);
   assert.ok(pickedColorContrast(repaired, 'light', 'muted-foreground').ratio >= 4.5);
+
+  // Fixing `foreground` also darkens the derived `surface` (mixed from background + foreground),
+  // so fixPickedColor must re-derive surface per candidate and clear hardToRead in one step.
+  const faintForeground = {
+    ...presetLooks.paper,
+    cssVars: {
+      ...presetLooks.paper.cssVars,
+      light: {
+        ...presetLooks.paper.cssVars.light,
+        foreground: '#aaaaaa',
+      },
+    },
+  };
+  assert.equal(hardToRead(faintForeground), true);
+  const fixedFg = fixPickedColor(faintForeground, 'light', 'foreground', 4.5);
+  const repairedFg = {
+    ...faintForeground,
+    cssVars: {
+      ...faintForeground.cssVars,
+      light: { ...faintForeground.cssVars.light, foreground: fixedFg },
+    },
+  };
+  assert.equal(hardToRead(repairedFg), false);
+  assert.ok(
+    pickedColorContrast(repairedFg, 'light', 'foreground').ratio >= 4.5,
+    `repaired foreground ratio = ${pickedColorContrast(repairedFg, 'light', 'foreground').ratio}`,
+  );
 });

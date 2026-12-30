@@ -582,9 +582,27 @@ export function fixPickedColor(
   minimum: number,
 ): string {
   const colors = look.cssVars[mode];
-  const { surfaces } = pickedColorContrast(look, mode, key);
   const color = colors[key] ?? colors.foreground;
-  return readableAcross(color, surfaces, minimum);
+  if (key !== 'foreground') {
+    const { surfaces } = pickedColorContrast(look, mode, key);
+    return readableAcross(color, surfaces, minimum);
+  }
+
+  // Changing `foreground` also shifts the derived `surface` (mixed from `background` and
+  // `foreground`), so each candidate re-derives its own `background` and `surface` before testing.
+  const evaluate = (candidate: string) => {
+    const derived = lookTokens({ ...colors, foreground: candidate }, look);
+    return Math.min(contrast(candidate, derived.background), contrast(candidate, derived.surface));
+  };
+  if (evaluate(color) >= minimum) return color;
+  const target = evaluate('#ffffff') >= evaluate('#000000') ? '#ffffff' : '#000000';
+  let [low, high] = [0, 1];
+  for (let i = 0; i < 20; i++) {
+    const middle = (low + high) / 2;
+    if (evaluate(mix(color, target, middle)) >= minimum) high = middle;
+    else low = middle;
+  }
+  return mix(color, target, high);
 }
 
 export const hardToRead = (look: Look): boolean =>
