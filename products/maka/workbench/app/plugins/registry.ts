@@ -75,6 +75,7 @@ import type {
 import { UiError } from '../text';
 import { Icon, isIconName } from '../Icon';
 import { currentLocale, localizedPresentation } from '../locale';
+import { setWorkbenchLocale } from '../localeCatalog';
 import { getToastStore } from '../toastStore';
 import { C, isDark, lineWidth, radius } from '../ui';
 import {
@@ -1075,7 +1076,7 @@ export function createPlugins(
       };
     },
     locale: currentLocale,
-    setLocale: (locale) => currentLocale.set(locale),
+    setLocale: setWorkbenchLocale,
     reloading,
     updateError,
     retryUpdates() {

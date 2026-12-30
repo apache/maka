@@ -82,6 +82,19 @@ export async function reloadWorkbenchLocale(locale: string): Promise<void> {
   catalog.invalidate();
 }
 
+/** Change the UI locale, loading an on-demand catalog before publishing it. */
+export function setWorkbenchLocale(locale: string): void {
+  if (typeof hostLocales?.load !== 'function' || localeCatalogsLoaded(locale)) {
+    currentLocale.set(locale);
+    return;
+  }
+  void reloadWorkbenchLocale(locale)
+    .then(() => currentLocale.set(locale))
+    .catch((reason: unknown) => {
+      console.error(`Could not load locale catalog ${locale}:`, reason);
+    });
+}
+
 /**
  * Install the single window-owned workbench translation catalog and bind NSH's
  * native locale (Intl, system menus, and CoreText/DirectWrite/Pango CJK glyph
