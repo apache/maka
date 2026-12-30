@@ -174,7 +174,10 @@ export function exportMessageFromRoomMessage(
       typeof message.author.execution.sessionId === 'string'
         ? message.author.execution.sessionId
         : null;
-    author = (execution && options.resolveSessionName?.(execution)?.trim()) || 'Assistant';
+    author =
+      message.author.kind === 'scheduled'
+        ? 'Scheduled'
+        : (execution && options.resolveSessionName?.(execution)?.trim()) || 'Assistant';
   }
   return {
     id: message.id,

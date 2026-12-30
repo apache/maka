@@ -556,6 +556,54 @@ fn reply_actions_copy_more_and_toggles_keep_reply_body_mounted() {
     assert!(app.shows("Maka"));
     assert!(app.shows("Reply body"));
     assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle bottom menu]").unwrap();
+    app.wait_for_gone("text:Maka", Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(copy_button).unwrap());
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_some());
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle partial reply]").unwrap();
+    app.press(toggle_actions).unwrap();
+    app.wait_for_gone(copy_button, Duration::from_secs(2))
+        .unwrap();
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_none());
+    let (_, more_props) = live_component(app.screen(), MENU_BUTTON_COMPONENT).unwrap();
+    let copy = more_props["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "copy")
+        .unwrap();
+    assert_eq!(copy["disabled"], json!(true));
+    let after_more = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    app.press(toggle_sender).unwrap();
+    app.wait_until(
+        "More hidden during selection",
+        Duration::from_secs(2),
+        |screen| live_component(screen, MENU_BUTTON_COMPONENT).is_none(),
+    )
+    .unwrap();
+    let after_selection = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    assert_eq!(after_more, after_selection);
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]

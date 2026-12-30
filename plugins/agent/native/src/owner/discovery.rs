@@ -206,6 +206,32 @@ fn report_message(
 }
 
 impl scheduler::Scheduler {
+    pub(in crate::owner) async fn read_active_discovery(
+        &self,
+    ) -> Result<Option<(String, ScheduledInvestigation)>, String> {
+        let record = self.storage.read(ACTIVE.into()).await.map_err(reason)?;
+        let job: Option<Job> = record
+            .and_then(|r| r.data.value().cloned())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(reason)?;
+        Ok(job.and_then(|job| {
+            let execution = job.execution.as_ref()?;
+            let phase = match job.phase {
+                Phase::Investigating { .. } => InvestigationPhase::Investigating,
+                Phase::Delivering => InvestigationPhase::Delivering,
+                Phase::Stopping => InvestigationPhase::Stopping,
+            };
+            Some((
+                job.task_id,
+                ScheduledInvestigation {
+                    session_id: execution.session_id.clone(),
+                    turn_id: execution.turn_id.clone(),
+                    phase,
+                },
+            ))
+        }))
+    }
     pub(in crate::owner) async fn discovery_status(
         &self,
         task: &str,

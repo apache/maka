@@ -20,13 +20,40 @@
 //! Request-local media replacements over the original indexed recipe directories.
 use maka_agent_facts::model::prompt_source::source::{
     AssistantRecipe, ContentRecipe, MessageMetadata, MessageRecipe, MessageSource, NextRecipe,
-    RecipeCursor, RecipeSource, ToolOutputRecipe, ToolResultRecipe,
+    RecipeCursor, RecipeSource, ToolOutputRecipe, ToolResultRecipe, generated,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 pub(super) type Key = (usize, usize, usize);
 pub(super) struct Replacement {
     pub part: ContentRecipe,
+    pub omitted: Option<Arc<OnceLock<String>>>,
+}
+
+impl Replacement {
+    pub(super) fn text(notice: String) -> Self {
+        Self {
+            part: ContentRecipe::Text {
+                text: generated::text(notice),
+                provider_options: None,
+            },
+            omitted: None,
+        }
+    }
+
+    fn resolve(&self) -> ContentRecipe {
+        if let Some(notice) = self.omitted.as_ref().and_then(|cell| cell.get()) {
+            ContentRecipe::Text {
+                text: generated::text(notice.clone()),
+                provider_options: None,
+            }
+        } else {
+            self.part.clone()
+        }
+    }
 }
 
 struct Mapping {
@@ -84,10 +111,12 @@ impl RecipeCursor<MessageRecipe> for MessageCursor {
             Ok(Some(match message {
                 MessageRecipe::User {
                     is_pinned_memory,
+                    degradable_media,
                     content,
                     provider_options,
                 } => MessageRecipe::User {
                     is_pinned_memory,
+                    degradable_media,
                     content: contents(content, mapping.clone(), index, 0),
                     provider_options,
                 },
@@ -251,7 +280,7 @@ impl RecipeCursor<ContentRecipe> for ContentCursor {
                 self.index += 1;
                 // Resume through the indexed source after this skipped original.
                 self.cursor = None;
-                return Ok(Some(replacement.part.clone()));
+                return Ok(Some(replacement.resolve()));
             }
             let cursor = self
                 .cursor

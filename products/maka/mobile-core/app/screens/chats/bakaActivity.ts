@@ -21,6 +21,7 @@ import { thinkingSummary } from '../../../../workbench/app/thinkingSummary.ts';
 import type { AgentObservation } from '../../bridge';
 import type { MessageKey } from '../../locale';
 import type { HistoryRow } from '../../state/chat';
+import type { DisplayTurn } from '../../state/historyTurns';
 import type { LivePreviewSnapshot } from '../../streaming';
 
 const actions = new Map<string, MessageKey>([
@@ -73,9 +74,63 @@ export function actionLabel(name: string): MessageKey {
   return actions.get(name) ?? 'Running tool';
 }
 
-function runningAction(preview: LivePreviewSnapshot) {
+export function isPriorityWorkStatus(status: MessageKey) {
+  return (
+    status === 'Waiting for your response' ||
+    status === 'Waiting to retry' ||
+    status === 'Stopping reply…'
+  );
+}
+
+export function currentRunningAction(status: MessageKey, preview: LivePreviewSnapshot) {
+  return isPriorityWorkStatus(status) ? undefined : runningAction(preview);
+}
+
+export function runningAction(preview: LivePreviewSnapshot) {
   const tool = preview.tools.findLast((tool) => tool.running);
   if (tool) return tool.name === 'Shell' ? 'Running a command' : actionLabel(tool.name);
+}
+
+export function liveActivitySegment(
+  turns: readonly DisplayTurn[],
+  run: { runId: string; turnId: string },
+) {
+  return JSON.stringify([
+    run.runId,
+    run.turnId,
+    turns.findLast((turn) => turn.role === 'user')?.key,
+  ]);
+}
+
+export function liveHistoryTurn(
+  turns: readonly DisplayTurn[],
+  run: { runId: string; turnId: string } | null | undefined,
+) {
+  const turn = turns.at(-1);
+  if (
+    run &&
+    turn?.role === 'assistant' &&
+    turn.first.position.kind === 'live' &&
+    turn.first.runId === run.runId &&
+    turn.first.turnId === run.turnId &&
+    (turn.folded || turn.groups.length || turn.activity.length)
+  )
+    return turn;
+}
+
+export function liveStartedAt(
+  rows: readonly HistoryRow[],
+  run: { runId: string; turnId: string } | null | undefined,
+) {
+  if (!run) return;
+  const row = rows.findLast(
+    ({ first }) =>
+      first.position.kind === 'live' &&
+      first.runId === run.runId &&
+      first.turnId === run.turnId &&
+      first.timing,
+  );
+  if (row?.first.timing && !row.first.timing.finished) return row.first.timing.startedAt;
 }
 
 export function currentThinkingSummary(

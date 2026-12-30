@@ -32,7 +32,7 @@ fn creation_actions_follow_live_form_state() {
     let channel = HostChannel::new();
     channel.handle("ios.bootstrap", |call| call.reply(Ok(json!({
         "revision":1, "devicePeerId":"test-device",
-        "hosts":[{"rootId":"studio","hostName":"Studio","peerId":"peer","endpoints":[]}],
+        "hosts":[{"rootId":"studio","hostName":"Studio","peerId":"peer","paired":true,"endpoints":[]}],
         "connections":{"studio":{"status":"connected","connection":{
           "rootId":"studio","generation":1,"hostName":"Studio","session":"test","epoch":"test","transport":"quic","endpoints":["agent"]
         }}}

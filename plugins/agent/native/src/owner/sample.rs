@@ -29,6 +29,25 @@ use maka_plugin_core::operation::RecoveryRef;
 /// bounding `agent_namespaces` to a single row per owner while keeping full usage accounting.
 const STATELESS_USAGE_SCOPE: &str = "agent:sample";
 
+/// Internal execution options for `Owner::sample_with_options`.
+/// Ordinary `agent.sample` keeps `final_answer_only: false`; callers like
+/// dictation polish set `final_answer_only: true` so Responses commentary parts
+/// are never concatenated into the final transcript.
+#[derive(Clone, Debug)]
+pub(crate) struct SampleOptions {
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) final_answer_only: bool,
+}
+
+impl SampleOptions {
+    pub(crate) fn for_cancellation(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            final_answer_only: false,
+        }
+    }
+}
+
 /// Coalescing text delta buffer between the synchronous model stream callback and
 /// the async mutation progress emitter.
 #[derive(Default)]
@@ -188,6 +207,28 @@ impl Owner {
         dispatch: OperationDispatchScope,
         deltas: Arc<DeltaBuffer>,
     ) -> Result<SampleOutput, String> {
+        self.sample_with_options(
+            input,
+            scope,
+            operation,
+            dispatch,
+            deltas,
+            SampleOptions::for_cancellation(scope.cancellation.clone()),
+        )
+        .await
+    }
+
+    pub(crate) async fn sample_with_options(
+        self: &Arc<Self>,
+        input: SampleInput,
+        scope: &Scope,
+        operation: &RecoveryRef,
+        dispatch: OperationDispatchScope,
+        deltas: Arc<DeltaBuffer>,
+        options: SampleOptions,
+    ) -> Result<SampleOutput, String> {
+        let call_cancellation = options.cancellation;
+        let final_answer_only = options.final_answer_only;
         if input.messages.is_empty() {
             return Err("agent_sample_input_invalid".into());
         }
@@ -206,7 +247,7 @@ impl Owner {
         self.workers
             .spawn(async move {
                 ticket.start();
-                if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
+                if call_cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
                 }
@@ -250,7 +291,7 @@ impl Owner {
                 };
                 let prepared_result = tokio::select! {
                     biased;
-                    _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                    _ = call_cancellation.cancelled() => Err("agent_sample_cancelled".into()),
                     _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
                     result = prepare => result,
                 };
@@ -261,7 +302,7 @@ impl Owner {
                         return Err(error);
                     }
                 };
-                if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
+                if call_cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
                 }
@@ -269,7 +310,7 @@ impl Owner {
                     Some(session_id) => {
                         let lease_result = tokio::select! {
                             biased;
-                            _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                            _ = call_cancellation.cancelled() => Err("agent_sample_cancelled".into()),
                             _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
                             lease = owner.auxiliary_lease(&scope, session_id) => lease
                                 .map(|lease| auxiliary::IdleLease(Some(lease)))
@@ -321,7 +362,7 @@ impl Owner {
                     (None, limit) => limit,
                 };
 
-                let cancellation = scope.cancellation.child_token();
+                let cancellation = call_cancellation.child_token();
                 let _cancel_guard = cancellation.clone().drop_guard();
                 let started = std::time::Instant::now();
                 let generation = owner.auxiliary.generate_streamed(
@@ -339,7 +380,7 @@ impl Owner {
                     &owner.store,
                     auxiliary::Admission::Operation {
                         authorize_send: None,
-                        final_answer_only: false,
+                        final_answer_only,
                         reference: Box::new(operation),
                         scope: Box::new(dispatch),
                         attempt: None,

@@ -334,12 +334,14 @@ impl Media {
         &mut self,
         content: &Arc<dyn RecipeSource<ContentRecipe>>,
         position: usize,
+        degradable: bool,
         fit: &Fit<'_>,
     ) -> io::Result<()> {
         let mut cursor = content.open(0);
         let mut index = 0usize;
-        while let Some(part) = cursor.next().await? {
-            if matches!(part, ContentRecipe::Media { .. }) {
+        while let Some(mut part) = cursor.next().await? {
+            if let ContentRecipe::Media { media, .. } = &mut part {
+                media.degradable |= degradable;
                 let text = fit.label(position, index, &part)?;
                 let bytes = usize::try_from(
                     measure_source::text_bytes(&text, fit.budget, fit.cancel, |_| Ok(())).await?,
@@ -368,7 +370,14 @@ impl Media {
         fit: &Fit<'_>,
     ) -> io::Result<()> {
         match message {
-            MessageRecipe::User { content, .. } => self.content(content, position, fit).await?,
+            MessageRecipe::User {
+                content,
+                degradable_media,
+                ..
+            } => {
+                self.content(content, position, *degradable_media, fit)
+                    .await?
+            }
             MessageRecipe::Assistant { content, .. } => {
                 let mut cursor = content.open(0);
                 while let Some(part) = cursor.next().await? {
@@ -377,7 +386,7 @@ impl Media {
                         ..
                     }) = part
                     {
-                        self.content(&content, position, fit).await?;
+                        self.content(&content, position, true, fit).await?;
                     }
                 }
             }
@@ -385,7 +394,7 @@ impl Media {
                 let mut cursor = content.open(0);
                 while let Some(result) = cursor.next().await? {
                     if let ToolOutputRecipe::Content(content) = result.output {
-                        self.content(&content, position, fit).await?;
+                        self.content(&content, position, true, fit).await?;
                     }
                 }
             }
@@ -758,6 +767,7 @@ pub(crate) async fn fit(
             }
             let recipe = MessageRecipe::User {
                 is_pinned_memory: false,
+                degradable_media: false,
                 content: Arc::new(Items::new(content, owner.clone())),
                 provider_options: None,
             };

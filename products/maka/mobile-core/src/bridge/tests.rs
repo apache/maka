@@ -148,6 +148,105 @@ fn roster(bridge: &Bridge, root: &str, peer: &str, online: bool) -> Value {
 }
 
 #[tokio::test]
+async fn snapshot_reports_pairing_only_for_the_directory_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = "a".repeat(64);
+    let other_root = "b".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let other_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let directory = roster(bridge, &root, &peer, false);
+    let join = json!({"serverUrl": format!("http://{}", listener.local_addr().unwrap()),
+        "inviteToken": "one-time", "deviceName": "Phone"});
+    let joined =
+        directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+    let refresh = || async {
+        directory_fixture(
+            bridge,
+            &listener,
+            "ios.refreshServer",
+            json!({"generation": joined["server"]["generation"]}),
+            200,
+            &directory,
+        )
+        .await
+    };
+    let initial = refresh().await;
+    assert_eq!(initial["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["hosts"][0]["paired"], false);
+
+    for (saved_root, saved_peer) in [(&other_root, &peer), (&root, &other_peer), (&root, &peer)] {
+        if saved_root == &root && saved_peer == &peer {
+            bridge
+                .dispatch("ios.removeHost", json!({"rootId": root}))
+                .await
+                .unwrap();
+        }
+        let profile: HostProfile = serde_json::from_value(json!({
+            "rootId": saved_root, "hostName": "Paired Host", "hostPeerId": saved_peer,
+            "relays": [], "directEndpoints": []
+        }))
+        .unwrap();
+        bridge.persist_profile(&profile).await.unwrap();
+        bridge
+            .state
+            .lock()
+            .await
+            .profiles
+            .insert(saved_root.clone(), profile);
+        let snapshot = refresh().await;
+        let entry = snapshot["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["rootId"].as_str() == Some(root.as_str()))
+            .unwrap();
+        assert_eq!(entry["paired"], saved_root == &root && saved_peer == &peer);
+    }
+
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = Uuid::new_v4();
+    let mut args = input(&host);
+    args["rootId"] = json!(root);
+    let (connected, _anchor) = tokio::join!(
+        bridge.dispatch("ios.connectWebSocket", args),
+        admit_anchor(&host, &root, session)
+    );
+    let connected = connected.unwrap();
+    let entry = connected["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["rootId"].as_str() == Some(root.as_str()))
+        .unwrap();
+    assert_eq!(entry["paired"], true);
+    assert_eq!(entry["mirrored"], true);
+    assert!(entry["serverBinding"].is_null());
+    assert_eq!(
+        connected["connections"][&root]["connection"]["transport"],
+        "websocket"
+    );
+
+    let removed = bridge
+        .dispatch("ios.removeHost", json!({"rootId": root}))
+        .await
+        .unwrap();
+    let entry = removed["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["rootId"].as_str() == Some(root.as_str()))
+        .unwrap();
+    assert_eq!(entry["paired"], false);
+    assert_eq!(entry["mirrored"], true);
+    attached.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn room_invite_is_delivered_once_at_launch_without_pairing() {
     let dir = tempfile::tempdir().unwrap();
     let host = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())

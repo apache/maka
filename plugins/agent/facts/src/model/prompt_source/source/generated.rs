@@ -103,6 +103,7 @@ fn content(item: &ContentPart) -> ContentRecipe {
                         .as_ref()
                         .and_then(|v| v["openai"]["imageDetail"].as_str())
                         .map(|v| text(v.to_owned())),
+                    degradable: false,
                 },
                 provider_options: options(provider_options),
             }
@@ -159,6 +160,7 @@ fn message_with_mcp(value: &Message, mcp: &mut std::collections::HashSet<String>
             provider_options,
         } => MessageRecipe::User {
             is_pinned_memory: false,
+            degradable_media: false,
             content: Arc::new(GeneratedRecipes::new(parts.iter().map(content).collect())),
             provider_options: options(provider_options),
         },

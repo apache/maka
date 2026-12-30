@@ -64,6 +64,42 @@ pub fn strip_managed_request_headers(
     }
 }
 
+/// OpenCode Go rejects requests that do not carry a routing session.
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Adds the stable session identity OpenCode Go needs for routing to the
+/// prepared authentication, unless the connection already configures it. It is
+/// not a custom header: a primary Responses conversation rejects those.
+pub fn with_session_credentials(
+    provider: &str,
+    kind: &maka_agent_ports::model::ProviderKind,
+    session: &str,
+    configured: &std::collections::BTreeMap<String, String>,
+    credentials: maka_agent_ports::model::Credentials,
+) -> maka_agent_ports::model::Credentials {
+    use maka_agent_ports::model::{Credentials, ProviderKind};
+    let session = session.trim();
+    if provider != "opencode-go"
+        || session.is_empty()
+        || session.chars().any(char::is_control)
+        || configured
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER))
+    {
+        return credentials;
+    }
+    let mut headers = match credentials {
+        Credentials::RequestHeaders(headers) => headers,
+        Credentials::ApiKey(key) if key.is_empty() => Default::default(),
+        Credentials::ApiKey(key) if *kind == ProviderKind::Anthropic => {
+            [("x-api-key".into(), key)].into()
+        }
+        Credentials::ApiKey(key) => [("authorization".into(), format!("Bearer {key}"))].into(),
+    };
+    headers.insert(OPENCODE_SESSION_HEADER.into(), session.into());
+    Credentials::RequestHeaders(headers)
+}
+
 /// Catalog metadata and configured execution choices remain distinct: `info`
 /// contains model facts; thinking policy includes the user's overrides.
 pub struct ModelMetadata {

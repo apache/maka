@@ -3515,6 +3515,41 @@ export function RoomTimeline(props: {
       });
   };
 
+  const stoppingMessageIds = signal<Set<string>>(new Set());
+
+  const stopMessage = (messageId: string) => {
+    if (stoppingMessageIds().has(messageId)) return;
+    stoppingMessageIds.set(new Set([...stoppingMessageIds(), messageId]));
+    void (async () => {
+      try {
+        const result = roomResult<RoomManageOutput>(
+          (
+            await props.host.control('roomManage', {
+              sessionId: props.sessionId,
+              action: {
+                kind: 'stop_message',
+                messageId,
+              },
+            })
+          ).reply,
+        );
+        if (!alive) return;
+        if (result.kind === 'message_stopped') {
+          messages.set(messages().map((m) => (m.id === result.message.id ? result.message : m)));
+        }
+        await runTimeline(() => refreshVisibleMetadata());
+      } catch (reason) {
+        if (alive) error.set(reasonText(reason));
+      } finally {
+        if (alive) {
+          const next = new Set(stoppingMessageIds());
+          next.delete(messageId);
+          stoppingMessageIds.set(next);
+        }
+      }
+    })();
+  };
+
   const saveTopic = async () => {
     try {
       roomResult<RoomManageOutput>(
@@ -4068,6 +4103,8 @@ export function RoomTimeline(props: {
                       onPreviewImage={(image) => viewer.set(image)}
                       onOpenAttachment={props.openAttachment}
                       onUserScroll={() => {}}
+                      onStop={!guest ? stopMessage : undefined}
+                      isStopping={() => stoppingMessageIds().has(message().id)}
                     />
                   </View>
                 );

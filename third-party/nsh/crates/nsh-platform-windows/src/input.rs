@@ -5080,13 +5080,7 @@ fn wheel_input(
                 return false;
             };
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
-            if crate::scroll::listens_to_scroll_intent(&view) {
-                surface.event(
-                    view.id(),
-                    EventKind::ScrollIntent,
-                    EventPayload::Map(vec![("intent", PayloadValue::Str("scroll".into()))]),
-                );
-            }
+
             // Lines of 16 points (`WM_MOUSEWHEEL`'s default), or the view's
             // own (`wheelLineHeight`); a `smoothWheel` view glides them on
             // Chromium's curve, a `wheelMomentum` one with momentum.

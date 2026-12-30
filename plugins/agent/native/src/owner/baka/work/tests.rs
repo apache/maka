@@ -281,6 +281,7 @@ async fn upgraded_standalone_archived_done_work_item_survives_wake_pass() {
         notified: Some(RunId::new()),
         report: Report::Idle,
         remote: None,
+        created_at: 0,
     };
     write
         .put(format!("{ITEMS}{item_id}"), None, &record)
@@ -689,5 +690,448 @@ async fn adopted_session_blocked_only_by_live_runs_in_needs_you() {
         .unwrap();
     assert_eq!(after_terminal.bucket, WorkBucket::InProgress);
     assert!(!after_terminal.members[0].waiting);
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_progress_work_items_keep_stable_order_while_other_buckets_sort_by_updated_at() {
+    use crate::owner::settings_test_support::reply;
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+        reply("progress")
+    })
+    .await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let manager = opened["sessionId"].as_str().unwrap();
+    let writer = fx.owner.store.data_writer().unwrap();
+
+    let older_local = fx.create_session_with_tools("older-local", &[]).await;
+    let older_created =
+        fx.query("observe", json!({"sessionId":older_local})).await["session"]["createdAt"]
+            .as_u64()
+            .unwrap();
+    while now() <= older_created {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let newer_local = fx.create_session_with_tools("newer-local", &[]).await;
+    let newer_created =
+        fx.query("observe", json!({"sessionId":newer_local})).await["session"]["createdAt"]
+            .as_u64()
+            .unwrap();
+    assert!(newer_created > older_created);
+
+    for session_id in [&older_local, &newer_local] {
+        let member = fx.owner.work_member(None, session_id).unwrap();
+        let mut write = fx.owner.work_write().unwrap();
+        fx.owner
+            .stage_watch(
+                &mut write,
+                &member,
+                None,
+                Watch {
+                    mode: WorkMode::Delegated,
+                    adopted: false,
+                    ..Default::default()
+                },
+                Cursor::default(),
+            )
+            .await
+            .unwrap();
+        writer.write(write).await.unwrap();
+    }
+
+    let bump_session = async |session_id: &str, message: &str| {
+        let before =
+            fx.query("observe", json!({"sessionId":session_id})).await["session"]["updatedAt"]
+                .as_u64()
+                .unwrap();
+        while now() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let sent = fx
+            .send(
+                session_id,
+                json!({"message": message, "backend": fx.backend()}),
+            )
+            .await;
+        fx.wait_done(session_id, &sent).await;
+        fx.wait_idle(session_id).await;
+    };
+
+    let in_progress_ids = async || {
+        fx.owner
+            .baka_work_items()
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| item.bucket == WorkBucket::InProgress)
+            .map(|item| item.members[0].session_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        in_progress_ids().await,
+        vec![newer_local.clone(), older_local.clone()]
+    );
+
+    bump_session(&older_local, "older-local-tick-1").await;
+    let snapshot = fx.owner.baka_work_items().await.unwrap();
+    let older_item = snapshot
+        .items
+        .iter()
+        .find(|item| item.members[0].session_id == older_local)
+        .unwrap();
+    let newer_item = snapshot
+        .items
+        .iter()
+        .find(|item| item.members[0].session_id == newer_local)
+        .unwrap();
+    assert!(older_item.members[0].updated_at > newer_item.members[0].updated_at);
+    assert_eq!(
+        in_progress_ids().await,
+        vec![newer_local.clone(), older_local.clone()]
+    );
+
+    bump_session(&newer_local, "newer-local-tick-1").await;
+    assert_eq!(
+        in_progress_ids().await,
+        vec![newer_local.clone(), older_local.clone()]
+    );
+
+    bump_session(&older_local, "older-local-tick-2").await;
+    assert_eq!(
+        in_progress_ids().await,
+        vec![newer_local.clone(), older_local.clone()]
+    );
+
+    let stage_remote = async |label: &str,
+                              created_at: u64,
+                              updated_at: u64,
+                              working: bool,
+                              waiting: bool,
+                              adopted: bool| {
+        let member = WorkMemberRef {
+            root_id: "b".repeat(64),
+            session_id: format!("{}{label}", fx.owner.prefix),
+        };
+        let watch = Watch {
+            mode: WorkMode::Delegated,
+            adopted,
+            created_at,
+            remote: Some(RemoteWork {
+                binding_id: Uuid::new_v4(),
+                manager_session_id: manager.into(),
+                version: 1,
+                snapshot: WorkSnapshot {
+                    member: WorkMember {
+                        root_id: member.root_id.clone(),
+                        session_id: member.session_id.clone(),
+                        title: label.into(),
+                        adopted,
+                        archived: false,
+                        working,
+                        waiting,
+                        failed: false,
+                        preview: None,
+                        updated_at,
+                    },
+                    output_sequence: 1,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            }),
+            ..Default::default()
+        };
+        let mut write = fx.owner.work_write().unwrap();
+        fx.owner
+            .stage_watch(&mut write, &member, None, watch, Cursor::default())
+            .await
+            .unwrap();
+        writer.write(write).await.unwrap();
+        member
+    };
+
+    let remote_older = stage_remote("remote_older", 1_000, 9_000, true, false, false).await;
+    let remote_newer = stage_remote("remote_newer", 2_000, 3_000, true, false, false).await;
+    let needs_older_updated = stage_remote("needs_old", 2_000, 4_000, false, true, true).await;
+    let needs_newer_updated = stage_remote("needs_new", 1_000, 9_500, false, true, true).await;
+    let done_older_updated = stage_remote("done_old", 2_000, 3_500, false, false, true).await;
+    let done_newer_updated = stage_remote("done_new", 1_000, 8_500, false, false, true).await;
+
+    let snapshot = fx.owner.baka_work_items().await.unwrap();
+    let ids_in = |bucket: WorkBucket| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.bucket == bucket)
+            .map(|item| item.members[0].session_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        ids_in(WorkBucket::InProgress),
+        vec![
+            newer_local.clone(),
+            older_local.clone(),
+            remote_newer.session_id,
+            remote_older.session_id,
+        ]
+    );
+    assert_eq!(
+        ids_in(WorkBucket::NeedsYou),
+        vec![
+            needs_newer_updated.session_id,
+            needs_older_updated.session_id
+        ]
+    );
+    assert_eq!(
+        ids_in(WorkBucket::Done),
+        vec![done_newer_updated.session_id, done_older_updated.session_id]
+    );
+
+    let legacy_group_id = "work_legacy_group";
+    let legacy_watch_key = watch_key(&older_local);
+    let (older_rev, mut older_watch) = fx
+        .owner
+        .baka
+        .read::<Watch>(&legacy_watch_key)
+        .await
+        .unwrap();
+    older_watch.as_mut().unwrap().work_item_id = Some(legacy_group_id.into());
+    let older_ref = fx.owner.work_member(None, &older_local).unwrap();
+    let legacy_record_json = json!({
+        "id": legacy_group_id,
+        "title": "Legacy group",
+        "mode": "delegated",
+        "statusOverride": null,
+        "members": [older_ref],
+        "choiceIds": {},
+        "mutedNeedsYou": false,
+        "updatedAt": 99_999_999_999_999u64
+    });
+    let mut write = fx.owner.work_write().unwrap();
+    write
+        .put(legacy_watch_key, older_rev, older_watch.as_ref().unwrap())
+        .unwrap();
+    write
+        .put(
+            format!("{ITEMS}{legacy_group_id}"),
+            None,
+            &serde_json::from_value::<WorkItemRecord>(legacy_record_json).unwrap(),
+        )
+        .unwrap();
+    writer.write(write).await.unwrap();
+
+    let after_legacy = fx.owner.baka_work_items().await.unwrap();
+    let in_progress_after: Vec<_> = after_legacy
+        .items
+        .iter()
+        .filter(|item| item.bucket == WorkBucket::InProgress)
+        .map(|item| item.id.as_str())
+        .collect();
+    let newer_local_id = fx
+        .owner
+        .work_member(None, &newer_local)
+        .unwrap()
+        .qualified_id();
+    assert_eq!(
+        in_progress_after[..2],
+        [newer_local_id.as_str(), legacy_group_id]
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_work_freezes_legacy_created_at_when_removing_earliest_member() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let baka = opened["sessionId"].as_str().unwrap();
+    let writer = fx.owner.store.data_writer().unwrap();
+
+    let create_after = async |title: &str, prev: u64| {
+        while now() <= prev {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let id = fx.create_session_with_tools(title, &[]).await;
+        let created = fx.query("observe", json!({"sessionId": id})).await["session"]["createdAt"]
+            .as_u64()
+            .unwrap();
+        assert!(created > prev);
+        (id, created)
+    };
+
+    let (earliest, t1) = create_after("earliest", 0).await;
+    let (middle, t2) = create_after("middle", t1).await;
+    let (latest, _t3) = create_after("latest", t2).await;
+
+    let legacy_group_id = "work_legacy_multi";
+    let earliest_ref = fx.owner.work_member(None, &earliest).unwrap();
+    let middle_ref = fx.owner.work_member(None, &middle).unwrap();
+    let latest_ref = fx.owner.work_member(None, &latest).unwrap();
+
+    for (session_id, work_item_id) in [
+        (&earliest, Some(legacy_group_id)),
+        (&middle, None),
+        (&latest, Some(legacy_group_id)),
+    ] {
+        let legacy_watch: Watch = serde_json::from_value(json!({
+            "mode": "delegated",
+            "adopted": false,
+            "workItemId": work_item_id,
+            "report": "idle"
+        }))
+        .unwrap();
+        assert_eq!(legacy_watch.created_at, 0);
+        let member = fx.owner.work_member(None, session_id).unwrap();
+        let mut write = fx.owner.work_write().unwrap();
+        fx.owner
+            .stage_watch(&mut write, &member, None, legacy_watch, Cursor::default())
+            .await
+            .unwrap();
+        writer.write(write).await.unwrap();
+    }
+
+    let legacy_record: WorkItemRecord = serde_json::from_value(json!({
+        "id": legacy_group_id,
+        "title": "Legacy multi",
+        "mode": "delegated",
+        "statusOverride": null,
+        "members": [earliest_ref.clone(), latest_ref.clone()],
+        "choiceIds": {},
+        "mutedNeedsYou": false,
+        "updatedAt": 99_999_999_999_999u64
+    }))
+    .unwrap();
+    assert_eq!(legacy_record.created_at, 0);
+    let mut write = fx.owner.work_write().unwrap();
+    write
+        .put(format!("{ITEMS}{legacy_group_id}"), None, &legacy_record)
+        .unwrap();
+    writer.write(write).await.unwrap();
+
+    let in_progress_ids = async || {
+        fx.owner
+            .baka_work_items()
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| item.bucket == WorkBucket::InProgress)
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        in_progress_ids().await,
+        vec![middle_ref.qualified_id(), legacy_group_id.to_owned()]
+    );
+
+    let (returned_id, write) = fx
+        .owner
+        .group_work(
+            WorkGroup {
+                id: Some(legacy_group_id.into()),
+                title: "Legacy multi".into(),
+                member_session_ids: vec![latest.clone()],
+                choice_ids: vec![],
+                blocked: false,
+            },
+            baka,
+        )
+        .await
+        .unwrap();
+    assert_eq!(returned_id, legacy_group_id);
+    writer.write(write).await.unwrap();
+
+    let (_, persisted) = fx
+        .owner
+        .baka
+        .read::<WorkItemRecord>(&format!("{ITEMS}{legacy_group_id}"))
+        .await
+        .unwrap();
+    assert_eq!(persisted.unwrap().created_at, t1);
+    assert_eq!(
+        in_progress_ids().await,
+        vec![
+            middle_ref.qualified_id(),
+            earliest_ref.qualified_id(),
+            legacy_group_id.to_owned(),
+        ]
+    );
+
+    let (promoted_id, write) = fx
+        .owner
+        .group_work(
+            WorkGroup {
+                id: Some(earliest.clone()),
+                title: "Promoted local".into(),
+                member_session_ids: vec![earliest.clone(), middle.clone()],
+                choice_ids: vec![],
+                blocked: false,
+            },
+            baka,
+        )
+        .await
+        .unwrap();
+    writer.write(write).await.unwrap();
+    let (_, promoted) = fx
+        .owner
+        .baka
+        .read::<WorkItemRecord>(&format!("{ITEMS}{promoted_id}"))
+        .await
+        .unwrap();
+    assert_eq!(promoted.unwrap().created_at, t1);
+
+    let (_, write) = fx
+        .owner
+        .group_work(
+            WorkGroup {
+                id: Some(promoted_id.clone()),
+                title: "Promoted local".into(),
+                member_session_ids: vec![middle.clone()],
+                choice_ids: vec![],
+                blocked: false,
+            },
+            baka,
+        )
+        .await
+        .unwrap();
+    writer.write(write).await.unwrap();
+    let (_, promoted_after) = fx
+        .owner
+        .baka
+        .read::<WorkItemRecord>(&format!("{ITEMS}{promoted_id}"))
+        .await
+        .unwrap();
+    assert_eq!(promoted_after.unwrap().created_at, t1);
+
+    let adopted_session = fx.create_session_with_tools("adopted", &[]).await;
+    let adopted_created = fx
+        .query("observe", json!({"sessionId": adopted_session}))
+        .await["session"]["createdAt"]
+        .as_u64()
+        .unwrap();
+    fx.mutate(
+        "changeBakaWorkItem",
+        json!({"kind": "adopt", "sessionId": adopted_session}),
+    )
+    .await;
+    let (_, adopted_watch) = fx
+        .owner
+        .baka
+        .read::<Watch>(&watch_key(&adopted_session))
+        .await
+        .unwrap();
+    assert_eq!(adopted_watch.unwrap().created_at, adopted_created);
+
     fx.shutdown().await;
 }
