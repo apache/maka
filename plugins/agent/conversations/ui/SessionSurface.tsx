@@ -785,7 +785,8 @@ export function createConversationUi(
       return tr('Return to Baka on {computer} to send this task.', {
         computer,
       });
-    if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
+    if (!work.canManageTasks() || !work.online(host.rootId))
+      return tr('The computer is unavailable.');
     return null;
   });
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
