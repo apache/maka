@@ -33,7 +33,7 @@ import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
-import { C, captionTextStyle } from './ui';
+import { proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
@@ -252,6 +252,7 @@ export function ExternalAgentSection(props: {
 
 export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const draft = () => owner.editor()!;
   const canSave = () =>
     !owner.writeBlocked() &&
@@ -328,11 +329,20 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
                   }}
                 >
                   <View style={{ flexShrink: 0 }}>
-                    <Icon name="statusSuccess" size={14} color={C.success} />
+                    <Icon name="statusSuccess" size={14} color={theme().colors.success} />
                   </View>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      {
+                        fontSize: theme().typography.fontSizes.secondary,
+                        lineHeight: proportionalLineHeight(
+                          theme().typography.fontSizes.secondary,
+                          theme().terminal,
+                        ),
+                        color: theme().surfaces.group.foregrounds.secondary,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, userSelect: 'text' },
                     ]}
                   >

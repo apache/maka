@@ -32,7 +32,12 @@ import {
   SettingsSegmented,
 } from '../../../../products/maka/workbench/app/SettingsPage';
 import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
-import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { ChannelAccountActions, ChannelPairingsSections } from '../../../shared/ChannelSettingsKit';
 import type { TelegramChatScope } from '../contract.js';
 import type { TelegramTranslator } from './i18n';
@@ -75,25 +80,27 @@ export function telegramSettingsSearch(t: TelegramTranslator): SettingsSearchIte
   ];
 }
 
-function statusMeta(account: TelegramChannelAccount, t: TelegramTranslator) {
+function statusMeta(account: TelegramChannelAccount, t: TelegramTranslator, theme: ResolvedTheme) {
+  const groupFg = theme.surfaces.group.foregrounds;
+  const colors = theme.colors;
   if (!account.enabled) {
-    return { label: t('status.disabled'), color: C.muted };
+    return { label: t('status.disabled'), color: groupFg.muted };
   }
   switch (account.status) {
     case 'connected':
-      return { label: t('status.connected'), color: C.success };
+      return { label: t('status.connected'), color: colors.success };
     case 'connecting':
-      return { label: t('status.connecting'), color: C.secondary };
+      return { label: t('status.connecting'), color: groupFg.secondary };
     case 'reconnecting':
-      return { label: t('status.reconnecting'), color: C.warning };
+      return { label: t('status.reconnecting'), color: colors.warning };
     case 'session_expired':
-      return { label: t('status.sessionExpired'), color: C.danger };
+      return { label: t('status.sessionExpired'), color: colors.danger };
     case 'error':
-      return { label: t('status.error'), color: C.danger };
+      return { label: t('status.error'), color: colors.danger };
     default:
       return {
         label: account.credentialConfigured ? t('status.connecting') : t('status.awaitingToken'),
-        color: C.muted,
+        color: groupFg.muted,
       };
   }
 }
@@ -112,15 +119,16 @@ function statusDetailHint(account: TelegramChannelAccount, t: TelegramTranslator
 function probeMessage(
   probe: ProbeStatus | null,
   t: TelegramTranslator,
+  theme: ResolvedTheme,
 ): { text: string; color: string } {
-  if (!probe) return { text: '', color: C.muted };
+  if (!probe) return { text: '', color: theme.surfaces.group.foregrounds.muted };
   if (probe.kind === 'ok') {
     const label = probe.username
       ? t('probe.okUsername', { username: probe.username })
       : t('probe.okName', { name: probe.firstName || probe.botId });
-    return { text: label, color: C.success };
+    return { text: label, color: theme.colors.success };
   }
-  return { text: t(probe.messageKey), color: C.danger };
+  return { text: t(probe.messageKey), color: theme.colors.danger };
 }
 
 export function TelegramSettings(props: {
@@ -128,6 +136,11 @@ export function TelegramSettings(props: {
   store: TelegramSettingsStore;
   t: TelegramTranslator;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: theme().typography.fontSizes.secondary,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.secondary, theme().terminal),
+  });
   const { store, t } = props;
   store.mount();
   cleanup(() => store.unmount());
@@ -227,7 +240,7 @@ export function TelegramSettings(props: {
               <Each<TelegramChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
                 {(item) => {
                   const acc = () => item();
-                  const meta = () => statusMeta(acc(), t);
+                  const meta = () => statusMeta(acc(), t, theme());
                   const confirming = () => store.confirmRemoveId() === acc().id;
                   const prof = () => accountProfile(acc(), store.profiles());
                   const probe = () => store.accountProbes()[acc().id] ?? null;
@@ -270,8 +283,8 @@ export function TelegramSettings(props: {
                         <View class="flex-row items-center gap-2" style={{ flexWrap: 'wrap' }}>
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              fontWeight: fontWeights.medium,
+                              ...captionStyle(),
+                              fontWeight: FONT_WEIGHTS.medium,
                               color: meta().color,
                             }}
                           >
@@ -280,16 +293,16 @@ export function TelegramSettings(props: {
                           <If when={probe() !== null}>
                             <Text
                               style={{
-                                ...captionTextStyle,
-                                fontWeight: fontWeights.medium,
-                                color: probeMessage(probe(), t).color,
+                                ...captionStyle(),
+                                fontWeight: FONT_WEIGHTS.medium,
+                                color: probeMessage(probe(), t, theme()).color,
                               }}
                             >
-                              {probeMessage(probe(), t).text}
+                              {probeMessage(probe(), t, theme()).text}
                             </Text>
                           </If>
                           <If when={detailHint() !== null}>
-                            <Text style={{ ...captionTextStyle, color: C.warning }}>
+                            <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
                               {detailHint() ?? ''}
                             </Text>
                           </If>
@@ -393,12 +406,12 @@ export function TelegramSettings(props: {
                   <If when={store.formProbe() !== null}>
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: probeMessage(store.formProbe(), t).color,
+                        ...captionStyle(),
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: probeMessage(store.formProbe(), t, theme()).color,
                       }}
                     >
-                      {probeMessage(store.formProbe(), t).text}
+                      {probeMessage(store.formProbe(), t, theme()).text}
                     </Text>
                   </If>
                 }

@@ -41,7 +41,7 @@ import {
 } from './SettingsPage';
 import { capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopLeaseHost, type ActiveDesktopLease } from './desktopLeaseHost';
-import { C, captionTextStyle, fontWeights } from './ui';
+import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
@@ -66,6 +66,7 @@ function NotificationPermissionRow({
   owner: ReturnType<typeof createPermissionSettings>;
   onOpenSettings(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const row = createNotificationPermissionRow(owner, Notifications);
   effect(() => {
     // The page refreshes desktop status on mount, on focus and from its Refresh button.
@@ -88,10 +89,18 @@ function NotificationPermissionRow({
             <If when={!row.requestable()}>
               <Text
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
+                  fontSize: theme().typography.fontSizes.secondary,
+                  lineHeight: proportionalLineHeight(
+                    theme().typography.fontSizes.secondary,
+                    theme().terminal,
+                  ),
+                  fontWeight: FONT_WEIGHTS.medium,
                   color:
-                    row.status() === 'granted' ? C.success : row.blocked() ? C.warning : C.muted,
+                    row.status() === 'granted'
+                      ? theme().colors.success
+                      : row.blocked()
+                        ? theme().colors.warning
+                        : theme().surfaces.group.foregrounds.muted,
                 }}
               >
                 {tr(row.statusKey())}
@@ -141,6 +150,11 @@ export function SystemPermissionSettings({
       }),
     );
   }
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: theme().typography.fontSizes.secondary,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.secondary, theme().terminal),
+  });
   const copiedSubject = signal<Subject | null>(null);
   const autoCopyAppPath = signal(false);
   const autoCopyError = signal('');
@@ -273,7 +287,12 @@ export function SystemPermissionSettings({
             <If
               when={subject === 'host' && owner.nextStep() === grant && !value() && !pendingHost()}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.group.foregrounds.secondary,
+                }}
+              >
                 {tr('Open System Settings → Privacy & Security → {permission}.', {
                   permission: tr(names[grant]),
                 })}{' '}
@@ -281,7 +300,7 @@ export function SystemPermissionSettings({
               </Text>
             </If>
             <If when={pendingHost()}>
-              <Text style={{ ...captionTextStyle, color: C.warning }}>
+              <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
                 {tr(
                   owner.host()?.local ? 'permissionGuide.pending' : 'permissionGuide.pendingRemote',
                   { application: host()?.application ?? '' },
@@ -289,7 +308,7 @@ export function SystemPermissionSettings({
               </Text>
             </If>
             <If when={pendingDesktop()}>
-              <Text style={{ ...captionTextStyle, color: C.warning }}>
+              <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
                 {tr(
                   desktop()?.canRestart ? 'permissionGuide.restartHint' : 'permissionGuide.pending',
                   {
@@ -306,14 +325,14 @@ export function SystemPermissionSettings({
               <If when={!pending() && !file && (!local() || !requestable())}>
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    fontWeight: fontWeights.medium,
+                    ...captionStyle(),
+                    fontWeight: FONT_WEIGHTS.medium,
                     color:
                       value() === true || value() === 'granted'
-                        ? C.success
+                        ? theme().colors.success
                         : blocked()
-                          ? C.warning
-                          : C.muted,
+                          ? theme().colors.warning
+                          : theme().surfaces.group.foregrounds.muted,
                   }}
                 >
                   {tr(statusLabel(value()))}

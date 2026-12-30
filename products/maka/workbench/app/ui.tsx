@@ -747,7 +747,7 @@ export const DISCLOSURE_GAP = 8;
  * thinking, tool). The desktop gives them one value so their chevrons and
  * trailing states line up; the terminal keeps its own cell layout.
  */
-export const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
+const disclosureInset = (terminal: number) => (platform.idiom === 'terminal' ? terminal : 8);
 /**
  * Where a disclosure row's text starts, past its 16-point glyph and gap: the
  * text lane its expanded content shares. The terminal keeps each row's own
@@ -967,16 +967,16 @@ const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
 export const sidebarSelectedUsesSheet = () =>
   platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
+const depth = lookDepth(() => appearance.look());
+const { sheetElevation, fieldHighlight } = depth;
 export const {
   topHighlightStyle,
   floatingElevation,
   dialogElevation,
-  sheetElevation,
   raisedControlStyle,
   segmentedThumbStyle,
   sidebarSelectedRowStyle,
-  fieldHighlight,
-} = lookDepth(() => appearance.look());
+} = depth;
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
  * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
  * kept for state. */

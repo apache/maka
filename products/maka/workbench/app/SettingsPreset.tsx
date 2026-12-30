@@ -18,7 +18,12 @@
  */
 
 import { type JSX, Text, View } from 'nsh';
-import { Button, C, captionTextStyle, radius, textTooltip } from './ui';
+import {
+  Button,
+  proportionalLineHeight,
+  resolveThemeCornerRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function SettingsPresetGrid(props: { children: JSX.Element }) {
   return (
@@ -36,31 +41,64 @@ export function SettingsPreset(props: {
   onPress(): void;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
+  const outerRadius = () =>
+    theme().terminal ? 0 : resolveThemeCornerRadius(theme(), { kind: 'group' });
+  const innerRadius = () =>
+    theme().terminal
+      ? 0
+      : resolveThemeCornerRadius(theme(), { kind: 'concentric', outer: outerRadius(), inset: 4 });
+  const groupFg = () => theme().surfaces.group.foregrounds;
+  const labelSize = () => theme().typography.fontSizes.secondary;
   return (
     <Button
+      emphasis="quiet"
+      surface="group"
       accessibilityLabel={props.label}
-      tooltip={props.help ? textTooltip(() => props.help) : undefined}
+      tooltip={props.help}
       selected={props.selected}
       disabled={props.disabled}
       onPress={props.onPress}
-      style={{ width: 120, padding: 4, borderRadius: radius(10), gap: 6, alignItems: 'center' }}
+      style={{
+        width: 120,
+        paddingHorizontal: 4,
+        paddingVertical: 4,
+        borderRadius: outerRadius(),
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
     >
       <View
         style={{
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 6,
           width: 112,
-          height: 72,
-          borderRadius: radius(8),
-          overflow: 'hidden',
-          borderWidth: 2,
-          borderColor: props.selected ? C.accent : C.line,
           pointerEvents: 'none',
         }}
       >
-        {props.children}
+        <View
+          style={{
+            width: 112,
+            height: 72,
+            borderRadius: innerRadius(),
+            overflow: 'hidden',
+            borderWidth: 2,
+            borderColor: props.selected ? theme().colors.accent : theme().colors.line,
+          }}
+        >
+          {props.children}
+        </View>
+        <Text
+          style={{
+            fontSize: labelSize(),
+            lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
+            color: props.selected ? groupFg().text : groupFg().secondary,
+          }}
+        >
+          {props.label}
+        </Text>
       </View>
-      <Text style={{ ...captionTextStyle, color: props.selected ? C.text : C.secondary }}>
-        {props.label}
-      </Text>
     </Button>
   );
 }

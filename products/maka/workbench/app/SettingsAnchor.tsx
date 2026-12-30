@@ -19,7 +19,7 @@
 
 import { context, signal, effect, cleanup, View, type JSX, type ViewRef } from 'nsh';
 import type { ReadingPlace } from './readingPlace';
-import { C, radius } from './ui';
+import { resolveThemeCornerRadius, useResolvedTheme } from '@maka-agent/ui';
 
 export type AnchorRequest = { id: string; finish(): void };
 type AnchorContext = () => AnchorRequest | null;
@@ -54,6 +54,7 @@ export function SettingsAnchor(props: {
   onReveal?(): void;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const request = target();
   const ready = signal(false);
   const highlighted = signal(false);
@@ -94,8 +95,10 @@ export function SettingsAnchor(props: {
             left: 0,
             right: 0,
             borderWidth: 2,
-            borderColor: C.accent,
-            borderRadius: radius(6),
+            borderColor: theme().colors.accent,
+            borderRadius: theme().terminal
+              ? 0
+              : resolveThemeCornerRadius(theme(), { kind: 'tooltip' }),
             pointerEvents: 'none',
           }}
         />

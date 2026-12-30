@@ -34,7 +34,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { Button, C, PILL, radius, swatchFocusStyle } from '../../../products/maka/workbench/app/ui';
+import { Button, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -129,6 +129,7 @@ export function createSettings(): ScreenshotSettings {
 }
 
 function Swatches(props: { value: string; change(color: string): void }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ flexDirection: 'row', gap: 8 }}>
       <Each of={COLORS} key={(hex: string) => hex}>
@@ -136,21 +137,31 @@ function Swatches(props: { value: string; change(color: string): void }) {
           const hex = entry();
           return (
             <Button
-              surface="bare"
+              emphasis="bare"
+              surface="group"
               accessibilityLabel={hex}
               selected={props.value === hex}
               onPress={() => props.change(hex)}
               style={{
                 width: 20,
                 height: 20,
-                borderRadius: radius(PILL),
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
                 borderWidth: 2,
-                borderColor: props.value === hex ? C.text : C.line,
+                borderColor: props.value === hex ? theme().colors.text : theme().colors.line,
                 backgroundColor: hex,
               }}
-              hoverStyle={{ borderColor: C.text }}
-              activeStyle={{ borderColor: C.text }}
-              focusStyle={swatchFocusStyle()}
+              hoverStyle={{ borderColor: theme().colors.text }}
+              activeStyle={{ borderColor: theme().colors.text }}
+              focusVisibleStyle={
+                theme().terminal
+                  ? { borderColor: theme().colors.accent }
+                  : {
+                      outlineWidth: 2,
+                      outlineStyle: 'solid',
+                      outlineColor: theme().states.focusRing,
+                      outlineOffset: 2,
+                    }
+              }
             />
           );
         }}

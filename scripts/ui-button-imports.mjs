@@ -19,7 +19,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { transformSync } from 'esbuild';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -38,6 +38,43 @@ const ALLOWED = new Set([
   'plugins/shared/MirrorBrowser.tsx',
   'plugins/shared/ServerEnrollmentForm.tsx',
 ]);
+
+/**
+ * Ratchet allowlist for Workbench Settings files still awaiting Wave 2+ migration off
+ * legacy `products/maka/workbench/app/ui.tsx`. Every migrated file (and every new Settings
+ * or plugin settings file) must import from `@maka-agent/ui` instead.
+ *
+ * Wave 1 (PR 5) reduced Settings legacy `ui.tsx` consumers from 31 (9 plugin + 22 workbench)
+ * down to 10 workbench-only files (0 plugin settings files allowed).
+ */
+export const LEGACY_SETTINGS_UI_ALLOWED = new Set([
+  'products/maka/workbench/app/ComposerToolbarSettings.tsx',
+  'products/maka/workbench/app/GeneralSettings.tsx',
+  'products/maka/workbench/app/ImportSettings.tsx',
+  'products/maka/workbench/app/ModelSettings.tsx',
+  'products/maka/workbench/app/RemoteAccessSettings.tsx',
+  'products/maka/workbench/app/RoleSettings.tsx',
+  'products/maka/workbench/app/SettingsField.tsx',
+  'products/maka/workbench/app/SettingsPage.tsx',
+  'products/maka/workbench/app/StorageSettings.tsx',
+  'products/maka/workbench/app/TrayMenuSettings.tsx',
+]);
+
+const LEGACY_UI_CANONICAL_PATH = 'products/maka/workbench/app/ui';
+const PLUGIN_SETTINGS_RE = /^plugins\/(?:.+\/)?(?:[Ss]ettings|ChannelSettingsKit)\.tsx$/u;
+const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
+const MIGRATED_PLUGIN_UI_FILES = new Set([
+  'plugins/application/stage-browser/ui/BrowserToolCard.tsx',
+]);
+
+/** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
+export function isLegacyUiGuardedFile(relPath) {
+  return (
+    PLUGIN_SETTINGS_RE.test(relPath) ||
+    WORKBENCH_SETTINGS_RE.test(relPath) ||
+    MIGRATED_PLUGIN_UI_FILES.has(relPath)
+  );
+}
 
 function walk(dir, files = []) {
   if (!existsSync(dir)) return files;
@@ -60,16 +97,23 @@ function walk(dir, files = []) {
 const EMITTED_IMPORT_RE =
   /^import\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*"nsh\/base";$/gmu;
 
-/** Returns true if the source has a value `import` declaration pulling `Button` from `nsh/base`. */
-export function hasBareButtonImport(source, loader = 'tsx') {
-  const { code } = transformSync(source, {
+// Matches any emitted top-level import statement (named, default, namespace, or side-effect).
+const EMITTED_ANY_IMPORT_RE = /^import\s+(?:[^;]+?\s+from\s+)?"([^"]+)";$/gmu;
+
+function transformImports(source, loader = 'tsx') {
+  return transformSync(source, {
     loader,
     format: 'esm',
     jsx: 'transform',
     legalComments: 'none',
     supported: { 'template-literal': false },
     tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
-  });
+  }).code;
+}
+
+/** Returns true if the source has a value `import` declaration pulling `Button` from `nsh/base`. */
+export function hasBareButtonImport(source, loader = 'tsx') {
+  const code = transformImports(source, loader);
   for (const match of code.matchAll(EMITTED_IMPORT_RE)) {
     for (const specifier of match[1].split(',')) {
       const imported = specifier
@@ -79,6 +123,21 @@ export function hasBareButtonImport(source, loader = 'tsx') {
         .replace(/^['"]|['"]$/gu, '');
       if (imported === 'Button') return true;
     }
+  }
+  return false;
+}
+
+/** Returns true if `source` at `relPath` imports legacy `products/maka/workbench/app/ui(.tsx)`. */
+export function hasLegacyWorkbenchUiImport(source, relPath, loader = 'tsx') {
+  const code = transformImports(source, loader);
+  const fileDir = dirname(resolve('/', relPath));
+  for (const match of code.matchAll(EMITTED_ANY_IMPORT_RE)) {
+    const specifier = match[1];
+    if (!specifier.startsWith('.')) continue;
+    const resolved = relative('/', resolve(fileDir, specifier))
+      .replace(/\\/gu, '/')
+      .replace(/\.(?:tsx|ts|jsx|js)$/u, '');
+    if (resolved === LEGACY_UI_CANONICAL_PATH) return true;
   }
   return false;
 }
@@ -97,8 +156,40 @@ export function findViolations(repoRoot = root) {
   return violations;
 }
 
+export function findLegacyUiViolations(repoRoot = root) {
+  const violations = [];
+  for (const dir of SCAN_DIRS) {
+    for (const file of walk(join(repoRoot, dir))) {
+      const rel = relative(repoRoot, file).replace(/\\/gu, '/');
+      if (!isLegacyUiGuardedFile(rel) || LEGACY_SETTINGS_UI_ALLOWED.has(rel)) continue;
+      const source = readFileSync(file, 'utf8');
+      const loader = file.endsWith('.tsx') ? 'tsx' : 'ts';
+      if (hasLegacyWorkbenchUiImport(source, rel, loader)) violations.push(rel);
+    }
+  }
+  return violations;
+}
+
+/** Returns allowlisted files that no longer import legacy `ui.tsx` (or no longer exist) so the ratchet tightens. */
+export function findStaleLegacyAllowlistEntries(repoRoot = root) {
+  const stale = [];
+  for (const rel of LEGACY_SETTINGS_UI_ALLOWED) {
+    const full = join(repoRoot, rel);
+    if (!existsSync(full)) {
+      stale.push(rel);
+      continue;
+    }
+    const source = readFileSync(full, 'utf8');
+    const loader = rel.endsWith('.tsx') ? 'tsx' : 'ts';
+    if (!hasLegacyWorkbenchUiImport(source, rel, loader)) stale.push(rel);
+  }
+  return stale;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const violations = findViolations();
+  const legacyViolations = findLegacyUiViolations();
+  const staleEntries = findStaleLegacyAllowlistEntries();
   if (violations.length > 0) {
     console.error(
       [
@@ -107,6 +198,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         'Import `Button` from `@maka-agent/ui` (or `products/maka/workbench/app/ui.tsx` / `products/maka/mobile-core/app/ui`).',
       ].join('\n'),
     );
+  }
+  if (legacyViolations.length > 0) {
+    console.error(
+      [
+        'Legacy `products/maka/workbench/app/ui.tsx` imports are forbidden in migrated Settings and plugin settings files:',
+        ...legacyViolations.map((file) => `  - ${file}`),
+        'Import primitives, patterns, and theme hooks (`useResolvedTheme`, `Button`, `IconButton`, `Menu`, `Popover`, `Pill`, etc.) from `@maka-agent/ui` (see `skills/maka-design/SKILL.md`).',
+      ].join('\n'),
+    );
+  }
+  if (staleEntries.length > 0) {
+    console.error(
+      [
+        'Stale entries in `LEGACY_SETTINGS_UI_ALLOWED` no longer import legacy `ui.tsx` — remove them to tighten the migration ratchet:',
+        ...staleEntries.map((file) => `  - ${file}`),
+      ].join('\n'),
+    );
+  }
+  if (violations.length > 0 || legacyViolations.length > 0 || staleEntries.length > 0) {
     process.exit(1);
   }
 }

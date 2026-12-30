@@ -20,7 +20,17 @@
 import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
-import { cleanup, computed, signal, Text, untracked, View, type JSX, type Signal } from 'nsh';
+import {
+  cleanup,
+  computed,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import {
   SettingsBody,
   SettingsDiscard,
@@ -32,7 +42,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { SettingsEditor, SettingsField } from '../../../products/maka/workbench/app/SettingsField';
 import { tr } from '../../../products/maka/workbench/app/locale';
-import { C, compact, fontSizes, fontWeights } from '../../../products/maka/workbench/app/ui';
+import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
@@ -77,6 +87,8 @@ function Section(props: {
   draft: Signal<LibraryDraft | null>;
 }): JSX.Element {
   const { library, draft, section } = props;
+  const theme = () => useResolvedTheme();
+  const isCompact = () => windowSize().height < 480;
   const armed = signal<string | null>(null);
   const items = computed(() =>
     (library.items() ?? []).filter((item) => item.kind === section.kind),
@@ -181,14 +193,14 @@ function Section(props: {
             <View style={{ gap: 8 }}>
               <Text
                 style={{
-                  color: C.secondary,
-                  fontSize: fontSizes.secondary,
-                  fontWeight: fontWeights.medium,
+                  color: theme().surfaces.group.foregrounds.secondary,
+                  fontSize: theme().typography.fontSizes.secondary,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {section.value()}
               </Text>
-              <View style={{ height: compact() ? 96 : 120 }}>
+              <View style={{ height: isCompact() ? 96 : 120 }}>
                 <SettingsEditor
                   label={section.value()}
                   value={draft()!.value}
@@ -224,6 +236,7 @@ export function LibrarySettings(props: {
   input: SettingsPageInput | undefined;
 }) {
   const { library } = props;
+  const theme = () => useResolvedTheme();
   const pendingEditId = library.takePendingEdit(props.kind);
   const initialItem =
     pendingEditId === null
@@ -317,9 +330,12 @@ export function LibrarySettings(props: {
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  fontSize: fontSizes.small,
-                  lineHeight: 18,
-                  color: C.danger,
+                  fontSize: theme().typography.fontSizes.small,
+                  lineHeight: proportionalLineHeight(
+                    theme().typography.fontSizes.small,
+                    theme().terminal,
+                  ),
+                  color: theme().colors.danger,
                   userSelect: 'text',
                 }}
               >

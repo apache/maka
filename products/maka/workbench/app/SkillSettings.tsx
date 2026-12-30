@@ -40,7 +40,7 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { C, fontSizes, captionTextStyle } from './ui';
+import { proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 
 export function SkillSettings(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
@@ -64,6 +64,7 @@ export function SkillSettings(props: { owner: SkillSettingsOwner }) {
 
 function Library(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const disabled = () => owner.busy() || owner.loading();
   return (
     <SettingsBody>
@@ -89,7 +90,16 @@ function Library(props: { owner: SkillSettingsOwner }) {
                   tone={entry().shadowedBy || !entry().preference.enabled ? 'muted' : undefined}
                   trailing={
                     <If when={entry().shadowedBy || !entry().preference.enabled}>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          fontSize: theme().typography.fontSizes.secondary,
+                          lineHeight: proportionalLineHeight(
+                            theme().typography.fontSizes.secondary,
+                            theme().terminal,
+                          ),
+                          color: theme().surfaces.group.foregrounds.muted,
+                        }}
+                      >
                         {entry().shadowedBy ? tr('Overridden') : tr('Disabled')}
                       </Text>
                     </If>
@@ -130,6 +140,7 @@ function Library(props: { owner: SkillSettingsOwner }) {
 
 function Detail(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const disabled = () => owner.busy() || owner.loading();
   return (
     <If
@@ -225,9 +236,12 @@ function Detail(props: { owner: SkillSettingsOwner }) {
                     style={[
                       {
                         fontFamily: 'monospace',
-                        fontSize: fontSizes.secondary,
-                        lineHeight: platform.idiom === 'terminal' ? 16 : 20,
-                        color: C.text,
+                        fontSize: theme().typography.fontSizes.secondary,
+                        lineHeight: proportionalLineHeight(
+                          theme().typography.fontSizes.secondary,
+                          theme().terminal,
+                        ),
+                        color: theme().surfaces.group.foregrounds.text,
                       },
                       { userSelect: 'text' },
                     ]}
