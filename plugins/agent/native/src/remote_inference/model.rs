@@ -317,6 +317,15 @@ pub(crate) async fn generate_remote_image(
     }
 }
 
+/// Provider-side session of a remote request: conversations of one peer must
+/// not share it.
+fn provider_session(isolation_key: &str, conversation_id: Option<uuid::Uuid>) -> String {
+    match conversation_id {
+        Some(id) => format!("remote:{isolation_key}:{id}"),
+        None => format!("remote:{isolation_key}"),
+    }
+}
+
 async fn execute_remote_model(
     router: Arc<dyn RootRouter>,
     dispatch: RemoteModelDispatch,
@@ -816,7 +825,7 @@ pub(crate) async fn handle_model_stream(
                 owner.credentials_clone(),
                 selection,
                 None,
-                format!("remote:{isolation_key}"),
+                provider_session(&isolation_key, conversation_id),
                 owner.source_revision_clone(),
             )
             .await
@@ -1587,4 +1596,23 @@ async fn materialize_prompt_messages(
         messages.push(msg);
     }
     Ok((messages, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_session;
+
+    #[test]
+    fn provider_session_separates_conversations_of_one_peer() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(a))
+        );
+        assert_ne!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(b))
+        );
+        assert_eq!(provider_session("root", None), "remote:root");
+    }
 }
