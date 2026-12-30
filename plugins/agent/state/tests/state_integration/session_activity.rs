@@ -1625,3 +1625,130 @@ async fn steering_interrupt_preserves_pending_completion_for_followup_admission(
 
     root.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn remote_answer_page_includes_current_run_but_publishes_in_admission_order() {
+    use maka_agent_state::cross_root::{PendingAnswers, WorkRoute, WorkTarget};
+    use maka_event_log::{
+        StoreError,
+        writeback::{Notification, Prepared, Statement},
+    };
+
+    struct Register(WorkTarget);
+    impl Statement for Register {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+            let target = &self.0;
+            WorkRoute {
+                root: target.root.clone(),
+                manager: target.manager.clone(),
+                binding_id: target.binding_id,
+                adopted: false,
+                version: 0,
+                queue_revision: 0,
+                snapshot_digest: String::new(),
+                finished: None,
+            }
+            .bind(db, &target.owner, &target.session, Uuid::new_v4())?;
+            for i in 1..=7 {
+                target.watch_answer(db, Uuid::from_u128(i), &format!("m_{i}"))?;
+            }
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(_: ()) {}
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let session = "s_remote";
+    root.create_session(session, session, &json!({"title":session}), 100)
+        .await
+        .unwrap();
+    let owner: RunOwner =
+        serde_json::from_value(json!({"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]}))
+            .unwrap();
+    let binding_id = Uuid::new_v4();
+    let writer = root.data_writer().unwrap();
+    writer
+        .write(Register(WorkTarget {
+            owner: owner.clone(),
+            session: session.into(),
+            root: "a".repeat(64),
+            manager: "s_baka".into(),
+            binding_id,
+        }))
+        .await
+        .unwrap();
+    let mut current = None;
+    for i in 1..=7 {
+        let message_id = format!("m_{i}");
+        let (spec, input) = material(
+            &owner,
+            session,
+            Trigger::Message {
+                message_id: message_id.clone(),
+            },
+        );
+        enqueue(
+            &store,
+            spec.clone(),
+            input.clone(),
+            &message_id,
+            (None, Placement::Followup),
+        )
+        .await;
+        if i == 7 {
+            break;
+        }
+        let revision = store.queue().revision(session.into()).await.unwrap();
+        let admission =
+            Admission::new(spec, UnixMillis(1000 + i * 2), vec![input]).with_queue(Consume {
+                session: session.into(),
+                requests: vec![RequestId(message_id)],
+                expected_revision: revision,
+            });
+        let run = admission.run();
+        store.admit(admission).await.unwrap();
+        let claim = store.claim(run).await.unwrap();
+        let view = store.frontier(run).await.unwrap();
+        store
+            .append(
+                &claim,
+                (&view).into(),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(1001 + i * 2),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+        current = Some(run);
+    }
+    let page = async |current, limit| {
+        writer
+            .query(PendingAnswers {
+                owner: owner.clone(),
+                session: session.into(),
+                binding_id,
+                current,
+                limit,
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(d, _)| d.message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page(current, 4).await, ["m_1", "m_2", "m_3", "m_6"]);
+    assert_eq!(page(None, 4).await, ["m_1", "m_2", "m_3", "m_4"]);
+    assert_eq!(page(None, 10).await.len(), 6);
+    root.close().await.unwrap();
+}

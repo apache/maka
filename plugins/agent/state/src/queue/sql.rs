@@ -1452,7 +1452,7 @@ pub(super) fn entry_enqueued_at(
     .optional()?
     .map(UnixMillis))
 }
-pub(super) fn resolve(
+pub(crate) fn resolve(
     c: &Connection,
     session: &str,
     message: &str,

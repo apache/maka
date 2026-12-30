@@ -36,8 +36,8 @@ mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
     delivered_user_preview, migrate_memory_admissions, read as read_queue,
-    rebuild as rebuild_session, rebuild_queue_projections, release_steering, stop_completions,
-    stop_queue,
+    rebuild as rebuild_session, rebuild_queue_projections, release_steering, resolve,
+    stop_completions, stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
 

@@ -508,6 +508,10 @@ impl Owner {
                 owner: self.run_owner(),
                 session: session.to_owned(),
                 binding_id: route.binding_id,
+                current: snapshot
+                    .run
+                    .filter(|run| snapshot.terminal.is_some() && Some(*run) != route.finished),
+                limit: super::MAX_WORKER_ANSWERS,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -516,14 +520,8 @@ impl Owner {
             return Ok((settled, Vec::new()));
         }
         let mut dispatches = Vec::new();
-        for dispatch in pending {
-            match self
-                .durable
-                .queue()
-                .resolve_message(session.into(), dispatch.message.clone())
-                .await
-                .map_err(|e| e.to_string())?
-            {
+        for (dispatch, resolution) in pending {
+            match resolution {
                 MessageResolution::Delivered { run, shared } => {
                     dispatches.push((run, shared, dispatch))
                 }
@@ -540,9 +538,6 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?;
         let mut answers = Vec::new();
-        // The current terminal snapshot and its answer must arrive in the same version,
-        // even if recovery finds several older completions for this worker.
-        dispatches.sort_by_key(|(run, _, _)| Some(*run) != snapshot.run);
         for (run, shared, dispatch) in dispatches {
             let Some(end) = states.get(&run).and_then(|s| s.terminal.as_ref()) else {
                 continue;
@@ -576,9 +571,6 @@ impl Owner {
                 run_id: run,
                 outcome,
             });
-            if answers.len() >= super::MAX_WORKER_ANSWERS {
-                break;
-            }
         }
         Ok((settled, answers))
     }
@@ -624,7 +616,7 @@ impl Owner {
                 continue;
             }
             route.queue_revision = queue_revision;
-            let drain = answers.len() >= super::MAX_WORKER_ANSWERS;
+            let drain = settled.len() >= super::MAX_WORKER_ANSWERS;
             if digest != route.snapshot_digest || user_preview.is_some() || !settled.is_empty() {
                 if let (Some(run), Some(terminal)) = (snapshot.run, &snapshot.terminal)
                     && route.finished != Some(run)
