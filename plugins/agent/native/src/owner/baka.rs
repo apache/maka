@@ -3563,7 +3563,7 @@ mod prompt_tests {
         let send = baka_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
         assert!(
             send.contains(
-                "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
+                "；群组里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
             )
         );
         for prompt in [create, send] {

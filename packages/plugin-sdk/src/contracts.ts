@@ -58705,6 +58705,12 @@ export const contracts: {
                     type: ['string', 'null'],
                     default: null,
                   },
+                  room: {
+                    description:
+                      'When true, list Room message schedules instead of ordinary automations.',
+                    type: ['boolean', 'null'],
+                    default: null,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind'],
@@ -79294,6 +79300,12 @@ export const contracts: {
                   },
                   sessionId: {
                     type: ['string', 'null'],
+                    default: null,
+                  },
+                  room: {
+                    description:
+                      'When true, list Room message schedules instead of ordinary automations.',
+                    type: ['boolean', 'null'],
                     default: null,
                   },
                 },

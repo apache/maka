@@ -170,7 +170,14 @@ import {
   RoomInspectorPane,
   RoomMembersModal,
   RoomWorkingFooter,
+  type RoomInspectorTab,
 } from './RoomPanels';
+import {
+  RoomScheduleEditorModal,
+  RoomSchedulesDialog,
+  useRoomScheduleCount,
+  useRoomSchedules,
+} from './RoomSchedules';
 
 import { CreateRoomSpaceSelector, RoomSpacesModal, RoomSpaceStage } from './RoomSpacePicker';
 import {
@@ -1990,6 +1997,9 @@ export function RoomTimeline(props: {
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const guest = props.guest;
+  const canManageSchedules = () => !guest && Boolean(props.localOwner);
+  const scheduleEditor = signal<{ taskId: string | null } | null>(null);
+  const schedulesDialog = signal(false);
   const own = (message: AgentRoomMessage) => isOwnRoomMessage(message, guest?.membershipId);
   const visitMessage = (message: AgentRoomMessage): RoomVisitMessage => ({
     id: message.id,
@@ -2109,7 +2119,7 @@ export function RoomTimeline(props: {
   const viewer = signal<ImagePreview | null>(null);
   const membersOpen = signal(false);
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
-  const inspectorTab = signal<'members' | 'pinned' | 'connection'>('members');
+  const inspectorTab = signal<RoomInspectorTab>('members');
   const canDockInspector = () =>
     Boolean(props.browser) &&
     platform.idiom !== 'terminal' &&
@@ -2118,6 +2128,18 @@ export function RoomTimeline(props: {
     !props.browser?.().previewDocked &&
     windowSize().width >= 960;
   const showInspector = () => canDockInspector() && !pluginSpaceActive() && inspectorOpen();
+  const schedulePanelVisible = () =>
+    schedulesDialog() || (showInspector() && inspectorTab() === 'scheduled');
+  const roomSchedules = useRoomSchedules(
+    props.host,
+    () => props.sessionId,
+    () => canManageSchedules() && props.visible() && schedulePanelVisible(),
+  );
+  const roomScheduleCount = useRoomScheduleCount(
+    props.host,
+    () => props.sessionId,
+    () => canManageSchedules() && props.visible(),
+  );
   const editingTopic = signal(false);
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
@@ -3569,8 +3591,33 @@ export function RoomTimeline(props: {
 
   const dayLabelOf = (at: number) => dayLabel(at);
 
+  const scheduledCount = () => roomScheduleCount();
+  const openScheduledPanel = () => {
+    if (!canManageSchedules()) return;
+    if (canDockInspector() && !pluginSpaceActive()) {
+      inspectorTab.set('scheduled');
+      setInspectorOpen(true);
+    } else {
+      schedulesDialog.set(true);
+    }
+  };
+  const openScheduleEditor = (taskId: string | null) => {
+    if (!canManageSchedules()) return;
+    schedulesDialog.set(false);
+    scheduleEditor.set({ taskId });
+  };
   const roomMenuExtras = () => (
     <>
+      <If when={canManageSchedules()}>
+        <RoomMenuItem
+          label={
+            scheduledCount() > 0
+              ? tr('Scheduled messages ({count})', { count: scheduledCount() })
+              : tr('Scheduled messages')
+          }
+          select={openScheduledPanel}
+        />
+      </If>
       <If when={!guest}>
         <RoomMenuItem
           label={tr('Edit room topic')}
@@ -4311,6 +4358,7 @@ export function RoomTimeline(props: {
                 tab={inspectorTab}
                 onSelectTab={(next) => inspectorTab.set(next)}
                 sessionId={props.sessionId}
+                host={props.host}
                 members={members}
                 pinned={pinnedMessages}
                 inspecting={inspectedMemberId}
@@ -4319,6 +4367,13 @@ export function RoomTimeline(props: {
                 onOpenMembers={() => membersOpen.set(true)}
                 onJump={(id) => void focusMessage(id)}
                 onUnpin={(id) => togglePin(id, false)}
+                scheduled={canManageSchedules() ? roomSchedules.tasks : undefined}
+                scheduledCount={canManageSchedules() ? roomScheduleCount : undefined}
+                scheduledLoading={roomSchedules.loading}
+                scheduledError={roomSchedules.error}
+                onRetrySchedules={roomSchedules.retry}
+                onNewSchedule={() => openScheduleEditor(null)}
+                onEditSchedule={(taskId) => openScheduleEditor(taskId)}
               />
             </Presence>
           </View>
@@ -4340,6 +4395,32 @@ export function RoomTimeline(props: {
         onUpdateLayout={updateRoomLayout}
         onRefreshInstalled={refreshDetailInstalledSpaces}
       />
+
+      <RoomSchedulesDialog
+        open={() => props.visible() && schedulesDialog()}
+        host={props.host}
+        tasks={roomSchedules.tasks}
+        loading={roomSchedules.loading}
+        error={roomSchedules.error}
+        onRetry={roomSchedules.retry}
+        onNew={() => openScheduleEditor(null)}
+        onEdit={(taskId) => openScheduleEditor(taskId)}
+        onClose={() => schedulesDialog.set(false)}
+      />
+
+      <If when={props.visible() && Boolean(scheduleEditor())}>
+        <RoomScheduleEditorModal
+          open={() => Boolean(props.visible() && scheduleEditor())}
+          host={props.host}
+          sessionId={props.sessionId}
+          roomTitle={() => props.title?.() ?? ''}
+          members={members}
+          name={name}
+          taskId={() => scheduleEditor()?.taskId ?? null}
+          onClose={() => scheduleEditor.set(null)}
+          onSaved={() => scheduleEditor.set(null)}
+        />
+      </If>
 
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
