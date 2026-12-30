@@ -84,6 +84,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/baka-choice-pill.tsx",
     "products/maka/workbench/tests/fixtures/baka-workbench.tsx",
     "products/maka/workbench/tests/fixtures/memory-tool-cards.tsx",
+    "products/maka/workbench/tests/fixtures/runtime-snapshot-tool-cards.tsx",
     "products/maka/workbench/tests/fixtures/composer-todo-bar.tsx",
     "products/maka/workbench/tests/fixtures/baka-root-quick-terminal.tsx",
     "products/maka/workbench/tests/fixtures/panel-toggle-symmetry.tsx",
