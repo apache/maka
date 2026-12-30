@@ -376,6 +376,7 @@ impl Owner {
             incognito,
             parent_session_id,
             home_room: None,
+            schedule_id: None,
             backend,
             applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,

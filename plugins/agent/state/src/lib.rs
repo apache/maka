@@ -35,6 +35,7 @@ mod migrate_v101;
 mod migrate_v115;
 mod migrate_v118;
 mod migrate_v121;
+mod migrate_v124;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -753,6 +754,12 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room default responder",
         include_str!("../migrations/0123_room_default_responder.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        124,
+        "record the schedule that opened a conversation",
+        include_str!("../migrations/0124_session_schedule_origin.sql"),
+    )
+    .with_data(migrate_v124::migrate),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

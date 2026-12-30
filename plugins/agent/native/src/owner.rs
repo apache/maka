@@ -1726,6 +1726,7 @@ impl Owner {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
                 home_room: input.home_room.clone(),
+                schedule_id: None,
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,

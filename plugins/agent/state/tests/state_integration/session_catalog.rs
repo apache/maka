@@ -1565,25 +1565,17 @@ async fn a_list_can_leave_out_the_conversations_a_schedule_started() {
     let (root, _store, owner) = open_test_root(dir.path()).await;
     let catalog =
         SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
-    let check = format!("s_{:032x}", 1);
-    let worker = format!("s_{:032x}", 2);
+    let (check, worker) = ("s_check".to_owned(), "s_worker".to_owned());
     create_session(&root, "s_baka", "Baka", 1, None).await;
-    create_session(&root, &check, "Patrol", 2, Some("s_baka")).await;
+    root.create_session(
+        &check,
+        "fp-check",
+        &json!({"title": "Patrol", "parentSessionId": "s_baka", "scheduleId": "task-1"}),
+        2,
+    )
+    .await
+    .unwrap();
     create_session(&root, &worker, "Worker", 3, Some("s_baka")).await;
-    {
-        let c = rusqlite::Connection::open(dir.path().join("root/runtime-rust.sqlite")).unwrap();
-        let owner = serde_json::to_string(&owner).unwrap();
-        // A schedule also wakes the worker later; that does not make it a check.
-        for (session, request) in [(&check, &check[2..]), (&worker, "ffffffff")] {
-            c.execute(
-                "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,entry_json)
-                 VALUES(?1,?2,?2,?3,1,'next_turn','delivered',
-                        '{\"request\":{\"spec\":{\"trigger\":{\"kind\":\"schedule\",\"schedule_id\":\"task-1\"}}}}')",
-                rusqlite::params![session, format!("{request}{}", "0".repeat(32)), owner],
-            )
-            .unwrap();
-        }
-    }
     let children = || CatalogScope::Owned {
         id_prefix: "s_".into(),
         selection: maka_event_log::sessions::CatalogSelection::Children("s_baka".into()),

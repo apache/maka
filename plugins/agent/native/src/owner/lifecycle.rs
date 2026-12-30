@@ -1353,6 +1353,131 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_conversation_keeps_held_messages_through_archive_and_restore() {
+        use crate::owner::settings_test_support::{last_user, tool_call, tools_after_last_user};
+        use maka_event_log::connection::Query;
+        use serde_json::{Value, json};
+
+        let target = Arc::new(std::sync::OnceLock::<String>::new());
+        let peer_target = target.clone();
+        let read_report = Arc::new(tokio::sync::Notify::new());
+        let reported = read_report.clone();
+        let mock = mock_ai(Arc::new(Script::default()), move |_, request, n| {
+            let target = peer_target.get().cloned();
+            let reported = reported.clone();
+            async move {
+                if last_user(&request).contains("long job") {
+                    std::future::pending::<()>().await;
+                }
+                if last_user(&request).contains("tell the other one")
+                    && tools_after_last_user(&request) == 0
+                {
+                    return tool_call(
+                        format!("send-{n}"),
+                        "SessionSend",
+                        json!({"sessionId": target.unwrap(), "message": "peer report"}),
+                    );
+                }
+                if serde_json::to_string(&request.messages)
+                    .unwrap()
+                    .contains("peer report")
+                    && !last_user(&request).contains("tell the other one")
+                {
+                    reported.notify_one();
+                }
+                reply("ok")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let stopped = fx.create_session_with_tools("Stopped", &[]).await;
+        target.set(stopped.clone()).unwrap();
+        let peer = fx.create_session_with_tools("Peer", &["SessionSend"]).await;
+        let entries =
+            async || fx.query("queue", json!({"sessionId": stopped})).await["entries"].clone();
+        let stop_with_held_input = async || {
+            let sent = fx.send(&stopped, json!("long job")).await;
+            let work = json!({
+                "sessionId": stopped,
+                "target": {"kind": "message", "messageId": sent["messageId"]}
+            });
+            let state = async || fx.query("work", work.clone()).await["execution"].clone();
+            wait_for("the run", async || {
+                state().await["state"]["kind"] == "running"
+            })
+            .await;
+            let run = state().await["runId"].clone();
+            fx.mutate("stop", json!({"sessionId": stopped, "runId": run}))
+                .await;
+            wait_for("the stop", async || {
+                state().await["state"]["kind"] == "cancelled"
+                    && fx.query("observe", json!({"sessionId": stopped})).await["run"].is_null()
+            })
+            .await;
+            let sent = fx.send(&peer, json!("tell the other one")).await;
+            fx.wait_done(&peer, &sent).await;
+            fx.wait_idle(&peer).await;
+            let held = entries().await;
+            assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
+            assert_eq!(held[0]["kind"], "held", "{held}");
+            held
+        };
+        let change = async |action: &str| {
+            let revision = fx.owner.session(&stopped).await.unwrap().revision;
+            fx.mutate(
+                "changeSession",
+                json!({"sessionId": stopped, "expectedRevision": revision, "action": action}),
+            )
+            .await
+        };
+
+        let held = stop_with_held_input().await;
+        let archived = change("archive").await;
+        assert_eq!(archived["kind"], "changed", "{archived}");
+        assert!(fx.owner.session(&stopped).await.unwrap().archived);
+        let restored = change("restore").await;
+        assert_eq!(restored["kind"], "changed", "{restored}");
+        assert_eq!(entries().await, held);
+        let sent = fx.send(&stopped, json!("carry on")).await;
+        fx.wait_done(&stopped, &sent).await;
+        fx.wait_idle(&stopped).await;
+        tokio::time::timeout(Duration::from_secs(5), read_report.notified())
+            .await
+            .expect("the next run reads the held message");
+        assert_eq!(entries().await, json!([]));
+
+        stop_with_held_input().await;
+        assert_eq!(change("archive").await["kind"], "changed");
+        let removed = change("remove").await;
+        assert_eq!(removed["kind"], "removed", "{removed}");
+        assert!(
+            fx.owner
+                .store
+                .get_session::<Value>(&stopped)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        struct QueuedItems(String);
+        impl Query for QueuedItems {
+            type Output = i64;
+            fn execute(self, db: &rusqlite::Connection) -> Result<i64, StoreError> {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM agent_queue_items WHERE session = ?1",
+                    [&self.0],
+                    |row| row.get(0),
+                )?)
+            }
+        }
+        let data = fx.owner.store.data_writer().unwrap();
+        wait_for("removal to clear the queue", async || {
+            data.query(QueuedItems(stopped.clone())).await.unwrap() == 0
+        })
+        .await;
+        fx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn room_lifecycle_only_retires_exclusive_home_agents() {
         use serde_json::{Value, json};
 
