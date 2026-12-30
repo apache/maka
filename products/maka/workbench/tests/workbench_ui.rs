@@ -76,6 +76,8 @@ mod pdf_viewer;
 mod permission_settings_copy_path;
 #[path = "workbench_ui/plugin_hot_swap.rs"]
 mod plugin_hot_swap;
+#[path = "workbench_ui/project_mcp_consent.rs"]
+mod project_mcp_consent;
 #[path = "workbench_ui/prompt_dialogs.rs"]
 mod prompt_dialogs;
 #[path = "workbench_ui/quick_launcher_split_layout.rs"]

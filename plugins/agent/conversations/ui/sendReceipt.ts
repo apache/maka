@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentBackendPreference,
   AgentSendResult,
   QuoteRef,
   Receipt,
@@ -25,6 +26,32 @@ import type {
 import { sameValue } from '../../../shared/value.ts';
 import { messageBytes } from '../../../../products/maka/workbench/app/history.ts';
 import { message, type UiText } from '../../../../products/maka/workbench/app/text-value.ts';
+
+export function sendRequiresProjectMcpCheck(
+  selection: { backend?: AgentBackendPreference },
+  options?: { isBaka?: boolean; readOnly?: boolean },
+): boolean {
+  if (options?.isBaka || options?.readOnly) return false;
+  const backend = selection.backend;
+  if (!backend) return true;
+  if (backend.kind === 'model') return true;
+  return backend.kind === 'executor' && backend.selection.executor === 'external';
+}
+
+export function shouldProbeProjectMcpOnAuthorityWait(input: {
+  state: { kind: string; authorityUnavailable?: boolean } | null | undefined;
+  workspaceUnavailable: boolean;
+  isBaka: boolean;
+  access: string | null | undefined;
+}): boolean {
+  return (
+    input.state?.kind === 'waiting' &&
+    input.state.authorityUnavailable === true &&
+    !input.workspaceUnavailable &&
+    !input.isBaka &&
+    input.access !== 'read_only'
+  );
+}
 
 /** A failed preflight still owns an undispatched reservation, not an unknown send. */
 export async function confirmAfterProjectMcp<T>(
@@ -58,11 +85,17 @@ export function sendReceiptFailure(
 
   const result = outcome.result;
   // Retrying requires proof of non-delivery.
-  if (result.kind === 'failure')
+  if (result.kind === 'failure') {
+    if (result.diagnostic === 'agent_mcp_trust_required')
+      return {
+        detail: message('Approve workspace connections, then retry this message.'),
+        retryable: false,
+      };
     return {
       detail: message('Send failed: {reason}', { reason: result.diagnostic }),
       retryable: false,
     };
+  }
 
   const value = result.value as AgentSendResult;
   if (value?.kind !== 'rejected') return null;
@@ -77,6 +110,11 @@ export function sendReceiptFailure(
             ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
             : 'Not sent. Choose a workspace, then retry.',
         ),
+        retryable: true,
+      };
+    case 'mcp_trust_required':
+      return {
+        detail: message('Approve workspace connections, then retry this message.'),
         retryable: true,
       };
     case 'model_unavailable':

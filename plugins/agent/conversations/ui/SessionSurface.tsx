@@ -275,6 +275,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
@@ -309,6 +310,12 @@ import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbe
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
 import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
+import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+  type BakaWorkerPillItem,
+} from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
+import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -3558,6 +3565,44 @@ export function createConversationUi(
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
+  const bakaWorkerPillsVisible = computed(() => {
+    if (side || !isBakaSession() || !paneVisible()) return false;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && host.rootId !== work.managerRootId()) return false;
+    return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
+  });
+  const bakaWorkerPillsDotVisible = () => paneVisible() && foreground();
+  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
+    if (!bakaWorkerPillsVisible()) return [];
+    const work = effectiveFleet()?.bakaWorkbench;
+    return deriveBakaWorkerPills({
+      workItems: work ? work.items() : undefined,
+      isOnline: work ? work.online : undefined,
+      resolveTarget: work ? work.openTarget : undefined,
+      managerEnabled: work ? work.enabled() : true,
+      localWorkers: allActiveBakaWorkers(),
+      localRootId: host.rootId,
+    });
+  });
+  const openBakaWorkerPill = (pill: BakaWorkerPillItem, modifiers: { alt: boolean }) => {
+    if (!pill.canOpen) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && pill.workItem) {
+      if (modifiers.alt) {
+        const beside = work.besideTarget(pill.workItem);
+        if (beside) work.openBeside(beside);
+        return;
+      }
+      work.openItem(pill.workItem);
+      return;
+    }
+    if (!pill.target) return;
+    if (modifiers.alt) {
+      shell()?.openBeside?.(pill.target.sessionId);
+      return;
+    }
+    void shell()?.openSession(pill.target.sessionId).catch(report);
+  };
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -3915,7 +3960,11 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(host, target);
+        const active = await listActiveGroupSessions(
+          host,
+          target,
+          effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId),
+        );
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -5153,6 +5202,9 @@ export function createConversationUi(
                       />
                     )}
                   </Each>
+                  <If when={input.compact !== undefined}>
+                    <ProjectMcp owner={owner.projectMcp} />
+                  </If>
                 </View>
               );
             }}
@@ -5794,6 +5846,11 @@ export function createConversationUi(
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      workerPillsVisible={bakaWorkerPillsVisible}
+                      workerPillsDotVisible={bakaWorkerPillsDotVisible}
+                      workerPills={bakaWorkerPills}
+                      workerPillsScopeKey={() => host.rootId}
+                      onOpenWorkerPill={openBakaWorkerPill}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,
                         visibility: () =>
@@ -6242,6 +6299,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
+                      nativeWorkers={effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId)}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
@@ -6620,6 +6678,8 @@ function projectComposerSession(
     projectMcp: {
       proposal: owner.projectMcp.proposal,
       pending: owner.projectMcp.pending,
+      pendingAction: owner.projectMcp.pendingAction,
+      resuming: owner.projectMcp.resuming,
       error: owner.projectMcp.error,
       notice: owner.projectMcp.notice,
       trust: owner.projectMcp.trust,

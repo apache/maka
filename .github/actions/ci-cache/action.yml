@@ -16,34 +16,26 @@
 # under the License.
 
 name: Publish compiler cache
-description: Keep reusable dependencies even when a behavior test fails.
+description: Trim and save the shared Forge store.
 inputs:
-  key:
-    description: Compiler cache key from setup.
+  forge_key:
+    description: Forge store cache key from setup.
     required: true
-  hit:
-    description: Whether the exact compiler cache already exists.
+  forge_hit:
+    description: Whether the exact Forge store cache already exists.
     required: true
-  workspace:
-    description: Owning Cargo workspace.
-    default: root
 runs:
   using: composite
   steps:
-    - name: Keep only reusable compiler outputs
-      if: inputs.hit != 'true'
+    - name: Trim Forge store before saving
+      if: inputs.forge_key != '' && inputs.forge_hit != 'true'
       shell: bash
-      env:
-        MAKA_CI_WORKSPACE: ${{ inputs.workspace }}
-      run: node scripts/ci/setup.mjs prune
-    - uses: actions/cache/save@v6
-      if: inputs.hit != 'true'
+      run: node scripts/ci/setup.mjs forge-gc
+    - name: Save Forge store
+      if: inputs.forge_key != '' && inputs.forge_hit != 'true'
+      uses: actions/cache/save@v6
       with:
         path: |
-          target/CACHEDIR.TAG
-          target/**/.fingerprint
-          target/**/build
-          target/**/gn_out
-          target/**/deps/*.*
-          !target/**/deps/*.exe
-        key: ${{ inputs.key }}
+          ~/.forge/store
+          ~/.forge/native-cache
+        key: ${{ inputs.forge_key }}

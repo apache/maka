@@ -1262,6 +1262,7 @@ impl Owner {
                         reason: match reason {
                             SendRejection::ModelUnavailable => "agent_model_unavailable",
                             SendRejection::WorkspaceUnavailable => "agent_workspace_unavailable",
+                            SendRejection::McpTrustRequired => "agent_mcp_trust_required",
                             SendRejection::SkillsUnavailable => "agent_skills_unavailable",
                             SendRejection::TurnStopped => "agent_turn_stopped",
                             SendRejection::OriginalOperationUnsettled => {

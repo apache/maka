@@ -20,6 +20,8 @@
 import { computed, platform, Text, View } from 'nsh';
 import { Tooltip } from 'nsh/base';
 import { deriveBakaChoiceViewportStrip } from './bakaChoicesCore';
+import { BakaWorkerPills } from './BakaWorkerPills';
+import type { BakaWorkerPillItem } from './bakaWorkerPillsCore';
 import { CollapsedBakaNeedsYou } from './CollapsedBakaNeedsYou';
 import { BakaChoiceViewportStrip, type BakaChoiceViewportStripProps } from './ComposerDetails';
 import { Icon } from './Icon';
@@ -59,9 +61,20 @@ export function BakaComposerActions(props: {
   canInsertPinnedTemplate?(): boolean;
   pinnedSendBlockMessage?(): string | null;
   choiceStrip?: BakaChoiceViewportStripProps;
+  workerPillsVisible?: () => boolean;
+  workerPillsDotVisible?: () => boolean;
+  workerPills?: () => readonly BakaWorkerPillItem[];
+  workerPillsScopeKey?: () => string | null;
+  onOpenWorkerPill?(pill: BakaWorkerPillItem, modifiers: { alt: boolean }): void;
 }) {
   const pinned = () => props.pinnedTemplates?.() ?? [];
   const choice = props.choiceStrip;
+  const activeWorkerPills = computed(() =>
+    props.workerPillsVisible?.() ? (props.workerPills?.() ?? []) : [],
+  );
+  const showingWorkerPills = computed(
+    () => Boolean(props.onOpenWorkerPill) && activeWorkerPills().length > 0,
+  );
   const strip = computed(() => {
     if (!choice) return null;
     if (choice.strip) return choice.strip();
@@ -83,7 +96,9 @@ export function BakaComposerActions(props: {
 
   return (
     <>
-      <CollapsedBakaNeedsYou />
+      <If when={!showingWorkerPills()}>
+        <CollapsedBakaNeedsYou />
+      </If>
       <If when={pinned().length > 0 || strip()?.visible}>
         <View
           accessibilityLabel={barLabel()}
@@ -226,6 +241,14 @@ export function BakaComposerActions(props: {
             </If>
           ) : null}
         </View>
+      </If>
+      <If when={showingWorkerPills()}>
+        <BakaWorkerPills
+          pills={activeWorkerPills}
+          scopeKey={props.workerPillsScopeKey}
+          visible={props.workerPillsDotVisible}
+          onOpen={props.onOpenWorkerPill!}
+        />
       </If>
     </>
   );
