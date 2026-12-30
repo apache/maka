@@ -1938,6 +1938,7 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
             case_sensitive: false,
             whole_word: false,
             include_internal: true,
+            fields: None,
         };
         let live_hits = live_tree
             .find_page(req.clone(), stop.clone())

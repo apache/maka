@@ -1957,6 +1957,9 @@ pub struct HistorySearch {
     /// digits, connector punctuation or join controls); not dictionary segmentation.
     pub whole_word: bool,
     pub include_internal: bool,
+    /// Optional allow-list of canonical fields to match during backend pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<maka_agent_ports::session::history::SourceField>>,
 }
 
 #[derive(Serialize, JsonSchema)]

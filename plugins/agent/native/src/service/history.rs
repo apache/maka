@@ -2844,6 +2844,7 @@ mod readable_context_tail_tests {
                 case_sensitive: true,
                 whole_word: true,
                 include_internal: false,
+                fields: None,
             };
             let stop = CancellationToken::new();
             let initial = live.find_page(query.clone(), stop.clone()).await.unwrap();

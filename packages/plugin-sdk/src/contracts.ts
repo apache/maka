@@ -61878,6 +61878,14 @@ export const contracts: {
               includeInternal: {
                 type: 'boolean',
               },
+              fields: {
+                description:
+                  'Optional allow-list of canonical fields to match during backend pagination.',
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/SourceField',
+                },
+              },
             },
             additionalProperties: false,
             required: [
@@ -61991,6 +61999,42 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
+              },
+              SourceField: {
+                description:
+                  'An explicitly selected canonical transcript field, never an execution grant.',
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: [
+                      'body',
+                      'thinking',
+                      'tool_name',
+                      'failure_message',
+                      'error_class',
+                      'arguments',
+                      'result',
+                    ],
+                  },
+                  {
+                    description:
+                      'The original service operation observation, separate from its returned value.',
+                    type: 'string',
+                    const: 'receipt',
+                  },
+                  {
+                    description:
+                      'Immutable adapter metadata; never active model options or a grant.',
+                    type: 'string',
+                    const: 'provider_metadata',
+                  },
+                  {
+                    description:
+                      'Original imported producer record, not the public display/context projection.',
+                    type: 'string',
+                    const: 'original',
+                  },
+                ],
               },
             },
           },

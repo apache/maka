@@ -31,7 +31,7 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { ContextMenu, MenuItem } from 'nsh/base';
+import { ContextMenu, MenuItem, type TextViewRef } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
@@ -697,15 +697,33 @@ export function BakaReply(props: {
                         cleanup(() => {
                           if (segmentMatches.delete(matchKey)) reportMatches();
                         });
+                        const textViewNode = signal<TextViewRef | null>(null);
                         const partKey = `${bakaPartPrefix(message().sequence)}${initialSeg.key}`;
                         const toc =
                           initialSeg.kind === 'markdown'
                             ? props.bindToc?.(partKey, message().sequence * 1e9 + initialSeg.start)
                             : undefined;
                         if (toc) cleanup(() => toc.dispose());
-                        const searchPart =
-                          initialSeg.kind === 'markdown' ? props.bindSearch?.(partKey) : undefined;
-                        if (searchPart) cleanup(() => searchPart.dispose());
+                        const currentBindSearch = computed(() => props.bindSearch);
+                        const searchPart = computed(() => {
+                          const currentSeg = seg();
+                          if (currentSeg.kind !== 'markdown') return undefined;
+                          const bind = currentBindSearch();
+                          if (!bind) return undefined;
+                          const bound = bind(
+                            `${bakaPartPrefix(message().sequence)}${currentSeg.key}`,
+                          );
+                          cleanup(() => bound.dispose());
+                          return bound;
+                        });
+                        effect(() => {
+                          const bound = searchPart();
+                          const node = textViewNode();
+                          if (!bound) return;
+                          untracked(() => {
+                            bound.onRef(node);
+                          });
+                        });
                         return (
                           <If
                             when={seg().kind === 'spec'}
@@ -728,14 +746,10 @@ export function BakaReply(props: {
                                     }
                                   >
                                     <MessageTextView
-                                      ref={
-                                        toc || searchPart
-                                          ? (node) => {
-                                              toc?.onRef(node);
-                                              searchPart?.onRef(node);
-                                            }
-                                          : undefined
-                                      }
+                                      ref={(node) => {
+                                        textViewNode.set(node);
+                                        toc?.onRef(node);
+                                      }}
                                       onHeadingsChange={
                                         toc ? (event) => toc.onHeadingsChange(event) : undefined
                                       }
@@ -745,10 +759,10 @@ export function BakaReply(props: {
                                           : undefined
                                       }
                                       searchMatches={
-                                        (searchPart?.ranges() ??
+                                        (searchPart()?.ranges() ??
                                           EMPTY_FIND_RANGES) as FindTextRange[]
                                       }
-                                      currentSearchMatch={searchPart?.current() ?? null}
+                                      currentSearchMatch={searchPart()?.current() ?? null}
                                       markdown={(() => {
                                         const s = seg();
                                         return s.kind === 'markdown' ? s.text : '';

@@ -585,6 +585,7 @@ fn find_request(query: &str) -> SourceFind {
         case_sensitive: false,
         whole_word: false,
         include_internal: false,
+        fields: None,
     }
 }
 

@@ -955,7 +955,11 @@ export function MessageRow(props: {
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  highlight={plainHighlight}
+                                />
                               </Text>
                             </View>
                           );
@@ -1002,7 +1006,11 @@ export function MessageRow(props: {
                           }
                         >
                           <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                            <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </View>
                       );
@@ -1197,11 +1205,7 @@ export function MessageRow(props: {
                           const titleText = preview();
                           const active = props.highlightPreview?.(titleText, rowKey(row()));
                           if (!active || active.ranges.length === 0) return titleText;
-                          const runs = splitHighlightRuns(
-                            titleText,
-                            active.ranges,
-                            active.current,
-                          );
+                          const runs = splitHighlightRuns(titleText, active.ranges, active.current);
                           return (
                             <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
                               {(run) => (
@@ -1260,7 +1264,11 @@ export function MessageRow(props: {
                               { userSelect: 'text' },
                             ]}
                           >
-                            <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </If>
                       </View>

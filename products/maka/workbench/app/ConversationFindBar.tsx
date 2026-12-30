@@ -18,7 +18,7 @@
  */
 
 import { effect, keymap, platform, signal, Text, View, type InputRef } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
@@ -44,6 +44,8 @@ export function ConversationFindBar(props: {
   current(): number;
   searching?(): boolean;
   hasMore?(): boolean;
+  failed?(): boolean;
+  topOffset?(): number;
   rightOffset?(): number;
   onChange(value: string): void;
   onStep(delta: -1 | 1): void;
@@ -54,11 +56,17 @@ export function ConversationFindBar(props: {
   let handledFocusSeq = props.focusSeq();
   const barFocused = signal(false);
   const hasQuery = () => props.query().trim().length > 0;
+  const canStep = () => hasQuery() && (props.count() > 0 || Boolean(props.hasMore?.()));
   const counter = () => {
     if (!hasQuery()) return '';
     const total = props.count();
-    if (total === 0) return props.searching?.() ? '…' : tr('No matches');
-    const suffix = props.hasMore?.() ? '+' : '';
+    if (total === 0) {
+      if (props.searching?.()) return '…';
+      if (props.failed?.()) return tr('Search failed');
+      if (props.hasMore?.()) return '0+';
+      return tr('No matches');
+    }
+    const suffix = props.failed?.() ? '!' : props.hasMore?.() ? '+' : '';
     return `${props.current() + 1}/${total}${suffix}`;
   };
 
@@ -118,7 +126,7 @@ export function ConversationFindBar(props: {
           : {
               ...floatingStyle(),
               position: 'absolute',
-              top: 8,
+              top: props.topOffset ? props.topOffset() : 8,
               right: props.rightOffset ? props.rightOffset() : 12,
               width: props.onSearchHistory ? 344 : 316,
               maxWidth: '92%',
@@ -165,7 +173,11 @@ export function ConversationFindBar(props: {
           testID="conversation-find-count"
           style={{
             ...captionTextStyle,
-            color: props.count() === 0 && !props.searching?.() ? C.danger : C.muted,
+            color:
+              props.failed?.() ||
+              (props.count() === 0 && !props.searching?.() && !props.hasMore?.())
+                ? C.danger
+                : C.muted,
             fontVariant: ['tabular-nums'],
             flexShrink: 0,
           }}
@@ -178,7 +190,7 @@ export function ConversationFindBar(props: {
         testID="conversation-find-prev"
         accessibilityLabel={tr('Previous match')}
         tooltip={textTooltip(() => shortcut(tr('Previous match'), 'shift+mod+g'), 'bottom')}
-        disabled={!hasQuery() || props.count() === 0}
+        disabled={!canStep()}
         onPress={() => props.onStep(-1)}
         style={{
           width: 24,
@@ -191,17 +203,13 @@ export function ConversationFindBar(props: {
         activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <Icon
-          name="up"
-          size={14}
-          color={!hasQuery() || props.count() === 0 ? C.muted : C.secondary}
-        />
+        <Icon name="up" size={14} color={!canStep() ? C.muted : C.secondary} />
       </Button>
       <Button
         testID="conversation-find-next"
         accessibilityLabel={tr('Next match')}
         tooltip={textTooltip(() => shortcut(tr('Next match'), 'mod+g'), 'bottom')}
-        disabled={!hasQuery() || props.count() === 0}
+        disabled={!canStep()}
         onPress={() => props.onStep(1)}
         style={{
           width: 24,
@@ -214,11 +222,7 @@ export function ConversationFindBar(props: {
         activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <Icon
-          name="down"
-          size={14}
-          color={!hasQuery() || props.count() === 0 ? C.muted : C.secondary}
-        />
+        <Icon name="down" size={14} color={!canStep() ? C.muted : C.secondary} />
       </Button>
       <If when={Boolean(props.onSearchHistory)}>
         <Button

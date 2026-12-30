@@ -416,9 +416,13 @@ export function RoomMessageRow(props: {
               }
             >
               {(item, index) => {
-                const inlinePart = props.bindSearch?.(`inline:${index()}`);
+                const inlinePart = computed(() => {
+                  const bound = props.bindSearch?.(`inline:${index()}`);
+                  if (bound) cleanup(() => bound.dispose());
+                  return bound;
+                });
                 const runsFor = (text: string) => {
-                  const active = inlinePart?.highlight();
+                  const active = inlinePart()?.highlight();
                   if (!active || active.ranges.length === 0) return null;
                   return splitHighlightRuns(text, active.ranges, active.current);
                 };

@@ -2371,25 +2371,37 @@ impl Query for SearchQuery {
             )?
             .collect::<Result<Vec<_>, _>>()?
         } else {
-            // SQLite's built-in lower() folds ASCII only; stream-filter with Unicode case
-            // folding for short (< 3 char) non-ASCII queries outside the trigram FTS index.
+            // SQLite's built-in lower() folds ASCII only; scan (sequence, text) first so
+            // body_json is only fetched for the <= limit + 1 matched rows.
             let needle_lower = needle.to_lowercase();
-            let mut stmt = c.prepare_cached(
-                "SELECT body_json, edited_at, deleted_at, CAST(COALESCE(json_extract(body_json, '$.content.text'), '') AS TEXT)
+            let mut scan_stmt = c.prepare_cached(
+                "SELECT sequence, CAST(COALESCE(json_extract(body_json, '$.content.text'), '') AS TEXT)
                  FROM agent_room_messages
                  WHERE owner=?1 AND session=?2 AND deleted_at IS NULL AND sequence<=?3
                  ORDER BY sequence DESC",
             )?;
-            let mut rows = stmt.query(params![owner, self.session, max_sequence])?;
-            let mut matched = Vec::with_capacity(fetch_limit as usize);
+            let mut rows = scan_stmt.query(params![owner, self.session, max_sequence])?;
+            let mut matched_sequences = Vec::with_capacity(fetch_limit as usize);
             while let Some(row) = rows.next()? {
-                let text = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+                let text = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
                 if text.to_lowercase().contains(&needle_lower) {
-                    matched.push(decode_row(row)?);
-                    if matched.len() >= fetch_limit as usize {
+                    matched_sequences.push(row.get::<_, i64>(0)?);
+                    if matched_sequences.len() >= fetch_limit as usize {
                         break;
                     }
                 }
+            }
+            drop(rows);
+            let mut fetch_stmt = c.prepare_cached(
+                "SELECT body_json, edited_at, deleted_at
+                 FROM agent_room_messages
+                 WHERE owner=?1 AND session=?2 AND sequence=?3",
+            )?;
+            let mut matched = Vec::with_capacity(matched_sequences.len());
+            for sequence in matched_sequences {
+                matched.push(
+                    fetch_stmt.query_row(params![owner, self.session, sequence], decode_row)?,
+                );
             }
             matched
         };

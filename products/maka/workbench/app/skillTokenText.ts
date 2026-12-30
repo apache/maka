@@ -52,6 +52,90 @@ export function skillTextGroups(fragments: readonly { offset: number; text: stri
   return groups;
 }
 
+export type SkillTokenSegment =
+  | { readonly kind: 'text'; readonly text: string; readonly start: number; readonly end: number }
+  | { readonly kind: 'skill'; readonly text: string; readonly start: number; readonly end: number }
+  | {
+      readonly kind: 'session';
+      readonly text: string;
+      readonly label: string;
+      readonly target: string;
+      readonly sessionId?: string;
+      readonly rootId?: string;
+      readonly start: number;
+      readonly end: number;
+    };
+
+function parseSessionReferenceToken(
+  raw: string,
+): { label: string; target: string; sessionId?: string; rootId?: string } | null {
+  const split = raw.lastIndexOf('](');
+  if (split <= 1 || !raw.startsWith('[') || !raw.endsWith(')')) return null;
+  const label = raw.slice(1, split).replace(/\\(.)/g, '$1');
+  const target = raw.slice(split + 2, -1);
+  const qualified = qualifiedSessionFromLink(target);
+  if (qualified) {
+    return { label, target, sessionId: qualified.sessionId, rootId: qualified.rootId };
+  }
+  const sessionId = sessionIdFromLink(target);
+  if (sessionId) return { label, target, sessionId };
+  return null;
+}
+
+/** Splits a loaded text group into plain text and /skill or session reference token segments. */
+export function splitSkillTokenSegments(group: {
+  text: string;
+  offset: number;
+}): readonly SkillTokenSegment[] {
+  const out: SkillTokenSegment[] = [];
+  const pattern = new RegExp(COMPOSER_TOKEN_PATTERN, 'gu');
+  let cursor = 0;
+  for (const found of group.text.matchAll(pattern)) {
+    const matchIndex = found.index ?? 0;
+    const session = found.groups?.session;
+    if (session) {
+      const parsed = parseSessionReferenceToken(session);
+      if (!parsed) continue;
+      if (matchIndex > cursor) {
+        out.push({
+          kind: 'text',
+          text: group.text.slice(cursor, matchIndex),
+          start: cursor,
+          end: matchIndex,
+        });
+      }
+      const end = matchIndex + session.length;
+      out.push({ kind: 'session', text: session, ...parsed, start: matchIndex, end });
+      cursor = end;
+      continue;
+    }
+    const skill = found.groups?.skill;
+    if (!skill) continue;
+    const start = matchIndex + found[0].length - skill.length;
+    if (start === 0 && group.offset > 0) continue;
+    if (start > cursor) {
+      out.push({
+        kind: 'text',
+        text: group.text.slice(cursor, start),
+        start: cursor,
+        end: start,
+      });
+    }
+    const end = start + skill.length;
+    out.push({ kind: 'skill', text: skill, start, end });
+    cursor = end;
+  }
+  if (cursor < group.text.length) {
+    out.push({
+      kind: 'text',
+      text: group.text.slice(cursor),
+      start: cursor,
+      end: group.text.length,
+    });
+  }
+  return out;
+}
+
 /** A loaded suffix cannot establish a leading whitespace boundary for /skill: at offset > 0. */
 export function hasComposerToken(group: { text: string; offset: number }): boolean {
   const pattern = new RegExp(COMPOSER_TOKEN_PATTERN, 'gu');

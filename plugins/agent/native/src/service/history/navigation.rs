@@ -34,12 +34,29 @@ pub(crate) async fn search(
     )
     .await
     .map_err(|error| error.to_string())?;
+    let fields = input.fields.map(|allowed| {
+        allowed
+            .into_iter()
+            .filter_map(|field| match field {
+                wire::SourceField::Body => Some(Field::Body),
+                wire::SourceField::Thinking => Some(Field::Thinking),
+                wire::SourceField::ToolName => Some(Field::ToolName),
+                wire::SourceField::FailureMessage => Some(Field::FailureMessage),
+                wire::SourceField::ErrorClass => Some(Field::ErrorClass),
+                wire::SourceField::Arguments => Some(Field::Arguments),
+                wire::SourceField::Result => Some(Field::Result),
+                wire::SourceField::Receipt => Some(Field::Receipt),
+                wire::SourceField::ProviderMetadata | wire::SourceField::Original => None,
+            })
+            .collect::<Vec<_>>()
+    });
     let mut request = SourceFind {
         after: input.after,
         query: input.query,
         case_sensitive: input.case_sensitive,
         whole_word: input.whole_word,
         include_internal: input.include_internal,
+        fields,
     };
     let mut cache = source::Cache::default();
     let page = loop {

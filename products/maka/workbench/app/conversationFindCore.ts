@@ -536,3 +536,60 @@ export class BoundedPlainTextCache {
     this.entries.clear();
   }
 }
+
+export interface CachedRowSegments {
+  readonly signature: string;
+  readonly segments: readonly SearchableSegment[];
+  readonly updatedAt: number;
+}
+
+/** Per-row segment cache with optional trailing throttle for actively streaming rows. */
+export class RowFindSegmentCache {
+  private querySignature = '';
+  private readonly entries = new Map<string, CachedRowSegments>();
+
+  prepareQuery(querySignature: string): void {
+    if (this.querySignature !== querySignature) {
+      this.querySignature = querySignature;
+      this.entries.clear();
+    }
+  }
+
+  getOrCompute(
+    key: string,
+    signature: string,
+    options: {
+      streaming: boolean;
+      now: number;
+      throttleMs: number;
+      onThrottleDeferred?: (delayMs: number) => void;
+    },
+    compute: () => readonly SearchableSegment[],
+  ): readonly SearchableSegment[] {
+    const existing = this.entries.get(key);
+    if (existing) {
+      if (existing.signature === signature) return existing.segments;
+      if (options.streaming && options.throttleMs > 0) {
+        const elapsed = options.now - existing.updatedAt;
+        if (elapsed >= 0 && elapsed < options.throttleMs) {
+          options.onThrottleDeferred?.(options.throttleMs - elapsed);
+          return existing.segments;
+        }
+      }
+    }
+    const segments = compute();
+    this.entries.set(key, { signature, segments, updatedAt: options.now });
+    return segments;
+  }
+
+  prune(activeKeys: ReadonlySet<string>): void {
+    for (const key of this.entries.keys()) {
+      if (!activeKeys.has(key)) this.entries.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.querySignature = '';
+    this.entries.clear();
+  }
+}

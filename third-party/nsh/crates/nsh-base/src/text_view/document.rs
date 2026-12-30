@@ -445,6 +445,16 @@ impl Inline {
     }
 }
 
+/// Whether `code.content` is non-empty and its plain text exactly spells `code.code`.
+pub(super) fn has_annotated_content(code: &CodeBlock) -> bool {
+    if code.content.is_empty() {
+        return false;
+    }
+    let mut plain = String::new();
+    inline_text(&code.content, &mut plain);
+    plain == code.code
+}
+
 /// Writes the text of `inlines` into `out`.
 pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
     for inline in inlines {

@@ -20,8 +20,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { splitSkillTokenSegments } from '../app/skillTokenText.ts';
 import {
   BoundedPlainTextCache,
+  RowFindSegmentCache,
   buildConversationFindIndex,
   buildUnifiedFindItems,
   currentForPart,
@@ -327,4 +329,104 @@ test('shouldLoadMoreOnStep and resolveStepAfterLoadMore advance into newly paged
     }),
     0,
   );
+});
+
+test('RowFindSegmentCache caches unchanged rows and throttles streaming updates', () => {
+  const cache = new RowFindSegmentCache();
+  cache.prepareQuery('literal needle ');
+  let calls = 0;
+  const deferred = [];
+  const seg1 = [{ entryKey: 'r1', segmentKey: 'md', ranges: [{ start: 0, end: 6 }] }];
+  const seg2 = [
+    {
+      entryKey: 'r1',
+      segmentKey: 'md',
+      ranges: [
+        { start: 0, end: 6 },
+        { start: 10, end: 16 },
+      ],
+    },
+  ];
+
+  // Initial compute runs immediately.
+  const first = cache.getOrCompute(
+    'r1',
+    'needle',
+    { streaming: true, now: 1000, throttleMs: 150, onThrottleDeferred: (ms) => deferred.push(ms) },
+    () => {
+      calls += 1;
+      return seg1;
+    },
+  );
+  assert.equal(first, seg1);
+  assert.equal(calls, 1);
+
+  // Unchanged signature returns cached segments without recomputing.
+  const same = cache.getOrCompute(
+    'r1',
+    'needle',
+    { streaming: false, now: 1020, throttleMs: 150 },
+    () => {
+      calls += 1;
+      return seg2;
+    },
+  );
+  assert.equal(same, seg1);
+  assert.equal(calls, 1);
+
+  // Streaming delta within throttle window reuses cached segments and schedules trailing delay.
+  const throttled = cache.getOrCompute(
+    'r1',
+    'needle and needle',
+    { streaming: true, now: 1050, throttleMs: 150, onThrottleDeferred: (ms) => deferred.push(ms) },
+    () => {
+      calls += 1;
+      return seg2;
+    },
+  );
+  assert.equal(throttled, seg1);
+  assert.equal(calls, 1);
+  assert.deepEqual(deferred, [100]);
+
+  // Once streaming ends (or throttle window elapses), recompute happens immediately.
+  const final = cache.getOrCompute(
+    'r1',
+    'needle and needle',
+    { streaming: false, now: 1060, throttleMs: 150 },
+    () => {
+      calls += 1;
+      return seg2;
+    },
+  );
+  assert.equal(final, seg2);
+  assert.equal(calls, 2);
+
+  // Query change invalidates cached entries.
+  cache.prepareQuery('literal other ');
+  cache.getOrCompute(
+    'r1',
+    'needle and needle',
+    { streaming: false, now: 1070, throttleMs: 150 },
+    () => {
+      calls += 1;
+      return [];
+    },
+  );
+  assert.equal(calls, 3);
+});
+
+test('splitSkillTokenSegments preserves /skill and session reference pills with exact offsets', () => {
+  const text = '/skill:review check [@Design Doc](maka://session/sess_42) for needle';
+  const segments = splitSkillTokenSegments({ text, offset: 0 });
+  assert.deepEqual(
+    segments.map((s) => ({ kind: s.kind, text: s.text, start: s.start, end: s.end })),
+    [
+      { kind: 'skill', text: '/skill:review', start: 0, end: 13 },
+      { kind: 'text', text: ' check ', start: 13, end: 20 },
+      { kind: 'session', text: '[@Design Doc](maka://session/sess_42)', start: 20, end: 57 },
+      { kind: 'text', text: ' for needle', start: 57, end: text.length },
+    ],
+  );
+  assert.equal(segments[2].kind === 'session' ? segments[2].label : '', '@Design Doc');
+  assert.equal(segments[2].kind === 'session' ? segments[2].sessionId : '', 'sess_42');
 });

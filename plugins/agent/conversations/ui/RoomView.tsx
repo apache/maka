@@ -80,7 +80,11 @@ export function RoomView(props: {
   renderSide?: RoomSidePaneFactory;
   sideAskMode?: WorkspaceViewInput['selectionAskMode'];
   deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
-  registerFind?(handler: () => boolean): () => void;
+  registerFind?(owner: {
+    sessionId(): string | null;
+    canFind(): boolean;
+    openFind(): boolean;
+  }): () => void;
 }) {
   const input = props.input;
   const selected = input.sessionId;
@@ -238,11 +242,16 @@ export function RoomView(props: {
     openAttachment: resources.openAttachment,
   });
   if (props.registerFind) {
+    const canFind = () => input.visible() && !input.blocked?.();
     const openFind = () => {
-      if (!input.visible() || input.blocked?.()) return false;
+      if (!canFind()) return false;
       return rooms.openFind();
     };
-    const unregister = props.registerFind(openFind);
+    const unregister = props.registerFind({
+      sessionId: () => selected(),
+      canFind,
+      openFind,
+    });
     cleanup(unregister);
   }
   const sidePanes = computed(() => {

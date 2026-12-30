@@ -57,6 +57,7 @@ export interface ConversationFindControllerOptions<TRemote> {
   remoteMatches?(): readonly RemoteFindMatch<TRemote>[];
   remoteSearching?(): boolean;
   remoteHasMore?(): boolean;
+  remoteFailed?(): boolean;
   /** Returns true when `segmentKey` is rendered by a TextView supporting `revealRange`. */
   isTextViewSegment?(segmentKey: string): boolean;
   /** Scrolls the conversation/room to a loaded match and opens any collapsed wrapper. */
@@ -65,6 +66,7 @@ export interface ConversationFindControllerOptions<TRemote> {
   revealRemote?(
     target: TRemote,
     direction: -1 | 1,
+    isCurrent: () => boolean,
   ): Promise<{ entryKey?: string; rowId?: string } | null>;
   /** Loads another page of remote matches when stepping past the current range while remoteHasMore() is true. */
   loadMoreRemote?(direction: -1 | 1): Promise<boolean>;
@@ -83,6 +85,7 @@ export interface ConversationFindController<TRemote> {
   current: () => number;
   searching: () => boolean;
   hasMore: () => boolean;
+  failed: () => boolean;
   activeMatch: () => ConversationFindMatch | null;
   openFind(options?: {
     initialQuery?: string;
@@ -179,13 +182,14 @@ export function createConversationFindController<TRemote = never>(
   const navigateToRemote = (remote: RemoteFindMatch<TRemote>, delta: -1 | 1) => {
     if (!options.revealRemote) return;
     const req = ++remoteRequestSeq;
+    const isCurrent = () => options.isAlive() && req === remoteRequestSeq && findOpen();
     preferredRemoteKey = remote.key;
     preferLastInPreferred = delta < 0;
     remoteLoading.set(true);
     void options
-      .revealRemote(remote.target, delta)
+      .revealRemote(remote.target, delta, isCurrent)
       .then((resolved) => {
-        if (!options.isAlive() || req !== remoteRequestSeq || !findOpen()) return;
+        if (!isCurrent()) return;
         preferredRemoteKey = null;
         if (resolved?.rowId) preferredRowId = resolved.rowId;
         if (resolved?.entryKey) preferredEntryKey = resolved.entryKey;
@@ -447,6 +451,7 @@ export function createConversationFindController<TRemote = never>(
     current: () => Math.max(0, findActiveIndex()),
     searching: () => remoteLoading() || Boolean(options.remoteSearching?.()),
     hasMore: () => Boolean(options.remoteHasMore?.()),
+    failed: () => Boolean(options.remoteFailed?.()),
     activeMatch,
     openFind,
     setQuery,

@@ -401,10 +401,11 @@ impl Marker {
                 }
             }
             Block::CodeBlock(code) => {
-                let trimmed_len = units(code.code.trim_end_matches('\n'));
-                if !code.content.is_empty() && inlines_units(&code.content) == trimmed_len {
+                if super::document::has_annotated_content(code) {
                     code.search_matches.clear();
+                    let end = self.cursor + units(code.code.trim_end_matches('\n'));
                     self.inlines(&mut code.content);
+                    self.cursor = end;
                 } else {
                     self.code_block(code);
                 }
@@ -1142,5 +1143,74 @@ mod tests {
             }
         }
         assert_eq!(marked_para, vec![(true, "needle".to_owned())]);
+    }
+
+    #[test]
+    fn code_block_trailing_newline_annotated_content_and_equal_length_stale_content() {
+        let mut valid = Document {
+            blocks: vec![
+                Block::CodeBlock(CodeBlock {
+                    code: "let needle = 1;
+"
+                    .into(),
+                    content: vec![Inline::text(
+                        "let needle = 1;
+",
+                    )],
+                    ..CodeBlock::default()
+                }),
+                Block::Paragraph {
+                    content: vec![Inline::text("tail needle")],
+                    align: Default::default(),
+                },
+            ],
+            ..Document::default()
+        };
+        let plain = valid.plain_text();
+        let ranges: Vec<TextViewRange> = plain
+            .match_indices("needle")
+            .map(|(at, m)| {
+                let start = units(&plain[..at]);
+                TextViewRange::new(start, start + units(m))
+            })
+            .collect();
+        assert_eq!(ranges.len(), 2);
+        mark_document(&mut valid, &ranges, Some(0));
+        let Block::CodeBlock(code) = &valid.blocks[0] else {
+            panic!("expected code block");
+        };
+        assert!(code.search_matches.is_empty());
+        assert!(
+            code.content
+                .iter()
+                .any(|inline| matches!(inline, Inline::SearchMatch { current: true, .. }))
+        );
+        let Block::Paragraph { content, .. } = &valid.blocks[1] else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            content
+                .iter()
+                .any(|inline| matches!(inline, Inline::SearchMatch { current: false, .. }))
+        );
+
+        // Equal-length stale content does not spell code.code, so search must mark code.search_matches.
+        let mut stale = Document {
+            blocks: vec![Block::CodeBlock(CodeBlock {
+                code: "needle".into(),
+                content: vec![Inline::text("xxxxxx")],
+                ..CodeBlock::default()
+            })],
+            ..Document::default()
+        };
+        mark_document(&mut stale, &[TextViewRange::new(0, 6)], Some(0));
+        let Block::CodeBlock(code) = &stale.blocks[0] else {
+            panic!("expected code block");
+        };
+        assert_eq!(code.search_matches.len(), 1);
+        assert_eq!(
+            &code.code[code.search_matches[0].start..code.search_matches[0].end],
+            "needle"
+        );
     }
 }

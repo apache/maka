@@ -39,6 +39,7 @@ pub struct SourceFind {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
+    pub fields: Option<Vec<Field>>,
 }
 pub struct SourceFound {
     pub position: HistoryRowAddress,
@@ -98,6 +99,7 @@ impl SourceTree {
                 case_sensitive: input.case_sensitive,
                 whole_word: input.whole_word,
                 include_internal: input.include_internal,
+                fields: input.fields.clone(),
                 work,
             };
             let page = match &section.source {
@@ -358,6 +360,7 @@ impl Query for LiveFind {
                 case_sensitive: input.case_sensitive,
                 whole_word: input.whole_word,
                 include_internal: input.include_internal,
+                fields: input.fields,
             },
             &stop,
             input.min_admission,

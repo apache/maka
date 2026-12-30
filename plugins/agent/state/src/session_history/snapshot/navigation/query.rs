@@ -28,6 +28,7 @@ pub(in crate::session_history) struct FindInput {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
+    pub fields: Option<Vec<Field>>,
     pub work: crate::recall::FindWork,
 }
 pub(in crate::session_history) struct LocalFound {
@@ -206,6 +207,13 @@ impl Query for FindQuery {
             while let Some(row_field) = fields.next()? {
                 let ordinal: i64 = row_field.get(0)?;
                 let field = serde_json::from_str(&row_field.get::<_, String>(1)?)?;
+                if input
+                    .fields
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&field))
+                {
+                    continue;
+                }
                 let bytes = read_u64(row_field, 2)?;
                 let chunks = FieldChunks {
                     document: *id,

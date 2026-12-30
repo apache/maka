@@ -400,6 +400,7 @@ import { ConversationFindBar } from '../../../../products/maka/workbench/app/Con
 import { createConversationFindController } from '../../../../products/maka/workbench/app/conversationFindController';
 import {
   findQueryRanges,
+  RowFindSegmentCache,
   type BoundedPlainTextCache,
   type FindMatchMode,
   type RemoteFindMatch,
@@ -9339,17 +9340,37 @@ export function Conversation(props: ConversationProps) {
   const durableSearchThrough = signal(0);
   const durableSearching = signal(false);
   const durableHasMore = signal(false);
+  const durableSearchFailed = signal(false);
   let durableSearchSeq = 0;
   let durableSearchKey: string | null = null;
   let durableSearchQuery: string | null = null;
   let durableNextAfter: HistoryRowAddress | null = null;
   let durableSearchTimer: ReturnType<typeof setTimeout> | undefined;
+  const STREAM_FIND_THROTTLE_MS = 150;
+  const rowSegmentCache = new RowFindSegmentCache();
+  const streamingFindTick = signal(0);
+  let streamingFindTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleStreamingFind = (delayMs: number) => {
+    if (!alive || streamingFindTimer !== undefined) return;
+    streamingFindTimer = setTimeout(
+      () => {
+        streamingFindTimer = undefined;
+        if (alive) streamingFindTick.set(streamingFindTick() + 1);
+      },
+      Math.max(16, delayMs),
+    );
+  };
   cleanup(() => {
     durableSearchSeq += 1;
     if (durableSearchTimer !== undefined) {
       clearTimeout(durableSearchTimer);
       durableSearchTimer = undefined;
     }
+    if (streamingFindTimer !== undefined) {
+      clearTimeout(streamingFindTimer);
+      streamingFindTimer = undefined;
+    }
+    rowSegmentCache.clear();
   });
 
   const collectMarkdownSegments = (
@@ -9556,46 +9577,84 @@ export function Conversation(props: ConversationProps) {
     isAlive: () => alive,
     isSurfaceActive: () => reading() === 'chat',
     collectSegments: (query, mode, terms, plainTextCache) => {
+      streamingFindTick();
+      rowSegmentCache.prepareQuery(`${mode}\0${query}\0${terms?.join('\x1f') ?? ''}`);
+      const now = Date.now();
+      const activeKeys = new Set<string>();
       const segments: SearchableSegment[] = [];
+      const pushRow = (entryKey: string, row: Row) => {
+        const rowId = stableRowId(row);
+        const sourceMode = rowStates.get(rowId)?.sourceMode() ?? false;
+        const streaming = row.closedAt === null || Boolean(row.preview);
+        const cacheKey = `row:${entryKey}:${rowId}`;
+        activeKeys.add(cacheKey);
+        const signature = `${row.role}\0${row.field ?? ''}\0${sourceMode ? '1' : '0'}\0${row.preview ? '1' : '0'}\0${row.text}`;
+        const cached = rowSegmentCache.getOrCompute(
+          cacheKey,
+          signature,
+          {
+            streaming,
+            now,
+            throttleMs: STREAM_FIND_THROTTLE_MS,
+            onThrottleDeferred: scheduleStreamingFind,
+          },
+          () => {
+            const local: SearchableSegment[] = [];
+            collectRowFindSegments(entryKey, row, query, mode, terms, plainTextCache, local);
+            return local;
+          },
+        );
+        for (const seg of cached) segments.push(seg);
+      };
       for (const item of display()) {
         if (item.kind === 'row') {
           const row = currentRow(item.rowId);
-          if (row) {
-            collectRowFindSegments(item.key, row, query, mode, terms, plainTextCache, segments);
-          }
+          if (row) pushRow(item.key, row);
         } else if (item.kind === 'baka') {
           for (const msg of baka.forTurn(item.turnId)) {
-            collectMarkdownSegments(
-              item.key,
-              item.key,
-              undefined,
+            const cacheKey = `baka:${item.key}:${msg.sequence}`;
+            activeKeys.add(cacheKey);
+            const cached = rowSegmentCache.getOrCompute(
+              cacheKey,
               msg.text,
-              false,
-              true,
-              false,
-              query,
-              mode,
-              terms,
-              plainTextCache,
-              segments,
-              bakaPartPrefix(msg.sequence),
+              { streaming: false, now, throttleMs: 0 },
+              () => {
+                const local: SearchableSegment[] = [];
+                collectMarkdownSegments(
+                  item.key,
+                  item.key,
+                  undefined,
+                  msg.text,
+                  false,
+                  true,
+                  false,
+                  query,
+                  mode,
+                  terms,
+                  plainTextCache,
+                  local,
+                  bakaPartPrefix(msg.sequence),
+                );
+                return local;
+              },
             );
+            for (const seg of cached) segments.push(seg);
           }
         } else if (item.kind === 'process') {
           for (const member of item.group.members) {
             if (member.kind !== 'row') continue;
             const row = currentRow(member.rowId);
-            if (row) {
-              collectRowFindSegments(item.key, row, query, mode, terms, plainTextCache, segments);
-            }
+            if (row) pushRow(item.key, row);
           }
         }
       }
+      rowSegmentCache.prune(activeKeys);
       return segments;
     },
     remoteMatches: remoteDurableMatches,
     remoteSearching: durableSearching,
     remoteHasMore: durableHasMore,
+    remoteFailed: durableSearchFailed,
     revealLoaded: (match) => {
       cancelPendingRestore();
       if (navigation() === null) cancelNavigation();
@@ -9631,7 +9690,8 @@ export function Conversation(props: ConversationProps) {
         });
       }
     },
-    revealRemote: async (target) => {
+    revealRemote: async (target, _delta, isCurrent) => {
+      if (!isCurrent()) return null;
       const opened = await resetHistory(
         {
           kind: 'row',
@@ -9640,10 +9700,10 @@ export function Conversation(props: ConversationProps) {
         },
         target.through,
         undefined,
-        () => alive && find.open(),
+        isCurrent,
         'conversation',
       );
-      if (!opened || !alive) return null;
+      if (!opened || !isCurrent()) return null;
       const row = rows().find(
         (candidate) =>
           candidate.position &&
@@ -9684,11 +9744,17 @@ export function Conversation(props: ConversationProps) {
         clearTimeout(durableSearchTimer);
         durableSearchTimer = undefined;
       }
+      if (streamingFindTimer !== undefined) {
+        clearTimeout(streamingFindTimer);
+        streamingFindTimer = undefined;
+      }
+      rowSegmentCache.clear();
       batch(() => {
         durableSearchHits.set([]);
         durableSearchThrough.set(0);
         durableSearching.set(false);
         durableHasMore.set(false);
+        durableSearchFailed.set(false);
       });
       if (restoreFocus && alive && focused()) props.focusComposer();
     },
@@ -9698,6 +9764,11 @@ export function Conversation(props: ConversationProps) {
   // history pages are discovered and stepped to seamlessly without leaving Cmd+F.
   const DURABLE_FIND_DEBOUNCE_MS = 140;
   const DURABLE_FIND_MAX_PAGES = 6;
+  const DURABLE_FIND_FIELDS: readonly ('body' | 'thinking' | 'failure_message')[] = [
+    'body',
+    'thinking',
+    'failure_message',
+  ];
   const fetchDurablePages = async (
     seq: number,
     query: string,
@@ -9707,7 +9778,10 @@ export function Conversation(props: ConversationProps) {
     const collected = [...durableSearchHits()];
     let after = durableNextAfter;
     let addedDisplayable = false;
-    durableSearching.set(true);
+    batch(() => {
+      durableSearching.set(true);
+      durableSearchFailed.set(false);
+    });
     try {
       for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
         if (!alive || seq !== durableSearchSeq) return false;
@@ -9718,7 +9792,8 @@ export function Conversation(props: ConversationProps) {
           query,
           caseSensitive: false,
           wholeWord: false,
-          includeInternal: false,
+          includeInternal: true,
+          fields: [...DURABLE_FIND_FIELDS],
         });
         if (!alive || seq !== durableSearchSeq) return false;
         const loadedRows = rows();
@@ -9739,7 +9814,7 @@ export function Conversation(props: ConversationProps) {
           }
         }
         after = page.nextAfter;
-        if (after === null) break;
+        if (after === null || addedDisplayable) break;
       }
       if (!alive || seq !== durableSearchSeq) return false;
       durableNextAfter = after;
@@ -9748,13 +9823,14 @@ export function Conversation(props: ConversationProps) {
         durableSearchThrough.set(through);
         durableHasMore.set(after !== null);
         durableSearching.set(false);
+        durableSearchFailed.set(false);
       });
       return addedDisplayable;
     } catch {
       if (!alive || seq !== durableSearchSeq) return false;
       batch(() => {
         durableSearching.set(false);
-        durableHasMore.set(false);
+        durableSearchFailed.set(true);
       });
       return false;
     }
@@ -9766,10 +9842,7 @@ export function Conversation(props: ConversationProps) {
     const terms = find.terms();
     const singleTermQuery =
       mode === 'literal' || ((terms === undefined || terms.length <= 1) && !/\s/.test(trimmed));
-    const win = historyWindow();
-    const hasUnloaded = Boolean(win?.before != null || win?.after != null);
-    const through = win?.through ?? latestKnown;
-    if (!isActive || !trimmed || through <= 0 || !singleTermQuery) {
+    if (!isActive || !trimmed || !singleTermQuery) {
       if (durableSearchTimer !== undefined) {
         clearTimeout(durableSearchTimer);
         durableSearchTimer = undefined;
@@ -9783,14 +9856,17 @@ export function Conversation(props: ConversationProps) {
         durableSearchThrough.set(0);
         durableSearching.set(false);
         durableHasMore.set(false);
+        durableSearchFailed.set(false);
       });
       return;
     }
-    const nextKey = `${through}\0${trimmed}`;
-    // Keep cached durable hits when panning pages within the same (through, query)
-    // so stepping across unloaded history never flashes the counter or re-queries.
-    if (durableSearchKey === nextKey) return;
-    if (!hasUnloaded) {
+    // Pin the historical search fence for the lifetime of an active query so new
+    // live messages advancing historyWindow.through never restart the full scan.
+    if (durableSearchKey === trimmed) return;
+    const win = historyWindow();
+    const hasUnloaded = Boolean(win?.before != null || win?.after != null);
+    const through = win?.through ?? latestKnown;
+    if (through <= 0 || !hasUnloaded) {
       if (durableSearchTimer !== undefined) {
         clearTimeout(durableSearchTimer);
         durableSearchTimer = undefined;
@@ -9804,6 +9880,7 @@ export function Conversation(props: ConversationProps) {
         durableSearchThrough.set(0);
         durableSearching.set(false);
         durableHasMore.set(false);
+        durableSearchFailed.set(false);
       });
       return;
     }
@@ -9812,7 +9889,7 @@ export function Conversation(props: ConversationProps) {
       durableSearchTimer = undefined;
     }
     const seq = ++durableSearchSeq;
-    durableSearchKey = nextKey;
+    durableSearchKey = trimmed;
     durableSearchQuery = trimmed;
     durableNextAfter = null;
     untracked(() => {
@@ -9820,6 +9897,7 @@ export function Conversation(props: ConversationProps) {
       durableSearchThrough.set(through);
       durableSearching.set(true);
       durableHasMore.set(false);
+      durableSearchFailed.set(false);
     });
     durableSearchTimer = setTimeout(() => {
       durableSearchTimer = undefined;
@@ -12274,6 +12352,7 @@ export function Conversation(props: ConversationProps) {
               current={find.current}
               searching={find.searching}
               hasMore={find.hasMore}
+              failed={find.failed}
               onChange={find.setQuery}
               onStep={find.step}
               onClose={find.close}
@@ -12373,6 +12452,8 @@ export function Conversation(props: ConversationProps) {
               current={find.current}
               searching={find.searching}
               hasMore={find.hasMore}
+              failed={find.failed}
+              topOffset={() => historyInset() + 8}
               onChange={find.setQuery}
               onStep={find.step}
               onClose={find.close}
@@ -12774,6 +12855,7 @@ export function Conversation(props: ConversationProps) {
                 current={find.current}
                 searching={find.searching}
                 hasMore={find.hasMore}
+                failed={find.failed}
                 onChange={find.setQuery}
                 onStep={find.step}
                 onClose={find.close}
@@ -13051,6 +13133,8 @@ export function Conversation(props: ConversationProps) {
                   current={find.current}
                   searching={find.searching}
                   hasMore={find.hasMore}
+                  failed={find.failed}
+                  topOffset={() => historyInset() + 8}
                   rightOffset={() => (!leftTurnRail() && railShown() ? railWidth() + 16 : 12)}
                   onChange={find.setQuery}
                   onStep={find.step}

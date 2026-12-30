@@ -17,16 +17,22 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
+import { cleanup, computed, Text, View } from 'nsh';
 import type { JSX } from 'nsh';
-import type { BindSearchHighlight } from './conversationFindCore';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import { RichInput } from './RichInput';
 import { MarkdownBody } from './MarkdownBody';
 import { SourceText } from './SourceText';
-import type { Row } from './history';
+import { messageBytes, type Row } from './history';
 import type { MessageSelection } from './messageSelection';
 import { userMessagePresentation } from './skillMessageCore';
-import { C, readingTextStyle } from './ui';
+import { splitSkillTokenSegments } from './skillTokenText';
+import { C, isDark, readingTextStyle } from './ui';
 
 export { userMessagePresentation };
 
@@ -45,15 +51,56 @@ export function SkillMessage(props: {
   bindSearch?: BindSearchHighlight;
 }) {
   const wrap = (body: JSX.Element) => (props.menu ? props.menu(body) : body);
-  const plainSearch = props.bindSearch?.('plain');
-  const plainHighlight = plainSearch ? () => plainSearch.highlight() : undefined;
-  const hasPlainHighlight = () => (plainSearch?.ranges().length ?? 0) > 0;
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
+  const plainHighlight = () => plainSearch()?.highlight() ?? null;
+  const hasPlainHighlight = () => (plainSearch()?.ranges().length ?? 0) > 0;
+  const openSessionRef = (sessionId?: string, rootId?: string) => {
+    if (!sessionId || !props.openSession) return;
+    if (rootId) {
+      void props.openLink(`maka://root/${rootId}/session/${sessionId}`, () => false);
+      return;
+    }
+    props.openSession(sessionId);
+  };
+  const localRangesForGroup = (
+    groupIndex: number,
+    groups: readonly { text: string; offset: number }[],
+  ) => {
+    const active = plainHighlight?.();
+    if (!active || active.ranges.length === 0) return null;
+    let groupStart = 0;
+    for (let i = 0; i < groupIndex; i += 1) groupStart += groups[i]!.text.length;
+    const groupEnd = groupStart + groups[groupIndex]!.text.length;
+    const local: { range: FindTextRange; globalIndex: number }[] = [];
+    for (let i = 0; i < active.ranges.length; i += 1) {
+      const range = active.ranges[i]!;
+      const start = Math.max(range.start, groupStart);
+      const end = Math.min(range.end, groupEnd);
+      if (end > start) {
+        local.push({ range: { start: start - groupStart, end: end - groupStart }, globalIndex: i });
+      }
+    }
+    return { local, current: active.current };
+  };
+  const tokenPillStyle = (hitKind: 'none' | 'match' | 'current') => ({
+    color: C.accent,
+    backgroundColor:
+      hitKind === 'none'
+        ? `${C.accent.slice(0, 7)}24`
+        : searchMatchBackground(isDark(), hitKind === 'current'),
+    borderRadius: 4,
+    fontWeight: '500' as const,
+  });
   return (
     <If
       when={props.presentation().kind === 'markdown'}
       else={
         <If
-          when={props.presentation().kind === 'tokens' && !hasPlainHighlight()}
+          when={props.presentation().kind === 'tokens'}
           else={wrap(
             <View
               ref={(node) => props.selection?.bindArea('plain', node)}
@@ -71,50 +118,184 @@ export function SkillMessage(props: {
             </View>,
           )}
         >
-          {wrap(
-            <View style={{ width: '100%', minWidth: 0 }}>
-              <Each
-                of={(() => {
-                  const presentation = props.presentation();
-                  return presentation.kind === 'tokens' ? presentation.groups : [];
-                })()}
-                key={(group) => group.offset}
+          <If
+            when={!hasPlainHighlight()}
+            else={wrap(
+              <View
+                ref={(node) => props.selection?.bindArea('plain', node)}
+                selectable
+                onSelectionChange={(event) =>
+                  props.selection?.set(event.text, 'plain', {
+                    pageBounds: event.pageBounds,
+                    dragging: event.dragging,
+                  })
+                }
+                style={{ width: '100%', minWidth: 0 }}
               >
-                {(group) => (
-                  <RichInput
-                    accessibilityLabel={group().text}
-                    value={group().text}
-                    readonly
-                    onSelectionChange={({ start, end }) => {
-                      const from = Math.min(start, end);
-                      const to = Math.max(start, end);
-                      props.selection?.set(group().text.slice(from, to), `token:${group().offset}`);
-                    }}
-                    onBlur={() => props.selection?.set('', `token:${group().offset}`)}
-                    onOpenSessionReference={
-                      props.openSession
-                        ? ({ sessionId, rootId }) => {
-                            if (rootId) {
-                              void props.openLink(
-                                `maka://root/${rootId}/session/${sessionId}`,
-                                () => false,
+                <Each
+                  of={(() => {
+                    const presentation = props.presentation();
+                    if (presentation.kind !== 'tokens') return [];
+                    return presentation.groups.map((group, index) => ({
+                      group,
+                      index,
+                      groups: presentation.groups,
+                    }));
+                  })()}
+                  key={(entry) => entry.group.offset}
+                >
+                  {(entry) => {
+                    const group = () => entry().group;
+                    const segments = () => splitSkillTokenSegments(group());
+                    const matchInfo = () => localRangesForGroup(entry().index, entry().groups);
+                    return (
+                      <Text style={{ ...readingTextStyle(), color: C.text }}>
+                        <Each of={segments()} key={(seg) => `${seg.kind}:${seg.start}`}>
+                          {(seg) => {
+                            const item = seg();
+                            const byteOffset = () =>
+                              group().offset + messageBytes(group().text.slice(0, item.start));
+                            if (item.kind === 'text') {
+                              const slices = (): readonly {
+                                text: string;
+                                kind: 'plain' | 'match' | 'current';
+                                offset: number;
+                              }[] => {
+                                const info = matchInfo();
+                                if (!info) return [{ text: item.text, kind: 'plain', offset: 0 }];
+                                const segRanges: FindTextRange[] = [];
+                                let currentLocal: number | null = null;
+                                for (const entryRange of info.local) {
+                                  const start = Math.max(entryRange.range.start, item.start);
+                                  const end = Math.min(entryRange.range.end, item.end);
+                                  if (end <= start) continue;
+                                  if (entryRange.globalIndex === info.current) {
+                                    currentLocal = segRanges.length;
+                                  }
+                                  segRanges.push({
+                                    start: start - item.start,
+                                    end: end - item.start,
+                                  });
+                                }
+                                return splitHighlightRuns(item.text, segRanges, currentLocal);
+                              };
+                              return (
+                                <Each
+                                  of={slices()}
+                                  key={(slice) => `${slice.offset}:${slice.kind}`}
+                                >
+                                  {(slice) => (
+                                    <Text
+                                      textSource={{
+                                        id: props.sourceId,
+                                        offset:
+                                          byteOffset() +
+                                          messageBytes(item.text.slice(0, slice().offset)),
+                                      }}
+                                      style={
+                                        slice().kind === 'plain'
+                                          ? undefined
+                                          : {
+                                              backgroundColor: searchMatchBackground(
+                                                isDark(),
+                                                slice().kind === 'current',
+                                              ),
+                                            }
+                                      }
+                                    >
+                                      {slice().text}
+                                    </Text>
+                                  )}
+                                </Each>
                               );
-                              return;
                             }
-                            props.openSession?.(sessionId);
-                          }
-                        : undefined
-                    }
-                    autoFocus={false}
-                    placeholder=""
-                    sourceId={props.sourceId}
-                    sourceOffset={group().offset}
-                    style={{ width: '100%', minWidth: 0, flexShrink: 0 }}
-                  />
-                )}
-              </Each>
-            </View>,
-          )}
+                            const hitKind = (): 'none' | 'match' | 'current' => {
+                              const info = matchInfo();
+                              if (!info) return 'none';
+                              let matched = false;
+                              for (const entryRange of info.local) {
+                                if (
+                                  entryRange.range.end <= item.start ||
+                                  entryRange.range.start >= item.end
+                                ) {
+                                  continue;
+                                }
+                                if (entryRange.globalIndex === info.current) return 'current';
+                                matched = true;
+                              }
+                              return matched ? 'match' : 'none';
+                            };
+                            const displayText = item.kind === 'skill' ? item.text : item.label;
+                            return (
+                              <Text
+                                textSource={{ id: props.sourceId, offset: byteOffset() }}
+                                onPress={
+                                  item.kind === 'session' && props.openSession
+                                    ? () => openSessionRef(item.sessionId, item.rootId)
+                                    : undefined
+                                }
+                                style={tokenPillStyle(hitKind())}
+                              >
+                                {displayText}
+                              </Text>
+                            );
+                          }}
+                        </Each>
+                      </Text>
+                    );
+                  }}
+                </Each>
+              </View>,
+            )}
+          >
+            {wrap(
+              <View style={{ width: '100%', minWidth: 0 }}>
+                <Each
+                  of={(() => {
+                    const presentation = props.presentation();
+                    return presentation.kind === 'tokens' ? presentation.groups : [];
+                  })()}
+                  key={(group) => group.offset}
+                >
+                  {(group) => (
+                    <RichInput
+                      accessibilityLabel={group().text}
+                      value={group().text}
+                      readonly
+                      onSelectionChange={({ start, end }) => {
+                        const from = Math.min(start, end);
+                        const to = Math.max(start, end);
+                        props.selection?.set(
+                          group().text.slice(from, to),
+                          `token:${group().offset}`,
+                        );
+                      }}
+                      onBlur={() => props.selection?.set('', `token:${group().offset}`)}
+                      onOpenSessionReference={
+                        props.openSession
+                          ? ({ sessionId, rootId }) => {
+                              if (rootId) {
+                                void props.openLink(
+                                  `maka://root/${rootId}/session/${sessionId}`,
+                                  () => false,
+                                );
+                                return;
+                              }
+                              props.openSession?.(sessionId);
+                            }
+                          : undefined
+                      }
+                      autoFocus={false}
+                      placeholder=""
+                      sourceId={props.sourceId}
+                      sourceOffset={group().offset}
+                      style={{ width: '100%', minWidth: 0, flexShrink: 0 }}
+                    />
+                  )}
+                </Each>
+              </View>,
+            )}
+          </If>
         </If>
       }
     >

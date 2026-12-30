@@ -51,6 +51,7 @@ pub struct Find {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
+    pub fields: Option<Vec<Field>>,
 }
 pub struct Found {
     pub position: RowPosition,
@@ -288,6 +289,13 @@ pub(crate) fn find_index(
                     if !input.include_internal && !span.is_public() {
                         continue;
                     }
+                    if input
+                        .fields
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&span.field))
+                    {
+                        continue;
+                    }
                     let text = body.get(span.start..span.end).ok_or_else(|| {
                         invalid("Recall source field span corrupt; explicit rebuild required")
                     })?;
@@ -322,6 +330,13 @@ pub(crate) fn find_index(
                 } else {
                     Field::Body
                 };
+                if input
+                    .fields
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&field))
+                {
+                    continue;
+                }
                 if let Some(preview) = preview(&body, &matcher) {
                     matches.push(Found {
                         position: locator,
