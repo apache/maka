@@ -627,7 +627,7 @@ export declare class ApplicationHost {
   dictationStoragePrefix(): string;
   dictationMicrophoneStatus(): string;
   authorizeDictationMicrophone(): Promise<void>;
-  dictationMicrophones(): (unknown)[];
+  dictationMicrophones(): Promise<(unknown)[]>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;
   openLocalPath(path: string): Promise<void>;

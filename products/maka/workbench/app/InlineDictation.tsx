@@ -74,8 +74,6 @@ const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.microphone_in_use': 'dictation.error.microphone_in_use',
   'dictation.error.microphone_start_failed': 'dictation.error.microphone_start_failed',
   'dictation.error.microphone_permission_denied': 'dictation.error.microphone_permission_denied',
-  'dictation.error.microphone_permission_denied_linux':
-    'dictation.error.microphone_permission_denied_linux',
   'dictation.error.already_active': 'dictation.error.already_active',
   'dictation.error.chat_window_required': 'dictation.error.chat_window_required',
   'dictation.error.app_bundle_required': 'dictation.error.app_bundle_required',
@@ -338,7 +336,7 @@ function controller(id: string, open: () => Recording) {
             key === 'dictation.error.microphone_permission_denied'
           ) {
             if (host.dictationMicrophoneStatus() === 'checkOnStart') {
-              if (platform.os !== 'linux') permission.set('settings');
+              permission.set('settings');
             } else {
               refreshPermission();
             }

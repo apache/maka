@@ -534,7 +534,13 @@ struct StreamingSessionBridge {
     dropped_pcm: Arc<AtomicBool>,
 }
 
-pub(super) fn microphones() -> Vec<serde_json::Value> {
+pub(super) async fn microphones() -> Vec<serde_json::Value> {
+    tokio::task::spawn_blocking(microphones_blocking)
+        .await
+        .unwrap_or_default()
+}
+
+fn microphones_blocking() -> Vec<serde_json::Value> {
     #[cfg(target_os = "macos")]
     {
         extern "C" fn append(context: *mut c_void, uid: *const c_char, name: *const c_char) {
@@ -660,9 +666,20 @@ pub struct MessageDictation {
     cancelled: CancellationToken,
 }
 
+fn create_recording_tempdir() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("maka-dictation-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|e| e.to_string())
+}
+
 impl MessageDictation {
     pub(super) fn new(owner: Arc<Owner>, source: ApplicationClient) -> Result<Self, String> {
-        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let directory = create_recording_tempdir()?;
         #[cfg(target_os = "macos")]
         let path = CString::new(
             directory
@@ -1792,129 +1809,13 @@ mod tests {
         assert!(!collected.iter().any(|ev| ev["type"] == "partial"));
     }
 
-    #[tokio::test]
-    async fn linux_recorder_streams_pcm_into_local_whisper_pipeline_and_saves_wav() {
-        struct BurstStream {
-            remaining: usize,
-            drained: Option<tokio::sync::oneshot::Sender<()>>,
-        }
-        impl linux::AudioStream for BurstStream {
-            fn format(&self) -> linux::CaptureFormat {
-                linux::CaptureFormat {
-                    sample: pcm::Sample::Pcm16,
-                    channels: 1,
-                    rate: 16_000,
-                }
-            }
-            fn read_packet(
-                &mut self,
-                pcm: &mut pcm::Pcm,
-            ) -> Result<Option<f64>, linux::CaptureError> {
-                if self.remaining == 0 {
-                    if let Some(tx) = self.drained.take() {
-                        let _ = tx.send(());
-                    }
-                    return Ok(None);
-                }
-                let frames = self.remaining.min(1600);
-                self.remaining -= frames;
-                let bytes: Vec<u8> = vec![3000i16; frames]
-                    .into_iter()
-                    .flat_map(i16::to_le_bytes)
-                    .collect();
-                Ok(Some(pcm.packet(frames, Some(&bytes))))
-            }
-        }
+    #[cfg(unix)]
+    #[test]
+    fn recording_tempdir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
 
-        let worker = LocalAsrWorker::spawn_with_loader(|| {
-            let backend = ScriptedBackend {
-                config: WhisperModelConfig::default(),
-                tokens: VecDeque::from(vec![10, WHISPER_DEFAULT_EOT, 10, 11, WHISPER_DEFAULT_EOT]),
-            };
-            Ok(WhisperTranscriber::with_backend(
-                backend,
-                test_token_table(),
-            ))
-        });
-        let engine = LocalWhisperEngine::with_worker(worker)
-            .with_partial_cadence(2048, 2048)
-            .with_blocking_partials(true);
-        let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
-            &engine,
-            StreamingPipelineConfig {
-                session: VoiceSessionConfig {
-                    language_hint: Some("zh".into()),
-                    vad: Some(VadConfig::default()),
-                    ..VoiceSessionConfig::default()
-                },
-                vad_policy: VadSelectionPolicy::ForceEnergy,
-                ..StreamingPipelineConfig::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-
-        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(PCM_CHANNEL_CAPACITY);
-        let dropped = Arc::new(AtomicBool::new(false));
-        let pump = tokio::spawn(run_pcm_pump(
-            pcm_rx,
-            coordinator,
-            CancellationToken::new(),
-            dropped.clone(),
-        ));
-
-        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
-        let recorder = linux::RecorderCore::with_active_flag(Arc::new(AtomicBool::new(false)));
-        let started = recorder
-            .start_with(
-                false,
-                move |_| {
-                    Ok(Box::new(BurstStream {
-                        remaining: 6400,
-                        drained: Some(drained_tx),
-                    }))
-                },
-                Some(linux::PcmSink {
-                    tx: pcm_tx,
-                    dropped: dropped.clone(),
-                }),
-            )
-            .unwrap();
-        started.await.unwrap().unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), drained_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let wav_path = dir.path().join("speech.wav");
-        assert!(recorder.finish(&wav_path).unwrap());
-        assert_eq!(std::fs::read(&wav_path).unwrap().len(), 44 + 6400 * 2);
-
-        let mut outcome = pump.await.unwrap();
-        assert!(outcome.fatal_error.is_none());
-        assert_eq!(outcome.pushed_samples, 6400);
-        let final_ev = outcome.coordinator.finish().await.unwrap();
-        assert_eq!(
-            final_ev,
-            TranscriptEvent::Final {
-                text: "你好世界".into(),
-                refined: false,
-            }
-        );
-
-        let collected: Vec<serde_json::Value> = events
-            .collect_all()
-            .await
-            .into_iter()
-            .map(serialize_stream_event)
-            .collect();
-        assert!(collected.iter().any(|ev| ev["type"] == "partial"));
-        assert!(
-            collected
-                .iter()
-                .any(|ev| ev["type"] == "final" && ev["text"] == "你好世界")
-        );
+        let dir = create_recording_tempdir().unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "recording tempdir must be restricted to 0700");
     }
 }

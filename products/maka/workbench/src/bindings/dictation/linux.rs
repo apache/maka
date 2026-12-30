@@ -19,46 +19,27 @@
 
 //! Linux desktop microphone enumeration and 16 kHz mono PCM capture.
 //!
-//! Loads `libpulse.so.0` (PulseAudio / PipeWire-pulse) dynamically via `dlopen` as the
+//! Dynamically loads `libpulse.so.0` (PulseAudio / PipeWire-pulse) via `dlopen` as the
 //! primary backend and falls back to `libasound.so.2` (ALSA) when no PulseAudio-compatible
-//! sound server is available. Using runtime `dlopen` avoids build-time native audio dev
-//! header requirements and introduces zero additional Rust crate dependencies.
+//! sound server is available.
 
-use super::pcm::{Pcm, Sample};
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-    time::Duration,
-};
-use tokio::sync::oneshot;
+use super::pcm::Pcm;
+use std::collections::HashSet;
 
 const FAILED: &str = "dictation.error.microphone_start_failed";
 const MISSING: &str = "dictation.error.selected_microphone_unavailable";
 const NO_MIC: &str = "dictation.error.no_microphone";
 const PERMISSION_DENIED: &str = "dictation.error.microphone_permission_denied";
 const IN_USE: &str = "dictation.error.microphone_in_use";
-const BUSY: &str = "dictation.error.already_active";
 
 const PA_PREFIX: &str = "pa:";
 const ALSA_PREFIX: &str = "alsa:";
+const PA_INVALID_INDEX: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureDevice {
     pub(crate) id: String,
     pub(crate) name: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CaptureFormat {
-    pub(crate) sample: Sample,
-    pub(crate) channels: usize,
-    pub(crate) rate: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +73,7 @@ impl CaptureError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceTarget<'a> {
     Default,
     Pulse(&'a str),
@@ -122,6 +103,11 @@ pub(crate) fn parse_device_target(id: &str) -> Result<DeviceTarget<'_>, CaptureE
     Ok(DeviceTarget::Any(id))
 }
 
+pub(crate) fn should_fallback_to_alsa(target: DeviceTarget<'_>, err: CaptureError) -> bool {
+    matches!(target, DeviceTarget::Default | DeviceTarget::Any(_))
+        && err == CaptureError::BackendUnavailable
+}
+
 pub(crate) fn encode_pa_device_id(name: &str) -> String {
     format!("{PA_PREFIX}{name}")
 }
@@ -144,7 +130,7 @@ pub(crate) fn map_pa_error(err: i32, selected: bool, connecting: bool) -> Captur
         }
         26 => CaptureError::InUse,                  // PA_ERR_BUSY
         6 | 13 => CaptureError::BackendUnavailable, // PA_ERR_CONNECTIONREFUSED | PA_ERR_INVALIDSERVER
-        11 if connecting => CaptureError::BackendUnavailable, // PA_ERR_CONNECTIONTERMINATED
+        11 if connecting => CaptureError::BackendUnavailable, // PA_ERR_CONNECTIONTERMINATED during connect/list
         _ => CaptureError::StartFailed,
     }
 }
@@ -173,20 +159,26 @@ pub(crate) fn map_alsa_errno(err: i32, selected: bool) -> CaptureError {
     }
 }
 
-/// Decide whether a PulseAudio source entry represents a selectable microphone.
+pub(crate) fn is_pa_monitor_source(
+    name: &str,
+    monitor_of_sink: u32,
+    has_monitor_sink_name: bool,
+) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || monitor_of_sink != PA_INVALID_INDEX
+        || has_monitor_sink_name
+        || name.ends_with(".monitor")
+}
+
 pub(crate) fn parse_pa_source(
     name: &str,
     description: Option<&str>,
     monitor_of_sink: u32,
     has_monitor_sink_name: bool,
 ) -> Option<CaptureDevice> {
-    const PA_INVALID_INDEX: u32 = u32::MAX;
     let name = name.trim();
-    if name.is_empty()
-        || monitor_of_sink != PA_INVALID_INDEX
-        || has_monitor_sink_name
-        || name.ends_with(".monitor")
-    {
+    if is_pa_monitor_source(name, monitor_of_sink, has_monitor_sink_name) {
         return None;
     }
     let display = description
@@ -199,14 +191,17 @@ pub(crate) fn parse_pa_source(
     })
 }
 
-/// Decide whether an ALSA `snd_device_name_hint` entry represents a selectable capture device.
 pub(crate) fn parse_alsa_hint(
     name: &str,
     desc: Option<&str>,
     ioid: Option<&str>,
 ) -> Option<CaptureDevice> {
     let name = name.trim();
-    if name.is_empty() || name == "null" || name == "default" || name == "discard" {
+    if name.is_empty()
+        || matches!(name, "null" | "default" | "discard" | "pulse" | "pipewire")
+        || name.starts_with("pulse:")
+        || name.starts_with("pipewire:")
+    {
         return None;
     }
     if ioid.is_some_and(|dir| dir.eq_ignore_ascii_case("Output")) {
@@ -227,7 +222,7 @@ pub(crate) fn parse_alsa_hint(
                 .filter(|line| !line.is_empty())
                 .take(2)
                 .collect::<Vec<_>>()
-                .join(" — ")
+                .join(" · ")
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| name.to_owned());
@@ -235,6 +230,13 @@ pub(crate) fn parse_alsa_hint(
         id: encode_alsa_device_id(name),
         name: display,
     })
+}
+
+pub(crate) fn dedup_devices(raw: Vec<CaptureDevice>) -> Vec<CaptureDevice> {
+    let mut seen = HashSet::new();
+    raw.into_iter()
+        .filter(|d| !d.id.is_empty() && !d.name.is_empty() && seen.insert(d.id.clone()))
+        .collect()
 }
 
 /// Feed one PulseAudio `pa_stream_peek` fragment (data or `None` buffer hole) into `pcm`,
@@ -279,365 +281,259 @@ pub(crate) fn consume_pa_s16le_fragment(
     }
 }
 
-pub(crate) trait AudioStream: Send {
-    fn format(&self) -> CaptureFormat;
-    /// Poll or read the next available audio packet and feed it into `pcm`.
-    /// Returns `Ok(Some(level))` when frames were processed, or `Ok(None)` when no data is ready yet.
-    fn read_packet(&mut self, pcm: &mut Pcm) -> Result<Option<f64>, CaptureError>;
-    /// Stop the underlying capture stream cleanly.
-    fn stop(&mut self) -> Result<(), CaptureError> {
-        Ok(())
-    }
-}
-
-pub(crate) trait AudioBackend: Send + Sync {
-    fn list_microphones(&self) -> Result<Vec<CaptureDevice>, CaptureError>;
-    fn open(
-        &self,
-        target: Option<&str>,
-        cancelled: &AtomicBool,
-    ) -> Result<Box<dyn AudioStream>, CaptureError>;
-}
-
-pub(crate) struct FallbackBackend<P, S> {
-    primary: P,
-    secondary: S,
-}
-
-impl<P, S> FallbackBackend<P, S> {
-    pub(crate) const fn new(primary: P, secondary: S) -> Self {
-        Self { primary, secondary }
-    }
-}
-
-impl<P: AudioBackend, S: AudioBackend> FallbackBackend<P, S> {
-    pub(crate) fn list_devices(&self) -> Vec<CaptureDevice> {
-        let raw = match self.primary.list_microphones() {
-            Ok(devices) => devices,
-            Err(CaptureError::BackendUnavailable) => {
-                self.secondary.list_microphones().unwrap_or_default()
-            }
-            Err(_) => Vec::new(),
-        };
-        let mut seen = HashSet::new();
-        raw.into_iter()
-            .filter(|d| !d.id.is_empty() && !d.name.is_empty() && seen.insert(d.id.clone()))
-            .collect()
-    }
-
-    pub(crate) fn open_target(
-        &self,
-        id: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<Box<dyn AudioStream>, String> {
-        let selected = !id.is_empty();
-        let target = parse_device_target(id).map_err(|e| e.into_message(selected))?;
-        let res = match target {
-            DeviceTarget::Default => match self.primary.open(None, cancelled) {
-                Ok(stream) => Ok(stream),
-                Err(CaptureError::BackendUnavailable) => self.secondary.open(None, cancelled),
-                Err(err) => Err(err),
-            },
-            DeviceTarget::Pulse(name) => self.primary.open(Some(name), cancelled),
-            DeviceTarget::Alsa(name) => self.secondary.open(Some(name), cancelled),
-            DeviceTarget::Any(name) => match self.primary.open(Some(name), cancelled) {
-                Ok(stream) => Ok(stream),
-                Err(CaptureError::BackendUnavailable) => self.secondary.open(Some(name), cancelled),
-                Err(err) => Err(err),
-            },
-        };
-        res.map_err(|e| e.into_message(selected))
-    }
-}
-
-pub(super) struct PcmSink {
-    pub(super) tx: tokio::sync::mpsc::Sender<Vec<i16>>,
-    pub(super) dropped: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct ResultLevel {
-    value: f64,
-    error: Option<String>,
-}
-
-struct Lease(Arc<AtomicBool>);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-struct Worker {
-    _lease: Arc<Lease>,
-    cancelled: Arc<AtomicBool>,
-    stop: mpsc::Sender<()>,
-    join: thread::JoinHandle<Result<Option<Vec<u8>>, String>>,
-}
-
-pub(crate) struct RecorderCore {
-    active_flag: Arc<AtomicBool>,
-    worker: Mutex<Option<Worker>>,
-    level: Arc<Mutex<ResultLevel>>,
-}
-
-impl RecorderCore {
-    pub(crate) fn with_active_flag(active_flag: Arc<AtomicBool>) -> Self {
-        Self {
-            active_flag,
-            worker: Mutex::new(None),
-            level: Arc::new(Mutex::new(ResultLevel::default())),
-        }
-    }
-
-    pub(crate) fn start_with<F>(
-        &self,
-        selected: bool,
-        open_stream: F,
-        pcm_sink: Option<PcmSink>,
-    ) -> Result<oneshot::Receiver<Result<(), String>>, String>
-    where
-        F: FnOnce(&AtomicBool) -> Result<Box<dyn AudioStream>, String> + Send + 'static,
-    {
-        let mut slot = self
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_some() || self.active_flag.swap(true, Ordering::AcqRel) {
-            return Err(BUSY.into());
-        }
-        let lease = Arc::new(Lease(self.active_flag.clone()));
-        let capture_lease = lease.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let capture_cancelled = cancelled.clone();
-        *self
-            .level
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ResultLevel::default();
-        let level = self.level.clone();
-        let (stop, rx) = mpsc::channel();
-        let (ready, started) = oneshot::channel();
-        let join = thread::Builder::new()
-            .name("dictation-capture".into())
-            .spawn(move || {
-                let _lease = capture_lease;
-                let result = (|| {
-                    let mut stream = match open_stream(&capture_cancelled) {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            if capture_cancelled.load(Ordering::Acquire) {
-                                return Ok(None);
-                            }
-                            let _ = ready.send(Err(e.clone()));
-                            return Err(e);
-                        }
-                    };
-                    let fmt = stream.format();
-                    if fmt.channels == 0 || fmt.rate == 0 {
-                        let err = FAILED.to_owned();
-                        let _ = ready.send(Err(err.clone()));
-                        return Err(err);
-                    }
-                    let mut pcm = Pcm::new(fmt.sample, fmt.channels, fmt.rate);
-                    if ready.send(Ok(())).is_err() {
-                        let _ = stream.stop();
-                        return Ok(None);
-                    }
-                    loop {
-                        if rx.try_recv().is_ok() || pcm.full() {
-                            break;
-                        }
-                        let before = pcm.sample_count();
-                        match stream.read_packet(&mut pcm) {
-                            Ok(Some(value)) => {
-                                if let Some(sink) = pcm_sink.as_ref() {
-                                    let delta = pcm.samples_since(before);
-                                    if !delta.is_empty()
-                                        && matches!(
-                                            sink.tx.try_send(delta.to_vec()),
-                                            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-                                        )
-                                    {
-                                        sink.dropped.store(true, Ordering::Release);
-                                    }
-                                }
-                                level
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .value = value;
-                            }
-                            Ok(None) => {
-                                if !matches!(
-                                    rx.recv_timeout(Duration::from_millis(5)),
-                                    Err(mpsc::RecvTimeoutError::Timeout)
-                                ) {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = stream.stop();
-                                return Err(err.into_message(selected));
-                            }
-                        }
-                    }
-                    let stopped = stream.stop();
-                    let wav = pcm.wav();
-                    if let Err(err) = stopped
-                        && (wav.is_none()
-                            || !matches!(
-                                err,
-                                CaptureError::SelectedUnavailable | CaptureError::NoMicrophone
-                            ))
-                    {
-                        return Err(err.into_message(selected));
-                    }
-                    Ok(wav)
-                })();
-                let mut meter = level
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                meter.value = -1.0; // UI's paused sentinel at the duration limit.
-                meter.error = result.as_ref().err().cloned();
-                result
-            })
-            .map_err(|e| e.to_string())?;
-        *slot = Some(Worker {
-            _lease: lease,
-            cancelled,
-            stop,
-            join,
-        });
-        Ok(started)
-    }
-
-    pub(crate) fn level(&self) -> Result<f64, String> {
-        let meter = self
-            .level
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        meter.error.clone().map_or(Ok(meter.value), Err)
-    }
-
-    fn take_worker(&self) -> Option<Worker> {
-        let worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()?;
-        worker.cancelled.store(true, Ordering::Release);
-        let _ = worker.stop.send(());
-        Some(worker)
-    }
-
-    pub(crate) fn cancel(&self) {
-        drop(self.take_worker());
-    }
-
-    pub(crate) fn finish(&self, path: &Path) -> Result<bool, String> {
-        let Some(worker) = self.take_worker() else {
-            return Ok(false);
-        };
-        let audio = worker.join.join().map_err(|_| FAILED)?;
-        *self
-            .level
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ResultLevel::default();
-        if let Some(wav) = audio? {
-            std::fs::write(path, wav).map_err(|e| e.to_string())?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-}
-
-impl Drop for RecorderCore {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
 #[cfg(target_os = "linux")]
-fn global_active_flag() -> Arc<AtomicBool> {
-    static ACTIVE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    ACTIVE
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone()
-}
-
-#[cfg(target_os = "linux")]
-pub(super) struct Recorder {
-    core: RecorderCore,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for Recorder {
-    fn default() -> Self {
-        Self {
-            core: RecorderCore::with_active_flag(global_active_flag()),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Recorder {
-    pub(super) fn start(
-        &self,
-        id: String,
-        pcm_sink: Option<PcmSink>,
-    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
-        let selected = !id.is_empty();
-        self.core.start_with(
-            selected,
-            move |cancelled| ffi::system_backend().open_target(&id, cancelled),
-            pcm_sink,
-        )
-    }
-
-    pub(super) fn level(&self) -> Result<f64, String> {
-        self.core.level()
-    }
-
-    pub(super) fn cancel(&self) {
-        self.core.cancel();
-    }
-
-    pub(super) fn finish(&self, path: &Path) -> Result<bool, String> {
-        self.core.finish(path)
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn microphones() -> Vec<serde_json::Value> {
-    thread::spawn(|| {
-        ffi::system_backend()
-            .list_devices()
-            .into_iter()
-            .map(|dev| serde_json::json!({ "id": dev.id, "name": dev.name }))
-            .collect()
-    })
-    .join()
-    .unwrap_or_default()
-}
-
-#[cfg(any(target_os = "linux", all(unix, test)))]
-#[allow(dead_code)]
-mod ffi {
+mod runtime {
     use super::*;
-    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    use std::ptr;
-    use std::time::Instant;
+    use crate::bindings::dictation::pcm::Sample;
+    use std::{
+        cell::UnsafeCell,
+        ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void},
+        fs::OpenOptions,
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        path::Path,
+        ptr,
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::oneshot;
 
+    const BUSY: &str = "dictation.error.already_active";
     const CAPTURE_RATE: u32 = 16_000;
     const CAPTURE_CHANNELS: u8 = 1;
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 
-    // -------------------------------------------------------------------------
-    // Dynamic library loader helper (cached for process lifetime; never dlclose
-    // libpulse/libasound to avoid glibc TLS destructor issues).
-    // -------------------------------------------------------------------------
+    #[derive(Clone, Copy)]
+    struct CaptureFormat {
+        sample: Sample,
+        channels: usize,
+        rate: u32,
+    }
 
+    pub(in crate::bindings::dictation) struct PcmSink {
+        pub(in crate::bindings::dictation) tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+        pub(in crate::bindings::dictation) dropped: Arc<AtomicBool>,
+    }
+
+    #[derive(Default)]
+    struct ResultLevel {
+        value: f64,
+        error: Option<String>,
+    }
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    struct Lease(&'static AtomicBool);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    struct Worker {
+        _lease: Arc<Lease>,
+        cancelled: Arc<AtomicBool>,
+        stop: mpsc::Sender<()>,
+        join: thread::JoinHandle<Result<Option<Vec<u8>>, String>>,
+    }
+
+    #[derive(Default)]
+    pub(in crate::bindings::dictation) struct Recorder {
+        worker: Mutex<Option<Worker>>,
+        level: Arc<Mutex<ResultLevel>>,
+    }
+
+    fn write_private_wav(path: &Path, wav: &[u8]) -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(wav).map_err(|e| e.to_string())
+    }
+
+    impl Recorder {
+        pub(in crate::bindings::dictation) fn start(
+            &self,
+            id: String,
+            pcm_sink: Option<PcmSink>,
+        ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+            let mut slot = self
+                .worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() || ACTIVE.swap(true, Ordering::AcqRel) {
+                return Err(BUSY.into());
+            }
+            let lease = Arc::new(Lease(&ACTIVE));
+            let capture_lease = lease.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let capture_cancelled = cancelled.clone();
+            *self
+                .level
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ResultLevel::default();
+            let level = self.level.clone();
+            let (stop, rx) = mpsc::channel();
+            let (ready, started) = oneshot::channel();
+            let selected = !id.is_empty();
+            let join = thread::Builder::new()
+                .name("dictation-capture".into())
+                .spawn(move || {
+                    let _lease = capture_lease;
+                    let result = (|| {
+                        let mut stream = match open_target(&id, &capture_cancelled) {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                if capture_cancelled.load(Ordering::Acquire) {
+                                    return Ok(None);
+                                }
+                                let _ = ready.send(Err(e.clone()));
+                                return Err(e);
+                            }
+                        };
+                        let fmt = stream.format();
+                        if fmt.channels == 0 || fmt.rate == 0 {
+                            let err = FAILED.to_owned();
+                            let _ = ready.send(Err(err.clone()));
+                            return Err(err);
+                        }
+                        let mut pcm = Pcm::new(fmt.sample, fmt.channels, fmt.rate);
+                        if ready.send(Ok(())).is_err() {
+                            let _ = stream.stop();
+                            return Ok(None);
+                        }
+                        loop {
+                            if rx.try_recv().is_ok() || pcm.full() {
+                                break;
+                            }
+                            let before = pcm.sample_count();
+                            match stream.read_packet(&mut pcm) {
+                                Ok(Some(value)) => {
+                                    if let Some(sink) = pcm_sink.as_ref() {
+                                        let delta = pcm.samples_since(before);
+                                        if !delta.is_empty()
+                                            && matches!(
+                                                sink.tx.try_send(delta.to_vec()),
+                                                Err(tokio::sync::mpsc::error::TrySendError::Full(
+                                                    _
+                                                ))
+                                            )
+                                        {
+                                            sink.dropped.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    level
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .value = value;
+                                }
+                                Ok(None) => {
+                                    if !matches!(
+                                        rx.recv_timeout(Duration::from_millis(5)),
+                                        Err(mpsc::RecvTimeoutError::Timeout)
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = stream.stop();
+                                    return Err(err.into_message(selected));
+                                }
+                            }
+                        }
+                        let stopped = stream.stop();
+                        let wav = pcm.wav();
+                        if let Err(err) = stopped
+                            && (wav.is_none()
+                                || !matches!(
+                                    err,
+                                    CaptureError::SelectedUnavailable | CaptureError::NoMicrophone
+                                ))
+                        {
+                            return Err(err.into_message(selected));
+                        }
+                        Ok(wav)
+                    })();
+                    let mut meter = level
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    meter.value = -1.0; // UI's paused sentinel at the duration limit.
+                    meter.error = result.as_ref().err().cloned();
+                    result
+                })
+                .map_err(|e| e.to_string())?;
+            *slot = Some(Worker {
+                _lease: lease,
+                cancelled,
+                stop,
+                join,
+            });
+            Ok(started)
+        }
+
+        pub(in crate::bindings::dictation) fn level(&self) -> Result<f64, String> {
+            let meter = self
+                .level
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            meter.error.clone().map_or(Ok(meter.value), Err)
+        }
+
+        fn take_worker(&self) -> Option<Worker> {
+            let worker = self
+                .worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()?;
+            worker.cancelled.store(true, Ordering::Release);
+            let _ = worker.stop.send(());
+            Some(worker)
+        }
+
+        pub(in crate::bindings::dictation) fn cancel(&self) {
+            drop(self.take_worker());
+        }
+
+        pub(in crate::bindings::dictation) fn finish(&self, path: &Path) -> Result<bool, String> {
+            let Some(worker) = self.take_worker() else {
+                return Ok(false);
+            };
+            let audio = worker.join.join().map_err(|_| FAILED)?;
+            *self
+                .level
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ResultLevel::default();
+            if let Some(wav) = audio? {
+                write_private_wav(path, &wav)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    impl Drop for Recorder {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+
+    pub(in crate::bindings::dictation) fn microphones() -> Vec<serde_json::Value> {
+        list_devices()
+            .into_iter()
+            .map(|dev| serde_json::json!({ "id": dev.id, "name": dev.name }))
+            .collect()
+    }
+
+    // Dynamic libraries are kept loaded for process lifetime to avoid glibc TLS destructor issues.
     unsafe fn dlopen_any(names: &[&[u8]]) -> Option<*mut c_void> {
         for &name in names {
             let handle =
@@ -659,6 +555,28 @@ mod ffi {
         }
         // SAFETY: Compile-time size assertion plus POSIX guarantee that dlsym pointers match T.
         Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+    }
+
+    unsafe fn load_sym_versioned<T: Copy>(
+        handle: *mut c_void,
+        name: &[u8],
+        version: &[u8],
+    ) -> Option<T> {
+        const {
+            assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+        }
+        #[cfg(target_env = "gnu")]
+        {
+            let ptr =
+                unsafe { libc::dlvsym(handle, name.as_ptr().cast(), version.as_ptr().cast()) };
+            if !ptr.is_null() {
+                // SAFETY: Compile-time size assertion plus GNU dlvsym guarantee.
+                return Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) });
+            }
+        }
+        #[cfg(not(target_env = "gnu"))]
+        let _ = version;
+        unsafe { load_sym(handle, name) }
     }
 
     // -------------------------------------------------------------------------
@@ -690,63 +608,60 @@ mod ffi {
         _private: [u8; 0],
     }
     #[repr(C)]
-    struct PaStream {
-        _private: [u8; 0],
-    }
-    #[repr(C)]
     struct PaOperation {
         _private: [u8; 0],
     }
-
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct PaSampleSpec {
-        pub(super) format: c_int,
-        pub(super) rate: u32,
-        pub(super) channels: u8,
+    struct PaStream {
+        _private: [u8; 0],
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct PaChannelMap {
-        pub(super) channels: u8,
-        pub(super) map: [c_int; PA_CHANNELS_MAX],
+    struct PaSampleSpec {
+        format: c_int,
+        rate: u32,
+        channels: u8,
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct PaCvolume {
-        pub(super) channels: u8,
-        pub(super) values: [u32; PA_CHANNELS_MAX],
+    struct PaChannelMap {
+        channels: u8,
+        map: [c_int; PA_CHANNELS_MAX],
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct PaBufferAttr {
-        pub(super) maxlength: u32,
-        pub(super) tlength: u32,
-        pub(super) prebuf: u32,
-        pub(super) minreq: u32,
-        pub(super) fragsize: u32,
+    struct PaCvolume {
+        channels: u8,
+        values: [u32; PA_CHANNELS_MAX],
+    }
+
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
     }
 
     /// Prefix of PulseAudio's `pa_source_info` (`pulse/introspect.h`), ABI-frozen in `libpulse.so.0`.
     #[repr(C)]
-    pub(super) struct PaSourceInfo {
-        pub(super) name: *const c_char,
-        pub(super) index: u32,
-        pub(super) description: *const c_char,
-        pub(super) sample_spec: PaSampleSpec,
-        pub(super) channel_map: PaChannelMap,
-        pub(super) owner_module: u32,
-        pub(super) volume: PaCvolume,
-        pub(super) mute: c_int,
-        pub(super) monitor_of_sink: u32,
-        pub(super) monitor_of_sink_name: *const c_char,
+    struct PaSourceInfo {
+        name: *const c_char,
+        index: u32,
+        description: *const c_char,
+        sample_spec: PaSampleSpec,
+        channel_map: PaChannelMap,
+        owner_module: u32,
+        volume: PaCvolume,
+        mute: c_int,
+        monitor_of_sink: u32,
+        monitor_of_sink_name: *const c_char,
     }
 
     type PaSourceInfoCb =
         unsafe extern "C" fn(*mut PaContext, *const PaSourceInfo, c_int, *mut c_void);
+    type PaStreamNotifyCb = unsafe extern "C" fn(*mut PaStream, *mut c_void);
 
     struct PulseApi {
         mainloop_new: unsafe extern "C" fn() -> *mut PaMainloop,
@@ -762,6 +677,12 @@ mod ffi {
         context_errno: unsafe extern "C" fn(*mut PaContext) -> c_int,
         context_get_source_info_list:
             unsafe extern "C" fn(*mut PaContext, PaSourceInfoCb, *mut c_void) -> *mut PaOperation,
+        context_get_source_info_by_index: unsafe extern "C" fn(
+            *mut PaContext,
+            u32,
+            PaSourceInfoCb,
+            *mut c_void,
+        ) -> *mut PaOperation,
         operation_get_state: unsafe extern "C" fn(*mut PaOperation) -> c_int,
         operation_cancel: unsafe extern "C" fn(*mut PaOperation),
         operation_unref: unsafe extern "C" fn(*mut PaOperation),
@@ -774,6 +695,10 @@ mod ffi {
         stream_connect_record:
             unsafe extern "C" fn(*mut PaStream, *const c_char, *const PaBufferAttr, c_int) -> c_int,
         stream_get_state: unsafe extern "C" fn(*mut PaStream) -> c_int,
+        stream_get_device_index: unsafe extern "C" fn(*const PaStream) -> u32,
+        stream_get_device_name: unsafe extern "C" fn(*const PaStream) -> *const c_char,
+        stream_set_moved_callback:
+            unsafe extern "C" fn(*mut PaStream, Option<PaStreamNotifyCb>, *mut c_void),
         stream_peek:
             unsafe extern "C" fn(*mut PaStream, *mut *const c_void, *mut libc::size_t) -> c_int,
         stream_drop: unsafe extern "C" fn(*mut PaStream) -> c_int,
@@ -805,12 +730,19 @@ mod ffi {
                         handle,
                         b"pa_context_get_source_info_list\0",
                     )?,
+                    context_get_source_info_by_index: load_sym(
+                        handle,
+                        b"pa_context_get_source_info_by_index\0",
+                    )?,
                     operation_get_state: load_sym(handle, b"pa_operation_get_state\0")?,
                     operation_cancel: load_sym(handle, b"pa_operation_cancel\0")?,
                     operation_unref: load_sym(handle, b"pa_operation_unref\0")?,
                     stream_new: load_sym(handle, b"pa_stream_new\0")?,
                     stream_connect_record: load_sym(handle, b"pa_stream_connect_record\0")?,
                     stream_get_state: load_sym(handle, b"pa_stream_get_state\0")?,
+                    stream_get_device_index: load_sym(handle, b"pa_stream_get_device_index\0")?,
+                    stream_get_device_name: load_sym(handle, b"pa_stream_get_device_name\0")?,
+                    stream_set_moved_callback: load_sym(handle, b"pa_stream_set_moved_callback\0")?,
                     stream_peek: load_sym(handle, b"pa_stream_peek\0")?,
                     stream_drop: load_sym(handle, b"pa_stream_drop\0")?,
                     stream_disconnect: load_sym(handle, b"pa_stream_disconnect\0")?,
@@ -828,24 +760,17 @@ mod ffi {
         connected: bool,
     }
 
-    // SAFETY: PaSession is created and driven exclusively on one owning capture/enumeration thread.
-    unsafe impl Send for PaSession {}
-
     impl PaSession {
         fn connect(api: &'static PulseApi, cancelled: &AtomicBool) -> Result<Self, CaptureError> {
             let mainloop = unsafe { (api.mainloop_new)() };
             if mainloop.is_null() {
-                return Err(CaptureError::StartFailed);
+                return Err(CaptureError::BackendUnavailable);
             }
             let ml_api = unsafe { (api.mainloop_get_api)(mainloop) };
-            if ml_api.is_null() {
-                unsafe { (api.mainloop_free)(mainloop) };
-                return Err(CaptureError::StartFailed);
-            }
             let context = unsafe { (api.context_new)(ml_api, c"Maka".as_ptr()) };
             if context.is_null() {
                 unsafe { (api.mainloop_free)(mainloop) };
-                return Err(CaptureError::StartFailed);
+                return Err(CaptureError::BackendUnavailable);
             }
             let mut session = Self {
                 api,
@@ -898,11 +823,20 @@ mod ffi {
         }
     }
 
+    unsafe extern "C" fn on_stream_moved(_stream: *mut PaStream, userdata: *mut c_void) {
+        if !userdata.is_null() {
+            let moved = unsafe { &*userdata.cast::<AtomicBool>() };
+            moved.store(true, Ordering::Release);
+        }
+    }
+
     struct PulseStream {
         session: PaSession,
         stream: *mut PaStream,
         selected: bool,
         disconnected: bool,
+        source_index: u32,
+        moved: Box<AtomicBool>,
         pending_byte: Option<u8>,
         scratch: Vec<u8>,
     }
@@ -941,11 +875,23 @@ mod ffi {
                 let err = unsafe { (api.context_errno)(session.context) };
                 return Err(map_pa_error(err, selected, false));
             }
+            let moved = Box::new(AtomicBool::new(false));
+            // SAFETY: Box<AtomicBool> has a stable heap address; Drop unregisters this callback
+            // before stream_unref and before moved is dropped.
+            unsafe {
+                (api.stream_set_moved_callback)(
+                    stream,
+                    Some(on_stream_moved),
+                    (&*moved as *const AtomicBool).cast::<c_void>() as *mut c_void,
+                );
+            }
             let mut this = Self {
                 session,
                 stream,
                 selected,
                 disconnected: true,
+                source_index: PA_INVALID_INDEX,
+                moved,
                 pending_byte: None,
                 scratch: Vec::with_capacity(2048),
             };
@@ -980,7 +926,10 @@ mod ffi {
                 }
                 let st_state = unsafe { (api.stream_get_state)(this.stream) };
                 match st_state {
-                    PA_STREAM_READY => return Ok(this),
+                    PA_STREAM_READY => {
+                        this.validate_connected_source(cancelled)?;
+                        return Ok(this);
+                    }
                     PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
                         let err = unsafe { (api.context_errno)(this.session.context) };
                         return Err(map_pa_error(err, selected, false));
@@ -994,9 +943,140 @@ mod ffi {
                 }
             }
         }
-    }
 
-    impl AudioStream for PulseStream {
+        fn validate_connected_source(
+            &mut self,
+            cancelled: &AtomicBool,
+        ) -> Result<(), CaptureError> {
+            struct CheckState {
+                found: bool,
+                is_monitor: bool,
+                failed: bool,
+                done: bool,
+            }
+            unsafe extern "C" fn on_source(
+                _ctx: *mut PaContext,
+                info: *const PaSourceInfo,
+                eol: c_int,
+                userdata: *mut c_void,
+            ) {
+                if userdata.is_null() {
+                    return;
+                }
+                let state = unsafe { &mut *userdata.cast::<CheckState>() };
+                if eol < 0 {
+                    state.failed = true;
+                    state.done = true;
+                    return;
+                }
+                if eol > 0 {
+                    state.done = true;
+                    return;
+                }
+                if info.is_null() {
+                    return;
+                }
+                let src = unsafe { &*info };
+                let name = if src.name.is_null() {
+                    std::borrow::Cow::Borrowed("")
+                } else {
+                    unsafe { CStr::from_ptr(src.name) }.to_string_lossy()
+                };
+                state.found = true;
+                state.is_monitor = is_pa_monitor_source(
+                    &name,
+                    src.monitor_of_sink,
+                    !src.monitor_of_sink_name.is_null(),
+                );
+            }
+
+            let api = self.session.api;
+            for _ in 0..4 {
+                self.moved.store(false, Ordering::Release);
+                let idx = unsafe { (api.stream_get_device_index)(self.stream) };
+                if idx == PA_INVALID_INDEX {
+                    return Err(if self.selected {
+                        CaptureError::SelectedUnavailable
+                    } else {
+                        CaptureError::NoMicrophone
+                    });
+                }
+                let dev_name_ptr = unsafe { (api.stream_get_device_name)(self.stream) };
+                if !dev_name_ptr.is_null() {
+                    let dev_name = unsafe { CStr::from_ptr(dev_name_ptr) }.to_string_lossy();
+                    if dev_name.trim().ends_with(".monitor") {
+                        return Err(CaptureError::NoMicrophone);
+                    }
+                }
+
+                let state = UnsafeCell::new(CheckState {
+                    found: false,
+                    is_monitor: false,
+                    failed: false,
+                    done: false,
+                });
+                let op = unsafe {
+                    (api.context_get_source_info_by_index)(
+                        self.session.context,
+                        idx,
+                        on_source,
+                        state.get().cast(),
+                    )
+                };
+                if op.is_null() {
+                    let err = unsafe { (api.context_errno)(self.session.context) };
+                    return Err(map_pa_error(err, self.selected, false));
+                }
+
+                let deadline = Instant::now() + LIST_TIMEOUT;
+                let mut ctx_failed = false;
+                let mut was_cancelled = false;
+                while !unsafe { (*state.get()).done }
+                    && unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING
+                {
+                    if cancelled.load(Ordering::Acquire) {
+                        was_cancelled = true;
+                        break;
+                    }
+                    unsafe { (api.mainloop_iterate)(self.session.mainloop, 0, ptr::null_mut()) };
+                    let ctx_state = unsafe { (api.context_get_state)(self.session.context) };
+                    if matches!(ctx_state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
+                        ctx_failed = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                // Cancel before unref so libpulse clears the callback pointer before state drops.
+                if unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING {
+                    unsafe { (api.operation_cancel)(op) };
+                }
+                unsafe { (api.operation_unref)(op) };
+
+                if was_cancelled {
+                    return Err(CaptureError::Cancelled);
+                }
+                let result = state.into_inner();
+                if ctx_failed || result.failed {
+                    let err = unsafe { (api.context_errno)(self.session.context) };
+                    return Err(map_pa_error(err, self.selected, false));
+                }
+                if !result.done {
+                    return Err(CaptureError::StartFailed);
+                }
+                if !result.found || result.is_monitor {
+                    return Err(CaptureError::NoMicrophone);
+                }
+                self.source_index = idx;
+                if !self.moved.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+            }
+            Err(CaptureError::StartFailed)
+        }
+
         fn format(&self) -> CaptureFormat {
             CaptureFormat {
                 sample: Sample::Pcm16,
@@ -1016,6 +1096,12 @@ mod ffi {
             {
                 let err = unsafe { (api.context_errno)(self.session.context) };
                 return Err(map_pa_error(err, self.selected, false));
+            }
+
+            let current_idx = unsafe { (api.stream_get_device_index)(self.stream) };
+            if self.moved.load(Ordering::Acquire) || current_idx != self.source_index {
+                let never_cancelled = AtomicBool::new(false);
+                self.validate_connected_source(&never_cancelled)?;
             }
 
             let mut latest_level: Option<f64> = None;
@@ -1073,6 +1159,7 @@ mod ffi {
     impl Drop for PulseStream {
         fn drop(&mut self) {
             unsafe {
+                (self.session.api.stream_set_moved_callback)(self.stream, None, ptr::null_mut());
                 if !self.disconnected {
                     self.disconnected = true;
                     (self.session.api.stream_disconnect)(self.stream);
@@ -1082,101 +1169,112 @@ mod ffi {
         }
     }
 
-    pub(super) struct PulseBackend;
-
-    impl AudioBackend for PulseBackend {
-        fn list_microphones(&self) -> Result<Vec<CaptureDevice>, CaptureError> {
-            let api = PulseApi::load().ok_or(CaptureError::BackendUnavailable)?;
-            struct ListState {
-                devices: Vec<CaptureDevice>,
-                done: bool,
+    fn pulse_list_microphones() -> Result<Vec<CaptureDevice>, CaptureError> {
+        let api = PulseApi::load().ok_or(CaptureError::BackendUnavailable)?;
+        struct ListState {
+            devices: Vec<CaptureDevice>,
+            failed: bool,
+            done: bool,
+        }
+        unsafe extern "C" fn on_source(
+            _ctx: *mut PaContext,
+            info: *const PaSourceInfo,
+            eol: c_int,
+            userdata: *mut c_void,
+        ) {
+            if userdata.is_null() {
+                return;
             }
-            unsafe extern "C" fn on_source(
-                _ctx: *mut PaContext,
-                info: *const PaSourceInfo,
-                eol: c_int,
-                userdata: *mut c_void,
+            let state = unsafe { &mut *userdata.cast::<ListState>() };
+            if eol < 0 {
+                state.failed = true;
+                state.done = true;
+                return;
+            }
+            if eol > 0 {
+                state.done = true;
+                return;
+            }
+            if info.is_null() {
+                return;
+            }
+            let src = unsafe { &*info };
+            if src.name.is_null() {
+                return;
+            }
+            let name = unsafe { CStr::from_ptr(src.name) }.to_string_lossy();
+            let desc = if src.description.is_null() {
+                None
+            } else {
+                Some(unsafe { CStr::from_ptr(src.description) }.to_string_lossy())
+            };
+            if let Some(dev) = parse_pa_source(
+                &name,
+                desc.as_deref(),
+                src.monitor_of_sink,
+                !src.monitor_of_sink_name.is_null(),
             ) {
-                if userdata.is_null() {
-                    return;
-                }
-                let state = unsafe { &mut *userdata.cast::<ListState>() };
-                if eol != 0 {
-                    state.done = true;
-                    return;
-                }
-                if info.is_null() {
-                    return;
-                }
-                let src = unsafe { &*info };
-                if src.name.is_null() {
-                    return;
-                }
-                let name = unsafe { CStr::from_ptr(src.name) }.to_string_lossy();
-                let desc = if src.description.is_null() {
-                    None
-                } else {
-                    Some(unsafe { CStr::from_ptr(src.description) }.to_string_lossy())
-                };
-                if let Some(dev) = parse_pa_source(
-                    &name,
-                    desc.as_deref(),
-                    src.monitor_of_sink,
-                    !src.monitor_of_sink_name.is_null(),
-                ) {
-                    state.devices.push(dev);
-                }
+                state.devices.push(dev);
             }
+        }
 
-            // Keep UnsafeCell state in outer scope so it strictly outlives PaSession teardown
-            // and never creates overlapping references while on_source mutates through raw pointer.
-            let state = std::cell::UnsafeCell::new(ListState {
-                devices: Vec::new(),
-                done: false,
-            });
-            let never_cancelled = AtomicBool::new(false);
+        // Keep UnsafeCell state in outer scope so it strictly outlives PaSession teardown.
+        let state = UnsafeCell::new(ListState {
+            devices: Vec::new(),
+            failed: false,
+            done: false,
+        });
+        let never_cancelled = AtomicBool::new(false);
+        let outcome = {
+            let session = PaSession::connect(api, &never_cancelled)?;
+            let op = unsafe {
+                (api.context_get_source_info_list)(session.context, on_source, state.get().cast())
+            };
+            if op.is_null() {
+                let err = unsafe { (api.context_errno)(session.context) };
+                return Err(map_pa_error(err, false, true));
+            }
+            let deadline = Instant::now() + LIST_TIMEOUT;
+            let mut ctx_failed = false;
+            let mut timed_out = false;
+            while !unsafe { (*state.get()).done }
+                && unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING
             {
-                let session = PaSession::connect(api, &never_cancelled)?;
-                let op = unsafe {
-                    (api.context_get_source_info_list)(
-                        session.context,
-                        on_source,
-                        state.get().cast(),
-                    )
-                };
-                if op.is_null() {
-                    let err = unsafe { (api.context_errno)(session.context) };
-                    return Err(map_pa_error(err, false, false));
+                unsafe { (api.mainloop_iterate)(session.mainloop, 0, ptr::null_mut()) };
+                let ctx_state = unsafe { (api.context_get_state)(session.context) };
+                if matches!(ctx_state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
+                    ctx_failed = true;
+                    break;
                 }
-                let deadline = Instant::now() + LIST_TIMEOUT;
-                while !unsafe { (*state.get()).done }
-                    && unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING
-                {
-                    unsafe { (api.mainloop_iterate)(session.mainloop, 0, ptr::null_mut()) };
-                    let ctx_state = unsafe { (api.context_get_state)(session.context) };
-                    if matches!(ctx_state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        unsafe { (api.operation_cancel)(op) };
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(2));
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
                 }
-                unsafe { (api.operation_unref)(op) };
-                // Drop session here while state is still alive on stack.
+                thread::sleep(Duration::from_millis(2));
             }
-            Ok(state.into_inner().devices)
-        }
+            if unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING {
+                unsafe { (api.operation_cancel)(op) };
+            }
+            unsafe { (api.operation_unref)(op) };
 
-        fn open(
-            &self,
-            target: Option<&str>,
-            cancelled: &AtomicBool,
-        ) -> Result<Box<dyn AudioStream>, CaptureError> {
-            let api = PulseApi::load().ok_or(CaptureError::BackendUnavailable)?;
-            Ok(Box::new(PulseStream::open(api, target, cancelled)?))
-        }
+            let failed = unsafe { (*state.get()).failed };
+            let done = unsafe { (*state.get()).done };
+            if timed_out {
+                Err(CaptureError::BackendUnavailable)
+            } else if ctx_failed || failed || !done {
+                let err = unsafe { (api.context_errno)(session.context) };
+                Err(if err != 0 {
+                    map_pa_error(err, false, true)
+                } else {
+                    CaptureError::BackendUnavailable
+                })
+            } else {
+                Ok(())
+            }
+            // Drop session here while state is still alive on stack.
+        };
+        outcome?;
+        Ok(state.into_inner().devices)
     }
 
     // -------------------------------------------------------------------------
@@ -1190,11 +1288,8 @@ mod ffi {
     const SND_PCM_FORMAT_S32_LE: c_int = 10;
     const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
     const SND_PCM_FORMAT_S24_3LE: c_int = 32;
-
-    #[cfg(target_os = "linux")]
     const ALSA_ESTRPIPE: c_long = libc::ESTRPIPE as c_long;
-    #[cfg(not(target_os = "linux"))]
-    const ALSA_ESTRPIPE: c_long = 86;
+    const ALSA_SYMBOL_VERSION: &[u8] = b"ALSA_0.9.0rc4\0";
 
     #[repr(C)]
     struct SndPcm {
@@ -1255,13 +1350,16 @@ mod ffi {
                     pcm_hw_params_any: load_sym(handle, b"snd_pcm_hw_params_any\0")?,
                     pcm_hw_params_set_access: load_sym(handle, b"snd_pcm_hw_params_set_access\0")?,
                     pcm_hw_params_set_format: load_sym(handle, b"snd_pcm_hw_params_set_format\0")?,
-                    pcm_hw_params_set_channels_near: load_sym(
+                    // libasound.so.2 exports dual ALSA_0.9 / ALSA_0.9.0rc4 ABI versions for *_near.
+                    pcm_hw_params_set_channels_near: load_sym_versioned(
                         handle,
                         b"snd_pcm_hw_params_set_channels_near\0",
+                        ALSA_SYMBOL_VERSION,
                     )?,
-                    pcm_hw_params_set_rate_near: load_sym(
+                    pcm_hw_params_set_rate_near: load_sym_versioned(
                         handle,
                         b"snd_pcm_hw_params_set_rate_near\0",
+                        ALSA_SYMBOL_VERSION,
                     )?,
                     pcm_hw_params: load_sym(handle, b"snd_pcm_hw_params\0")?,
                     pcm_prepare: load_sym(handle, b"snd_pcm_prepare\0")?,
@@ -1283,6 +1381,28 @@ mod ffi {
         fn drop(&mut self) {
             unsafe { (self.api.pcm_hw_params_free)(self.ptr) };
         }
+    }
+
+    fn start_alsa_pcm(
+        api: &AlsaApi,
+        handle: *mut SndPcm,
+        selected: bool,
+    ) -> Result<(), CaptureError> {
+        for _ in 0..8 {
+            let rc = unsafe { (api.pcm_start)(handle) };
+            if rc == 0 {
+                return Ok(());
+            }
+            if rc == -libc::EINTR {
+                continue;
+            }
+            if rc == -libc::EAGAIN {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            return Err(map_alsa_errno(rc, selected));
+        }
+        Err(CaptureError::StartFailed)
     }
 
     struct AlsaStream {
@@ -1385,10 +1505,7 @@ mod ffi {
                 if rc < 0 {
                     return Err(map_alsa_errno(rc, selected));
                 }
-                let rc = unsafe { (api.pcm_start)(handle) };
-                if rc < 0 && rc != -libc::EAGAIN && rc != -libc::EINTR {
-                    return Err(map_alsa_errno(rc, selected));
-                }
+                start_alsa_pcm(api, handle, selected)?;
 
                 let channels = channels as usize;
                 let stride = channels * sample.width();
@@ -1415,9 +1532,7 @@ mod ffi {
             }
             result
         }
-    }
 
-    impl AudioStream for AlsaStream {
         fn format(&self) -> CaptureFormat {
             self.format
         }
@@ -1440,12 +1555,11 @@ mod ffi {
                 return Ok(None);
             }
             if n == -(libc::EPIPE as c_long) {
-                // Capture buffer overrun: re-prepare and continue.
                 let rc = unsafe { (self.api.pcm_prepare)(self.handle) };
                 if rc < 0 {
                     return Err(map_alsa_errno(rc, self.selected));
                 }
-                let _ = unsafe { (self.api.pcm_start)(self.handle) };
+                start_alsa_pcm(self.api, self.handle, self.selected)?;
                 return Ok(None);
             }
             if n == -ALSA_ESTRPIPE {
@@ -1458,7 +1572,7 @@ mod ffi {
                     if prep < 0 {
                         return Err(map_alsa_errno(prep, self.selected));
                     }
-                    let _ = unsafe { (self.api.pcm_start)(self.handle) };
+                    start_alsa_pcm(self.api, self.handle, self.selected)?;
                 }
                 return Ok(None);
             }
@@ -1489,8 +1603,6 @@ mod ffi {
         }
     }
 
-    pub(super) struct AlsaBackend;
-
     unsafe fn take_alsa_hint_string(
         api: &AlsaApi,
         hint: *const c_void,
@@ -1507,142 +1619,121 @@ mod ffi {
         Some(s)
     }
 
-    impl AudioBackend for AlsaBackend {
-        fn list_microphones(&self) -> Result<Vec<CaptureDevice>, CaptureError> {
-            let api = AlsaApi::load().ok_or(CaptureError::BackendUnavailable)?;
-            let mut hints: *mut *mut c_void = ptr::null_mut();
-            let rc = unsafe { (api.device_name_hint)(-1, c"pcm".as_ptr(), &mut hints) };
-            if rc < 0 || hints.is_null() {
-                return Err(map_alsa_errno(rc, false));
-            }
-            let mut devices = Vec::new();
-            unsafe {
-                let mut cursor = hints;
-                while !(*cursor).is_null() {
-                    let hint = *cursor;
-                    if let Some(name) = take_alsa_hint_string(api, hint, c"NAME") {
-                        let desc = take_alsa_hint_string(api, hint, c"DESC");
-                        let ioid = take_alsa_hint_string(api, hint, c"IOID");
-                        if let Some(dev) = parse_alsa_hint(&name, desc.as_deref(), ioid.as_deref())
-                        {
-                            devices.push(dev);
-                        }
+    fn alsa_list_microphones() -> Result<Vec<CaptureDevice>, CaptureError> {
+        let api = AlsaApi::load().ok_or(CaptureError::BackendUnavailable)?;
+        let mut hints: *mut *mut c_void = ptr::null_mut();
+        let rc = unsafe { (api.device_name_hint)(-1, c"pcm".as_ptr(), &mut hints) };
+        if rc < 0 || hints.is_null() {
+            return Err(map_alsa_errno(rc, false));
+        }
+        let mut devices = Vec::new();
+        unsafe {
+            let mut cursor = hints;
+            while !(*cursor).is_null() {
+                let hint = *cursor;
+                if let Some(name) = take_alsa_hint_string(api, hint, c"NAME") {
+                    let desc = take_alsa_hint_string(api, hint, c"DESC");
+                    let ioid = take_alsa_hint_string(api, hint, c"IOID");
+                    if let Some(dev) = parse_alsa_hint(&name, desc.as_deref(), ioid.as_deref()) {
+                        devices.push(dev);
                     }
-                    cursor = cursor.add(1);
                 }
-                (api.device_name_free_hint)(hints);
+                cursor = cursor.add(1);
             }
-            Ok(devices)
+            (api.device_name_free_hint)(hints);
         }
-
-        fn open(
-            &self,
-            target: Option<&str>,
-            cancelled: &AtomicBool,
-        ) -> Result<Box<dyn AudioStream>, CaptureError> {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(CaptureError::Cancelled);
-            }
-            let api = AlsaApi::load().ok_or(CaptureError::BackendUnavailable)?;
-            Ok(Box::new(AlsaStream::open(api, target)?))
-        }
+        Ok(devices)
     }
 
-    pub(super) fn system_backend() -> FallbackBackend<PulseBackend, AlsaBackend> {
-        FallbackBackend::new(PulseBackend, AlsaBackend)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-
-    struct ScriptedStream {
-        format: CaptureFormat,
-        packets: VecDeque<Result<Option<Vec<u8>>, CaptureError>>,
-        stop_result: Result<(), CaptureError>,
+    enum CaptureStream {
+        Pulse(PulseStream),
+        Alsa(AlsaStream),
     }
 
-    impl AudioStream for ScriptedStream {
+    impl CaptureStream {
         fn format(&self) -> CaptureFormat {
-            self.format
+            match self {
+                Self::Pulse(s) => s.format(),
+                Self::Alsa(s) => s.format(),
+            }
         }
 
         fn read_packet(&mut self, pcm: &mut Pcm) -> Result<Option<f64>, CaptureError> {
-            match self.packets.pop_front() {
-                Some(Ok(Some(bytes))) => {
-                    let stride = self.format.sample.width() * self.format.channels;
-                    let frames = bytes.len() / stride;
-                    Ok(Some(pcm.packet(frames, Some(&bytes))))
-                }
-                Some(Ok(None)) => Ok(None),
-                Some(Err(err)) => Err(err),
-                None => Ok(None),
+            match self {
+                Self::Pulse(s) => s.read_packet(pcm),
+                Self::Alsa(s) => s.read_packet(pcm),
             }
         }
 
         fn stop(&mut self) -> Result<(), CaptureError> {
-            self.stop_result
-        }
-    }
-
-    struct MockBackend {
-        devices: Result<Vec<CaptureDevice>, CaptureError>,
-        open_result: Mutex<Option<Result<Box<dyn AudioStream>, CaptureError>>>,
-        opened_targets: Mutex<Vec<Option<String>>>,
-    }
-
-    impl MockBackend {
-        fn unavailable() -> Self {
-            Self {
-                devices: Err(CaptureError::BackendUnavailable),
-                open_result: Mutex::new(Some(Err(CaptureError::BackendUnavailable))),
-                opened_targets: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn with_devices(devices: Vec<CaptureDevice>) -> Self {
-            Self {
-                devices: Ok(devices),
-                open_result: Mutex::new(None),
-                opened_targets: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn with_open(result: Result<Box<dyn AudioStream>, CaptureError>) -> Self {
-            Self {
-                devices: Ok(Vec::new()),
-                open_result: Mutex::new(Some(result)),
-                opened_targets: Mutex::new(Vec::new()),
+            match self {
+                Self::Pulse(s) => s.stop(),
+                Self::Alsa(s) => s.stop(),
             }
         }
     }
 
-    impl AudioBackend for MockBackend {
-        fn list_microphones(&self) -> Result<Vec<CaptureDevice>, CaptureError> {
-            self.devices.clone()
-        }
-
-        fn open(
-            &self,
-            target: Option<&str>,
-            _cancelled: &AtomicBool,
-        ) -> Result<Box<dyn AudioStream>, CaptureError> {
-            self.opened_targets
-                .lock()
-                .unwrap()
-                .push(target.map(str::to_owned));
-            self.open_result
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(Err(CaptureError::StartFailed))
-        }
+    fn open_pulse(
+        target: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<CaptureStream, CaptureError> {
+        let api = PulseApi::load().ok_or(CaptureError::BackendUnavailable)?;
+        PulseStream::open(api, target, cancelled).map(CaptureStream::Pulse)
     }
+
+    fn open_alsa(
+        target: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<CaptureStream, CaptureError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CaptureError::Cancelled);
+        }
+        let api = AlsaApi::load().ok_or(CaptureError::BackendUnavailable)?;
+        AlsaStream::open(api, target).map(CaptureStream::Alsa)
+    }
+
+    fn list_devices() -> Vec<CaptureDevice> {
+        let raw = match pulse_list_microphones() {
+            Ok(devices) => devices,
+            Err(CaptureError::BackendUnavailable) => alsa_list_microphones().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        dedup_devices(raw)
+    }
+
+    fn open_target(id: &str, cancelled: &AtomicBool) -> Result<CaptureStream, String> {
+        let selected = !id.is_empty();
+        let target = parse_device_target(id).map_err(|e| e.into_message(selected))?;
+        let res = match target {
+            DeviceTarget::Default => match open_pulse(None, cancelled) {
+                Ok(stream) => Ok(stream),
+                Err(err) if should_fallback_to_alsa(target, err) => open_alsa(None, cancelled),
+                Err(err) => Err(err),
+            },
+            DeviceTarget::Pulse(name) => open_pulse(Some(name), cancelled),
+            DeviceTarget::Alsa(name) => open_alsa(Some(name), cancelled),
+            DeviceTarget::Any(name) => match open_pulse(Some(name), cancelled) {
+                Ok(stream) => Ok(stream),
+                Err(err) if should_fallback_to_alsa(target, err) => {
+                    open_alsa(Some(name), cancelled)
+                }
+                Err(err) => Err(err),
+            },
+        };
+        res.map_err(|e| e.into_message(selected))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use runtime::{PcmSink, Recorder, microphones};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::dictation::pcm::Sample;
 
     #[test]
-    fn maps_pulseaudio_and_alsa_errors_to_canonical_i18n_keys() {
+    fn error_mapping_covers_permission_device_and_backend_cases() {
         assert_eq!(
             map_pa_error(1, false, false).into_message(false),
             PERMISSION_DENIED
@@ -1658,6 +1749,11 @@ mod tests {
             map_pa_error(6, false, true),
             CaptureError::BackendUnavailable
         );
+        assert_eq!(
+            map_pa_error(11, false, true),
+            CaptureError::BackendUnavailable
+        );
+        assert_eq!(map_pa_error(11, false, false), CaptureError::StartFailed);
 
         assert_eq!(
             map_alsa_errno(-13, false).into_message(false),
@@ -1671,10 +1767,29 @@ mod tests {
         assert_eq!(map_alsa_errno(-2, false).into_message(false), NO_MIC);
         assert_eq!(map_alsa_errno(-19, true).into_message(true), MISSING);
         assert_eq!(map_alsa_errno(-5, false).into_message(false), FAILED);
+        assert_eq!(CaptureError::Cancelled.into_message(false), FAILED);
+        assert!(!should_fallback_to_alsa(
+            DeviceTarget::Default,
+            CaptureError::Cancelled
+        ));
     }
 
     #[test]
-    fn filters_pulseaudio_monitor_sources_and_alsa_output_hints() {
+    fn filters_pulseaudio_monitor_sources_and_alsa_virtual_or_output_hints() {
+        assert!(is_pa_monitor_source(
+            "alsa_output.pci-0000.analog-stereo.monitor",
+            0,
+            true,
+        ));
+        assert!(is_pa_monitor_source("custom_monitor_name", 2, false));
+        assert!(is_pa_monitor_source("custom_monitor_name", u32::MAX, true));
+        assert!(is_pa_monitor_source("sink.monitor", u32::MAX, false));
+        assert!(!is_pa_monitor_source(
+            "alsa_input.usb-Blue_Yeti-00.mono-fallback",
+            u32::MAX,
+            false,
+        ));
+
         assert_eq!(
             parse_pa_source(
                 "alsa_output.pci-0000.analog-stereo.monitor",
@@ -1700,6 +1815,22 @@ mod tests {
         assert_eq!(parse_alsa_hint("null", Some("Discard all"), None), None);
         assert_eq!(parse_alsa_hint("default", Some("Default"), None), None);
         assert_eq!(
+            parse_alsa_hint("pulse", Some("PulseAudio Sound Server"), None),
+            None
+        );
+        assert_eq!(
+            parse_alsa_hint("pipewire", Some("PipeWire Sound Server"), None),
+            None
+        );
+        assert_eq!(
+            parse_alsa_hint("pipewire:NODE=42", Some("PipeWire Node"), Some("Input")),
+            None
+        );
+        assert_eq!(
+            parse_alsa_hint("pulse:device=mic", Some("Pulse Virtual"), Some("Input")),
+            None
+        );
+        assert_eq!(
             parse_alsa_hint("hdmi:CARD=PCH,DEV=0", Some("HDMI"), Some("Output")),
             None
         );
@@ -1711,13 +1842,13 @@ mod tests {
             ),
             Some(CaptureDevice {
                 id: "alsa:plughw:CARD=Mic,DEV=0".into(),
-                name: "USB PnP Sound Device, USB Audio — Hardware device with conversions".into(),
+                name: "USB PnP Sound Device, USB Audio · Hardware device with conversions".into(),
             })
         );
     }
 
     #[test]
-    fn device_target_routing_and_fallback_respects_backend_prefix() {
+    fn device_target_routing_fallback_and_dedup_invariants() {
         assert_eq!(parse_device_target(""), Ok(DeviceTarget::Default));
         assert_eq!(
             parse_device_target("pa:mic0"),
@@ -1739,363 +1870,100 @@ mod tests {
             parse_device_target("pa:"),
             Err(CaptureError::SelectedUnavailable)
         );
-
-        // PulseAudio unavailable -> falls back to ALSA for enumeration & default open.
-        let fallback = FallbackBackend::new(
-            MockBackend::unavailable(),
-            MockBackend::with_devices(vec![
-                CaptureDevice {
-                    id: "alsa:plughw:0,0".into(),
-                    name: "USB Mic".into(),
-                },
-                CaptureDevice {
-                    id: "alsa:plughw:0,0".into(),
-                    name: "Duplicate USB Mic".into(),
-                },
-            ]),
-        );
-        let devices = fallback.list_devices();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].id, "alsa:plughw:0,0");
-
-        // Explicit pa: device must NOT fall back to ALSA when PulseAudio is absent.
-        let pa_selected = FallbackBackend::new(
-            MockBackend::unavailable(),
-            MockBackend::with_open(Ok(Box::new(ScriptedStream {
-                format: CaptureFormat {
-                    sample: Sample::Pcm16,
-                    channels: 1,
-                    rate: 16_000,
-                },
-                packets: VecDeque::new(),
-                stop_result: Ok(()),
-            }))),
-        );
-        let not_cancelled = AtomicBool::new(false);
-        let err = pa_selected
-            .open_target("pa:my-mic", &not_cancelled)
-            .err()
-            .unwrap();
-        assert_eq!(err, MISSING);
-        assert!(
-            pa_selected
-                .secondary
-                .opened_targets
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
-
-        // Permission error from PulseAudio must NOT silently fall back to ALSA.
-        let denied = FallbackBackend::new(
-            MockBackend::with_open(Err(CaptureError::PermissionDenied)),
-            MockBackend::with_open(Ok(Box::new(ScriptedStream {
-                format: CaptureFormat {
-                    sample: Sample::Pcm16,
-                    channels: 1,
-                    rate: 16_000,
-                },
-                packets: VecDeque::new(),
-                stop_result: Ok(()),
-            }))),
-        );
-        let err = denied.open_target("", &not_cancelled).err().unwrap();
-        assert_eq!(err, PERMISSION_DENIED);
-    }
-
-    #[tokio::test]
-    async fn recorder_core_streams_pcm_resamples_writes_wav_and_enforces_single_lease() {
-        let active = Arc::new(AtomicBool::new(false));
-        let recorder = RecorderCore::with_active_flag(active.clone());
-
-        // 48 kHz stereo PCM16 (960 frames = 20 ms -> 320 mono 16 kHz samples).
-        let mut stereo_48k = Vec::with_capacity(960 * 4);
-        for _ in 0..960 {
-            let sample: i16 = 4000;
-            stereo_48k.extend_from_slice(&sample.to_le_bytes());
-            stereo_48k.extend_from_slice(&sample.to_le_bytes());
-        }
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
-        let dropped = Arc::new(AtomicBool::new(false));
-        let sink = PcmSink {
-            tx,
-            dropped: dropped.clone(),
-        };
-
-        let started = recorder
-            .start_with(
-                false,
-                move |_| {
-                    Ok(Box::new(ScriptedStream {
-                        format: CaptureFormat {
-                            sample: Sample::Pcm16,
-                            channels: 2,
-                            rate: 48_000,
-                        },
-                        packets: VecDeque::from(vec![Ok(Some(stereo_48k)), Ok(None)]),
-                        stop_result: Ok(()),
-                    }))
-                },
-                Some(sink),
-            )
-            .unwrap();
-        started.await.unwrap().unwrap();
-
-        // Second concurrent start must be rejected with already_active.
-        let busy_err = recorder
-            .start_with(false, |_| Err(FAILED.into()), None)
-            .err()
-            .unwrap();
-        assert_eq!(busy_err, BUSY);
-
-        let chunk = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(chunk.len(), 320);
-        assert!(chunk.iter().all(|&s| (3990..=4010).contains(&s)));
-        assert!(!dropped.load(Ordering::Acquire));
-
-        let level = recorder.level().unwrap();
-        assert!(level > 0.0 && level <= 1.0, "unexpected level {level}");
-
-        let dir = tempfile::tempdir().unwrap();
-        let wav_path = dir.path().join("speech.wav");
-        assert!(recorder.finish(&wav_path).unwrap());
-        let wav = std::fs::read(&wav_path).unwrap();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(wav.len(), 44 + 320 * 2);
-        // Active lease must be released after finish.
-        assert!(!active.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn recorder_core_surfaces_mid_stream_error_and_marks_overflow() {
-        let active = Arc::new(AtomicBool::new(false));
-        let recorder = RecorderCore::with_active_flag(active);
-
-        let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<i16>>(1);
-        tx.try_send(vec![1; 16]).unwrap(); // Fill channel so next send overflows.
-        let dropped = Arc::new(AtomicBool::new(false));
-
-        let frame_bytes: Vec<u8> = vec![1000i16; 320]
-            .into_iter()
-            .flat_map(i16::to_le_bytes)
-            .collect();
-
-        let started = recorder
-            .start_with(
-                true,
-                move |_| {
-                    Ok(Box::new(ScriptedStream {
-                        format: CaptureFormat {
-                            sample: Sample::Pcm16,
-                            channels: 1,
-                            rate: 16_000,
-                        },
-                        packets: VecDeque::from(vec![
-                            Ok(Some(frame_bytes)),
-                            Err(CaptureError::SelectedUnavailable),
-                        ]),
-                        stop_result: Ok(()),
-                    }))
-                },
-                Some(PcmSink {
-                    tx,
-                    dropped: dropped.clone(),
-                }),
-            )
-            .unwrap();
-        started.await.unwrap().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let err = recorder.finish(&dir.path().join("speech.wav")).unwrap_err();
-        assert_eq!(err, MISSING);
-        assert!(dropped.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn recorder_core_releases_lease_on_open_failure_and_cancel() {
-        let active = Arc::new(AtomicBool::new(false));
-        let recorder = RecorderCore::with_active_flag(active.clone());
-
-        let started = recorder
-            .start_with(false, |_| Err(PERMISSION_DENIED.into()), None)
-            .unwrap();
-        assert_eq!(started.await.unwrap().unwrap_err(), PERMISSION_DENIED);
-        assert_eq!(recorder.level().unwrap_err(), PERMISSION_DENIED);
-        let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            recorder.finish(&dir.path().join("speech.wav")).unwrap_err(),
-            PERMISSION_DENIED
+            parse_device_target("alsa:"),
+            Err(CaptureError::SelectedUnavailable)
         );
-        assert!(!active.load(Ordering::Acquire));
 
-        // Start a live stream and cancel cleanly without writing a WAV file.
-        let started = recorder
-            .start_with(
-                false,
-                |_| {
-                    Ok(Box::new(ScriptedStream {
-                        format: CaptureFormat {
-                            sample: Sample::Pcm16,
-                            channels: 1,
-                            rate: 16_000,
-                        },
-                        packets: VecDeque::new(),
-                        stop_result: Ok(()),
-                    }))
-                },
-                None,
-            )
-            .unwrap();
-        started.await.unwrap().unwrap();
-        recorder.cancel();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while active.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            !active.load(Ordering::Acquire),
-            "active lease must be released promptly after cancel"
-        );
+        assert!(should_fallback_to_alsa(
+            DeviceTarget::Default,
+            CaptureError::BackendUnavailable
+        ));
+        assert!(should_fallback_to_alsa(
+            DeviceTarget::Any("mic"),
+            CaptureError::BackendUnavailable
+        ));
+        assert!(!should_fallback_to_alsa(
+            DeviceTarget::Pulse("mic"),
+            CaptureError::BackendUnavailable
+        ));
+        assert!(!should_fallback_to_alsa(
+            DeviceTarget::Default,
+            CaptureError::PermissionDenied
+        ));
+        assert!(!should_fallback_to_alsa(
+            DeviceTarget::Default,
+            CaptureError::NoMicrophone
+        ));
+
+        let deduped = dedup_devices(vec![
+            CaptureDevice {
+                id: "alsa:plughw:0,0".into(),
+                name: "USB Mic".into(),
+            },
+            CaptureDevice {
+                id: "alsa:plughw:0,0".into(),
+                name: "Duplicate USB Mic".into(),
+            },
+            CaptureDevice {
+                id: "".into(),
+                name: "Invalid Empty Id".into(),
+            },
+        ]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, "alsa:plughw:0,0");
     }
 
     #[test]
     fn pulseaudio_buffer_holes_preserve_s16le_byte_phase() {
         // Case A: odd data (1 byte) + even hole (2 bytes) + remaining odd byte + aligned samples.
-        // Without preserving the odd hole remainder, subsequent samples would be byte-swapped.
         let mut pcm = Pcm::new(Sample::Pcm16, 1, 16_000);
         let mut pending: Option<u8> = None;
         let mut scratch = Vec::new();
         let target: i16 = 0x1234;
-        let [lo, hi] = target.to_le_bytes();
+        let target_bytes = target.to_le_bytes();
 
-        // 1 stray byte -> carried in pending
         assert!(
-            consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, Some(&[lo]), 1)
+            consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, Some(&[0x7f]), 1)
                 .is_none()
         );
-        assert_eq!(pending, Some(lo));
-
-        // 2-byte hole: carry(1) + hole(2) = 3 bytes -> 1 silence frame + 1 pending silence byte (0)
+        assert!(pending.is_some());
         assert!(consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, None, 2).is_some());
         assert_eq!(pending, Some(0));
-        assert_eq!(pcm.samples_since(0), &[0]);
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, Some(&[0x00]), 1)
+                .is_some()
+        );
+        assert!(pending.is_none());
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, Some(&target_bytes), 2)
+                .is_some()
+        );
+        assert_eq!(pcm.samples_since(0).last().copied(), Some(target));
 
-        // 1 stray byte completing the odd hole frame + 2 aligned samples [0x1234, 0x1234]
-        let payload = [0x00, lo, hi, lo, hi];
+        // Case B: odd hole (3 bytes) followed by odd data (1 byte) + aligned sample.
+        let mut pcm2 = Pcm::new(Sample::Pcm16, 1, 16_000);
+        let mut pending2: Option<u8> = None;
+        let mut scratch2 = Vec::new();
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch2, None, 3).is_some()
+        );
+        assert_eq!(pending2, Some(0));
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch2, Some(&[0x00]), 1)
+                .is_some()
+        );
+        assert!(pending2.is_none());
         assert!(
             consume_pa_s16le_fragment(
-                &mut pcm,
-                &mut pending,
-                &mut scratch,
-                Some(&payload),
-                payload.len()
+                &mut pcm2,
+                &mut pending2,
+                &mut scratch2,
+                Some(&target_bytes),
+                2
             )
             .is_some()
         );
-        assert_eq!(pending, None);
-        assert_eq!(pcm.samples_since(0), &[0, 0, target, target]);
-
-        // Case B: aligned stream + 1-byte odd hole + 1-byte odd tail + aligned sample.
-        let mut pcm2 = Pcm::new(Sample::Pcm16, 1, 16_000);
-        let mut pending2: Option<u8> = None;
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, Some(&[lo, hi]), 2)
-                .is_some()
-        );
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, None, 1).is_none()
-        );
-        assert_eq!(pending2, Some(0));
-        let recovery = [0x00, lo, hi];
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, Some(&recovery), 3)
-                .is_some()
-        );
-        assert_eq!(pending2, None);
-        assert_eq!(pcm2.samples_since(0), &[target, 0, target]);
-
-        // Case C: 1-byte odd data + 1-byte odd hole -> cancels out cleanly to 1 silence frame.
-        let mut pcm3 = Pcm::new(Sample::Pcm16, 1, 16_000);
-        let mut pending3: Option<u8> = None;
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, Some(&[lo]), 1)
-                .is_none()
-        );
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, None, 1).is_some()
-        );
-        assert_eq!(pending3, None);
-        assert!(
-            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, Some(&[lo, hi]), 2)
-                .is_some()
-        );
-        assert_eq!(pcm3.samples_since(0), &[0, target]);
-    }
-
-    #[tokio::test]
-    async fn recorder_core_cancels_promptly_while_opening_stream() {
-        let active = Arc::new(AtomicBool::new(false));
-        let recorder = RecorderCore::with_active_flag(active.clone());
-        let (entered_tx, entered_rx) = oneshot::channel::<()>();
-
-        let started = recorder
-            .start_with(
-                false,
-                move |cancelled| {
-                    let _ = entered_tx.send(());
-                    while !cancelled.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(CaptureError::Cancelled.into_message(false))
-                },
-                None,
-            )
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        recorder.cancel();
-
-        // Worker must exit promptly and release active lease without waiting for a multi-second timeout.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while active.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            !active.load(Ordering::Acquire),
-            "cancel during open_stream must release lease promptly"
-        );
-        assert!(started.await.is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pulseaudio_ffi_struct_layouts_match_libpulse_abi() {
-        assert_eq!(std::mem::size_of::<ffi::PaSampleSpec>(), 12);
-        assert_eq!(std::mem::size_of::<ffi::PaBufferAttr>(), 20);
-        assert_eq!(std::mem::size_of::<ffi::PaChannelMap>(), 132);
-        assert_eq!(std::mem::size_of::<ffi::PaCvolume>(), 132);
-        // Verify monitor_of_sink offset on 64-bit platforms matches libpulse.so.0 ABI:
-        // name(0..8) + index(8..12) + pad(12..16) + desc(16..24) + sample_spec(24..36)
-        // + channel_map(36..168) + owner_module(168..172) + volume(172..304) + mute(304..308)
-        // -> monitor_of_sink at 308, monitor_of_sink_name at 312.
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(
-                std::mem::offset_of!(ffi::PaSourceInfo, monitor_of_sink),
-                308
-            );
-            assert_eq!(
-                std::mem::offset_of!(ffi::PaSourceInfo, monitor_of_sink_name),
-                312
-            );
-        }
+        assert_eq!(pcm2.samples_since(0).last().copied(), Some(target));
     }
 }

@@ -56,35 +56,37 @@ static NSString *legacyKey(NSError **error) {
 
 // The Core Audio UID is stable across reconnects. Device IDs are only valid for this boot.
 void maka_input_devices(void *context, void (*append)(void *, const char *, const char *)) {
-    AudioObjectPropertyAddress list = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
-                                       kAudioObjectPropertyElementMain};
-    UInt32 bytes = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &list, 0, NULL, &bytes) || !bytes)
-        return;
-    NSMutableData *storage = [NSMutableData dataWithLength:bytes];
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &list, 0, NULL, &bytes, storage.mutableBytes))
-        return;
-    const AudioDeviceID *devices = storage.bytes;
-    for (NSUInteger i = 0; i < bytes / sizeof(AudioDeviceID); i++) {
-        AudioObjectPropertyAddress inputs = {kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput,
-                                             kAudioObjectPropertyElementMain};
-        UInt32 streams = 0;
-        if (AudioObjectGetPropertyDataSize(devices[i], &inputs, 0, NULL, &streams) || !streams)
-            continue;
-        AudioObjectPropertyAddress property = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
-                                               kAudioObjectPropertyElementMain};
-        CFStringRef value = NULL;
-        UInt32 size = sizeof(value);
-        if (AudioObjectGetPropertyData(devices[i], &property, 0, NULL, &size, &value))
-            continue;
-        NSString *uid = CFBridgingRelease(value);
-        property.mSelector = kAudioObjectPropertyName;
-        value = NULL;
-        if (AudioObjectGetPropertyData(devices[i], &property, 0, NULL, &size, &value))
-            continue;
-        NSString *name = CFBridgingRelease(value);
-        if (uid.length && name.length)
-            append(context, uid.UTF8String, name.UTF8String);
+    @autoreleasepool {
+        AudioObjectPropertyAddress list = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        UInt32 bytes = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &list, 0, NULL, &bytes) || !bytes)
+            return;
+        NSMutableData *storage = [NSMutableData dataWithLength:bytes];
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &list, 0, NULL, &bytes, storage.mutableBytes))
+            return;
+        const AudioDeviceID *devices = storage.bytes;
+        for (NSUInteger i = 0; i < bytes / sizeof(AudioDeviceID); i++) {
+            AudioObjectPropertyAddress inputs = {kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput,
+                                                 kAudioObjectPropertyElementMain};
+            UInt32 streams = 0;
+            if (AudioObjectGetPropertyDataSize(devices[i], &inputs, 0, NULL, &streams) || !streams)
+                continue;
+            AudioObjectPropertyAddress property = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
+                                                   kAudioObjectPropertyElementMain};
+            CFStringRef value = NULL;
+            UInt32 size = sizeof(value);
+            if (AudioObjectGetPropertyData(devices[i], &property, 0, NULL, &size, &value))
+                continue;
+            NSString *uid = CFBridgingRelease(value);
+            property.mSelector = kAudioObjectPropertyName;
+            value = NULL;
+            if (AudioObjectGetPropertyData(devices[i], &property, 0, NULL, &size, &value))
+                continue;
+            NSString *name = CFBridgingRelease(value);
+            if (uid.length && name.length)
+                append(context, uid.UTF8String, name.UTF8String);
+        }
     }
 }
 

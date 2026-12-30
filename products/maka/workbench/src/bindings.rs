@@ -1606,8 +1606,9 @@ impl ApplicationHost {
         .await
     }
 
-    pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
-        dictation::microphones()
+    pub async fn dictation_microphones(this: Instance<Self>) -> Vec<serde_json::Value> {
+        drop(this);
+        dictation::microphones().await
     }
 
     pub fn legacy_dictation_key(&self) -> bool {
