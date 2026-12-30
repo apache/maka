@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   keymap,
+  openUrl,
   platform,
   Scroll,
   signal,
@@ -60,6 +61,7 @@ import {
   dropdownMotionProps,
   floatingStyle,
   fontWeights,
+  isDark,
   lineWidth,
   radius,
   stateLayer,
@@ -77,7 +79,27 @@ import {
   shiftHunksAfterRevert,
   type NoteDiffHunk,
 } from './noteDiff';
-import { renderNotesBubbleMenu } from './NotesBubbleMenu';
+import {
+  renderNotesBubbleMenu,
+  type ActiveCaretLink,
+  type WikiSuggestionItem,
+} from './NotesBubbleMenu';
+import {
+  buildWikiSuggestionInsertText,
+  computeCollectionBacklinks,
+  extractNoteLinks,
+  findExternalLinkInSpans,
+  findInlineNoteLinkAtPos,
+  mergeHostAndLocalBacklinks,
+  noteLinkDecorationSignature,
+  planCreateNoteFromLinkTarget,
+  resolveNoteLink,
+  resolvePersonalUriTarget,
+  scanDocLinks,
+  stableLinkChipKey,
+  type ExternalLinkSpan,
+  type InlineNoteLinkSpan,
+} from './noteLinks';
 import { NotesOutlinePanel } from './NotesOutlinePanel';
 import { NotesReviewBar } from './NotesReviewBar';
 import {
@@ -86,7 +108,6 @@ import {
   extractDocumentTitle,
   extractFrontmatterStatus,
   extractOutline,
-  extractWikiLinks,
   findTextRangesInDoc,
   formatTimestamp,
   hydrateLiveBlocks,
@@ -131,6 +152,7 @@ import {
   NotesDocList,
   NotesFullscreenSidebar,
   type NotesDocListProps,
+  type OutgoingLinkItem,
   type TreeEdit,
 } from './NotesSidebar';
 import { NotesTasksView } from './NotesTasksView';
@@ -144,7 +166,6 @@ import {
 import {
   formatNoteUri,
   listWorkspaceMarkdownFiles,
-  parseNoteUri,
   updateWorkspaceMarkdownCacheEntry,
   upsertWorkspaceMarkdownEntry,
   VIDEO_ASSET_EXT_RE,
@@ -270,6 +291,13 @@ export function NotesStageView(props: {
   const slashIndex = signal(0);
   const wikiQuery = signal<string | null>(null);
   const wikiIndex = signal(0);
+  const inlineNoteLinks = signal<readonly InlineNoteLinkSpan[]>([]);
+  const externalLinksInDoc = signal<readonly ExternalLinkSpan[]>([]);
+  const activeCaretLink = signal<ActiveCaretLink | null>(null);
+  const hostBacklinkIds = signal<readonly string[] | null>(null);
+  const expandedAmbiguousKey = signal<string | null>(null);
+  let lastLinkDecoSignature = '';
+  let backlinksReqSeq = 0;
 
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
@@ -342,14 +370,17 @@ export function NotesStageView(props: {
   });
 
   const collectionItems = computed<readonly CollectionDocSummary[]>(() => {
-    const personal: CollectionDocSummary[] = store.notes().map((note) => ({
-      key: `note:${note.id}`,
-      scope: 'personal',
-      title: note.title,
-      subtitle: tr('Personal note'),
-      links: note.links,
-      personalId: note.id,
-    }));
+    const personal: CollectionDocSummary[] = store.notes().map((note) => {
+      const slash = note.id.lastIndexOf('/');
+      return {
+        key: `note:${note.id}`,
+        scope: 'personal',
+        title: note.title,
+        subtitle: slash > 0 ? note.id.slice(0, slash) : tr('Personal note'),
+        links: note.links,
+        personalId: note.id,
+      };
+    });
     const ws: CollectionDocSummary[] = workspaceDocs().map((file) => ({
       key: `ws:${file.label}`,
       scope: 'workspace',
@@ -362,29 +393,61 @@ export function NotesStageView(props: {
     return [...ws, ...personal];
   });
 
-  const currentOutgoingLinks = computed<readonly string[]>(() => {
+  const currentOutgoingLinks = computed<readonly OutgoingLinkItem[]>(() => {
     editorTick();
-    return extractWikiLinks(diskText());
+    const items = collectionItems();
+    const extracted = extractNoteLinks(diskText());
+    const out: OutgoingLinkItem[] = [];
+    const seen = new Set<string>();
+    for (const link of extracted) {
+      const dedupKey = `${link.syntax}:${link.target.toLowerCase()}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const resolution = resolveNoteLink(link.target, items, link.syntax);
+      if (resolution.kind === 'resolved') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: resolution.item.title,
+          subtitle: resolution.item.personalId ?? resolution.item.subtitle,
+          status: 'resolved',
+          resolvedItem: resolution.item,
+        });
+      } else if (resolution.kind === 'ambiguous') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: tr('Multiple pages match {target}', { target: link.target }),
+          status: 'ambiguous',
+          candidates: resolution.candidates,
+        });
+      } else {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: tr('Create note'),
+          status: 'missing',
+        });
+      }
+    }
+    return out;
   });
 
   const currentBacklinks = computed<readonly CollectionDocSummary[]>(() => {
-    const title = currentTitle().trim().toLowerCase();
-    const wsLabel = workspaceTarget()?.title?.trim().toLowerCase();
-    const wsStem = wsLabel
-      ?.replace(/\.(md|markdown|mdx)$/i, '')
-      .split('/')
-      .at(-1);
-    if (!title) return [];
-    return collectionItems().filter((item) => {
-      if (docMode() === 'personal' && item.personalId === activePersonalId()) return false;
-      if (docMode() === 'workspace' && item.workspaceLabel === workspaceTarget()?.title) {
-        return false;
-      }
-      return item.links.some((link) => {
-        const l = link.toLowerCase();
-        return l === title || (wsLabel && l === wsLabel) || (wsStem && l === wsStem);
-      });
-    });
+    const items = collectionItems();
+    const mode = docMode();
+    const local = computeCollectionBacklinks(
+      {
+        scope: mode,
+        personalId: mode === 'personal' ? activePersonalId() : null,
+        title: currentTitle().trim(),
+        workspaceLabel: mode === 'workspace' ? (workspaceTarget()?.title ?? null) : null,
+      },
+      items,
+    );
+    return mergeHostAndLocalBacklinks(mode === 'personal' ? hostBacklinkIds() : null, local, items);
   });
 
   const filteredSlashItems = computed(() => {
@@ -400,20 +463,29 @@ export function NotesStageView(props: {
     );
   });
 
-  const filteredWikiItems = computed<
-    readonly { title: string; subtitle: string; isNew?: boolean }[]
-  >(() => {
+  const filteredWikiItems = computed<readonly WikiSuggestionItem[]>(() => {
     const raw = (wikiQuery() ?? '').trim();
     const q = raw.toLowerCase();
-    const matches = collectionItems()
+    const matches: WikiSuggestionItem[] = collectionItems()
       .filter(
         (item) =>
-          !q || item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q),
+          !q ||
+          item.title.toLowerCase().includes(q) ||
+          item.subtitle.toLowerCase().includes(q) ||
+          (item.personalId?.toLowerCase().includes(q) ?? false),
       )
       .slice(0, 8)
-      .map((item) => ({ title: item.title, subtitle: item.subtitle }));
+      .map((item) => ({
+        key: item.key,
+        title: item.title,
+        subtitle: item.personalId ?? item.subtitle,
+        personalId: item.personalId,
+      }));
     if (raw && !matches.some((m) => m.title.toLowerCase() === q)) {
-      return [...matches, { title: raw, subtitle: tr('Insert link'), isNew: true }];
+      return [
+        ...matches,
+        { key: `new:${raw.toLowerCase()}`, title: raw, subtitle: tr('Insert link'), isNew: true },
+      ];
     }
     return matches;
   });
@@ -758,8 +830,8 @@ export function NotesStageView(props: {
     backend: {
       vault: () => store.vault(),
       readPersonal: (id) => store.readNote(id),
-      createPersonal: async (title, content, folder) => {
-        const created = await store.createNote(title, content, folder);
+      createPersonal: async (title, content, folder, explicitId) => {
+        const created = await store.createNote(title, content, folder, explicitId);
         return {
           id: created.id,
           content: created.content ?? content,
@@ -911,6 +983,7 @@ export function NotesStageView(props: {
           sourceMode.set(false);
           outline.set(extractOutline(settledDoc));
           docStats.set(countDocumentStats(settledDoc));
+          paintNoteLinkDecorations(settledDoc);
           if (findOpen() && findQuery().trim()) {
             const nextMatches = findTextRangesInDoc(settledDoc, findQuery());
             findMatches.set(nextMatches);
@@ -938,6 +1011,16 @@ export function NotesStageView(props: {
           propertiesExpanded.set(false);
           sourceMode.set(false);
           outline.set([]);
+          inlineNoteLinks.set([]);
+          externalLinksInDoc.set([]);
+          activeCaretLink.set(null);
+          expandedAmbiguousKey.set(null);
+          lastLinkDecoSignature = '';
+          try {
+            editor.setDecorations('notes-links', []);
+          } catch {
+            // Non-fatal during teardown.
+          }
           editorTick.set(editorTick() + 1);
         } finally {
           suppressChange = false;
@@ -1005,11 +1088,15 @@ export function NotesStageView(props: {
     stageMode.set('doc');
     return docSession.openPersonal(id);
   };
-  const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
+  const createNewPersonalNote = async (
+    title = tr('Untitled'),
+    folder?: string,
+    explicitId?: string,
+  ) => {
     modeSwitchSeq += 1;
     switcherOpen.set(false);
     stageMode.set('doc');
-    const ok = await docSession.createPersonal(title, folder);
+    const ok = await docSession.createPersonal(title, folder, explicitId);
     if (ok && alive) {
       editor.focus();
     }
@@ -1140,18 +1227,174 @@ export function NotesStageView(props: {
     }
   };
 
-  const openOrCreateWikiLink = (targetName: string) => {
-    const lower = targetName.trim().toLowerCase();
-    const match = collectionItems().find(
-      (item) =>
-        item.title.toLowerCase() === lower ||
-        (item.workspaceLabel?.toLowerCase().endsWith(`${lower}.md`) ?? false) ||
-        item.workspaceLabel?.toLowerCase() === lower,
-    );
-    if (match) {
-      openCollectionItem(match);
+  const createNoteFromLinkTarget = (
+    target: string,
+    preferredLabel?: string,
+    kind: 'wikilink' | 'note-uri' = 'wikilink',
+  ) => {
+    const plan = planCreateNoteFromLinkTarget(target, preferredLabel, kind);
+    if (!plan) return;
+    void createNewPersonalNote(plan.title, plan.folder, plan.explicitId);
+  };
+
+  const activateInlineNoteLink = (span: InlineNoteLinkSpan) => {
+    const items = untracked(collectionItems);
+    const resolution = resolveNoteLink(span.target, items, span.syntax);
+    if (resolution.kind === 'resolved') {
+      activeCaretLink.set(null);
+      openCollectionItem(resolution.item);
+    } else if (resolution.kind === 'ambiguous') {
+      activeCaretLink.set({
+        kind: 'note-ambiguous',
+        span,
+        candidates: resolution.candidates,
+      });
     } else {
-      void createNewPersonalNote(targetName.trim());
+      activeCaretLink.set(null);
+      createNoteFromLinkTarget(
+        span.target,
+        span.label !== span.target ? span.label : undefined,
+        span.kind,
+      );
+    }
+  };
+
+  const openOutgoingLink = (entry: OutgoingLinkItem) => {
+    if (entry.status === 'resolved' && entry.resolvedItem) {
+      expandedAmbiguousKey.set(null);
+      openCollectionItem(entry.resolvedItem);
+      return;
+    }
+    if (entry.status === 'ambiguous') {
+      expandedAmbiguousKey.set(expandedAmbiguousKey() === entry.key ? null : entry.key);
+      if (!linksPopoverOpen()) {
+        linksPopoverOpen.set(true);
+      }
+      return;
+    }
+    linksPopoverOpen.set(false);
+    expandedAmbiguousKey.set(null);
+    const linkKind = entry.key.startsWith('note_uri:') ? 'note-uri' : 'wikilink';
+    createNoteFromLinkTarget(entry.target, undefined, linkKind);
+  };
+
+  const paintNoteLinkDecorations = (docNode?: RichDocNode) => {
+    try {
+      const doc = docNode ?? (editor.getJSON() as RichDocNode);
+      const scanned = scanDocLinks(doc);
+      const spans = scanned.noteLinks;
+      inlineNoteLinks.set(spans);
+      externalLinksInDoc.set(scanned.externalLinks);
+      const items = untracked(collectionItems);
+      const resolutions = spans.map((span) => resolveNoteLink(span.target, items, span.syntax));
+      const stateKeys = resolutions.map((res) =>
+        res.kind === 'resolved'
+          ? `resolved:${res.item.key}`
+          : res.kind === 'ambiguous'
+            ? `ambiguous:${res.candidates.map((c) => c.key).join(',')}`
+            : 'missing',
+      );
+      const dark = isDark();
+      const accent = C.accentText;
+      const warn = C.warning;
+      const muted = C.muted;
+      const sig = `${dark ? 'd' : 'l'}|${accent}|${warn}|${muted}|${noteLinkDecorationSignature(spans, stateKeys)}`;
+      if (sig === lastLinkDecoSignature) return;
+      lastLinkDecoSignature = sig;
+      if (spans.length === 0) {
+        editor.setDecorations('notes-links', []);
+        return;
+      }
+      const chipBgResolved = dark ? 'rgba(96, 165, 250, 0.22)' : stateLayer('selected');
+      const chipBorderResolved = dark ? 'rgba(147, 197, 253, 0.48)' : C.line;
+      const chipIconResolved = dark ? '#93c5fd' : C.accentText;
+      const chipBgAmbiguous = dark ? 'rgba(251, 191, 36, 0.22)' : 'rgba(217, 119, 6, 0.14)';
+      const chipBorderAmbiguous = dark ? 'rgba(252, 211, 77, 0.5)' : 'rgba(217, 119, 6, 0.4)';
+      const chipIconAmbiguous = C.warning;
+      const chipIconMissing = dark ? C.secondary : C.muted;
+      const occurrenceCounts = new Map<string, number>();
+      const decorations = spans.flatMap((span, idx) => {
+        const res = resolutions[idx]!;
+        const stateKey = stateKeys[idx]!;
+        const occKey = `${span.kind}:${span.target.toLowerCase()}`;
+        const occ = occurrenceCounts.get(occKey) ?? 0;
+        occurrenceCounts.set(occKey, occ + 1);
+        const chipKey = stableLinkChipKey(span, occ, stateKey);
+        const entries: Parameters<typeof editor.setDecorations>[1] = [];
+        if (span.kind === 'wikilink') {
+          const textColor =
+            res.kind === 'resolved' ? accent : res.kind === 'ambiguous' ? warn : muted;
+          entries.push({
+            from: span.from,
+            to: span.to,
+            kind: 'inline',
+            attrs: {
+              style: `color: ${textColor}; text-decoration: underline;`,
+            },
+          });
+        }
+        const label =
+          res.kind === 'resolved'
+            ? tr('Open linked page {title}', { title: res.item.title })
+            : res.kind === 'ambiguous'
+              ? tr('Multiple pages match {target}', { target: span.target })
+              : tr('Page not found: {title}', { title: span.target });
+        entries.push({
+          from: span.to,
+          kind: 'view',
+          side: 1,
+          spec: { key: chipKey },
+          view: () => (
+            <Button
+              testID={`notes-inline-link-chip-${idx}`}
+              accessibilityLabel={label}
+              tooltip={textTooltip(() => label)}
+              onPress={() => activateInlineNoteLink(span)}
+              style={{
+                height: 16,
+                minWidth: 16,
+                paddingHorizontal: 4,
+                marginLeft: 3,
+                transform: [{ translateY: 2.5 }],
+                borderRadius: radius(4),
+                backgroundColor:
+                  res.kind === 'resolved'
+                    ? chipBgResolved
+                    : res.kind === 'ambiguous'
+                      ? chipBgAmbiguous
+                      : C.card,
+                borderWidth: lineWidth(),
+                borderColor:
+                  res.kind === 'resolved'
+                    ? chipBorderResolved
+                    : res.kind === 'ambiguous'
+                      ? chipBorderAmbiguous
+                      : C.lineSoft,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon
+                name={
+                  res.kind === 'resolved' ? 'right' : res.kind === 'ambiguous' ? 'info' : 'plus'
+                }
+                size={10}
+                color={
+                  res.kind === 'resolved'
+                    ? chipIconResolved
+                    : res.kind === 'ambiguous'
+                      ? chipIconAmbiguous
+                      : chipIconMissing
+                }
+              />
+            </Button>
+          ),
+        });
+        return entries;
+      });
+      editor.setDecorations('notes-links', decorations);
+    } catch {
+      // Non-fatal while editor is initializing or tearing down.
     }
   };
 
@@ -1317,8 +1560,14 @@ export function NotesStageView(props: {
     editor.focus();
   };
 
-  const runWikiItem = (item: { title: string; isNew?: boolean }) => {
-    editor.run(replaceSuggestion(`[[${item.title}]] `, 'wikilink'));
+  const runWikiItem = (item: WikiSuggestionItem) => {
+    const token = item.isNew
+      ? `[[${item.title}]]`
+      : buildWikiSuggestionInsertText(
+          { title: item.title, personalId: item.personalId },
+          untracked(collectionItems),
+        );
+    editor.run(replaceSuggestion(`${token} `, 'wikilink'));
     editor.run(setSuggestionOpen(false, 'wikilink'));
     wikiQuery.set(null);
     editor.focus();
@@ -1847,10 +2096,44 @@ export function NotesStageView(props: {
     }
   };
 
+  const syncCaretLink = (pos: number, empty: boolean) => {
+    if (!empty) {
+      if (untracked(activeCaretLink) !== null) activeCaretLink.set(null);
+      return;
+    }
+    const noteSpan = findInlineNoteLinkAtPos(untracked(inlineNoteLinks), pos);
+    if (noteSpan) {
+      const resolution = resolveNoteLink(
+        noteSpan.target,
+        untracked(collectionItems),
+        noteSpan.syntax,
+      );
+      if (resolution.kind === 'resolved') {
+        activeCaretLink.set({ kind: 'note-resolved', span: noteSpan, item: resolution.item });
+      } else if (resolution.kind === 'ambiguous') {
+        activeCaretLink.set({
+          kind: 'note-ambiguous',
+          span: noteSpan,
+          candidates: resolution.candidates,
+        });
+      } else {
+        activeCaretLink.set({ kind: 'note-missing', span: noteSpan });
+      }
+      return;
+    }
+    const extSpan = findExternalLinkInSpans(untracked(externalLinksInDoc), pos);
+    if (extSpan) {
+      activeCaretLink.set({ kind: 'external', span: extSpan });
+      return;
+    }
+    if (untracked(activeCaretLink) !== null) activeCaretLink.set(null);
+  };
+
   const syncSelectionState = () => {
     const { from, empty } = readSelectionBounds(editor.selection);
     selectionNonEmpty.set(!empty);
     selectionTick.set(untracked(selectionTick) + 1);
+    syncCaretLink(from, empty);
     const headings = untracked(outline);
     if (headings.length > 0) {
       let currentPos: number | null = headings[0]!.pos;
@@ -1948,6 +2231,7 @@ export function NotesStageView(props: {
     if (docSession.loading) return;
     outline.set(extractOutline(currentDoc));
     docStats.set(countDocumentStats(currentDoc));
+    paintNoteLinkDecorations(currentDoc);
     editorTick.set(editorTick() + 1);
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
@@ -2011,8 +2295,16 @@ export function NotesStageView(props: {
           stageProps.stage.close();
         }
       } else if (decision.kind === 'personal-uri') {
-        const id = parseNoteUri(decision.uri);
-        void openPersonalNote(id || undefined);
+        const resolved = resolvePersonalUriTarget(decision.uri, untracked(collectionItems));
+        if (resolved.kind === 'personal') {
+          void openPersonalNote(resolved.id);
+        } else if (resolved.kind === 'missing') {
+          void openPersonalNote(resolved.target);
+        } else if (resolved.kind === 'ambiguous') {
+          void openPersonalNote(resolved.candidates[0]?.personalId);
+        } else {
+          void openPersonalNote();
+        }
       } else if (decision.kind === 'personal-id') {
         void openPersonalNote(decision.noteId);
       } else if (decision.kind === 'default-personal') {
@@ -2042,6 +2334,42 @@ export function NotesStageView(props: {
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') return;
     tasksSync.onNotesChanged(store.notes());
+  });
+
+  // Sync authoritative Host backlinks index whenever the active personal note or vault changes.
+  effect(() => {
+    const mode = docMode();
+    const id = activePersonalId();
+    // Subscribe to personal vault list revisions so edits/moves refresh backlinks live.
+    const _revisions = store
+      .notes()
+      .map((n) => `${n.id}:${n.revision}`)
+      .join('|');
+    void _revisions;
+    if (mode !== 'personal' || !id) {
+      backlinksReqSeq += 1;
+      hostBacklinkIds.set(null);
+      return;
+    }
+    const seq = ++backlinksReqSeq;
+    void store
+      .getBacklinks(id)
+      .then((out) => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set((out?.backlinks ?? []).map((entry) => entry.note.id));
+      })
+      .catch(() => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set(null);
+      });
+  });
+
+  // Refresh inline link chips when the note catalog or theme mode changes.
+  effect(() => {
+    void collectionItems();
+    void isDark();
+    if (stageMode() !== 'doc' || sourceMode() || !docSession.current) return;
+    paintNoteLinkDecorations();
   });
 
   effect(() => {
@@ -2119,6 +2447,33 @@ export function NotesStageView(props: {
       wikiQuery,
       wikiIndex,
       onRunWikiItem: runWikiItem,
+      activeCaretLink,
+      onOpenCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current) return;
+        if (current.kind === 'external') {
+          openUrl(current.span.href);
+          return;
+        }
+        if (current.kind === 'note-resolved') {
+          activeCaretLink.set(null);
+          openCollectionItem(current.item);
+        }
+      },
+      onCreateCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current || current.kind !== 'note-missing') return;
+        activeCaretLink.set(null);
+        createNoteFromLinkTarget(
+          current.span.target,
+          current.span.label !== current.span.target ? current.span.label : undefined,
+          current.span.kind,
+        );
+      },
+      onSelectAmbiguousCandidate: (item) => {
+        activeCaretLink.set(null);
+        openCollectionItem(item);
+      },
       selectionNonEmpty,
       selectionTick,
       linkEditing,
@@ -2428,33 +2783,110 @@ export function NotesStageView(props: {
                   >
                     {tr('Linked Pages')}
                   </Text>
-                  <Each of={currentOutgoingLinks()} key={(t) => t}>
-                    {(target) => (
-                      <Button
-                        accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                        onPress={() => {
-                          linksPopoverOpen.set(false);
-                          openOrCreateWikiLink(target());
-                        }}
-                        style={{
-                          minHeight: 28,
-                          paddingHorizontal: 6,
-                          borderRadius: radius(6),
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Icon name="right" size={11} color={C.accentText} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
+                  <Each of={currentOutgoingLinks()} key={(entry) => entry.key}>
+                    {(entry) => (
+                      <View style={{ gap: 2 }}>
+                        <Button
+                          accessibilityLabel={
+                            entry().status === 'missing'
+                              ? tr('Create note')
+                              : tr('Open linked page {title}', { title: entry().displayTitle })
+                          }
+                          onPress={() => openOutgoingLink(entry())}
+                          style={{
+                            minHeight: 28,
+                            paddingHorizontal: 6,
+                            paddingVertical: 3,
+                            borderRadius: radius(6),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
                         >
-                          {target()}
-                        </Text>
-                      </Button>
+                          <Icon
+                            name={
+                              entry().status === 'missing'
+                                ? 'plus'
+                                : entry().status === 'ambiguous'
+                                  ? 'info'
+                                  : 'right'
+                            }
+                            size={11}
+                            color={
+                              entry().status === 'missing'
+                                ? C.muted
+                                : entry().status === 'ambiguous'
+                                  ? C.warning
+                                  : C.accentText
+                            }
+                          />
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: entry().status === 'missing' ? C.secondary : C.text,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {entry().displayTitle}
+                            </Text>
+                            <If when={Boolean(entry().subtitle)}>
+                              <Text
+                                style={[
+                                  { ...captionTextStyle, color: C.muted },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {entry().subtitle}
+                              </Text>
+                            </If>
+                          </View>
+                        </Button>
+                        <If
+                          when={
+                            entry().status === 'ambiguous' &&
+                            expandedAmbiguousKey() === entry().key &&
+                            (entry().candidates?.length ?? 0) > 0
+                          }
+                        >
+                          <View style={{ paddingLeft: 18, gap: 2 }}>
+                            <Each of={entry().candidates ?? []} key={(c) => c.key}>
+                              {(candidate) => (
+                                <Button
+                                  accessibilityLabel={tr('Open linked page {title}', {
+                                    title: candidate().title,
+                                  })}
+                                  onPress={() => {
+                                    expandedAmbiguousKey.set(null);
+                                    openCollectionItem(candidate());
+                                  }}
+                                  style={{
+                                    minHeight: 24,
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 2,
+                                    borderRadius: radius(6),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Icon name="note" size={10} color={C.accentText} />
+                                  <Text
+                                    style={[
+                                      { ...captionTextStyle, color: C.secondary, flex: 1 },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {candidate().personalId ?? candidate().subtitle}
+                                  </Text>
+                                </Button>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                      </View>
                     )}
                   </Each>
                 </View>
@@ -2483,6 +2915,7 @@ export function NotesStageView(props: {
                         style={{
                           minHeight: 28,
                           paddingHorizontal: 6,
+                          paddingVertical: 3,
                           borderRadius: radius(6),
                           flexDirection: 'row',
                           alignItems: 'center',
@@ -2490,14 +2923,26 @@ export function NotesStageView(props: {
                         }}
                       >
                         <Icon name="back" size={11} color={C.muted} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {item().title}
-                        </Text>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={[
+                              { ...captionTextStyle, color: C.text },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {item().title}
+                          </Text>
+                          <If when={Boolean(item().personalId ?? item().subtitle)}>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.muted },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().personalId ?? item().subtitle}
+                            </Text>
+                          </If>
+                        </View>
                       </Button>
                     )}
                   </Each>
@@ -2946,7 +3391,7 @@ export function NotesStageView(props: {
             outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
             backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}
             onJumpToHeading={jumpToHeading}
-            onOpenWikiLink={openOrCreateWikiLink}
+            onOpenOutgoingLink={openOutgoingLink}
             onOpenBacklink={openCollectionItem}
           />
         </If>

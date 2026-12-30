@@ -41,10 +41,9 @@ const MAX_SNIPPET_CHARS: usize = 180;
 
 pub(crate) fn normalize_note_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("note://")
-        .or_else(|| trimmed.strip_prefix("NOTE://"))
+    let candidate = if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"note://")
     {
+        let rest = &trimmed[7..];
         let without_query = rest.split(['#', '?']).next().unwrap_or(rest);
         percent_decode(without_query)
     } else {
@@ -55,7 +54,7 @@ pub(crate) fn normalize_note_id(raw: &str) -> Result<String, String> {
     Ok(cleaned.to_owned())
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

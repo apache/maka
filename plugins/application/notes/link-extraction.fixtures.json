@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "basic wikilinks and aliases with Unicode case-insensitive dedup",
+      "markdown": "---\ntitle: Home\ntags: [wiki]\n---\nSee [[Roadmap]] and [[roadmap|Q1 Plan]] plus [[Projects/Alpha|Alpha]] and [[Über]] / [[über]].\n",
+      "expectedLinks": ["Roadmap", "Projects/Alpha", "Über"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "Roadmap"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Projects/Alpha"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Über"
+        }
+      ]
+    },
+    {
+      "name": "markdown note:// links including angle brackets, uppercase scheme, query/fragment, and percent encoding",
+      "markdown": "Check [Spec](note://projects/design%20spec#overview?tab=1) and [Upper](<NOTE://inbox/Daily Note#today>) and [Dup](note://projects/design%20spec).\n",
+      "expectedLinks": ["projects/design spec", "inbox/Daily Note"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "projects/design spec"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "inbox/Daily Note"
+        }
+      ]
+    },
+    {
+      "name": "mixed wikilink and note:// dedup preserves first occurrence and skips image syntax",
+      "markdown": "![cover](note://assets/cover) [Plan](note://projects/plan) and [[projects/plan|Plan]] and [[Notes/New]].\n",
+      "expectedLinks": ["projects/plan", "Notes/New"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "projects/plan"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "projects/plan"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Notes/New"
+        }
+      ]
+    },
+    {
+      "name": "skips frontmatter with dots delimiter and fenced code blocks with matching markers only",
+      "markdown": "---\ntitle: \"[[FrontmatterLink]]\"\n...\n````md\n[[InFourBacktickFence]]\n```\n[[StillInsideFence]]\n[x](note://inside-fence)\n````\n   ~~~\n[[InTildeFence]]\n   ~~~\nAfter [[OutsideFence]] and [Real](note://outside/real).\n",
+      "expectedLinks": ["OutsideFence", "outside/real"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "OutsideFence"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "outside/real"
+        }
+      ]
+    },
+    {
+      "name": "skips inline code spans (single and multi backtick) and escaped brackets while keeping valid links after unclosed backticks",
+      "markdown": "Inline `[[InCode]]` and ``[a](note://in-code) `tick` `` and \\[[EscapedWiki]] and \\[Escaped](note://escaped) and 中文\\你[[AfterUtf8Escape]] and `unclosed [[AfterUnclosedBacktick]].\n",
+      "expectedLinks": ["AfterUtf8Escape", "AfterUnclosedBacktick"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterUtf8Escape"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterUnclosedBacktick"
+        }
+      ]
+    },
+    {
+      "name": "nested brackets in markdown link labels and fault-tolerant invalid percent sequences",
+      "markdown": "See [Spec [v2]](note://docs/100%ZZ/plan) and [Nested `code]` label](note://docs/with-code) and [External](https://example.com).\n",
+      "expectedLinks": ["docs/100%ZZ/plan", "docs/with-code"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "docs/100%ZZ/plan"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "docs/with-code"
+        }
+      ]
+    },
+    {
+      "name": "ignores empty, root-only, or malformed note:// and wikilink targets",
+      "markdown": "[Empty](note://) [Slash](note:///) [Frag](note://#only-frag) [[]] [[ | alias]] [[  ]] [Good](note:///trim/me/).\n",
+      "expectedLinks": ["trim/me"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "trim/me"
+        }
+      ]
+    },
+    {
+      "name": "backtick info string with backtick does not open a fence",
+      "markdown": "```foo`bar\n[[NotInFence]]\n",
+      "expectedLinks": ["NotInFence"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "NotInFence"
+        }
+      ]
+    }
+  ]
+}

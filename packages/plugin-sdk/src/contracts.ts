@@ -112877,6 +112877,116 @@ export const contracts: {
           },
           resources: {},
         },
+        backlinks: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesBacklinksInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              targetId: {
+                type: 'string',
+              },
+              backlinks: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NoteBacklink',
+                },
+              },
+            },
+            required: ['targetId', 'backlinks'],
+            title: 'NotesBacklinksOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteBacklink: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  note: {
+                    $ref: '#/$defs/NoteSummary',
+                  },
+                  matchedTargets: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  matchKind: {
+                    $ref: '#/$defs/NoteLinkMatchKind',
+                  },
+                },
+                required: ['note', 'matchedTargets', 'matchKind'],
+              },
+              NoteSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  tags: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  priority: {
+                    type: ['string', 'null'],
+                  },
+                  links: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: [
+                  'id',
+                  'title',
+                  'uri',
+                  'status',
+                  'tags',
+                  'links',
+                  'revision',
+                  'updatedAt',
+                ],
+              },
+              NoteLinkMatchKind: {
+                type: 'string',
+                enum: ['exact_id', 'title', 'unique_leaf_id'],
+              },
+            },
+          },
+          resources: {},
+        },
         beginAssetUpload: {
           mode: 'mutation',
           input: {
@@ -114001,6 +114111,149 @@ export const contracts: {
                   },
                 },
                 required: ['id', 'uri', 'mimeType', 'byteLength', 'playbackUrl'],
+              },
+            },
+          },
+          resources: {},
+        },
+        resolveLink: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              target: {
+                type: 'string',
+              },
+              syntax: {
+                $ref: '#/$defs/NoteLinkSyntax',
+                default: 'auto',
+              },
+            },
+            required: ['target'],
+            title: 'NotesResolveLinkInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteLinkSyntax: {
+                type: 'string',
+                enum: ['auto', 'note_uri', 'wikilink'],
+              },
+            },
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'resolved',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteSummary',
+                  },
+                  matchedBy: {
+                    $ref: '#/$defs/NoteLinkMatchKind',
+                  },
+                },
+                required: ['kind', 'note', 'matchedBy'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ambiguous',
+                  },
+                  normalizedTarget: {
+                    type: 'string',
+                  },
+                  candidates: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteSummary',
+                    },
+                  },
+                  matchedBy: {
+                    $ref: '#/$defs/NoteLinkMatchKind',
+                  },
+                },
+                required: ['kind', 'normalizedTarget', 'candidates', 'matchedBy'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'missing',
+                  },
+                  normalizedTarget: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'normalizedTarget'],
+              },
+            ],
+            title: 'NotesResolveLinkOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  tags: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  priority: {
+                    type: ['string', 'null'],
+                  },
+                  links: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: [
+                  'id',
+                  'title',
+                  'uri',
+                  'status',
+                  'tags',
+                  'links',
+                  'revision',
+                  'updatedAt',
+                ],
+              },
+              NoteLinkMatchKind: {
+                type: 'string',
+                enum: ['exact_id', 'title', 'unique_leaf_id'],
               },
             },
           },

@@ -32,6 +32,8 @@ export type NotesListAssetsOutput = ServiceMethods['notes']['listAssets']['outpu
 export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
 type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
+export type NotesResolveLinkOutput = ServiceMethods['notes']['resolveLink']['output'];
+export type NotesBacklinksOutput = ServiceMethods['notes']['backlinks']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
@@ -42,6 +44,7 @@ import {
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import { normalizeNoteUriTarget, type NoteLinkSyntax } from './noteLinks';
 import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNote.ts';
 import {
   createNoteTaskIndex,
@@ -138,13 +141,7 @@ export function formatNoteUri(id: string): string {
 }
 
 export function parseNoteUri(uri: string): string {
-  if (!uri.startsWith('note://')) return '';
-  const body = uri.slice('note://'.length).split('#')[0]?.split('?')[0] ?? '';
-  try {
-    return decodeURIComponent(body);
-  } catch {
-    return body;
-  }
+  return normalizeNoteUriTarget(uri) ?? '';
 }
 
 // Keyed by authoritative Host rootId so drafts & remembered tabs survive Root switches
@@ -412,11 +409,15 @@ export function createPersonalNotesStore(host: Host) {
     title = 'Untitled',
     content?: string,
     folder?: string,
+    explicitId?: string,
   ): Promise<PersonalNote> => {
+    const cleanExplicitId = explicitId?.trim().replace(/^\/+|\/+$/g, '');
     const cleanFolder = folder?.trim().replace(/^\/+|\/+$/g, '');
-    const id = cleanFolder
-      ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-      : undefined;
+    const id = cleanExplicitId
+      ? cleanExplicitId
+      : cleanFolder
+        ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+        : undefined;
     const attempt = await host.mutation('notes', 'create', {
       ...(id ? { id } : {}),
       title,
@@ -921,6 +922,9 @@ export function createPersonalNotesStore(host: Host) {
     readAssetAsDataUri,
     resolveAssetDataUri,
     searchPersonal,
+    resolveLink: (target: string, syntax: NoteLinkSyntax = 'auto') =>
+      host.query('notes', 'resolveLink', { target, syntax }),
+    getBacklinks: (id: string) => host.query('notes', 'backlinks', { id }),
     vault,
   };
 }

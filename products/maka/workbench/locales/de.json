@@ -5340,5 +5340,7 @@
   "On-device audio stays local. Transcripts and your custom dictionary are sent to local connection {connection}.": "Geräte-Audio bleibt lokal. Transkripte und Ihr benutzerdefiniertes Wörterbuch werden an die lokale Verbindung {connection} gesendet.",
   "Audio stays on this device, but transcripts and your custom dictionary are sent to {connection} for polishing.": "Audio bleibt auf diesem Gerät, aber Transkripte und Ihr benutzerdefiniertes Wörterbuch werden zur Nachbearbeitung an {connection} gesendet.",
   "Remove fillers, resolve self-corrections, refine terms, and add punctuation. Falls back to raw text if unavailable.": "Entfernt Füllwörter, bereinigt Selbstkorrekturen, verfeinert Fachbegriffe und ergänzt Satzzeichen. Bei Nichtverfügbarkeit bleibt der Rohtext erhalten.",
-  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Bevorzugte Schreibweisen nach der Transkription (ein Begriff pro Zeile, bis zu {max} Begriffe, je maximal {maxChars} Zeichen)."
+  "Preferred spellings applied after transcription (one term per line, up to {max} terms, {maxChars} characters each).": "Bevorzugte Schreibweisen nach der Transkription (ein Begriff pro Zeile, bis zu {max} Begriffe, je maximal {maxChars} Zeichen).",
+  "Page not found: {title}": "Seite nicht gefunden: {title}",
+  "Multiple pages match {target}": "Mehrere Seiten stimmen mit {target} überein"
 }

@@ -1640,12 +1640,22 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
   );
 }
 
+export interface OutgoingLinkItem {
+  readonly key: string;
+  readonly target: string;
+  readonly displayTitle: string;
+  readonly subtitle?: string;
+  readonly status: 'resolved' | 'ambiguous' | 'missing';
+  readonly resolvedItem?: CollectionDocSummary;
+  readonly candidates?: readonly CollectionDocSummary[];
+}
+
 export interface NotesFullscreenSidebarProps extends NotesDocListProps {
   outline: () => readonly OutlineHeading[];
-  outgoingLinks: () => readonly string[];
+  outgoingLinks: () => readonly OutgoingLinkItem[];
   backlinks: () => readonly CollectionDocSummary[];
   onJumpToHeading: (heading: OutlineHeading) => void;
-  onOpenWikiLink: (target: string) => void;
+  onOpenOutgoingLink: (item: OutgoingLinkItem) => void;
   onOpenBacklink: (item: CollectionDocSummary) => void;
 }
 
@@ -1709,24 +1719,65 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
             >
               {tr('Linked Pages')}
             </Text>
-            <Each of={props.outgoingLinks()} key={(target) => target}>
-              {(target) => (
+            <Each of={props.outgoingLinks()} key={(entry) => entry.key}>
+              {(entry) => (
                 <Button
-                  accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                  onPress={() => props.onOpenWikiLink(target())}
+                  accessibilityLabel={
+                    entry().status === 'missing'
+                      ? tr('Create note')
+                      : tr('Open linked page {title}', { title: entry().displayTitle })
+                  }
+                  onPress={() => props.onOpenOutgoingLink(entry())}
                   style={{
                     minHeight: 26,
                     paddingHorizontal: 8,
+                    paddingVertical: 3,
                     borderRadius: radius(6),
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
                   }}
                 >
-                  <Icon name="link" size={12} color={C.accentText} />
-                  <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
-                    {target()}
-                  </Text>
+                  <Icon
+                    name={
+                      entry().status === 'missing'
+                        ? 'plus'
+                        : entry().status === 'ambiguous'
+                          ? 'info'
+                          : 'link'
+                    }
+                    size={12}
+                    color={
+                      entry().status === 'missing'
+                        ? C.muted
+                        : entry().status === 'ambiguous'
+                          ? C.warning
+                          : C.accentText
+                    }
+                  />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[
+                        {
+                          ...captionTextStyle,
+                          color: entry().status === 'missing' ? C.muted : C.secondary,
+                        },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {entry().displayTitle}
+                    </Text>
+                    <If when={Boolean(entry().subtitle)}>
+                      <Text
+                        style={[
+                          { ...captionTextStyle, color: C.muted },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {entry().subtitle}
+                      </Text>
+                    </If>
+                  </View>
                 </Button>
               )}
             </Each>
@@ -1754,6 +1805,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                   style={{
                     minHeight: 26,
                     paddingHorizontal: 8,
+                    paddingVertical: 3,
                     borderRadius: radius(6),
                     flexDirection: 'row',
                     alignItems: 'center',
@@ -1761,9 +1813,26 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                   }}
                 >
                   <Icon name="note" size={12} color={C.muted} />
-                  <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
-                    {item().title}
-                  </Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.secondary },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {item().title}
+                    </Text>
+                    <If when={Boolean(item().subtitle)}>
+                      <Text
+                        style={[
+                          { ...captionTextStyle, color: C.muted },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {item().subtitle}
+                      </Text>
+                    </If>
+                  </View>
                 </Button>
               )}
             </Each>

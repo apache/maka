@@ -1,0 +1,275 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  buildWikiSuggestionInsertText,
+  computeCollectionBacklinks,
+  extractAllNoteLinks,
+  extractNoteLinks,
+  findExternalLinkInSpans,
+  findInlineNoteLinkAtPos,
+  mergeHostAndLocalBacklinks,
+  normalizeNoteUriTarget,
+  noteLinkDecorationSignature,
+  percentDecodeFaultTolerant,
+  planCreateNoteFromLinkTarget,
+  resolveNoteLink,
+  resolvePersonalUriTarget,
+  scanDocLinks,
+  stableLinkChipKey,
+} from './ui/noteLinks.ts';
+
+const sharedFixtures = JSON.parse(
+  readFileSync(new URL('./link-extraction.fixtures.json', import.meta.url), 'utf8'),
+);
+
+test('shared fixture contract matches TypeScript extraction byte-for-byte with Rust', () => {
+  assert.ok(sharedFixtures.cases.length > 0);
+  for (const fixtureCase of sharedFixtures.cases) {
+    assert.deepEqual(
+      extractAllNoteLinks(fixtureCase.markdown),
+      fixtureCase.expectedLinks,
+      fixtureCase.name,
+    );
+    assert.deepEqual(
+      extractNoteLinks(fixtureCase.markdown),
+      fixtureCase.expectedTyped,
+      fixtureCase.name,
+    );
+  }
+});
+
+test('percentDecodeFaultTolerant and normalizeNoteUriTarget handle malformed escapes and uppercase scheme', () => {
+  assert.equal(percentDecodeFaultTolerant('projects/100%ZZ/plan%20a'), 'projects/100%ZZ/plan a');
+  assert.equal(
+    normalizeNoteUriTarget('NOTE:///projects/design%20doc#sec?q=1'),
+    'projects/design doc',
+  );
+  assert.equal(normalizeNoteUriTarget('note://'), null);
+  assert.equal(normalizeNoteUriTarget('https://example.com'), null);
+});
+
+test('resolveNoteLink separates exact note:// from symbolic [[...]], prioritizes personal over workspace, and flags ambiguity', () => {
+  const items = [
+    {
+      key: 'personal:projects/roadmap',
+      scope: 'personal',
+      title: 'Roadmap',
+      subtitle: 'Personal note',
+      personalId: 'projects/roadmap',
+      links: [],
+    },
+    {
+      key: 'workspace:docs/roadmap.md',
+      scope: 'workspace',
+      title: 'Roadmap',
+      subtitle: 'docs/roadmap.md',
+      workspaceLabel: 'docs/roadmap.md',
+      links: [],
+    },
+    {
+      key: 'personal:team/spec',
+      scope: 'personal',
+      title: 'Shared Title',
+      subtitle: 'Personal note',
+      personalId: 'team/spec',
+      links: ['projects/roadmap'],
+    },
+    {
+      key: 'personal:archive/spec',
+      scope: 'personal',
+      title: 'Shared Title',
+      subtitle: 'Personal note',
+      personalId: 'archive/spec',
+      links: ['note://projects/roadmap#top'],
+    },
+    {
+      key: 'personal:inbox/triage',
+      scope: 'personal',
+      title: 'Triage',
+      subtitle: 'Personal note',
+      personalId: 'inbox/triage',
+      links: ['Shared Title', 'roadmap'],
+    },
+    {
+      key: 'workspace:notes/ext.md',
+      scope: 'workspace',
+      title: 'Workspace Summary',
+      subtitle: 'notes/ext.md',
+      workspaceLabel: 'notes/ext.md',
+      links: ['Roadmap'],
+    },
+  ];
+
+  const uriOk = resolveNoteLink('NOTE://projects/roadmap#h1', items, 'auto');
+  assert.equal(uriOk.kind, 'resolved');
+  assert.equal(uriOk.item.personalId, 'projects/roadmap');
+  assert.equal(uriOk.matchedBy, 'exact_id');
+
+  const uriNoTitleFallback = resolveNoteLink('note://Roadmap', items, 'auto');
+  assert.equal(uriNoTitleFallback.kind, 'missing');
+  assert.equal(uriNoTitleFallback.normalizedTarget, 'Roadmap');
+
+  const uriNoWorkspaceFallback = resolveNoteLink('note://docs/roadmap.md', items, 'auto');
+  assert.equal(uriNoWorkspaceFallback.kind, 'missing');
+
+  const personalWins = resolveNoteLink('Roadmap', items, 'wikilink');
+  assert.equal(personalWins.kind, 'resolved');
+  assert.equal(personalWins.item.key, 'personal:projects/roadmap');
+  assert.equal(personalWins.matchedBy, 'title');
+
+  const wsPath = resolveNoteLink('docs/roadmap.md', items, 'wikilink');
+  assert.equal(wsPath.kind, 'resolved');
+  assert.equal(wsPath.item.key, 'workspace:docs/roadmap.md');
+  assert.equal(wsPath.matchedBy, 'workspace_path');
+
+  const dupTitle = resolveNoteLink('Shared Title', items, 'wikilink');
+  assert.equal(dupTitle.kind, 'ambiguous');
+  assert.equal(dupTitle.matchedBy, 'title');
+  assert.deepEqual(
+    dupTitle.candidates.map((c) => c.personalId),
+    ['team/spec', 'archive/spec'],
+  );
+
+  const dupLeaf = resolveNoteLink('spec', items, 'wikilink');
+  assert.equal(dupLeaf.kind, 'ambiguous');
+  assert.equal(dupLeaf.matchedBy, 'unique_leaf_id');
+  assert.equal(dupLeaf.candidates.length, 2);
+
+  assert.equal(resolvePersonalUriTarget('note://projects/roadmap', items).kind, 'personal');
+  assert.equal(resolvePersonalUriTarget('note://Shared%20Title', items).kind, 'missing');
+  assert.equal(resolvePersonalUriTarget('note://', items).kind, 'empty');
+
+  const roadmapBacklinks = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'projects/roadmap', title: 'Roadmap' },
+    items,
+  );
+  assert.deepEqual(
+    roadmapBacklinks.map((i) => i.key),
+    [
+      'personal:team/spec',
+      'personal:archive/spec',
+      'personal:inbox/triage',
+      'workspace:notes/ext.md',
+    ],
+  );
+
+  const teamSpecBacklinks = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'team/spec', title: 'Shared Title' },
+    items,
+  );
+  assert.deepEqual(teamSpecBacklinks, []);
+
+  const merged = mergeHostAndLocalBacklinks(['archive/spec', 'team/spec'], roadmapBacklinks, items);
+  assert.deepEqual(
+    merged.map((i) => i.key),
+    ['personal:archive/spec', 'personal:team/spec', 'workspace:notes/ext.md'],
+  );
+
+  assert.equal(
+    buildWikiSuggestionInsertText({ title: 'Shared Title', personalId: 'team/spec' }, items),
+    '[[team/spec|Shared Title]]',
+  );
+  assert.equal(
+    buildWikiSuggestionInsertText({ title: 'Triage', personalId: 'inbox/triage' }, items),
+    '[[Triage]]',
+  );
+});
+
+test('scanDocLinks scans wikilinks, note:// marks, and external links while skipping code', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'See [[projects/roadmap|Q1]] and ' },
+          {
+            type: 'text',
+            text: 'Spec',
+            marks: [{ type: 'link', attrs: { href: 'note://team/spec#intro' } }],
+          },
+          { type: 'text', text: ' or ' },
+          {
+            type: 'text',
+            text: 'Docs',
+            marks: [{ type: 'link', attrs: { href: 'https://example.com' } }],
+          },
+          {
+            type: 'text',
+            text: '[[IgnoredInCode]]',
+            marks: [{ type: 'code' }],
+          },
+        ],
+      },
+      {
+        type: 'codeBlock',
+        content: [{ type: 'text', text: '[[IgnoredInCodeBlock]]' }],
+      },
+    ],
+  };
+
+  const scanned = scanDocLinks(doc);
+  assert.equal(scanned.noteLinks.length, 2);
+  assert.equal(scanned.noteLinks[0].kind, 'wikilink');
+  assert.equal(scanned.noteLinks[0].target, 'projects/roadmap');
+  assert.equal(scanned.noteLinks[0].label, 'Q1');
+  assert.equal(scanned.noteLinks[1].kind, 'note-uri');
+  assert.equal(scanned.noteLinks[1].target, 'team/spec');
+  assert.equal(scanned.noteLinks[1].label, 'Spec');
+  assert.equal(scanned.externalLinks.length, 1);
+  assert.equal(scanned.externalLinks[0].href, 'https://example.com');
+
+  assert.equal(
+    findInlineNoteLinkAtPos(scanned.noteLinks, scanned.noteLinks[0].from + 2)?.target,
+    'projects/roadmap',
+  );
+  assert.equal(
+    findExternalLinkInSpans(scanned.externalLinks, scanned.externalLinks[0].from + 1)?.href,
+    'https://example.com',
+  );
+
+  const k1 = stableLinkChipKey(scanned.noteLinks[0], 0, 'resolved:personal:projects/roadmap');
+  const k2 = stableLinkChipKey(scanned.noteLinks[0], 0, 'ambiguous:2');
+  assert.notEqual(k1, k2);
+  assert.ok(
+    noteLinkDecorationSignature(scanned.noteLinks, ['resolved:a', 'missing']).includes(
+      'projects/roadmap',
+    ),
+  );
+});
+
+test('planCreateNoteFromLinkTarget preserves explicitId for valid note:// targets and validates segments', () => {
+  assert.deepEqual(planCreateNoteFromLinkTarget('note://projects/q2-plan', 'Q2 Plan', 'note-uri'), {
+    title: 'Q2 Plan',
+    folder: 'projects',
+    explicitId: 'projects/q2-plan',
+  });
+  assert.deepEqual(planCreateNoteFromLinkTarget('projects/new-idea', undefined, 'wikilink'), {
+    title: 'new-idea',
+    folder: 'projects',
+  });
+  assert.deepEqual(planCreateNoteFromLinkTarget('assets/forbidden', 'Forbidden', 'note-uri'), {
+    title: 'Forbidden',
+  });
+  assert.equal(planCreateNoteFromLinkTarget('   '), null);
+});
