@@ -1360,8 +1360,8 @@ fn repick(key: u64) {
     }
 }
 
-/// Ends hover when the window starts letting the pointer through, even
-/// if AppKit sends no exit.
+/// AppKit can omit both exit and entry when a window changes whether
+/// it lets mouse events through.
 pub(crate) fn set_ignores_mouse_events(
     surface: &Surface,
     id: NodeId,
@@ -1372,11 +1372,16 @@ pub(crate) fn set_ignores_mouse_events(
         return;
     }
     window.setIgnoresMouseEvents(ignores);
-    if !ignores {
+    let Some(root) = crate::window::root_view(surface, id) else {
         return;
-    }
-    if let Some(root) = crate::window::root_view(surface, id) {
+    };
+    if ignores {
         clear_root_pointer(surface, &root);
+    } else if window.isVisible() && !window.canBecomeKeyWindow() {
+        let p = root
+            .ns()
+            .convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+        hover(surface, &root, p.x as f32, p.y as f32, Mouse::now());
     }
 }
 

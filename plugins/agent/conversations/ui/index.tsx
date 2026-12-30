@@ -34,9 +34,10 @@ import {
   type RoomWorkspaceInput,
   type ConversationNavigationInput,
   type ConversationSessionInput,
+  type SessionViewInput,
   type ConversationPreviewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createConversationUi, type ConversationWindow } from './SessionSurface';
+import { createConversationUi, SessionSurface, type ConversationWindow } from './SessionSurface';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { StageComposerOutlet } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
@@ -474,10 +475,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       session: {
         kind: 'view',
         contract: conversationSessionView.id,
-        render({ input }: UiEmbeddedViewProps<ConversationSessionInput, JSX.Element>) {
+        render({ input }: UiEmbeddedViewProps<SessionViewInput, JSX.Element>) {
           return (
             <HostProvider value={host}>
-              <Session input={input} />
+              {'chrome' in input ? (
+                <SessionSurface
+                  chrome={input.chrome}
+                  sessionId={input.sessionId}
+                  host={host}
+                  workspace={window.workspace}
+                />
+              ) : (
+                <Session input={input} />
+              )}
             </HostProvider>
           );
         },

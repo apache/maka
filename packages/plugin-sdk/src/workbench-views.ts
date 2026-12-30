@@ -469,7 +469,8 @@ export const composerViewContract = defineUiViewContract<ComposerViewInput>('mak
 export const conversationNavigationView = defineUiViewContract<ConversationNavigationInput>(
   'maka.conversations.navigation',
 );
-export const conversationSessionView = defineUiViewContract<ConversationSessionInput>(
+export type SessionViewInput = ConversationSessionInput | { chrome: 'floating'; sessionId: string };
+export const conversationSessionView = defineUiViewContract<SessionViewInput>(
   'maka.conversations.session',
 );
 export const conversationPreviewView = defineUiViewContract<ConversationPreviewInput>(

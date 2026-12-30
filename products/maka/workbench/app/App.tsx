@@ -131,7 +131,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
-import { HoldDictationOverlay } from './holdDictation';
+import { BakaCapsuleWindow } from './floating/BakaCapsuleWindow';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -2993,7 +2993,9 @@ function App(
     if (root !== null) managerRootId.set(root);
   });
   const taskRoot = () => computerFilter() ?? rootId();
+  const desktopCapsule = signal(false);
   const work: BakaWorkbench = {
+    desktopCapsule,
     ...workCatalog,
     panel,
     openBakaOn,
@@ -4436,7 +4438,28 @@ function App(
         />
       </HostProvider>
       <Toaster />
-      <HoldDictationOverlay />
+      <If
+        when={
+          desktopAvailable &&
+          (platform.os === 'macos' || platform.os === 'windows') &&
+          nativeShell.available()
+        }
+      >
+        <HostProvider value={appHost}>
+          <BakaNavigationProvider value={bakaNavigation}>
+            <BakaCapsuleWindow
+              work={work}
+              visible={desktopCapsule.set}
+              conversation={(sessionId) =>
+                runtime.renderView(configuration.session, conversationSessionView, {
+                  chrome: 'floating',
+                  sessionId,
+                })
+              }
+            />
+          </BakaNavigationProvider>
+        </HostProvider>
+      </If>
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
