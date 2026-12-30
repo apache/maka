@@ -426,6 +426,14 @@ pub(crate) fn new_conversation_creates_and_selects_a_session_in_the_same_workspa
             owner.registry(Some(seed_id.clone())),
             runtime.handle().clone(),
         );
+        let workspace = sandbox
+            .workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        config.host.handle("workspace.chooseFolder", move |call| {
+            assert_eq!(call.data(), &json!({}));
+            call.resolve(json!(workspace));
+        });
         config.trace = true;
         config.context = config.context.with(owner.reload());
         config.data_dir = Some(directory.clone());
@@ -609,13 +617,30 @@ pub(crate) fn new_conversation_creates_and_selects_a_session_in_the_same_workspa
             native.dispatch_input(PlatformInput::MouseUp(up))?;
             Ok(())
         };
+        let original_target = native.text_input_target();
         click("New conversation")?;
         paint("actual native frame after original New click")?;
         diagnose("after original New click");
         wait_native(
             native,
             &errors,
-            "new draft remembers the original workspace",
+            "New opens a draft with a workspace picker",
+            || {
+                Ok(native
+                    .text_input_target()
+                    .is_some_and(|target| Some(&target) != original_target.as_ref())
+                    && bounds("Choose composer workspace")?.len() == 1)
+            },
+        )?;
+        click("Choose composer workspace")?;
+        wait_native(native, &errors, "native folder picker action", || {
+            Ok(bounds("Choose another folder…")?.len() == 1)
+        })?;
+        click("Choose another folder…")?;
+        wait_native(
+            native,
+            &errors,
+            "new draft remembers the explicitly chosen workspace",
             || {
                 let recent = runtime.block_on(phase(
                     "read actual Desktop recent folders",

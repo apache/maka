@@ -486,6 +486,31 @@ impl Desktop {
         self.control("Focus message composer").await;
     }
 
+    async fn choose_folder(&self, path: &Path) {
+        let (folders, mut requests) = tokio::sync::mpsc::channel(1);
+        self.host.handle("workspace.chooseFolder", move |call| {
+            folders.try_send(call).unwrap();
+        });
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press("Choose another folder…").await;
+        let request = self
+            .wait("native folder picker was not requested", requests.recv())
+            .await
+            .unwrap();
+        assert_eq!(request.data(), &json!({}));
+        assert!(self.controls("Close workspace picker").is_empty());
+        request.resolve(json!(path));
+        self.target_after(None).await;
+    }
+
+    async fn choose_recent_folder(&self, path: &Path) {
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press(&format!("Use folder {}", path.display())).await;
+        self.target_after(None).await;
+    }
+
     async fn attach(&self, path: &Path) {
         let previous = self.platform.text_input_target();
         self.key("u", true);
@@ -774,26 +799,13 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     std::fs::create_dir_all(&nested_workspace).unwrap();
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
+    desktop.choose_folder(&workspace).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
     desktop.key("right", false);
     desktop.control("Send message").await;
     desktop.attach(&path).await;
     desktop.control("Send message").await;
-    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
-    desktop.host.handle("workspace.chooseFolder", move |call| {
-        folders.try_send(call).unwrap();
-    });
-    desktop.tab_out_of_composer().await;
-    desktop.press("Choose composer workspace").await;
-    desktop.press("Choose another folder…").await;
-    let request = desktop
-        .wait("native folder picker was not requested", requests.recv())
-        .await
-        .unwrap();
-    assert_eq!(request.data(), &json!({}));
-    assert!(desktop.controls("Close workspace picker").is_empty());
-    request.resolve(json!(nested_workspace));
-    desktop.target_after(None).await;
+    desktop.choose_folder(&nested_workspace).await;
     assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
     desktop.key("right", false);
     desktop.tab_out_of_composer().await;
@@ -872,6 +884,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     assert!(sessions.iter().any(|row| row["id"] == fixture.session));
     assert!(sessions.iter().any(|row| row["id"] == baka));
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("FRESH_AFTER_REOPEN").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -903,6 +916,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
         .await;
     desktop.control("Toggle right panel").await;
     desktop.new_draft().await;
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("SAME_FOLDER_AFTER_SESSION_REMOVAL").await;
     desktop.control("Send message").await;
     let sessions = desktop.sessions().await;
@@ -2278,13 +2292,16 @@ async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    let rows = desktop
+    desktop.control("Baka").await;
+    let (reports, rows) = desktop
         .until("expected both conversations after restart", || {
+            let [reports] = desktop.controls("New conversation in Reports")[..] else {
+                return None;
+            };
             let rows = desktop.controls("Open conversation New conversation");
-            (rows.len() == 2).then_some(rows)
+            (rows.len() == 2).then_some((reports, rows))
         })
         .await;
-    let reports = desktop.control("New conversation in Reports").await;
     let first = rows
         .into_iter()
         .filter(|row| row.center().y > reports.center().y)
@@ -2917,7 +2934,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     // selection itself: the app context menu must open with Quote selection and quote only
     // that selected word (not fall back to the full message on menu-item mouse-down).
     let copy_user = desktop.control("Copy user message").await;
-    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(32.));
+    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(22.));
     for click_count in [1, 2] {
         for input in [
             PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3050,12 +3067,10 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             token_action("Copy user message")
         })
         .await;
-    // Double-click TARGET_TOKEN_WORD on the right half of the token bubble (vertical center
-    // of the text line is 4pt gap + 16pt bubble padding + 12pt half line = 32pt above actions).
     // Re-sample the action row each time because adding a draft quote shifts the transcript.
     let select_token_word = || {
         let copy = token_action("Copy user message").expect("token message copy action");
-        let token_word = point(copy.right() + px(24.), copy.top() - px(32.));
+        let token_word = point(copy.right() + px(24.), copy.top() - px(22.));
         for click_count in [1, 2] {
             for input in [
                 PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3865,6 +3880,9 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
     .await;
 
     desktop.new_draft().await;
+    desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
     desktop
         .type_text("Review the multi-file engine refactor and fullscreen stage UX")
         .await;
@@ -5566,6 +5584,7 @@ async fn desktop_baka_panel_guards_unsaved_discovery_navigation() {
         nsh_core::platform::Appearance::Dark,
     )
     .await;
+    app.control("Baka").await;
     app.press_panel_control("Toggle right panel").await;
     app.press_panel_control("Proactive discovery").await;
     app.press_panel_control("Check schedule").await;
@@ -5728,17 +5747,12 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     desktop
         .press_until("Planning room", "Mention a session")
         .await;
-    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
-    desktop.host.handle("workspace.chooseFolder", move |call| {
-        folders.try_send(call).unwrap()
-    });
     desktop.press("New conversation").await;
-    let picker = desktop
-        .wait("room header did not request a workspace", requests.recv())
-        .await
-        .unwrap();
-    picker.resolve(json!(fixture.directory.path().join("workspace")));
     desktop.control("Choose composer workspace").await;
+    desktop.target_after(None).await;
+    desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
     desktop.control("Focus message composer").await;
     assert!(desktop.controls("Mention a session").is_empty());
     desktop.close().await;
