@@ -26,7 +26,6 @@ import { sessionKey, type RootInfo, type ScopedSessionRef } from './scopedRoots'
 import { tr } from './locale';
 import {
   defaultCollapsedBoardWorkBuckets,
-  defaultCollapsedSidebarWorkBuckets,
   indexWorkMembers,
   observeBakaStream,
   toggleWorkBucket,
@@ -121,13 +120,12 @@ export type BakaWorkbench = {
   itemFor(ref: ScopedSessionRef): WorkItem | undefined;
   bindDirect(manager: string, ref: ScopedSessionRef): Promise<void>;
   setMode(item: WorkItem, mode: WorkItem['mode']): void;
+  openTarget(item: WorkItem): ScopedSessionRef | null;
   openItem(item: WorkItem): void;
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;
   nativeWorkers(rootId: string): ReadonlySet<string> | undefined;
-  sidebarTasksCollapsed(): boolean;
-  toggleSidebarTasks(): void;
-  sidebarCollapsedBuckets(): ReadonlySet<WorkBucket>;
+  sidebarOpenBuckets(): ReadonlySet<WorkBucket>;
   toggleSidebarBucket(bucket: WorkBucket): void;
   boardCollapsedBuckets(): ReadonlySet<WorkBucket>;
   toggleBoardBucket(bucket: WorkBucket): void;
@@ -323,10 +321,7 @@ export function createBakaWorkCatalog(options: {
   const mutate = (input: Change) => {
     void change(options.managerRootId(), input).catch(reportChange);
   };
-  const sidebarTasksCollapsed = signal(false);
-  const sidebarCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(
-    defaultCollapsedSidebarWorkBuckets(),
-  );
+  const sidebarOpenBuckets = signal<ReadonlySet<WorkBucket>>(new Set());
   const boardCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(defaultCollapsedBoardWorkBuckets());
   type Archived = SessionActionTarget & { rootId: string };
   const archive = async (item: WorkItem) => {
@@ -447,11 +442,9 @@ export function createBakaWorkCatalog(options: {
     },
     setMode: (item: WorkItem, mode: WorkItem['mode']) =>
       mutate({ kind: 'set_mode', id: item.id, mode }),
-    sidebarTasksCollapsed: () => sidebarTasksCollapsed(),
-    toggleSidebarTasks: () => sidebarTasksCollapsed.set(!sidebarTasksCollapsed()),
-    sidebarCollapsedBuckets: () => sidebarCollapsedBuckets(),
+    sidebarOpenBuckets: () => sidebarOpenBuckets(),
     toggleSidebarBucket: (bucket: WorkBucket) =>
-      sidebarCollapsedBuckets.set(toggleWorkBucket(sidebarCollapsedBuckets(), bucket)),
+      sidebarOpenBuckets.set(toggleWorkBucket(sidebarOpenBuckets(), bucket)),
     boardCollapsedBuckets: () => boardCollapsedBuckets(),
     toggleBoardBucket: (bucket: WorkBucket) =>
       boardCollapsedBuckets.set(toggleWorkBucket(boardCollapsedBuckets(), bucket)),

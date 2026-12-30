@@ -1278,6 +1278,8 @@ export function RoomMembersModal(props: {
   name(id: string): string;
   ownerAvatarId?(): string | undefined;
   members(): readonly AgentRoomMember[];
+  defaultResponder?(): string | null;
+  onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
   searchSessions(query: string): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
   onChanged(): Promise<void>;
@@ -2025,9 +2027,41 @@ export function RoomMembersModal(props: {
                       }}
                       style={{ flex: 1, minWidth: 0 }}
                     >
-                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                        {memberLabel(member())}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text
+                          style={[
+                            { ...bodyTextStyle, color: C.text, flexShrink: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {memberLabel(member())}
+                        </Text>
+                        <If
+                          when={
+                            !isHumanRoomMember(member()) &&
+                            props.defaultResponder?.() === roomMemberId(member())
+                          }
+                        >
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 1,
+                              borderRadius: radius(PILL),
+                              backgroundColor: stateLayer('selected'),
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: fontSizes.small,
+                                fontWeight: fontWeights.medium,
+                                color: C.accentText,
+                              }}
+                            >
+                              {tr('Default')}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
                       <If
                         when={[member().roleName, member().backendLabel].filter(Boolean).length > 0}
                       >
@@ -2047,6 +2081,63 @@ export function RoomMembersModal(props: {
                         </Text>
                       </If>
                     </Button>
+                    <If
+                      when={
+                        !props.guest &&
+                        !isHumanRoomMember(member()) &&
+                        Boolean(props.onSetDefaultResponder)
+                      }
+                    >
+                      {() => {
+                        const isDefault = () =>
+                          props.defaultResponder?.() === roomMemberId(member());
+                        return (
+                          <Button
+                            testID={`room-member-default-${roomMemberId(member())}`}
+                            accessibilityLabel={
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent')
+                            }
+                            tooltip={textTooltip(() =>
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent'),
+                            )}
+                            disabled={busy()}
+                            onPress={() => {
+                              busy.set(true);
+                              error.set('');
+                              void props.onSetDefaultResponder!(
+                                isDefault() ? null : roomMemberId(member()),
+                              )
+                                .catch((reason) => {
+                                  if (alive)
+                                    error.set(
+                                      reason instanceof Error ? reason.message : String(reason),
+                                    );
+                                })
+                                .finally(() => {
+                                  if (alive) busy.set(false);
+                                });
+                            }}
+                            style={{
+                              ...controlStyle(),
+                              minHeight: 24,
+                              backgroundColor: isDefault() ? stateLayer('selected') : C.raised,
+                            }}
+                            surface="filled"
+                            fill={isDefault() ? stateLayer('selected') : C.raised}
+                          >
+                            <Icon
+                              name="bot"
+                              size={13}
+                              color={isDefault() ? C.accentText : C.muted}
+                            />
+                          </Button>
+                        );
+                      }}
+                    </If>
                     <If when={avatarTarget(member()) !== null}>
                       <If when={platform.idiom !== 'terminal'}>
                         <Button

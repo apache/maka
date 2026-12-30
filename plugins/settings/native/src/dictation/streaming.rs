@@ -419,6 +419,8 @@ impl VoiceSessionConfig {
 pub enum VoiceBackendTier {
     /// Local GPU-accelerated quality tier (e.g. Candle + Qwen3-ASR Metal / optional dynamic CUDA).
     QualityGpu,
+    /// Local CPU quality tier (e.g. Candle + Qwen3-ASR Q8_0 cross-platform CPU fallback).
+    QualityCpu,
     /// Local CPU-optimized fast tier (e.g. ort + Apache-2.0 ONNX ASR).
     FastCpu,
     /// Remote cloud or authorized loopback STT endpoint.

@@ -33,6 +33,7 @@ import {
   type Signal,
   type ViewStyle,
 } from 'nsh';
+import { MODAL_RADIUS, MODAL_TERMINAL_RADIUS } from '@maka-agent/ui/tokens';
 import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import { dialogTop } from './chrome';
 import { hasActiveHoldDictation, holdDictation } from './holdDictation';
@@ -285,11 +286,15 @@ export function ModalDialog(props: {
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
   ...(platform.idiom === 'terminal'
-    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    ? {
+        backgroundColor: C.surface,
+        borderColor: C.line,
+        borderRadius: radius(MODAL_TERMINAL_RADIUS),
+      }
     : {
         backgroundColor: C.floating,
         borderColor: C.lineSoft,
-        borderRadius: radius(24),
+        borderRadius: radius(MODAL_RADIUS),
         boxShadow: dialogElevation(),
       }),
   borderWidth: lineWidth(),

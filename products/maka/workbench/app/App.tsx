@@ -2937,20 +2937,32 @@ function App(
     });
   });
   const memberHistory = new Map<string, ScopedSessionRef>();
+  const memberHistoryVersion = signal(0);
   const memberKey = (item: WorkItem) => JSON.stringify([managerRootId(), item.id]);
   effect(() => {
     const snapshot = workCatalog.snapshot();
     if (!snapshot) return;
+    let changed = false;
     for (const [key, ref] of memberHistory) {
       const member = snapshot.managed.get(sessionKey(ref));
-      if (!member || memberKey(member) !== key) memberHistory.delete(key);
+      if (!member || memberKey(member) !== key) {
+        memberHistory.delete(key);
+        changed = true;
+      }
     }
+    if (changed) memberHistoryVersion.set(untracked(memberHistoryVersion) + 1);
   });
   effect(() => {
     const ref = scopedSelection();
     if (ref?.kind !== 'agent') return;
     const item = workCatalog.snapshot()?.managed.get(sessionKey(ref));
-    if (item) memberHistory.set(memberKey(item), ref);
+    if (!item) return;
+    const key = memberKey(item);
+    const previous = memberHistory.get(key);
+    if (!previous || !sameSession(previous, ref)) {
+      memberHistory.set(key, ref);
+      memberHistoryVersion.set(untracked(memberHistoryVersion) + 1);
+    }
   });
   const inTask = () => {
     const ref = scopedSelection();
@@ -3047,10 +3059,14 @@ function App(
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
       return openSessionOn(ref.rootId, ref.sessionId, { kind: ref.kind });
     },
-    openItem(item) {
-      const ref = workMember(item, memberHistory.get(memberKey(item)), (member) =>
+    openTarget(item) {
+      memberHistoryVersion();
+      return workMember(item, memberHistory.get(memberKey(item)), (member) =>
         work.online(member.rootId),
       );
+    },
+    openItem(item) {
+      const ref = work.openTarget(item);
       if (ref) void work.openMember(ref);
       else if (!item.members.length) work.openBaka();
     },

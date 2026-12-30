@@ -185,6 +185,7 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
+    backgroundColor={C.chrome}
     titleBar={mainWindowTitleBar()}
     minSize={WINDOW_MIN_SIZE}
     defaultPosition="center"

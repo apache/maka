@@ -388,6 +388,8 @@ import {
   quoteBakaMessage,
   replyToBakaMessage,
   reportedImageSession,
+  nextBakaReadTarget,
+  nextWorkerReply,
   shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
@@ -2032,9 +2034,14 @@ export function Conversation(props: ConversationProps) {
     props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
+  // The turn whose answer just started below its work, for the moment before the work folds.
+  const foldingTurn = signal<string | null>(null);
   const turnExpanded = (turn: TurnPresentation) => {
     const fold = workFold(turn);
-    return fold === 'unavailable' || (turnState(turn.turnKey).expanded() ?? fold === 'open');
+    return (
+      fold === 'unavailable' ||
+      (turnState(turn.turnKey).expanded() ?? (fold === 'open' || foldingTurn() === turn.turnKey))
+    );
   };
   // Showing something in a folded turn opens it; an open turn keeps folding by default.
   const unfoldTurn = (turn: TurnPresentation) => {
@@ -2737,22 +2744,62 @@ export function Conversation(props: ConversationProps) {
     return result;
   }
   const expandedByTurn = new Map<string, boolean>();
+  // A turn folds its work by itself once its answer starts. Work the reader opened, or has
+  // stopped at, stays.
+  const seenRunning = new Set<string>();
+  const keepsWorkOpen = (turn: TurnPresentation, work: { key: string }[]) =>
+    platform.idiom !== 'terminal' &&
+    seenRunning.has(turn.turnKey) &&
+    turnState(turn.turnKey).expanded() === null &&
+    (work.some((entry) => groupStates.get(entry.key)?.open()) ||
+      (historyFollowPaused() && visibleTurns().has(turn.turnKey)));
+  // The answer takes its place below the work first, so that folding moves it up from there.
+  let foldedTurn: string | null = null;
+  let foldTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(foldTimer));
+  const foldsInSight = (turn: TurnPresentation) => {
+    if (
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !turn.active ||
+      turnState(turn.turnKey).expanded() !== null ||
+      foldedTurn === turn.turnKey
+    )
+      return false;
+    foldedTurn = turn.turnKey;
+    foldingTurn.set(turn.turnKey);
+    clearTimeout(foldTimer);
+    foldTimer = setTimeout(() => {
+      animateDisclosure();
+      foldingTurn.set(null);
+    }, 80);
+    return true;
+  };
   effect(() => {
     const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
         activeTurns.add(turn.turnKey);
+        if (turn.active) seenRunning.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
-          for (const entry of section.entries)
-            if (entry.kind === 'process' && entry.turnKey === turn.turnKey)
-              groupStates.get(entry.key)?.open.set(false);
+          const work = section.entries.filter(
+            (entry) => entry.kind === 'process' && entry.turnKey === turn.turnKey,
+          );
+          if (untracked(() => keepsWorkOpen(turn, work))) {
+            unfoldTurn(turn);
+            continue;
+          }
+          if (untracked(() => foldsInSight(turn))) continue;
+          for (const entry of work) groupStates.get(entry.key)?.open.set(false);
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
     }
     for (const key of expandedByTurn.keys()) {
-      if (!activeTurns.has(key)) expandedByTurn.delete(key);
+      if (activeTurns.has(key)) continue;
+      expandedByTurn.delete(key);
+      seenRunning.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -3043,9 +3090,10 @@ export function Conversation(props: ConversationProps) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
-        if (alive && ticket === chatVisits) bakaReadThrough.set(outbox.readThrough);
-        if (outbox.through > outbox.readThrough)
-          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+        if (!alive || ticket !== chatVisits) return;
+        if (outbox.readThrough > bakaReadThrough()) localBakaReadThrough.set(outbox.readThrough);
+        const through = bakaReadThrough();
+        if (outbox.through > through) raw = { kind: 'reply', through, latest: outbox.through };
       } catch {
         // Without the outbox position the visit shows no line.
       }
@@ -3599,6 +3647,26 @@ export function Conversation(props: ConversationProps) {
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
     list?.scrollToEnd({ animated: animated && !reduceMotion() });
+  };
+  // What the reader opened while the list followed its end. The end stays put until all of it
+  // is closed again, unless they have scrolled since.
+  const opened = new Set<string>();
+  let openedAt = 0;
+  const holdWhileOpen = (key: string, open: boolean) => {
+    const here = historyEnd.offset;
+    if (open) {
+      if (!historyFollowPaused()) {
+        opened.clear();
+        openedAt = here;
+      }
+      if (!historyFollowPaused() || opened.size > 0) opened.add(key);
+      historyFollowPaused.set(true);
+      // Replace the source reading anchor before the opened rows come in.
+      list?.scrollToOffset({ offset: here, animated: false });
+    } else if (opened.delete(key) && opened.size === 0) {
+      if (historyFollowPaused() && Math.abs(here - openedAt) <= historyEndTolerance)
+        resumeHistoryFollowing();
+    }
   };
   const latestActivity = (turnId = runTurn()) =>
     reading() === 'chat'
@@ -5935,6 +6003,7 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (node) {
       bakaMessageNodes.set(sequence, node);
+      if (untracked(unreadWorker)?.sequence === sequence) scheduleChoiceVisibilityMeasure();
       if (
         pendingBakaReplyRefine !== null &&
         pendingBakaReplyRefine.sequence === sequence &&
@@ -8482,6 +8551,11 @@ export function Conversation(props: ConversationProps) {
   };
 
   const choiceCardNodes = new Map<string, ViewRef>();
+  const localBakaReadThrough = signal(0);
+  const bakaReadThrough = computed(() => Math.max(localBakaReadThrough(), baka.readThrough()));
+  const unreadWorker = computed(() =>
+    bakaView() === 'baka' ? nextWorkerReply(stableBakaTurns(), bakaReadThrough()) : undefined,
+  );
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
   const measuredChoicePlacement = signal<ReadonlyMap<string, BakaChoiceViewportPlacement>>(
@@ -8595,7 +8669,8 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const open = untracked(bakaOpenChoices).filter((item) => !item.choices.resolution);
-    if (open.length === 0) {
+    const pending = untracked(unreadWorker);
+    if (open.length === 0 && !pending) {
       if (untracked(measuredChoicePlacement).size > 0) {
         measuredChoicePlacement.set(new Map());
       }
@@ -8603,6 +8678,12 @@ export function Conversation(props: ConversationProps) {
     }
     const visible = untracked(visibleRows);
     const targets: Array<{ key: string; node: ViewRef }> = [];
+    // A single visible turn can contain multiple long results. Reuse the throttled
+    // card measurement to acknowledge only the worker message actually on screen.
+    if (pending?.turnId && visible.has(bakaTurnRowKey(pending.turnId))) {
+      const node = bakaMessageNodes.get(pending.sequence);
+      if (node) targets.push({ key: `worker/${pending.sequence}`, node });
+    }
     for (const item of open) {
       const turnId = item.turnId?.trim();
       if (!turnId || !visible.has(bakaChoiceEntryKey(turnId))) continue;
@@ -8669,6 +8750,7 @@ export function Conversation(props: ConversationProps) {
     readingSize();
     reading();
     choiceCardNodesVersion();
+    unreadWorker();
     choiceScrollTick();
     scheduleChoiceVisibilityMeasure();
   });
@@ -10041,7 +10123,37 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  const bakaReadThrough = signal(0);
+  const workerVisible = (sequence: number) =>
+    platform.idiom === 'terminal' ||
+    measuredChoicePlacement().get(`worker/${sequence}`) === 'visible';
+  const workerJump = () => {
+    const message = unreadWorker();
+    if (
+      !message?.turnId ||
+      reading() !== 'chat' ||
+      (visibleRows().has(bakaTurnRowKey(message.turnId)) && workerVisible(message.sequence))
+    )
+      return;
+    return {
+      visible: true,
+      label: `${tr('Agent')} · ${summarizeTextExcerpt(message.workerResult!.title || tr('Task'), 18)}`,
+      result: true,
+      activate: () => {
+        const target = replyToBakaMessage(message, sessionId, tr('Agent'), Date.now());
+        if (target) void jumpToQuoteTarget(target);
+      },
+    };
+  };
+  const bakaReadTarget = computed(() =>
+    nextBakaReadTarget(
+      stableBakaTurns(),
+      bakaReadThrough(),
+      unreadWorker(),
+      baka.latest(),
+      baka.firstUnreadWorker(),
+      baka.continuousFrom(),
+    ),
+  );
   let bakaReadInFlight = 0;
   let bakaReadFailedThrough = 0;
   let bakaReadVisit = 0;
@@ -10052,7 +10164,7 @@ export function Conversation(props: ConversationProps) {
       bakaReadFailedThrough = 0;
       return;
     }
-    const latest = baka.latest();
+    const latest = bakaReadTarget();
     if (
       latest === null ||
       latest.sequence <= bakaReadThrough() ||
@@ -10069,6 +10181,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !shouldAcknowledgeBakaReply({
         latest,
+        workerVisible: latest.workerResult ? workerVisible(latest.sequence) : undefined,
         displayKeys: displayKeys(),
         visibleRows: visibleRows(),
         reading: reading(),
@@ -10096,7 +10209,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > bakaReadThrough()) bakaReadThrough.set(through);
+      if (through > bakaReadThrough()) localBakaReadThrough.set(through);
       if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
@@ -10472,10 +10585,8 @@ export function Conversation(props: ConversationProps) {
                 )
               }
               toggle={(open) => {
-                if (open) {
-                  historyFollowPaused.set(true);
-                  list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
-                } else {
+                holdWhileOpen(currentGroup().key, open);
+                if (!open) {
                   for (const turnKey of currentGroup().turnKeys) {
                     if (turnStates.get(turnKey)?.expanded() === true) {
                       turnStates.get(turnKey)?.expanded.set(false);
@@ -10533,10 +10644,9 @@ export function Conversation(props: ConversationProps) {
                       const turnKey = currentItem().turnKey;
                       if (open) {
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10634,11 +10744,9 @@ export function Conversation(props: ConversationProps) {
                       if (open) {
                         // Reopened work starts from its group rows again.
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        // Replace the source reading anchor before the folded rows return.
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10991,6 +11099,7 @@ export function Conversation(props: ConversationProps) {
                     openSession={canOpenWorker() ? openWorker : undefined}
                     senders={senders}
                     userScroll={() => cancelNavigation()}
+                    onOpen={(open) => holdWhileOpen(rowId(), open)}
                     onToolReading={(key) => {
                       if (
                         !alive ||
@@ -11339,6 +11448,7 @@ export function Conversation(props: ConversationProps) {
                     label={label}
                     open={open()}
                     onPress={() => {
+                      holdWhileOpen(current().key, !open());
                       animateDisclosure();
                       rowState(current().key).expanded.set(!open());
                     }}
@@ -11970,7 +12080,7 @@ export function Conversation(props: ConversationProps) {
                 const distance = historyEnd.onScroll(event);
                 const movement = historyScrollMovement(offset, event.delta.y, historyEnd.maxOffset);
                 historyAbove.set(offset > 1);
-                if (untracked(bakaOpenChoices).length > 0) {
+                if (untracked(bakaOpenChoices).length > 0 || untracked(unreadWorker)) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }
                 if (event.delta.y !== 0 && historyScrollInput === 'pending')
@@ -12116,11 +12226,11 @@ export function Conversation(props: ConversationProps) {
                 returnPrevious={
                   platform.idiom === 'terminal'
                     ? undefined
-                    : {
+                    : (workerJump() ?? {
                         visible: returnJumpTarget() !== null,
                         label: tr('Return to previous position'),
                         activate: () => void restoreReturnJumpTarget(),
-                      }
+                      })
                 }
               />
             </View>

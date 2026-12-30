@@ -17,102 +17,147 @@
  * under the License.
  */
 
+import { cleanup, effect, signal } from 'nsh';
 import type {
-  AgentScheduleCounts,
-  AgentScheduledSummary,
+  AgentScheduleChange,
+  AgentScheduledDetail,
+  AgentScheduledInput,
+  AgentScheduleRead,
   AgentSchedules,
+  AgentScheduleResult,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { hostQuery, watchHost } from '../bridge';
-import { activeHostInfo } from './hostPool';
+import {
+  hostMutate,
+  hostQuery,
+  MutationNotSubmitted,
+  onWatchAvailability,
+  watchHost,
+} from '../bridge';
+import { tr } from '../locale';
 
-type SchedulePage = Extract<AgentSchedules, { kind: 'page' }>;
+export class AutomationUnconfirmed extends Error {}
 
-const keepRow = (row: AgentScheduledSummary, room: boolean) => Boolean(row.room) === room;
-
-export async function drainSchedulePages(
-  rootId: string,
-  first: SchedulePage,
-  room: boolean,
-  active: () => boolean,
-): Promise<AgentScheduledSummary[] | null> {
-  const merged = new Map<string, AgentScheduledSummary>();
-  for (const row of first.tasks) if (keepRow(row, room)) merged.set(row.id, row);
-  let cursor = first.nextCursor ?? null;
-  while (cursor) {
-    const page: AgentSchedules = await hostQuery<AgentSchedules>(
-      'agent',
-      'schedules',
-      {
-        kind: 'list',
-        cursor,
-        expectedRevision: first.revision,
-        ...(room ? { room: true } : {}),
-      },
-      rootId,
-      activeHostInfo(rootId)?.generation,
-    );
-    if (!active()) return null;
-    if (page.kind !== 'page') return null;
-    for (const row of page.tasks) if (keepRow(row, room)) merged.set(row.id, row);
-    cursor = page.nextCursor ?? null;
-  }
-  return [...merged.values()];
-}
-
-export function watchScheduleList(
+export async function changeAutomation(
   rootId: string,
   generation: number,
-  room: boolean,
-  handlers: {
-    onPartial?(
-      rows: AgentScheduledSummary[],
-      revision: number,
-      counts: AgentScheduleCounts | null,
-    ): void;
-    onRows(
-      rows: AgentScheduledSummary[],
-      revision: number,
-      counts: AgentScheduleCounts | null,
-    ): void;
-    onError(cause: unknown): void;
-  },
-): () => void {
-  let disposed = false;
-  let request = 0;
-  const watch = watchHost<AgentSchedules>(
+  change: Exclude<AgentScheduleChange, { kind: 'clear_finished' }>,
+) {
+  let result: AgentScheduleResult;
+  try {
+    result = await hostMutate<AgentScheduleResult>('agent', 'schedule', change, {
+      rootId,
+      generation,
+    });
+  } catch (cause) {
+    if (cause instanceof MutationNotSubmitted) throw cause;
+    throw new AutomationUnconfirmed(
+      tr('Could not confirm the change. Check the automation before trying again.'),
+      { cause },
+    );
+  }
+  switch (result.kind) {
+    case 'committed':
+      return result;
+    case 'conflict':
+      throw new Error(tr('Automation changed. Reopen it to edit the latest version.'));
+    case 'rejected':
+      throw new Error(tr('Could not save the automation: {reason}', { reason: result.reason }));
+    case 'cleared':
+      throw new Error('Unexpected clear receipt for ' + change.kind);
+  }
+}
+export async function saveAutomation(
+  rootId: string,
+  generation: number,
+  detail: AgentScheduledDetail | null,
+  input: AgentScheduledInput,
+) {
+  const result = await changeAutomation(
     rootId,
     generation,
-    crypto.randomUUID(),
-    'watchSchedules',
-    { kind: 'list', ...(room ? { room: true } : {}) },
-    (page) => {
-      if (disposed || page.kind !== 'page') return;
-      const current = ++request;
-      const counts = page.counts ?? null;
-      const first = page.tasks.filter((row) => keepRow(row, room));
-      if (!page.nextCursor) {
-        handlers.onRows(first, page.revision, counts);
+    detail
+      ? { kind: 'update', taskId: detail.task.id, revision: detail.revision, input }
+      : { kind: 'create', input },
+  );
+  return result.taskId;
+}
+
+type ListRead = Extract<AgentScheduleRead, { kind: 'list' }>;
+type Page = Extract<AgentSchedules, { kind: 'page' }>;
+export const automationError = (cause: unknown) =>
+  cause instanceof Error ? cause.message : String(cause);
+
+export function automationPages(
+  rootId: string,
+  generation: () => number | undefined,
+  filter: () => ListRead,
+) {
+  const page = signal<Page>();
+  const failure = signal<string>();
+  const loadingMore = signal(false);
+  const refresh = signal(0);
+  let epoch = 0;
+  effect(() => {
+    const connection = generation(),
+      query = filter();
+    refresh();
+    page.set(undefined);
+    loadingMore.set(false);
+    failure.set(undefined);
+    if (connection === undefined) return;
+    const watch = watchHost<AgentSchedules>(
+      rootId,
+      connection,
+      crypto.randomUUID(),
+      'watchSchedules',
+      query,
+      (head) => {
+        if (head.kind !== 'page') throw new Error('Unexpected schedule list: ' + head.kind);
+        ++epoch;
+        loadingMore.set(false);
+        failure.set(undefined);
+        page.set(head);
+      },
+      (cause) => {
+        ++epoch;
+        loadingMore.set(false);
+        failure.set(automationError(cause));
+      },
+    );
+    onWatchAvailability(watch.setAvailable);
+    cleanup(() => {
+      ++epoch;
+      watch();
+    });
+  });
+  const loadMore = async () => {
+    const current = page(),
+      connection = generation();
+    if (loadingMore() || !current?.nextCursor || connection === undefined) return;
+    const token = epoch;
+    loadingMore.set(true);
+    try {
+      const next = await hostQuery<AgentSchedules>(
+        'agent',
+        'schedules',
+        { ...filter(), cursor: current.nextCursor, expectedRevision: current.revision },
+        rootId,
+        connection,
+      );
+      // A watch update replaces the entire cursor chain, including requests already in flight.
+      if (token !== epoch || generation() !== connection) return;
+      if (next.kind === 'changed') {
+        refresh.update((v) => v + 1);
         return;
       }
-      handlers.onPartial?.(first, page.revision, counts);
-      void drainSchedulePages(rootId, page, room, () => !disposed && current === request).then(
-        (rows) => {
-          if (rows && !disposed && current === request) {
-            handlers.onRows(rows, page.revision, counts);
-          }
-        },
-        (cause) => {
-          if (!disposed && current === request) handlers.onError(cause);
-        },
-      );
-    },
-    (cause) => {
-      if (!disposed) handlers.onError(cause);
-    },
-  );
-  return () => {
-    disposed = true;
-    request += 1;
-    watch();
+      if (next.kind !== 'page' || next.revision !== current.revision)
+        throw new Error('Inconsistent schedule page');
+      page.set({ ...next, tasks: [...current.tasks, ...next.tasks] });
+    } catch (cause) {
+      if (token === epoch) failure.set(automationError(cause));
+    } finally {
+      if (token === epoch) loadingMore.set(false);
+    }
   };
+  return { page, failure, loadingMore, loadMore, retry: () => refresh.update((v) => v + 1) };
 }

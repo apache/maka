@@ -82,13 +82,13 @@ import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
 import { NotesScreen } from './screens/NotesScreen';
+import { AutomationsScreen, type AutomationScope } from './screens/AutomationsScreen';
 import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
-import { AutomationsScreen } from './screens/settings/AutomationsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
   MemoryEditor,
@@ -197,6 +197,7 @@ type OnboardingRoute =
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'baka'; rootId?: string }
   | InboxRoute
   | { name: 'list' }
@@ -217,12 +218,12 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
   | { name: 'memory'; rootId: string; target: MemoryTarget }
-  | { name: 'automations'; rootId: string }
   | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
   | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
   | { name: 'role'; rootId: string; target: RoleTarget }
@@ -926,6 +927,41 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'automations') {
+      const active = () =>
+        activeTab() === tab &&
+        nav.routes().at(-1) === route &&
+        !chatsCovered() &&
+        !currentDeepLink();
+      const openRoom = async (sessionId: string) => {
+        const { rootId } = route.scope;
+        const generation = activeHostInfo(rootId)?.generation;
+        if (!active() || generation === undefined) return;
+        const request = ++openRequest;
+        const current = () =>
+          request === openRequest && active() && activeHostInfo(rootId)?.generation === generation;
+        try {
+          const item = await observeSession(
+            rootId,
+            sessionId,
+            hostById(rootId)?.hostName ?? rootId,
+          );
+          if (!current()) return;
+          if (item.session.kind !== 'room') return showToast(tr('Unavailable'));
+          nav.push({ name: 'chat', item });
+        } catch (cause) {
+          if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+        }
+      };
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={openRoom}
+          onBack={() => nav.pop()}
+        />
+      );
+    }
     if (route.name === 'baka')
       return (
         <BakaHome
@@ -939,6 +975,7 @@ function MainTabShell() {
           chats={() => openRootLink('chats')}
           settings={() => handleTabChange(2)}
           choose={switchComputer}
+          onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
         />
@@ -1044,6 +1081,15 @@ function MainTabShell() {
       return (
         <ChatScreen
           covered={chatsCovered()}
+          onOpenAutomations={(scope) =>
+            nav.push({
+              name: 'automations',
+              scope:
+                scope.sessionId && !scope.room
+                  ? { ...scope, executor: route.item.session.backend?.kind === 'executor' }
+                  : scope,
+            })
+          }
           onNewChat={compose}
           onShowChats={() => openRootLink('chats')}
           bakaHome={
@@ -1267,6 +1313,22 @@ function MainTabShell() {
         />
       );
 
+    const active = () =>
+      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={(sessionId) => {
+            const { rootId } = route.scope;
+            openConversation(rootId, sessionId, hostById(rootId)?.hostName ?? rootId, undefined, {
+              stillSelected: active,
+            });
+          }}
+          onBack={() => settingsNav.pop()}
+        />
+      );
     if (route.name === 'notes')
       return (
         <NotesScreen
@@ -1280,7 +1342,9 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
-          onOpenAutomations={(rootId) => settingsNav.push({ name: 'automations', rootId })}
+          onOpenAutomations={(rootId) =>
+            settingsNav.push({ name: 'automations', scope: { rootId } })
+          }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
             settingsNav.push({
@@ -1293,27 +1357,7 @@ function MainTabShell() {
         />
       );
     }
-    const active = () =>
-      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     const back = () => settingsNav.pop();
-    if (route.name === 'automations')
-      return (
-        <AutomationsScreen
-          rootId={route.rootId}
-          active={active}
-          onBack={back}
-          onOpenRoom={(sessionId) => {
-            const host = hostById(route.rootId);
-            openConversation(
-              route.rootId,
-              sessionId,
-              host?.hostName ?? route.rootId,
-              findScopedSession(route.rootId, sessionId),
-            );
-            settingsNav.popToRoot();
-          }}
-        />
-      );
     if (route.name === 'providers') {
       return (
         <ProviderPicker

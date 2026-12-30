@@ -192,6 +192,14 @@ pub struct VoiceAssetItemSummary {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsQwen3Acceleration")]
+pub enum Qwen3AccelerationKind {
+    Metal,
+    Cpu,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsVoiceAssetsStatus")]
@@ -202,6 +210,8 @@ pub struct VoiceAssetsStatus {
     pub staging_bytes: u64,
     pub ort_runtime: VoiceRuntimeStatus,
     pub local_asr: DictationLocalNativeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen3_acceleration: Option<Qwen3AccelerationKind>,
     pub assets: Vec<VoiceAssetItemSummary>,
 }
 

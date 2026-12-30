@@ -84,6 +84,7 @@ pub(crate) struct ExternalHistorySnapshot {
     pub(crate) after_run: Option<RunId>,
     pub(crate) digest: String,
     pub(crate) fully_read: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) read_error: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<std::sync::Mutex<ExternalHistoryReadState>>,
     active_stream:
         Arc<tokio::sync::Mutex<Option<crate::service::history::ActiveExternalHistoryStream>>>,
@@ -172,8 +173,15 @@ impl ExternalHistorySnapshot {
             if reached_eof {
                 self.fully_read
                     .store(true, std::sync::atomic::Ordering::Release);
+                self.read_error
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
+    }
+
+    pub(crate) fn record_read_error(&self) {
+        self.read_error
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -531,8 +539,8 @@ impl RunAccess {
         task: ExternalTaskId,
         cut: maka_agent_state::session_history::HistoryCut,
         after_run: Option<RunId>,
-    ) -> Arc<std::sync::atomic::AtomicBool> {
-        let fully_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ) -> crate::executor::external::ExternalHistoryDelivery {
+        let delivery = crate::executor::external::ExternalHistoryDelivery::default();
         let digest = hex::encode(uuid::Uuid::new_v4().as_bytes());
         *self
             .external_history
@@ -542,11 +550,12 @@ impl RunAccess {
             cut,
             after_run,
             digest,
-            fully_read: Arc::clone(&fully_read),
+            fully_read: Arc::clone(&delivery.fully_read),
+            read_error: Arc::clone(&delivery.read_error),
             state: Arc::new(std::sync::Mutex::new(ExternalHistoryReadState::default())),
             active_stream: Arc::new(tokio::sync::Mutex::new(None)),
         });
-        fully_read
+        delivery
     }
 
     pub(crate) fn external_history_snapshot(

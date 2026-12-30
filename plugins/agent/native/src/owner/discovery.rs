@@ -1078,7 +1078,7 @@ impl Owner {
                     job.approval.thinking_level,
                 )),
                 job.request.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 native.scope(),
             )
             .await;
@@ -1151,7 +1151,6 @@ impl Owner {
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
-                None,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {

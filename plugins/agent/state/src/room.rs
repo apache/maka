@@ -118,6 +118,8 @@ impl RoomStore {
             owner: self.owner.clone(),
             post,
             hop: 0,
+            implicit_guest_target: None,
+            skip_auto_enroll: None,
         }
     }
 
@@ -126,6 +128,18 @@ impl RoomStore {
             owner: self.owner.clone(),
             session,
             topic,
+        }
+    }
+
+    pub fn set_default_responder_statement(
+        &self,
+        session: String,
+        default_responder: Option<String>,
+    ) -> SetDefaultResponderStatement {
+        SetDefaultResponderStatement {
+            owner: self.owner.clone(),
+            session,
+            default_responder,
         }
     }
 
@@ -358,6 +372,28 @@ impl RoomStore {
             .await
     }
 
+    pub async fn active_default_responder(
+        &self,
+        session: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.data
+            .query(DefaultResponderQuery {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+            })
+            .await
+    }
+
+    pub fn is_active_default_responder_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+        target: &str,
+    ) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(active_default_responder_tx(c, &owner, session)?.as_deref() == Some(target))
+    }
+
     pub async fn context_snapshot(
         &self,
         session: &str,
@@ -446,11 +482,23 @@ pub struct PostStatement {
     owner: RunOwner,
     post: Post,
     hop: u8,
+    implicit_guest_target: Option<String>,
+    skip_auto_enroll: Option<String>,
 }
 
 impl PostStatement {
     pub fn with_hop(mut self, hop: u8) -> Self {
         self.hop = hop;
+        self
+    }
+
+    pub fn with_implicit_guest_target(mut self, target: Option<String>) -> Self {
+        self.implicit_guest_target = target;
+        self
+    }
+
+    pub fn with_skip_auto_enroll(mut self, target: Option<String>) -> Self {
+        self.skip_auto_enroll = target;
         self
     }
 }
@@ -495,7 +543,11 @@ impl Statement for PostStatement {
             _ => None,
         };
         let existing = get_raw(c, &owner, &session, &message.id)?;
-        for target in &message.mentions {
+        for target in message
+            .mentions
+            .iter()
+            .chain(self.implicit_guest_target.iter())
+        {
             let Some(member) = target.strip_prefix("guest_agent_") else {
                 continue;
             };
@@ -586,6 +638,7 @@ impl Statement for PostStatement {
         for delivery in &message.deliveries {
             if let RoomDelivery::Accepted { session_id, .. } = delivery
                 && !session_id.starts_with("guest_agent_")
+                && self.skip_auto_enroll.as_deref() != Some(session_id.as_str())
             {
                 auto_members.push(session_id);
             }
@@ -863,6 +916,135 @@ impl Statement for SetTopicStatement {
     }
 
     fn committed(value: String) -> String {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct SetDefaultResponderStatement {
+    owner: RunOwner,
+    session: String,
+    default_responder: Option<String>,
+}
+
+fn parse_remote_member_address(address: &str) -> Option<(&str, &str)> {
+    let rest = address.strip_prefix("maka://root/")?;
+    let (root_id, session_id) = rest.split_once("/session/")?;
+    if root_id.is_empty() || session_id.is_empty() || session_id.contains('/') {
+        return None;
+    }
+    Some((root_id, session_id))
+}
+
+pub(super) fn is_active_agent_member(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    target: &str,
+) -> Result<bool, StoreError> {
+    if target.is_empty()
+        || target == room
+        || target == "human"
+        || target.starts_with("guest_human_")
+    {
+        return Ok(false);
+    }
+    if let Some(membership_id) = target.strip_prefix("guest_agent_") {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_chat_members
+                WHERE owner=?1 AND room=?2 AND membership_id=?3
+                  AND status='active' AND mode='collaborate' AND agent_title IS NOT NULL
+            )",
+            params![owner, room, membership_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    if let Some((root_id, session_id)) = parse_remote_member_address(target) {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_remote_members
+                WHERE owner=?1 AND session=?2 AND member_root=?3 AND member_session=?4
+            )",
+            params![owner, room, root_id, session_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    let active: bool = c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_room_members m
+            JOIN session_control s ON s.id=m.member_session
+            WHERE m.owner=?1 AND m.session=?2 AND m.member_session=?3
+              AND s.archived=0
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+        )",
+        params![owner, room, target],
+        |row| row.get(0),
+    )?;
+    Ok(active)
+}
+
+pub(super) fn active_default_responder_tx(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<Option<String>, StoreError> {
+    let stored: Option<String> = c
+        .query_row(
+            "SELECT default_responder FROM agent_rooms WHERE owner=? AND session=?",
+            params![owner, room],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    match stored {
+        Some(target) if is_active_agent_member(c, owner, room, &target)? => Ok(Some(target)),
+        _ => Ok(None),
+    }
+}
+
+impl Statement for SetDefaultResponderStatement {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Option<String>>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        core::require_chat(c, &owner, &self.session)?;
+        let next = self
+            .default_responder
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(target) = next.as_deref()
+            && !is_active_agent_member(c, &owner, &self.session, target)?
+        {
+            return Err(invalid(
+                "Default responder must be an active agent member in this Room",
+            ));
+        }
+        let changed = c.execute(
+            "UPDATE agent_rooms SET default_responder=?1 WHERE owner=?2 AND session=?3 AND default_responder IS NOT ?1",
+            params![next, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: next,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: Option<String>) -> Option<String> {
         value
     }
 
@@ -1895,6 +2077,7 @@ impl Query for StateQuery {
             params![owner, self.session],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let default_responder = active_default_responder_tx(c, &owner, &self.session)?;
         let owner_display_name =
             owner_display_name.and_then(|value| invite::non_empty_name(&value));
         let owner_avatar_id = owner_avatar_id.filter(|id| is_valid_room_avatar_id(id));
@@ -1915,12 +2098,27 @@ impl Query for StateQuery {
         Ok(RoomState {
             session_id: self.session,
             topic,
+            default_responder,
             owner_display_name,
             owner_avatar_id,
             members,
             pinned,
             layout: Some(layout),
         })
+    }
+}
+
+struct DefaultResponderQuery {
+    owner: RunOwner,
+    session: String,
+}
+
+impl Query for DefaultResponderQuery {
+    type Output = Option<String>;
+
+    fn execute(self, c: &Connection) -> Result<Option<String>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        active_default_responder_tx(c, &owner, &self.session)
     }
 }
 

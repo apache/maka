@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use maka_agent_api::contract::cross_root::{WorkerAnswer, WorkerOutcome};
 
 pub(super) const CREATIONS: &str = "work_create/";
 pub(super) const ADOPTIONS: &str = "work_adopt/";
@@ -31,10 +32,80 @@ pub(super) struct BindingIntent {
     mode: WorkMode,
 }
 
+// An update can contain several finished runs. Stop suppresses publication,
+// but each verified answer still owes a separate, holdable review.
+fn direct_candidate<'a>(
+    answer: &'a WorkerAnswer,
+    current: Option<RunId>,
+    status: Option<&Terminal>,
+    holding: bool,
+    reviews: &mut Vec<(RunId, Terminal)>,
+) -> Option<&'a WorkerOutcome> {
+    let run = answer.run_id;
+    let terminal = match &answer.outcome {
+        WorkerOutcome::Review { terminal } => terminal.clone(),
+        WorkerOutcome::Deliver { .. } => Terminal::Completed,
+    };
+    if current == Some(run) && status != Some(&terminal) {
+        return None;
+    }
+    if !holding && matches!(answer.outcome, WorkerOutcome::Deliver { .. }) {
+        return Some(&answer.outcome);
+    }
+    reviews.push((run, terminal));
+    None
+}
+
 fn intent_key(binding: Uuid, member: Option<&WorkMemberRef>) -> String {
     match member {
         Some(member) => format!("{ADOPTIONS}{}", member.qualified_id()),
         None => format!("{CREATIONS}{binding}"),
+    }
+}
+
+// A remote mutation is only prepared until the peer confirms it. Commit the
+// receipt, outbox messages and worker version together, then notify subscribers.
+struct ReceiveUpdate {
+    inbox: Inbox,
+    write: WorkWrite,
+    answers: Vec<AppendBakaOutbox>,
+}
+
+impl Statement for ReceiveUpdate {
+    type Value = Option<tokio::sync::watch::Sender<()>>;
+    type Output = ();
+    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Self::Value>, RootError> {
+        if self.inbox.read(db)?.is_some() {
+            return Ok(Prepared {
+                value: None,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let mut notification = Notification::NONE;
+        let mut changed = None;
+        for answer in &self.answers {
+            let out = answer.execute(db)?;
+            notification = notification.combine(out.notification);
+            changed = out.value.1.or(changed);
+        }
+        let write = self.write.execute(db)?;
+        self.inbox.record(db, &Value::Null, None)?;
+        Ok(Prepared {
+            value: changed,
+            changed: true,
+            notification: notification.combine(write.notification),
+        })
+    }
+    fn committed(changed: Self::Value) {
+        if let Some(sender) = changed {
+            sender.send_replace(());
+        }
+    }
+    fn isolated_rejection(error: &RootError) -> bool {
+        Inbox::is_conflict(error)
+            || WorkWrite::isolated_rejection(error)
+            || AppendBakaOutbox::isolated_rejection(error)
     }
 }
 
@@ -317,6 +388,136 @@ impl Owner {
             .is_some())
     }
 
+    async fn receive_worker_answers(
+        &self,
+        update: &WorkUpdate,
+        worker: &WorkMemberRef,
+        revision: u64,
+        answers: &mut Vec<AppendBakaOutbox>,
+        reviews: &mut Vec<(RunId, Terminal)>,
+    ) -> Result<bool, String> {
+        use maka_agent_api::contract::cross_root::{Action, DeliveryRequest};
+        use maka_agent_state::cross_root::OriginalDirectDispatch;
+        let manager = &update.manager_session_id;
+        let id = worker.qualified_id();
+        self.baka.load().await.map_err(|e| e.to_string())?;
+        if update.snapshot.member.archived || !self.baka.is(manager) {
+            return Ok(false);
+        }
+        let holding = self
+            .durable
+            .queue()
+            .is_holding(manager.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut reported = false;
+        let mut runs = BTreeSet::new();
+        let mut dispatches = BTreeSet::new();
+        for result in &update.answers {
+            if !dispatches.insert(result.original_op_id) || !runs.insert(result.run_id) {
+                continue;
+            }
+            let run = result.run_id;
+            let current = update.snapshot.run == Some(run);
+            let dispatch_id = result.original_op_id.to_string();
+            let receipt = delivery::remote_receipt(manager, &dispatch_id);
+            if let (_, Some(previous)) = self
+                .baka
+                .read::<RunId>(&receipt)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                reported |= current && previous == run;
+                continue;
+            }
+            let Some(value) = self
+                .store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(OriginalDirectDispatch {
+                    owner: self.run_owner(),
+                    op_id: result.original_op_id,
+                    target_root: worker.root_id.clone(),
+                    worker_session: worker.session_id.clone(),
+                    caller_session: manager.clone(),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let original =
+                serde_json::from_value::<DeliveryRequest>(value).map_err(|e| e.to_string())?;
+            let Action::Send {
+                caller: Some(caller),
+                worker_delivery: Some(permit),
+                ..
+            } = original.operation.action
+            else {
+                continue;
+            };
+            if permit.binding_id != update.binding_id
+                || original.operation.source_root != self.data_source.state_domain
+                || original.operation.op_id != result.original_op_id
+            {
+                continue;
+            }
+            if self
+                .baka
+                .has_message(manager, &delivery::delivery_id(&id, run))
+                .await?
+            {
+                reported |= current;
+                continue;
+            }
+            let Some(WorkerOutcome::Deliver { text, row, through }) = direct_candidate(
+                result,
+                update.snapshot.run,
+                update.snapshot.terminal.as_ref(),
+                holding,
+                reviews,
+            ) else {
+                continue;
+            };
+            let target = self.current_delivery_target(&caller, &id).await?;
+            let Some(target) = target else {
+                reviews.push((run, Terminal::Completed));
+                continue;
+            };
+            if !delivery::suitable_text(text)
+                || !matches!(row,
+                    maka_agent_facts::history::HistoryRowAddress::Live { sequence, .. }
+                        if *sequence > 0 && sequence <= through
+                )
+                || target.remote_binding != Some(update.binding_id)
+                || permit.authorization != target.authorization()?
+                || !self
+                    .delivery_authorized(&id, &caller, &target, revision)
+                    .await?
+            {
+                reviews.push((run, Terminal::Completed));
+                continue;
+            }
+            answers.push(self.prepare_worker_answer(
+                &caller,
+                &target,
+                revision,
+                BakaWorkerResult {
+                    root_id: worker.root_id.clone(),
+                    session_id: worker.session_id.clone(),
+                    run_id: run,
+                    title: update.snapshot.member.title.clone(),
+                    dispatch_id,
+                    through: *through,
+                    row: row.clone(),
+                },
+                text.clone(),
+            )?);
+            reported |= current;
+        }
+        Ok(reported)
+    }
+
     pub(in crate::owner) async fn receive_work_update(
         &self,
         inbox: Inbox,
@@ -359,7 +560,7 @@ impl Owner {
             }
         }
         let mut write = self.work_write()?;
-        write.inbox = Some(inbox);
+        let mut answers = Vec::new();
         if let Some(mut watch) = watch {
             let remote = watch.remote.as_mut().ok_or("baka_remote_watch_missing")?;
             if remote.binding_id != update.binding_id
@@ -369,13 +570,44 @@ impl Owner {
                     return Err("baka_work_binding_conflict".into());
                 }
             } else if update.version > remote.version {
-                if update.version != remote.version + 1 {
+                // Leave the next version in the sender's durable outbox until every
+                // review in this batch has its own queue entry.
+                if update.version != remote.version + 1 || !watch.reviews.is_empty() {
                     return Ok(NativeMutation::Returned(json!({"retry":true})));
                 }
+                let published = watch.mode == WorkMode::Delegated
+                    && !update.answers.is_empty()
+                    && self
+                        .receive_worker_answers(
+                            &update,
+                            &member,
+                            revision.ok_or("baka_remote_watch_missing")?,
+                            &mut answers,
+                            &mut watch.reviews,
+                        )
+                        .await?;
+                watch.reviews.reverse();
                 let mut next = update.snapshot;
                 next.member.adopted = watch.adopted;
                 let finished = next.terminal.is_some()
                     && (next.run != remote.snapshot.run || remote.snapshot.terminal.is_none());
+                if let Some(run) = next.run
+                    && watch.mode == WorkMode::Delegated
+                    && (published
+                        || watch.reviewing.contains_key(&run)
+                        || (finished
+                            && self
+                                .baka
+                                .has_message(
+                                    &update.manager_session_id,
+                                    &delivery::delivery_id(&id, run),
+                                )
+                                .await?))
+                {
+                    watch.notified = Some(run);
+                    watch.report = Report::Pending;
+                    next.summary = None;
+                }
                 if finished || update.user_preview.is_some() {
                     let cursor_key = format!("{CURSORS}{id}");
                     let (rev, cursor) = self
@@ -426,7 +658,67 @@ impl Owner {
         }
         Ok(NativeMutation::Commit {
             value: Value::Null,
-            change: write.writer.clone().prepare(write),
+            change: write.writer.clone().prepare(ReceiveUpdate {
+                inbox,
+                write,
+                answers,
+            }),
         })
     }
+}
+
+#[test]
+fn holding_preserves_each_remote_worker_delivery_for_review() {
+    let missed = WorkerAnswer {
+        original_op_id: Uuid::new_v4(),
+        run_id: RunId::new(),
+        outcome: WorkerOutcome::Review {
+            terminal: Terminal::Failed,
+        },
+    };
+    let latest = WorkerAnswer {
+        original_op_id: Uuid::new_v4(),
+        run_id: RunId::new(),
+        outcome: WorkerOutcome::Deliver {
+            text: "done".into(),
+            through: 1,
+            row: maka_agent_facts::history::HistoryRowAddress::Live {
+                sequence: 1,
+                fact: FactId::new(),
+                item_index: 0,
+            },
+        },
+    };
+    let mut reviews = vec![];
+    for answer in [&missed, &latest] {
+        assert!(
+            direct_candidate(
+                answer,
+                Some(latest.run_id),
+                Some(&Terminal::Completed),
+                true,
+                &mut reviews
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(
+        reviews,
+        [
+            (missed.run_id, Terminal::Failed),
+            (latest.run_id, Terminal::Completed)
+        ]
+    );
+    reviews.clear();
+    assert!(
+        direct_candidate(
+            &latest,
+            Some(latest.run_id),
+            Some(&Terminal::Completed),
+            false,
+            &mut reviews
+        )
+        .is_some()
+    );
+    assert!(reviews.is_empty());
 }

@@ -19,6 +19,11 @@
 
 import { host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
 import { defaultBakaAppearance, type BakaAppearance } from '../../app/bakaAppearance';
+import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+} from '../../app/bakaWorkerPillsCore';
+import { composerToolbar, type BakaWorkerPillsMode } from '../../app/composerToolbar';
 import { visualState, workbenchAvatar } from '../../app/bakaAvatarState';
 import { BakaCapsule, bakaCapsuleLayout } from '../../app/BakaCapsule';
 import type { WorkspaceBrowserFleet } from '../../app/ComputerFilterPopover';
@@ -206,7 +211,7 @@ function Fixture() {
   });
   nshHost.on('many-tasks', () => {
     const extra: WorkItem[] = [];
-    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 30; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
     for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
     items = [...items, ...extra];
     notify({ sessionId: 'baka-root', items });
@@ -501,8 +506,11 @@ function Fixture() {
         },
       }),
     newTask: () => select(taskDraft),
+    openTarget(item) {
+      return workMember(item, undefined, (member) => work.online(member.rootId));
+    },
     openItem(item) {
-      const ref = workMember(item, undefined, (member) => work.online(member.rootId));
+      const ref = work.openTarget(item);
       if (ref) void work.openMember(ref);
       else if (!item.members.length) work.openBaka();
     },
@@ -610,6 +618,12 @@ function Fixture() {
   };
   const showCapsule = signal(false);
   nshHost.on('baka-capsule', () => showCapsule.set(true));
+  nshHost.on('worker-pills-mode', (value: unknown) => {
+    const mode = (
+      value === 'when_sidebar_closed' || value === 'always' ? value : 'off'
+    ) as BakaWorkerPillsMode;
+    composerToolbar.chooseBakaWorkerPills(mode);
+  });
   const sidebarVisible = signal(true);
   nshHost.on('sidebar-visible', (value: unknown) => sidebarVisible.set(value === true));
   nshHost.on('status-dot-scenario', () => {
@@ -797,7 +811,30 @@ function Fixture() {
                   }}
                 />
               </If>
-              <BakaComposerActions />
+              <BakaComposerActions
+                workerPillsVisible={() =>
+                  shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), expanded())
+                }
+                workerPills={() =>
+                  deriveBakaWorkerPills({
+                    workItems: work.items(),
+                    isOnline: work.online,
+                    resolveTarget: work.openTarget,
+                    managerEnabled: work.enabled(),
+                    localRootId: 'local',
+                  })
+                }
+                workerPillsScopeKey={() => work.managerRootId()}
+                onOpenWorkerPill={(pill, { alt }) => {
+                  if (!pill.canOpen || !pill.workItem) return;
+                  if (alt) {
+                    const beside = work.besideTarget(pill.workItem);
+                    if (beside) work.openBeside(beside);
+                    return;
+                  }
+                  work.openItem(pill.workItem);
+                }}
+              />
             </If>
             <Text>{action()}</Text>
           </View>

@@ -26,6 +26,7 @@ import {
   historyAddressKey,
   sameHistoryField,
   chunkEnd,
+  isCompleteHistoryRow,
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
@@ -161,7 +162,7 @@ import { isActiveBakaOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { compareHistoryRows, conversationKey, historyAddressKey };
+export { compareHistoryRows, conversationKey, historyAddressKey, isCompleteHistoryRow };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -241,11 +242,6 @@ export function historyQuote(row: HistoryRow, text: string, assistant: string): 
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
-}
-
-export function isCompleteHistoryRow(row: HistoryRow): boolean {
-  const { last } = row;
-  return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;

@@ -399,6 +399,8 @@ async fn roundtrip(png_a_b64: &str, prov: ProviderConfig) {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: input_ref.clone(),
         source_digest: input_ref.digest.clone(),
         effective_source_digest: input_ref.digest.clone(),

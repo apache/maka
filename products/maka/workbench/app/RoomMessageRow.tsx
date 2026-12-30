@@ -510,7 +510,9 @@ export function RoomMessageRow(props: {
             text={() => props.message().content.text}
             expanded={expanded}
             menu={bodyMenu}
-            onCollapse={selection.clear}
+            onToggle={(open) => {
+              if (!open) selection.clear();
+            }}
           >
             {messageBody()}
           </UserMessageBody>

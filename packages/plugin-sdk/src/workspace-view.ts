@@ -114,7 +114,6 @@ export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | '
 
 export interface WorkspaceFileDropTarget {
   measure(): Promise<ComposerDropBounds | null>;
-  highlight(label: string | null): void;
   insert(path: WorkspacePath): void;
 }
 

@@ -745,6 +745,13 @@ pub(super) fn update_guest_agent_binding_tx(
         next_title != current_title.as_deref() || next_hint != current_hint.as_deref();
     if binding_changed {
         set_default_agent(db, membership_id, next_title, next_hint)?;
+        if next_title.is_none() || next_hint != current_hint.as_deref() {
+            db.execute(
+                "UPDATE agent_rooms SET default_responder=NULL
+                 WHERE owner=?1 AND session=?2 AND default_responder=?3",
+                params![owner, room, format!("guest_agent_{membership_id}")],
+            )?;
+        }
     }
     let wakes_cancelled = if next_title.is_none() {
         db.execute(

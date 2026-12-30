@@ -36,9 +36,17 @@ import {
   DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
   hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   defaultModelPlaceholder,
   encodePolishModelChoice,
   hasRelevantLoopback,
@@ -90,12 +98,6 @@ import {
   SettingsTextArea,
 } from './SettingsPage';
 import { C, fontSizes } from './ui';
-
-const WHISPER_BUNDLE_IDS = [
-  'whisper-base-int8-encoder',
-  'whisper-base-int8-decoder',
-  'whisper-base-int8-tokens',
-] as const;
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -448,6 +450,7 @@ export function DictationSettings(props: {
 
   const selectedLocalModelId = () => selectedLocalVoiceModelId(policy().target);
   const qwen3Supported = () => hasQwen3AsrAssets(voiceAssets());
+  const qwen3Acceleration = () => resolveQwen3Acceleration(voiceAssets());
 
   const localModelChoices = () => {
     const list = [
@@ -455,20 +458,32 @@ export function DictationSettings(props: {
         value: DEFAULT_LOCAL_VOICE_MODEL_ID,
         title: tr('Whisper Base (CPU · Fast)'),
       },
+      {
+        value: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+        title: tr('Whisper Small (CPU · Balanced quality)'),
+      },
     ];
     if (qwen3Supported() || selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
       list.push({
         value: QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
-        title: tr('Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'),
+        title: tr(qwen3ModelOptionTitleKey(qwen3Acceleration())),
       });
     }
     return list;
   };
 
-  const localModelDescription = () =>
-    selectedLocalModelId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID
-      ? tr('High-quality offline recognition accelerated by Apple Silicon Metal GPU.')
-      : tr('Fast cross-platform CPU offline recognition via ONNX Runtime.');
+  const localModelDescription = () => {
+    const modelId = selectedLocalModelId();
+    if (modelId === QWEN3_ASR_LOCAL_VOICE_MODEL_ID) {
+      return tr(qwen3ModelDescriptionKey(qwen3Acceleration()));
+    }
+    if (modelId === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID) {
+      return tr(
+        'Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.',
+      );
+    }
+    return tr('Fast cross-platform CPU offline recognition via ONNX Runtime.');
+  };
 
   const blockedMessage = (): string | null => {
     if (isLocalMode()) {
@@ -494,7 +509,14 @@ export function DictationSettings(props: {
 
   const whisperGroup = (): SummarizedAssetGroup => {
     const items = (voiceAssets()?.assets ?? []).filter((item) =>
-      (WHISPER_BUNDLE_IDS as readonly string[]).includes(item.id),
+      (WHISPER_BASE_BUNDLE_IDS as readonly string[]).includes(item.id),
+    );
+    return summarizeVoiceAssetGroup(items);
+  };
+
+  const whisperSmallGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) =>
+      (WHISPER_SMALL_BUNDLE_IDS as readonly string[]).includes(item.id),
     );
     return summarizeVoiceAssetGroup(items);
   };
@@ -517,7 +539,7 @@ export function DictationSettings(props: {
   };
 
   const showOrtRuntimeRow = (): boolean => {
-    if (selectedLocalModelId() === DEFAULT_LOCAL_VOICE_MODEL_ID) return true;
+    if (isOnnxWhisperModelId(selectedLocalModelId())) return true;
     if (assetsController.installingId() === ONNX_RUNTIME_ASSET_ID) return true;
     if (ortGroup().state !== 'not_installed') return true;
     const rtState = voiceAssets()?.ortRuntime.state;
@@ -1215,13 +1237,107 @@ export function DictationSettings(props: {
                   }
                 />
 
+                <SettingsRow
+                  label={tr('Whisper Small (INT8 · MIT)')}
+                  description={joinMeta(
+                    whisperSmallGroup().state === 'not_installed'
+                      ? tr('Balanced high-quality multilingual on-device recognition (~358 MB).')
+                      : tr('Balanced high-quality multilingual on-device recognition'),
+                    formatAssetStatus(whisperSmallGroup()),
+                  )}
+                  trailing={
+                    <If
+                      when={
+                        whisperSmallGroup().state === 'downloading' ||
+                        assetsController.installingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                      }
+                      else={
+                        <If
+                          when={whisperSmallGroup().state === 'installed'}
+                          else={
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 8,
+                              }}
+                            >
+                              <If
+                                when={
+                                  whisperSmallGroup().state === 'partial' ||
+                                  whisperSmallGroup().installedBytes > 0
+                                }
+                              >
+                                <SettingsButton
+                                  label={tr('Remove')}
+                                  tone="danger"
+                                  disabled={busy()}
+                                  loading={
+                                    assetsController.removingId() ===
+                                    WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                                  }
+                                  onPress={() =>
+                                    void assetsController.remove(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                                  }
+                                />
+                              </If>
+                              <SettingsButton
+                                label={
+                                  whisperSmallGroup().state === 'corrupted'
+                                    ? tr('Reinstall')
+                                    : tr('Install')
+                                }
+                                tone={
+                                  selectedLocalModelId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                                    ? 'primary'
+                                    : undefined
+                                }
+                                disabled={busy()}
+                                onPress={() =>
+                                  void assetsController.install(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                                }
+                              />
+                            </View>
+                          }
+                        >
+                          <SettingsButton
+                            label={tr('Remove')}
+                            tone="danger"
+                            disabled={busy()}
+                            loading={
+                              assetsController.removingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                            }
+                            onPress={() =>
+                              void assetsController.remove(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <SettingsButton
+                        label={tr('Cancel')}
+                        disabled={!assetsController.canCancel(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)}
+                        loading={
+                          assetsController.cancellingId() === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+                        }
+                        onPress={() =>
+                          void assetsController.cancel(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID)
+                        }
+                      />
+                    </If>
+                  }
+                />
+
                 <If when={qwen3Supported()}>
                   <SettingsRow
                     label={tr('Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)')}
                     description={joinMeta(
-                      qwen3Group().state === 'not_installed'
-                        ? tr('Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)')
-                        : tr('Apple Silicon Metal GPU high-quality recognition'),
+                      tr(
+                        qwen3AssetDescriptionKey(
+                          qwen3Acceleration(),
+                          qwen3Group().state === 'not_installed',
+                        ),
+                      ),
                       formatAssetStatus(qwen3Group()),
                     )}
                     trailing={

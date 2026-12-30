@@ -44,20 +44,6 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub(super) fn external_conversation_key(
-    session_id: &str,
-    isolate_excluded_conversation: bool,
-    admission: maka_agent_facts::memory::MemoryAdmission,
-) -> String {
-    if isolate_excluded_conversation
-        && admission == maka_agent_facts::memory::MemoryAdmission::Excluded
-    {
-        format!("{session_id}:memory_excluded")
-    } else {
-        session_id.to_owned()
-    }
-}
-
 pub(super) struct DriverExecutor {
     pub state: Store,
     pub state_root: std::path::PathBuf,
@@ -65,7 +51,6 @@ pub(super) struct DriverExecutor {
     pub access: Arc<super::access::RunAccess>,
     pub inputs: Arc<dyn Inputs>,
     pub instructions: Option<String>,
-    pub isolate_excluded_conversation: bool,
     pub include_user_message_ids: bool,
     pub cancellation: CancellationToken,
     pub root_observation: CancellationToken,
@@ -1184,11 +1169,7 @@ impl ExternalPorts for DriverExecutor {
                 content.text.push_str(&note);
             }
             let live_workspace = self.backend.service_binding().is_none();
-            let conversation_key = external_conversation_key(
-                &view.spec.session_id,
-                self.isolate_excluded_conversation,
-                view.spec.memory_admission,
-            );
+            let conversation_key = view.spec.session_id.clone();
             let request = Request {
                 task_id: task,
                 language: view.spec.language,

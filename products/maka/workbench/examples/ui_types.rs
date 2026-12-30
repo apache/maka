@@ -140,7 +140,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|name| format!("../../../{name}"))
             .collect();
-        let expected = build_project_files("../../../packages/plugin-sdk/src/index.ts", &include)?;
+        let expected = build_project_files(
+            "../../../packages/plugin-sdk/src/index.ts",
+            "../../../packages/maka-ui/src/index.ts",
+            "../../../packages/maka-ui/src/tokens/index.ts",
+            &include,
+        )?;
         if arg == "--write" {
             let nsh_dir = workbench.join(".nsh");
             if nsh_dir.exists() {
@@ -179,19 +184,27 @@ fn main() -> Result<(), Box<dyn Error>> {
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let sdk_path = repo
-        .join("packages/plugin-sdk/src/index.ts")
-        .canonicalize()
-        .map_err(|source| FileError::new("resolve plugin-sdk", &repo, source))?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            FileError::new(
-                "resolve plugin-sdk",
-                &repo,
-                io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 plugin-sdk path"),
-            )
-        })?;
+    let canonical_entry = |rel: &str, label: &'static str| -> Result<String, Box<dyn Error>> {
+        let path = repo.join(rel);
+        Ok(path
+            .canonicalize()
+            .map_err(|source| FileError::new(label, &path, source))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                FileError::new(
+                    label,
+                    &path,
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 entry path"),
+                )
+            })?)
+    };
+    let sdk_path = canonical_entry("packages/plugin-sdk/src/index.ts", "resolve plugin-sdk")?;
+    let ui_path = canonical_entry("packages/maka-ui/src/index.ts", "resolve maka-ui")?;
+    let ui_tokens_path = canonical_entry(
+        "packages/maka-ui/src/tokens/index.ts",
+        "resolve maka-ui tokens",
+    )?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|source| FileError::new("create parent", parent, source))?;
@@ -200,7 +213,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&output)
         .map_err(|source| FileError::new("create fresh output", &output, source))?;
 
-    let files = build_project_files(&sdk_path, &sources)?;
+    let files = build_project_files(&sdk_path, &ui_path, &ui_tokens_path, &sources)?;
     for (rel, contents) in &files {
         write(&output.join(rel), contents)?;
     }
@@ -210,6 +223,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn build_project_files(
     plugin_sdk_entry: &str,
+    ui_entry: &str,
+    ui_tokens_entry: &str,
     sources: &[String],
 ) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn Error>> {
     let base = nsh_base::registry();
@@ -248,12 +263,17 @@ fn build_project_files(
     );
     files.insert(
         "tsconfig.json".to_owned(),
-        render_tsconfig(plugin_sdk_entry, sources)?,
+        render_tsconfig(plugin_sdk_entry, ui_entry, ui_tokens_entry, sources)?,
     );
     Ok(files)
 }
 
-fn render_tsconfig(plugin_sdk_entry: &str, sources: &[String]) -> Result<Vec<u8>, Box<dyn Error>> {
+fn render_tsconfig(
+    plugin_sdk_entry: &str,
+    ui_entry: &str,
+    ui_tokens_entry: &str,
+    sources: &[String],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"extends\": \"./.nsh/tsconfig.json\",\n");
@@ -266,8 +286,16 @@ fn render_tsconfig(plugin_sdk_entry: &str, sources: &[String]) -> Result<Vec<u8>
     out.push_str("      \"nsh/*\": [\"./.nsh/types/nsh/*.d.ts\"],\n");
     out.push_str("      \"*\": [\"./.nsh/types/*.d.ts\"],\n");
     out.push_str(&format!(
-        "      \"@maka-agent/plugin-sdk\": [{}]\n",
+        "      \"@maka-agent/plugin-sdk\": [{}],\n",
         serde_json::to_string(plugin_sdk_entry)?
+    ));
+    out.push_str(&format!(
+        "      \"@maka-agent/ui\": [{}],\n",
+        serde_json::to_string(ui_entry)?
+    ));
+    out.push_str(&format!(
+        "      \"@maka-agent/ui/tokens\": [{}]\n",
+        serde_json::to_string(ui_tokens_entry)?
     ));
     out.push_str("    }\n");
     out.push_str("  },\n");

@@ -19,7 +19,7 @@
 
 import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
-import { pathLabel } from '../../bridge';
+import { hasAgentEndpoint, pathLabel } from '../../bridge';
 import { tr } from '../../locale';
 import {
   activeHostInfo,
@@ -60,7 +60,7 @@ export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
-  onOpenAutomations: (rootId: string) => void;
+  onOpenAutomations?: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -330,15 +330,12 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
-            <If when={conn()?.endpoints.includes('agent')}>
+            <If when={platform.os === 'ios' && props.onOpenAutomations && hasAgentEndpoint(conn())}>
               <InsetGroup>
                 <GroupRow
                   title={tr('Automations')}
                   chevron
-                  onPress={() => {
-                    const current = conn();
-                    if (current) props.onOpenAutomations(current.rootId);
-                  }}
+                  onPress={() => props.onOpenAutomations?.(props.rootId)}
                 />
               </InsetGroup>
             </If>

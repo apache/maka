@@ -208,6 +208,34 @@ export type AgentBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' 
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentBakaOutboxOutput_RunId = string;
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentBakaOutboxOutput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentBakaOutboxOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentBakaOutboxOutput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentBakaOutboxOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentBakaOutboxOutput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentBakaOutboxOutput_FactId = string;
 export type AgentBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -718,6 +746,7 @@ export type AgentDeliverRootOperationInput_Action =
     }
   | {
       kind: 'send';
+      workerDelivery?: AgentDeliverRootOperationInput_WorkerDelivery | null;
       input: AgentDeliverRootOperationInput_AgentSessionSendInput;
       caller?: AgentDeliverRootOperationInput_ExecutionIdentity | null;
       attachments?: AgentDeliverRootOperationInput_CrossRootAttachment[];
@@ -810,6 +839,9 @@ export type AgentDeliverRootOperationInput_ThinkingLevel =
 export type AgentDeliverRootOperationInput_ExecutorEffort = string;
 export type AgentDeliverRootOperationInput_WorkBinding =
   | {
+      kind: 'delivery_support';
+    }
+  | {
       kind: 'bind';
     }
   | {
@@ -822,9 +854,50 @@ export type AgentDeliverRootOperationInput_WorkBinding =
       run: AgentDeliverRootOperationInput_RunId;
     };
 export type AgentDeliverRootOperationInput_RunId = string;
+export type AgentDeliverRootOperationInput_WorkerOutcome =
+  | {
+      kind: 'deliver';
+      text: string;
+      row: AgentDeliverRootOperationInput_HistoryRowAddress;
+      through: number;
+    }
+  | {
+      kind: 'review';
+      terminal: AgentDeliverRootOperationInput_Terminal;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentDeliverRootOperationInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentDeliverRootOperationInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentDeliverRootOperationInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentDeliverRootOperationInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentDeliverRootOperationInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentDeliverRootOperationInput_FactId = string;
 export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
-export type AgentDeliverRootOperationInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
+export type AgentDeliverRootOperationInput_AgentSessionNotifyMode =
+  | 'notify_caller'
+  | 'deliver_to_user'
+  | 'none';
 export type AgentDeliverRootOperationInput_AgentRoomAuthor =
   | {
       kind: 'human';
@@ -1499,6 +1572,34 @@ export type AgentMarkBakaReadOutput_AgentBakaChoiceDismissActor = 'baka' | 'user
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentMarkBakaReadOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentMarkBakaReadOutput_RunId = string;
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentMarkBakaReadOutput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentMarkBakaReadOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentMarkBakaReadOutput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentMarkBakaReadOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentMarkBakaReadOutput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentMarkBakaReadOutput_FactId = string;
 export type AgentMarkBakaReadOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -2320,6 +2421,10 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'set_topic';
       topic: string;
+    }
+  | {
+      kind: 'set_default_responder';
+      memberSessionId?: string | null;
     }
   | {
       kind: 'add_members';
@@ -3606,6 +3711,10 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       topic: string;
     }
   | {
+      kind: 'default_responder_updated';
+      defaultResponder?: string | null;
+    }
+  | {
       kind: 'members_added';
       added: string[];
     }
@@ -4354,7 +4463,10 @@ export type AgentSessionReadOutput_AgentSessionSourceNext = {
   cursor: string;
 };
 export type AgentSessionSendInput_AgentSendDelivery = 'steer' | 'queue';
-export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
+export type AgentSessionSendInput_AgentSessionNotifyMode =
+  | 'notify_caller'
+  | 'deliver_to_user'
+  | 'none';
 /**
  * The next turn's choice, independent of an already admitted execution.
  * Model revisions are resolved afresh; preferences never grant execution authority.
@@ -4421,6 +4533,34 @@ export type AgentWatchBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'u
  * Selection cardinality for an inline Baka decision prompt.
  */
 export type AgentWatchBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentWatchBakaOutboxOutput_RunId = string;
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentWatchBakaOutboxOutput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentWatchBakaOutboxOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentWatchBakaOutboxOutput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentWatchBakaOutboxOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentWatchBakaOutboxOutput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentWatchBakaOutboxOutput_FactId = string;
 export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -5157,6 +5297,7 @@ export type SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind =
   | 'asset'
   | 'env_override'
   | 'missing';
+export type SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration = 'metal' | 'cpu';
 export type SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetInstallState =
   | 'not_installed'
   | 'downloading'
@@ -5408,7 +5549,14 @@ export type NotesApplyPatchOutput_NotesApplyPatchChange =
       fromId: string;
       note: NotesApplyPatchOutput_NoteDocument;
     };
+export type NotesBacklinksOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesBacklinksOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesListOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesReadInput_NotesReadMode = 'full' | 'outline';
+export type NotesResolveLinkInput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesResolveLinkOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesResolveLinkOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesSearchOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
@@ -5555,6 +5703,10 @@ export interface ServiceMethods {
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
         readThrough: number;
+        /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
         /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */
@@ -6789,6 +6941,10 @@ export interface ServiceMethods {
          */
         readThrough: number;
         /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
+        /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */
         preview: string;
@@ -7498,6 +7654,10 @@ export interface ServiceMethods {
             topic: string;
           }
         | {
+            kind: 'default_responder_updated';
+            defaultResponder?: string | null;
+          }
+        | {
             kind: 'members_added';
             added: string[];
           }
@@ -7687,6 +7847,7 @@ export interface ServiceMethods {
       output: {
         sessionId: string;
         topic: string;
+        defaultResponder?: string | null;
         ownerDisplayName?: string | null;
         ownerAvatarId?: string | null;
         members: AgentRoomStateOutput_AgentRoomMember[];
@@ -8048,7 +8209,7 @@ export interface ServiceMethods {
          */
         cursor?: string | null;
         /**
-         * Jump to or around a specific Room messageId.
+         * Jump to a Room post, or use view "source" to read your own delivered worker answer.
          */
         messageId?: string | null;
         anchor?: AgentSessionReadInput_AgentRoomAnchorMode | null;
@@ -8080,7 +8241,7 @@ export interface ServiceMethods {
          */
         delivery?: AgentSessionSendInput_AgentSendDelivery | null;
         /**
-         * For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+         * Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review.
          */
         onComplete?: AgentSessionSendInput_AgentSessionNotifyMode | null;
         backend?: AgentSessionSendInput_AgentBackendPreference | null;
@@ -8359,6 +8520,10 @@ export interface ServiceMethods {
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
         readThrough: number;
+        /**
+         * Earliest unread direct answer across all pages, including outside this window.
+         */
+        firstUnreadWorkerSequence?: number | null;
         /**
          * Latest `SendUser` text, bounded for list previews. Never internal model output.
          */
@@ -9309,6 +9474,7 @@ export interface ServiceMethods {
         stagingBytes: number;
         ortRuntime: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus;
         localAsr: SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus;
+        qwen3Acceleration?: SettingsVoiceAssetsStatusOutput_SettingsQwen3Acceleration | null;
         assets: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary[];
       };
     };
@@ -9986,6 +10152,16 @@ export interface ServiceMethods {
             id: string;
           };
     };
+    backlinks: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        targetId: string;
+        backlinks: NotesBacklinksOutput_NoteBacklink[];
+      };
+    };
     beginAssetUpload: {
       mode: 'mutation';
       input: {
@@ -10211,6 +10387,29 @@ export interface ServiceMethods {
       output: {
         asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
       };
+    };
+    resolveLink: {
+      mode: 'query';
+      input: {
+        target: string;
+        syntax?: NotesResolveLinkInput_NoteLinkSyntax;
+      };
+      output:
+        | {
+            kind: 'resolved';
+            note: NotesResolveLinkOutput_NoteSummary;
+            matchedBy: NotesResolveLinkOutput_NoteLinkMatchKind;
+          }
+        | {
+            kind: 'ambiguous';
+            normalizedTarget: string;
+            candidates: NotesResolveLinkOutput_NoteSummary[];
+            matchedBy: NotesResolveLinkOutput_NoteLinkMatchKind;
+          }
+        | {
+            kind: 'missing';
+            normalizedTarget: string;
+          };
     };
     search: {
       mode: 'query';
@@ -10568,10 +10767,11 @@ export interface AgentBakaOutboxOutput_AgentBakaChoiceOption {
   label: string;
   description?: string | null;
 }
-/**
- * One message the Baka deliberately sent to its user.
- */
 export interface AgentBakaOutboxOutput_AgentBakaMessage {
+  /**
+   * Identifies the worker run when the Host posted its answer directly.
+   */
+  workerResult?: AgentBakaOutboxOutput_AgentBakaWorkerResult | null;
   /**
    * Original investigation behind this publication, independent of later Baka Turns.
    */
@@ -10581,11 +10781,11 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    */
   sequence: number;
   /**
-   * The model-chosen idempotency key of the `SendUser` call.
+   * Idempotency key chosen by SendUser or assigned by the Host for a worker result.
    */
   messageId: string;
   /**
-   * Position of this message within its `SendUser` call.
+   * Position within the publication. A worker result always has index zero.
    */
   index: number;
   text: string;
@@ -10603,8 +10803,7 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    */
   at: number;
   /**
-   * The Turn whose work sent this message, so clients can show it as that
-   * Turn's reply.
+   * Originating Baka Turn, including for a worker result delivered during a later Turn.
    */
   turnId?: string | null;
   /**
@@ -10612,6 +10811,15 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;
+}
+export interface AgentBakaOutboxOutput_AgentBakaWorkerResult {
+  rootId: string;
+  sessionId: string;
+  runId: AgentBakaOutboxOutput_RunId;
+  title: string;
+  dispatchId: string;
+  row: AgentBakaOutboxOutput_HistoryRowAddress;
+  through: number;
 }
 /**
  * One attachment delivered by the Baka inside a `SendUser` message.
@@ -11115,11 +11323,17 @@ export interface AgentDeliverRootOperationInput_AgentSessionForkFrom {
   expectedRevision?: number | null;
 }
 export interface AgentDeliverRootOperationInput_WorkUpdate {
+  answers?: AgentDeliverRootOperationInput_WorkerAnswer[];
   managerSessionId: string;
   bindingId: string;
   version: number;
   snapshot: AgentDeliverRootOperationInput_WorkSnapshot;
   userPreview?: AgentDeliverRootOperationInput_WorkUserProgress | null;
+}
+export interface AgentDeliverRootOperationInput_WorkerAnswer {
+  originalOpId: string;
+  runId: AgentDeliverRootOperationInput_RunId;
+  outcome: AgentDeliverRootOperationInput_WorkerOutcome;
 }
 export interface AgentDeliverRootOperationInput_WorkSnapshot {
   member: AgentDeliverRootOperationInput_AgentWorkMember;
@@ -11150,6 +11364,10 @@ export interface AgentDeliverRootOperationInput_WorkUserProgress {
   preview: string;
   [k: string]: unknown | undefined;
 }
+export interface AgentDeliverRootOperationInput_WorkerDelivery {
+  bindingId: string;
+  authorization: string;
+}
 export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
   /**
    * Owning Root, or use a Root-qualified Session URI in sessionId.
@@ -11163,7 +11381,7 @@ export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
    */
   delivery?: AgentDeliverRootOperationInput_AgentSendDelivery | null;
   /**
-   * For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+   * Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review.
    */
   onComplete?: AgentDeliverRootOperationInput_AgentSessionNotifyMode | null;
   backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
@@ -11943,10 +12161,11 @@ export interface AgentMarkBakaReadOutput_AgentBakaChoiceOption {
   label: string;
   description?: string | null;
 }
-/**
- * One message the Baka deliberately sent to its user.
- */
 export interface AgentMarkBakaReadOutput_AgentBakaMessage {
+  /**
+   * Identifies the worker run when the Host posted its answer directly.
+   */
+  workerResult?: AgentMarkBakaReadOutput_AgentBakaWorkerResult | null;
   /**
    * Original investigation behind this publication, independent of later Baka Turns.
    */
@@ -11956,11 +12175,11 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    */
   sequence: number;
   /**
-   * The model-chosen idempotency key of the `SendUser` call.
+   * Idempotency key chosen by SendUser or assigned by the Host for a worker result.
    */
   messageId: string;
   /**
-   * Position of this message within its `SendUser` call.
+   * Position within the publication. A worker result always has index zero.
    */
   index: number;
   text: string;
@@ -11978,8 +12197,7 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    */
   at: number;
   /**
-   * The Turn whose work sent this message, so clients can show it as that
-   * Turn's reply.
+   * Originating Baka Turn, including for a worker result delivered during a later Turn.
    */
   turnId?: string | null;
   /**
@@ -11987,6 +12205,15 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;
+}
+export interface AgentMarkBakaReadOutput_AgentBakaWorkerResult {
+  rootId: string;
+  sessionId: string;
+  runId: AgentMarkBakaReadOutput_RunId;
+  title: string;
+  dispatchId: string;
+  row: AgentMarkBakaReadOutput_HistoryRowAddress;
+  through: number;
 }
 /**
  * One attachment delivered by the Baka inside a `SendUser` message.
@@ -13519,10 +13746,11 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceOption {
   label: string;
   description?: string | null;
 }
-/**
- * One message the Baka deliberately sent to its user.
- */
 export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
+  /**
+   * Identifies the worker run when the Host posted its answer directly.
+   */
+  workerResult?: AgentWatchBakaOutboxOutput_AgentBakaWorkerResult | null;
   /**
    * Original investigation behind this publication, independent of later Baka Turns.
    */
@@ -13532,11 +13760,11 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    */
   sequence: number;
   /**
-   * The model-chosen idempotency key of the `SendUser` call.
+   * Idempotency key chosen by SendUser or assigned by the Host for a worker result.
    */
   messageId: string;
   /**
-   * Position of this message within its `SendUser` call.
+   * Position within the publication. A worker result always has index zero.
    */
   index: number;
   text: string;
@@ -13554,8 +13782,7 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    */
   at: number;
   /**
-   * The Turn whose work sent this message, so clients can show it as that
-   * Turn's reply.
+   * Originating Baka Turn, including for a worker result delivered during a later Turn.
    */
   turnId?: string | null;
   /**
@@ -13563,6 +13790,15 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;
+}
+export interface AgentWatchBakaOutboxOutput_AgentBakaWorkerResult {
+  rootId: string;
+  sessionId: string;
+  runId: AgentWatchBakaOutboxOutput_RunId;
+  title: string;
+  dispatchId: string;
+  row: AgentWatchBakaOutboxOutput_HistoryRowAddress;
+  through: number;
 }
 /**
  * One attachment delivered by the Baka inside a `SendUser` message.
@@ -14830,6 +15066,27 @@ export interface NotesApplyPatchOutput_NoteDocument {
   revision: string;
   updatedAt: number;
 }
+export interface NotesBacklinksOutput_NoteBacklink {
+  note: NotesBacklinksOutput_NoteSummary;
+  matchedTargets: string[];
+  matchKind: NotesBacklinksOutput_NoteLinkMatchKind;
+}
+export interface NotesBacklinksOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  linkRefs?: NotesBacklinksOutput_NoteLinkRef[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesBacklinksOutput_NoteLinkRef {
+  syntax: NotesBacklinksOutput_NoteLinkSyntax;
+  target: string;
+}
 export interface NotesCreateOutput_NoteDocument {
   id: string;
   title: string;
@@ -14854,8 +15111,13 @@ export interface NotesListOutput_NoteSummary {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesListOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesListOutput_NoteLinkRef {
+  syntax: NotesListOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesListAssetsOutput_NotesAssetInfo {
   id: string;
@@ -14918,6 +15180,22 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   byteLength: number;
   playbackUrl: string;
 }
+export interface NotesResolveLinkOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  linkRefs?: NotesResolveLinkOutput_NoteLinkRef[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesResolveLinkOutput_NoteLinkRef {
+  syntax: NotesResolveLinkOutput_NoteLinkSyntax;
+  target: string;
+}
 export interface NotesSearchOutput_NoteSearchHit {
   id: string;
   title: string;
@@ -14926,9 +15204,14 @@ export interface NotesSearchOutput_NoteSearchHit {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesSearchOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
   matches?: NotesSearchOutput_NoteSearchMatch[];
+}
+export interface NotesSearchOutput_NoteLinkRef {
+  syntax: NotesSearchOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesSearchOutput_NoteSearchMatch {
   line: number;
