@@ -5434,7 +5434,6 @@
   "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "Les modèles ouverts Apache-2.0 s'exécutent en privé sur le CPU de cet appareil (plus lent que Metal GPU). Les modèles téléchargés fonctionnent pour la retouche de dictée hors ligne et les discussions courantes.",
   "Fast offline dictation polish and lightweight tasks": "Retouche rapide de dictée hors ligne et tâches légères",
   "Higher-quality offline polishing and general local chat": "Retouche hors ligne de meilleure qualité et chat local général",
-  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · Téléchargement {percent}% ({downloaded} / {total})",
   "{note} · {meta} · Installed": "{note} · {meta} · Installé",
   "{note} · {meta} · Verification failed": "{note} · {meta} · Échec de vérification",
   "Dictation polish": "Retouche de dictée",
@@ -5442,5 +5441,9 @@
   "Built-in local model connection is not ready yet. Try again.": "La connexion des modèles locaux intégrés n'est pas encore prête. Réessayez.",
   "Could not set built-in local model for dictation polishing.": "Impossible de définir le modèle local intégré pour la retouche de dictée.",
   "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "L'audio et la retouche de transcription s'exécutent tous deux localement sur cet appareil. Rien ne quitte votre machine.",
-  "Download": "Télécharger"
+  "Download": "Télécharger",
+  "Loading local models…": "Chargement des modèles locaux…",
+  "Open-weight Apache-2.0 models run privately on this device for offline dictation polishing and regular chats.": "Les modèles open-weight Apache-2.0 s’exécutent en privé sur cet appareil pour la retouche de dictée hors ligne et les discussions courantes.",
+  "Downloading {percent}% ({downloaded} / {total})": "Téléchargement {percent}% ({downloaded} / {total})",
+  "Remove {size}?": "Supprimer {size} ?"
 }

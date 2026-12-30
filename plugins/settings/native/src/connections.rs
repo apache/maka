@@ -223,20 +223,24 @@ pub(crate) async fn sync_builtin_local_connection(
     store: &ConfigurationStore,
     voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
 ) -> Result<Option<String>, String> {
-    let installed_ids = voice_assets.installed_llm_model_ids().await?;
-    let catalog = store
-        .catalog()
-        .await
-        .map_err(|error| format!("Failed to read settings catalog: {error}"))?;
-    let existing = catalog.connections.iter().find(|row| {
-        row.provider.package_id == maka_providers::builtin_local::ID
-            && row.provider.name == maka_providers::builtin_local::NAME
-    });
+    const MAX_SYNC_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_SYNC_ATTEMPTS {
+        let installed_ids = voice_assets.installed_llm_model_ids().await?;
+        let catalog = store
+            .catalog()
+            .await
+            .map_err(|error| format!("Failed to read settings catalog: {error}"))?;
+        let existing = catalog.connections.iter().find(|row| {
+            row.provider.package_id == maka_providers::builtin_local::ID
+                && row.provider.name == maka_providers::builtin_local::NAME
+        });
 
-    match existing {
-        Some(row) => {
-            let want_enabled = !installed_ids.is_empty();
-            if row.enabled != want_enabled || row.enabled_model_ids != installed_ids {
+        match existing {
+            Some(row) => {
+                let want_enabled = !installed_ids.is_empty();
+                if row.enabled == want_enabled && row.enabled_model_ids == installed_ids {
+                    return Ok(Some(row.connection_id.clone()));
+                }
                 match store
                     .update_connection(UpdateCatalogConnectionInput {
                         expected: ConnectionVersionBasis {
@@ -251,7 +255,15 @@ pub(crate) async fn sync_builtin_local_connection(
                     })
                     .await
                 {
-                    Ok(CatalogMutationResult::Committed { .. }) => {}
+                    Ok(CatalogMutationResult::Committed { .. }) => {
+                        return Ok(Some(row.connection_id.clone()));
+                    }
+                    Ok(
+                        CatalogMutationResult::ConnectionStale { .. }
+                        | CatalogMutationResult::RevisionConflict { .. },
+                    ) if attempt + 1 < MAX_SYNC_ATTEMPTS => {
+                        continue;
+                    }
                     Ok(other) => {
                         return Err(format!(
                             "Failed to update Built-in Local connection: {other:?}"
@@ -264,52 +276,62 @@ pub(crate) async fn sync_builtin_local_connection(
                     }
                 }
             }
-            Ok(Some(row.connection_id.clone()))
-        }
-        None => {
-            if installed_ids.is_empty() {
-                return Ok(None);
-            }
-            let draft = ConnectionCatalogEntryDraft {
-                slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
-                name: maka_providers::builtin_local::CONNECTION_NAME.to_owned(),
-                provider: Identity {
-                    scope: Scope::Profile,
-                    package_id: maka_providers::builtin_local::ID.to_owned(),
-                    entry_id: maka_providers::builtin_local::ID.to_owned(),
-                    name: maka_providers::builtin_local::NAME.to_owned(),
-                },
-                configuration: serde_json::json!({
-                    "baseUrl": maka_providers::builtin_local::BASE_URL,
-                }),
-                enabled: true,
-                enabled_model_ids: installed_ids,
-                model_overrides: None,
-                request_body_overlay: None,
-            };
-            match store
-                .create_connection(CreateCatalogConnectionInput {
-                    expected_catalog_revision: catalog.revision,
-                    connection: draft,
-                })
-                .await
-            {
-                Ok(CatalogMutationResult::Committed {
-                    connection: Some(basis),
-                    ..
-                }) => Ok(Some(basis.connection_id)),
-                Ok(CatalogMutationResult::ConnectionExists { .. }) => {
-                    Ok(find_builtin_local_connection_id(store).await)
+            None => {
+                if installed_ids.is_empty() {
+                    return Ok(None);
                 }
-                Ok(other) => Err(format!(
-                    "Failed to create Built-in Local connection: {other:?}"
-                )),
-                Err(error) => Err(format!(
-                    "Failed to persist Built-in Local connection: {error}"
-                )),
+                let draft = ConnectionCatalogEntryDraft {
+                    slug: maka_providers::builtin_local::CONNECTION_SLUG.to_owned(),
+                    name: maka_providers::builtin_local::CONNECTION_NAME.to_owned(),
+                    provider: Identity {
+                        scope: Scope::Profile,
+                        package_id: maka_providers::builtin_local::ID.to_owned(),
+                        entry_id: maka_providers::builtin_local::ID.to_owned(),
+                        name: maka_providers::builtin_local::NAME.to_owned(),
+                    },
+                    configuration: serde_json::json!({
+                        "baseUrl": maka_providers::builtin_local::BASE_URL,
+                    }),
+                    enabled: true,
+                    enabled_model_ids: installed_ids,
+                    model_overrides: None,
+                    request_body_overlay: None,
+                };
+                match store
+                    .create_connection(CreateCatalogConnectionInput {
+                        expected_catalog_revision: catalog.revision,
+                        connection: draft,
+                    })
+                    .await
+                {
+                    Ok(CatalogMutationResult::Committed {
+                        connection: Some(basis),
+                        ..
+                    }) => return Ok(Some(basis.connection_id)),
+                    // Concurrent install created or updated the catalog first: re-read
+                    // installed models + catalog on the next iteration so no installed
+                    // model ID is dropped.
+                    Ok(
+                        CatalogMutationResult::ConnectionExists { .. }
+                        | CatalogMutationResult::RevisionConflict { .. },
+                    ) if attempt + 1 < MAX_SYNC_ATTEMPTS => {
+                        continue;
+                    }
+                    Ok(other) => {
+                        return Err(format!(
+                            "Failed to create Built-in Local connection: {other:?}"
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "Failed to persist Built-in Local connection: {error}"
+                        ));
+                    }
+                }
             }
         }
     }
+    Err("Exhausted retries synchronizing Built-in Local connection".to_owned())
 }
 
 pub(crate) async fn usage_limits(

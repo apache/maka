@@ -34,7 +34,7 @@ mod tests;
 use candle_core::Device;
 use qwen3_gguf::LoadedQwen3Model;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,63 +83,14 @@ pub fn select_device() -> (Device, LocalAccelerationMode) {
     (Device::Cpu, LocalAccelerationMode::Cpu)
 }
 
-/// Resolve the default unified local models root directory.
-///
-/// Shares `MAKA_VOICE_ASSETS_DIR` / Maka's application data `voice-assets`
-/// root so ASR, VAD, ORT, and built-in LLM weights live under one managed tree.
+/// Resolve the default unified local models root directory from the single source of truth.
 pub fn default_local_models_root_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("MAKA_VOICE_ASSETS_DIR")
-        && !override_dir.is_empty()
-    {
-        return Some(PathBuf::from(override_dir));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Maka")
-                .join("voice-assets")
-        })
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|dir| PathBuf::from(dir).join("Maka").join("voice-assets"))
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("maka").join("voice-assets"));
-        }
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("maka")
-                .join("voice-assets")
-        })
-    }
+    maka_providers::builtin_local::default_local_models_root_dir()
 }
 
 /// Relative GGUF path inside the unified local asset root for a curated built-in LLM ID.
 pub fn relative_gguf_path_for_model(model_id: &str) -> Option<&'static str> {
-    match model_id {
-        maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID => {
-            Some("llm/qwen3-0.6b-q4km/Qwen3-0.6B-Q4_K_M.gguf")
-        }
-        maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID => {
-            Some("llm/qwen3-1.7b-q4km/Qwen3-1.7B-Q4_K_M.gguf")
-        }
-        _ => None,
-    }
+    maka_providers::builtin_local::relative_gguf_path_for_model(model_id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,22 +183,24 @@ struct RuntimeState {
     reaper_started: bool,
 }
 
-/// RAII guard ensuring an unload barrier reference count is always decremented,
-/// even if the awaiting future is cancelled/dropped.
-struct UnloadBarrierGuard<'a> {
-    runtime: &'a LocalModelRuntime,
-    model_ids: Vec<String>,
+/// Owned RAII guard holding a reference-counted per-model `unloading` barrier
+/// across the full disk delete/replace commit window.
+///
+/// While held, the target model has already been evicted, all active inferences
+/// and in-flight loads have drained, and concurrent `acquire(model_id)` calls
+/// fail closed so weights cannot be opened mid-mutation.
+pub struct ModelMutationGuard {
+    runtime: Arc<LocalModelRuntime>,
+    model_id: String,
 }
 
-impl Drop for UnloadBarrierGuard<'_> {
+impl Drop for ModelMutationGuard {
     fn drop(&mut self) {
         let mut state = self.runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-        for model_id in &self.model_ids {
-            if let Some(count) = state.unloading.get_mut(model_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.unloading.remove(model_id);
-                }
+        if let Some(count) = state.unloading.get_mut(&self.model_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.unloading.remove(&self.model_id);
             }
         }
         drop(state);
@@ -611,9 +564,11 @@ impl LocalModelRuntime {
     }
 
     /// Synchronously evict `model_id` from the cache, advance its epoch so any
-    /// in-flight cold load cannot repopulate the cache, and wait until every
-    /// active inference lease and in-flight load for `model_id` has finished.
-    pub async fn unload_model_and_wait(&self, model_id: &str) {
+    /// in-flight cold load cannot repopulate the cache, wait until every active
+    /// inference lease and in-flight load for `model_id` has finished, and return
+    /// an RAII `ModelMutationGuard` that keeps the unload barrier held until the
+    /// caller finishes deleting or replacing the weight file on disk.
+    pub async fn lock_model_for_mutation(self: &Arc<Self>, model_id: &str) -> ModelMutationGuard {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             *state.unloading.entry(model_id.to_owned()).or_insert(0) += 1;
@@ -621,9 +576,9 @@ impl LocalModelRuntime {
             *epoch = epoch.saturating_add(1);
             state.cached.remove(model_id);
         }
-        let _guard = UnloadBarrierGuard {
-            runtime: self,
-            model_ids: vec![model_id.to_owned()],
+        let guard = ModelMutationGuard {
+            runtime: Arc::clone(self),
+            model_id: model_id.to_owned(),
         };
 
         loop {
@@ -639,44 +594,13 @@ impl LocalModelRuntime {
             }
             notified.await;
         }
+        guard
     }
 
-    /// Evict every cached built-in local model and wait for all active inferences
-    /// and in-flight loads to finish.
-    pub async fn unload_all_and_wait(&self) {
-        let ids: Vec<String> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut all: HashSet<String> = state.cached.keys().cloned().collect();
-            all.extend(state.active_inferences.keys().cloned());
-            all.extend(state.in_flight_loads.keys().cloned());
-            state.cached.clear();
-            for id in &all {
-                *state.unloading.entry(id.clone()).or_insert(0) += 1;
-                let epoch = state.load_epochs.entry(id.clone()).or_insert(0);
-                *epoch = epoch.saturating_add(1);
-            }
-            all.into_iter().collect()
-        };
-        let _guard = UnloadBarrierGuard {
-            runtime: self,
-            model_ids: ids.clone(),
-        };
-
-        for id in &ids {
-            loop {
-                let notified = self.unload_notify.notified();
-                let busy = {
-                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let active = state.active_inferences.get(id).copied().unwrap_or(0);
-                    let loading = state.in_flight_loads.contains_key(id);
-                    active > 0 || loading
-                };
-                if !busy {
-                    break;
-                }
-                notified.await;
-            }
-        }
+    /// Synchronously evict `model_id` and wait until all active inferences and
+    /// in-flight loads finish.
+    pub async fn unload_model_and_wait(self: &Arc<Self>, model_id: &str) {
+        let _guard = self.lock_model_for_mutation(model_id).await;
     }
 
     fn spawn_idle_reaper(self: &Arc<Self>) {
@@ -711,17 +635,8 @@ pub fn global_runtime() -> &'static Arc<LocalModelRuntime> {
     GLOBAL.get_or_init(LocalModelRuntime::new_default)
 }
 
-/// Synchronously unload a cached built-in local model before deleting or reinstalling it.
-pub async fn unload_model_and_wait(model_id: &str) {
-    global_runtime().unload_model_and_wait(model_id).await;
-}
-
-/// Synchronously unload all cached built-in local models.
-pub async fn unload_all_and_wait() {
-    global_runtime().unload_all_and_wait().await;
-}
-
-/// Evict any idle built-in local models from the global runtime cache.
-pub fn evict_idle_models() -> usize {
-    global_runtime().evict_idle()
+/// Evict a cached built-in local model, drain active inferences/loads, and hold
+/// the per-model mutation barrier across disk delete/replace commits.
+pub async fn lock_model_for_mutation(model_id: &str) -> ModelMutationGuard {
+    global_runtime().lock_model_for_mutation(model_id).await
 }

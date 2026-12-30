@@ -5434,7 +5434,6 @@
   "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "I modelli open-weight Apache-2.0 vengono eseguiti privatamente sulla CPU di questo dispositivo (più lento di Metal GPU). I modelli scaricati funzionano per il rifinimento della dettatura offline e le chat normali.",
   "Fast offline dictation polish and lightweight tasks": "Rifinimento rapido della dettatura offline e attività leggere",
   "Higher-quality offline polishing and general local chat": "Rifinimento offline di qualità superiore e chat locale generale",
-  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · Download {percent}% ({downloaded} / {total})",
   "{note} · {meta} · Installed": "{note} · {meta} · Installato",
   "{note} · {meta} · Verification failed": "{note} · {meta} · Verifica non riuscita",
   "Dictation polish": "Rifinimento dettatura",
@@ -5442,5 +5441,9 @@
   "Built-in local model connection is not ready yet. Try again.": "La connessione del modello locale integrato non è ancora pronta. Riprova.",
   "Could not set built-in local model for dictation polishing.": "Impossibile impostare il modello locale integrato per il rifinimento della dettatura.",
   "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "Sia l'audio che il rifinimento della trascrizione vengono eseguiti localmente su questo dispositivo. Nulla lascia il tuo computer.",
-  "Download": "Scarica"
+  "Download": "Scarica",
+  "Loading local models…": "Caricamento dei modelli locali…",
+  "Open-weight Apache-2.0 models run privately on this device for offline dictation polishing and regular chats.": "I modelli open-weight Apache-2.0 vengono eseguiti in privato su questo dispositivo per la rifinitura della dettatura offline e le chat normali.",
+  "Downloading {percent}% ({downloaded} / {total})": "Download {percent}% ({downloaded} / {total})",
+  "Remove {size}?": "Rimuovere {size}?"
 }

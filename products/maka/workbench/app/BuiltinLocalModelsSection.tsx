@@ -37,7 +37,7 @@ import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
 import { createSettingsOperations, type SettingsOperations } from './settingsOperations';
-import { C, fontSizes, lineWidth, radius } from './ui';
+import { C, fontSizes, radius } from './ui';
 
 export function BuiltinLocalModelsSection(props: {
   operations?: SettingsOperations;
@@ -50,6 +50,7 @@ export function BuiltinLocalModelsSection(props: {
   const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const assetsController = props.voiceAssets ?? getSharedVoiceAssetsController();
   const applyingPolishId = signal<string | null>(null);
+  const confirmDeleteId = signal<string | null>(null);
   const localError = signal<string | null>(null);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -101,6 +102,7 @@ export function BuiltinLocalModelsSection(props: {
     applyingPolishId() !== null;
 
   const handleInstall = async (modelId: string) => {
+    confirmDeleteId.set(null);
     localError.set(null);
     await assetsController.install(modelId);
     props.onModelsChanged?.();
@@ -110,6 +112,7 @@ export function BuiltinLocalModelsSection(props: {
   };
 
   const handleRemove = async (modelId: string) => {
+    confirmDeleteId.set(null);
     localError.set(null);
     await assetsController.remove(modelId);
     props.onModelsChanged?.();
@@ -120,6 +123,7 @@ export function BuiltinLocalModelsSection(props: {
 
   const handleSetDictationPolish = async (modelId: string) => {
     if (sectionBusy()) return;
+    confirmDeleteId.set(null);
     localError.set(null);
     applyingPolishId.set(modelId);
     try {
@@ -135,22 +139,12 @@ export function BuiltinLocalModelsSection(props: {
       if (props.onSelectDictationPolish) {
         await props.onSelectDictationPolish(connectionId, modelId);
       } else {
-        const modelOutcome = await dictation.setPolishModel({ connectionId, modelId });
-        if (!modelOutcome) {
+        const outcome = await dictation.enablePolishWithModel({ connectionId, modelId });
+        if (!outcome) {
           localError.set(
             dictation.error() || tr('Could not set built-in local model for dictation polishing.'),
           );
           return;
-        }
-        if (!dictation.policy()?.polish?.enabled) {
-          const enableOutcome = await dictation.setPolishEnabled(true);
-          if (!enableOutcome) {
-            localError.set(
-              dictation.error() ||
-                tr('Could not set built-in local model for dictation polishing.'),
-            );
-            return;
-          }
         }
       }
       props.onModelsChanged?.();
@@ -171,14 +165,6 @@ export function BuiltinLocalModelsSection(props: {
       item.installedBytes > 0 ? item.installedBytes : item.expectedBytes,
     );
     const meta = `${item.license} · ${sizeText}`;
-    if (item.state === 'downloading') {
-      return tr('{note} · Downloading {percent}% ({downloaded} / {total})', {
-        note: tierNote,
-        percent: item.progressPercent,
-        downloaded: formatModelBytes(item.downloadedBytes),
-        total: formatModelBytes(item.expectedBytes),
-      });
-    }
     if (item.state === 'installed') {
       return tr('{note} · {meta} · Installed', { note: tierNote, meta });
     }
@@ -190,21 +176,35 @@ export function BuiltinLocalModelsSection(props: {
 
   const showDictationPolishAction = () => supportsDictation();
   const displayError = () => localError() ?? assetsController.displayError();
+  const sectionTag = () => {
+    const accel = acceleration();
+    return accel ? tr(formatAccelerationLabelKey(accel)) : undefined;
+  };
+  const sectionDescription = () => {
+    const accel = acceleration();
+    if (accel === 'metal') {
+      return tr(
+        'Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.',
+      );
+    }
+    if (accel === 'cpu') {
+      return tr(
+        'Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.',
+      );
+    }
+    return tr(
+      'Open-weight Apache-2.0 models run privately on this device for offline dictation polishing and regular chats.',
+    );
+  };
 
   return (
     <SettingsAnchor id="builtin-local-models">
       <SettingsSection
         title={tr('Built-in Local Models')}
-        titleTag={tr(formatAccelerationLabelKey(acceleration()))}
+        titleTag={sectionTag()}
         description={
           <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-            {acceleration() === 'metal'
-              ? tr(
-                  'Open-weight Apache-2.0 models run privately on this device with Metal GPU acceleration. Downloaded models work for offline dictation polishing and regular chats.',
-                )
-              : tr(
-                  'Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.',
-                )}
+            {sectionDescription()}
           </Text>
         }
       >
@@ -214,114 +214,182 @@ export function BuiltinLocalModelsSection(props: {
           </View>
         </If>
 
-        <Each of={models()} key={(item) => item.id}>
-          {(item) => {
-            const isDownloading = () =>
-              item().state === 'downloading' || assetsController.installingId() === item().id;
-            const isInstalled = () => item().state === 'installed';
-            const isActivePolish = () =>
-              isInstalled() &&
-              isActiveBuiltinPolishModel(polishPolicy(), builtinConnectionId(), item().id);
+        <If
+          when={status() === null}
+          else={
+            <Each of={models()} key={(item) => item.id}>
+              {(item) => {
+                const isDownloading = () =>
+                  item().state === 'downloading' || assetsController.installingId() === item().id;
+                const isInstalled = () => item().state === 'installed';
+                const isConfirmingDelete = () => confirmDeleteId() === item().id;
+                const isActivePolish = () =>
+                  isInstalled() &&
+                  isActiveBuiltinPolishModel(polishPolicy(), builtinConnectionId(), item().id);
+                const modelSizeText = () =>
+                  formatModelBytes(
+                    item().installedBytes > 0 ? item().installedBytes : item().expectedBytes,
+                  );
 
-            return (
-              <SettingsRow
-                label={item().displayName}
-                description={describeModel(item())}
-                below={
-                  <If when={isDownloading()}>
-                    <View
-                      style={{
-                        height: 4,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.line,
-                        overflow: 'hidden',
-                        marginTop: 4,
-                      }}
-                    >
-                      <View
-                        style={{
-                          height: 4,
-                          width: `${Math.max(4, item().progressPercent)}%`,
-                          borderRadius: radius(PILL),
-                          backgroundColor: C.accent,
-                        }}
-                      />
-                    </View>
-                  </If>
-                }
-                trailing={
-                  <If
-                    when={isDownloading()}
-                    else={
-                      <If
-                        when={isInstalled()}
-                        else={
-                          <SettingsButton
-                            label={item().state === 'corrupted' ? tr('Reinstall') : tr('Download')}
-                            tone={item().tierKey === 'fast' ? 'primary' : undefined}
-                            disabled={sectionBusy()}
-                            onPress={() => void handleInstall(item().id)}
-                          />
-                        }
-                      >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                          <If when={isActivePolish()}>
-                            <View
-                              style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: 5,
-                                paddingHorizontal: 10,
-                                paddingVertical: 4,
-                                borderRadius: radius(PILL),
-                                backgroundColor: C.raised,
-                                borderWidth: lineWidth(),
-                                borderColor: C.line,
-                              }}
-                            >
-                              <Icon name="check" size={12} color={C.accent} />
-                              <Text
-                                style={{
-                                  fontSize: fontSizes.caption,
-                                  fontWeight: '500',
-                                  color: C.secondary,
-                                }}
-                              >
-                                {tr('Dictation polish')}
-                              </Text>
-                            </View>
-                          </If>
-                          <If when={showDictationPolishAction() && !isActivePolish()}>
-                            <SettingsButton
-                              label={tr('Use for dictation polish')}
-                              disabled={sectionBusy()}
-                              loading={applyingPolishId() === item().id}
-                              onPress={() => void handleSetDictationPolish(item().id)}
-                            />
-                          </If>
-                          <SettingsButton
-                            label={tr('Delete')}
-                            tone="danger"
-                            disabled={sectionBusy()}
-                            loading={assetsController.removingId() === item().id}
-                            onPress={() => void handleRemove(item().id)}
+                return (
+                  <SettingsRow
+                    label={item().displayName}
+                    description={describeModel(item())}
+                    detail={
+                      <If when={isDownloading()}>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.caption,
+                            color: C.secondary,
+                            fontVariant: ['tabular-nums'],
+                          }}
+                        >
+                          {tr('Downloading {percent}% ({downloaded} / {total})', {
+                            percent: item().progressPercent,
+                            downloaded: formatModelBytes(item().downloadedBytes),
+                            total: formatModelBytes(item().expectedBytes),
+                          })}
+                        </Text>
+                      </If>
+                    }
+                    below={
+                      <If when={isDownloading()}>
+                        <View
+                          style={{
+                            height: 4,
+                            borderRadius: radius(PILL),
+                            backgroundColor: C.line,
+                            overflow: 'hidden',
+                            marginTop: 6,
+                          }}
+                        >
+                          <View
+                            style={{
+                              height: 4,
+                              width: `${Math.max(4, item().progressPercent)}%`,
+                              borderRadius: radius(PILL),
+                              backgroundColor: C.accent,
+                            }}
                           />
                         </View>
                       </If>
                     }
-                  >
-                    <SettingsButton
-                      label={tr('Cancel')}
-                      disabled={!assetsController.canCancel(item().id)}
-                      loading={assetsController.cancellingId() === item().id}
-                      onPress={() => void assetsController.cancel(item().id)}
-                    />
-                  </If>
-                }
-              />
-            );
-          }}
-        </Each>
+                    trailing={
+                      <If
+                        when={isDownloading()}
+                        else={
+                          <If
+                            when={isInstalled()}
+                            else={
+                              <SettingsButton
+                                label={
+                                  item().state === 'corrupted' ? tr('Reinstall') : tr('Download')
+                                }
+                                tone={item().tierKey === 'fast' ? 'primary' : undefined}
+                                disabled={sectionBusy()}
+                                onPress={() => void handleInstall(item().id)}
+                              />
+                            }
+                          >
+                            <If
+                              when={isConfirmingDelete()}
+                              else={
+                                <View
+                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
+                                >
+                                  <If when={isActivePolish()}>
+                                    <View
+                                      style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        gap: 5,
+                                      }}
+                                    >
+                                      <Icon name="check" size={12} color={C.accent} />
+                                      <Text
+                                        style={{
+                                          fontSize: fontSizes.caption,
+                                          fontWeight: '500',
+                                          color: C.accent,
+                                        }}
+                                      >
+                                        {tr('Dictation polish')}
+                                      </Text>
+                                    </View>
+                                  </If>
+                                  <If when={showDictationPolishAction() && !isActivePolish()}>
+                                    <SettingsButton
+                                      label={tr('Use for dictation polish')}
+                                      disabled={sectionBusy()}
+                                      loading={applyingPolishId() === item().id}
+                                      onPress={() => void handleSetDictationPolish(item().id)}
+                                    />
+                                  </If>
+                                  <SettingsButton
+                                    label={tr('Delete')}
+                                    tone="danger"
+                                    disabled={sectionBusy()}
+                                    loading={assetsController.removingId() === item().id}
+                                    onPress={() => confirmDeleteId.set(item().id)}
+                                  />
+                                </View>
+                              }
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <Text
+                                  style={{
+                                    fontSize: fontSizes.caption,
+                                    color: C.muted,
+                                    fontVariant: ['tabular-nums'],
+                                  }}
+                                >
+                                  {tr('Remove {size}?', { size: modelSizeText() })}
+                                </Text>
+                                <SettingsButton
+                                  label={tr('Cancel')}
+                                  disabled={sectionBusy()}
+                                  onPress={() => confirmDeleteId.set(null)}
+                                />
+                                <SettingsButton
+                                  label={tr('Confirm delete')}
+                                  tone="danger"
+                                  disabled={sectionBusy()}
+                                  loading={assetsController.removingId() === item().id}
+                                  onPress={() => void handleRemove(item().id)}
+                                />
+                              </View>
+                            </If>
+                          </If>
+                        }
+                      >
+                        <SettingsButton
+                          label={tr('Cancel')}
+                          disabled={!assetsController.canCancel(item().id)}
+                          loading={assetsController.cancellingId() === item().id}
+                          onPress={() => void assetsController.cancel(item().id)}
+                        />
+                      </If>
+                    }
+                  />
+                );
+              }}
+            </Each>
+          }
+        >
+          <SettingsRow
+            label={tr('Loading local models…')}
+            tone="muted"
+            trailing={
+              <If when={Boolean(displayError())}>
+                <SettingsButton
+                  label={tr('Retry')}
+                  disabled={assetsController.loading()}
+                  onPress={() => void assetsController.refresh({ verify: false })}
+                />
+              </If>
+            }
+          />
+        </If>
       </SettingsSection>
     </SettingsAnchor>
   );

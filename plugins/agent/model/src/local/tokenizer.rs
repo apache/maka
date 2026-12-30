@@ -17,11 +17,13 @@
  * under the License.
  */
 
-//! Pure-Rust GPT-2 / Qwen3 byte-level BPE tokenizer loaded directly from GGUF metadata.
+//! Pure-Rust GPT-2 / Qwen2 / Qwen3 byte-level BPE tokenizer loaded directly from GGUF metadata.
 //!
 //! Avoids C/C++ tokenizer bindings so desktop builds remain 100% pure Rust and
-//! ASF Category A compliant. Uses a zero-allocation token-ID linked list with a
-//! min-heap merge queue so long unspaced CJK inputs encode in `O(n log n)`.
+//! ASF Category A compliant. Uses an exact Qwen2 pre-tokenizer scanner, GPT-2
+//! byte-to-unicode mapping prior to vocabulary lookup, and a zero-allocation
+//! token-ID linked list with a min-heap merge queue so long unspaced CJK inputs
+//! encode in `O(n log n)`.
 
 use candle_core::quantized::gguf_file::{Content, Value as GgufValue};
 use std::cmp::Reverse;
@@ -40,6 +42,8 @@ pub struct GgufBpeTokenizer {
     special_token_ids: HashSet<u32>,
     /// Token-ID pair -> `(merge_rank, merged_token_id)` for zero-clone `O(n log n)` BPE.
     merge_table: HashMap<(u32, u32), (usize, u32)>,
+    /// GPT-2 byte (0..=255) -> byte-unicode scalar used by GGUF `tokenizer.ggml.tokens`.
+    byte_to_char: [char; 256],
     /// Direct raw byte (0..=255) -> single-byte vocabulary token ID.
     byte_token_ids: [Option<u32>; 256],
     eos_token_ids: Vec<u32>,
@@ -121,13 +125,13 @@ impl GgufBpeTokenizer {
         if let Some(merges) = read_string_array(&content.metadata, "tokenizer.ggml.merges") {
             merge_table.reserve(merges.len());
             for (rank, line) in merges.into_iter().enumerate() {
-                if let Some((left, right)) = line.split_once(' ')
+                if let Some((a, b)) = line.split_once(' ')
                     && let (Some(&left_id), Some(&right_id)) =
-                        (token_to_id.get(left), token_to_id.get(right))
+                        (token_to_id.get(a), token_to_id.get(b))
                 {
-                    let mut merged = String::with_capacity(left.len() + right.len());
-                    merged.push_str(left);
-                    merged.push_str(right);
+                    let mut merged = String::with_capacity(a.len() + b.len());
+                    merged.push_str(a);
+                    merged.push_str(b);
                     if let Some(&merged_id) = token_to_id.get(&merged) {
                         merge_table
                             .entry((left_id, right_id))
@@ -137,19 +141,25 @@ impl GgufBpeTokenizer {
             }
         }
 
+        let mut eos_token_ids = Vec::new();
+        if let Some(eos) = read_u32(&content.metadata, "tokenizer.ggml.eos_token_id") {
+            eos_token_ids.push(eos);
+        }
         let im_start_id = token_to_id.get("<|im_start|>").copied();
         let im_end_id = token_to_id.get("<|im_end|>").copied();
-        let endoftext_id = token_to_id.get("<|endoftext|>").copied();
         let think_open_id = token_to_id.get("<think>").copied();
         let think_close_id = token_to_id.get("</think>").copied();
 
-        let mut eos_token_ids = Vec::new();
-        if let Some(eos) = read_u32_scalar(&content.metadata, "tokenizer.ggml.eos_token_id") {
-            eos_token_ids.push(eos);
-        }
-        for candidate in [im_end_id, endoftext_id].into_iter().flatten() {
-            if !eos_token_ids.contains(&candidate) {
-                eos_token_ids.push(candidate);
+        for extra in [
+            im_end_id,
+            token_to_id.get("<|endoftext|>").copied(),
+            token_to_id.get("<|eot_id|>").copied(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !eos_token_ids.contains(&extra) {
+                eos_token_ids.push(extra);
             }
         }
 
@@ -158,6 +168,7 @@ impl GgufBpeTokenizer {
             id_to_bytes,
             special_token_ids,
             merge_table,
+            byte_to_char,
             byte_token_ids,
             eos_token_ids,
             im_start_id,
@@ -167,33 +178,29 @@ impl GgufBpeTokenizer {
         })
     }
 
-    pub fn vocab_size(&self) -> usize {
-        self.id_to_bytes.len()
-    }
-
     pub fn is_eos(&self, token_id: u32) -> bool {
         self.eos_token_ids.contains(&token_id)
     }
 
-    pub fn eos_token_ids(&self) -> &[u32] {
-        &self.eos_token_ids
+    pub fn vocab_size(&self) -> usize {
+        self.id_to_bytes.len()
     }
 
-    /// Encode plain UTF-8 text into BPE token IDs.
+    /// Encode plain UTF-8 text into BPE token IDs using Qwen2 pre-tokenization
+    /// and GPT-2 byte-unicode BPE merges.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        if text.is_empty() {
-            return Vec::new();
+        let mut ids = Vec::new();
+        for chunk in split_qwen2_pretoken_chunks(text) {
+            self.encode_chunk(chunk, &mut ids);
         }
-        let mut out = Vec::new();
-        for chunk in split_pretoken_chunks(text) {
-            self.encode_chunk(chunk, &mut out);
-        }
-        out
+        ids
     }
 
-    /// Encode Qwen3 ChatML prompt tokens and return `(tokens, system_prefix_len)`
-    /// where `system_prefix_len` is the number of leading tokens belonging to
-    /// system messages (preserved during overlong prompt truncation).
+    /// Encode Qwen3 ChatML prompt tokens and return `(tokens, system_prefix_len)`.
+    ///
+    /// `system_prefix_len` marks the end of all leading `system` messages so context
+    /// truncation can preserve system instructions (e.g. dictation polish rules and
+    /// dictionary terms) while trimming older middle turns if a prompt exceeds context.
     pub fn encode_chat_prompt_with_system_prefix(
         &self,
         messages: &[ChatMessage],
@@ -202,7 +209,6 @@ impl GgufBpeTokenizer {
         let mut tokens = Vec::new();
         let mut system_prefix_len = 0usize;
         let mut in_leading_system = true;
-
         if let (Some(im_start), Some(im_end)) = (self.im_start_id, self.im_end_id) {
             let nl = self.encode("\n");
             for msg in messages {
@@ -224,10 +230,13 @@ impl GgufBpeTokenizer {
             if disable_thinking
                 && let (Some(open), Some(close)) = (self.think_open_id, self.think_close_id)
             {
+                // Matches Qwen3 GGUF `tokenizer.chat_template`:
+                // `<|im_start|>assistant\n<think>\n\n</think>\n\n`
+                let double_nl = self.encode("\n\n");
                 tokens.push(open);
-                tokens.extend(self.encode("\n\n"));
+                tokens.extend(&double_nl);
                 tokens.push(close);
-                tokens.extend(&nl);
+                tokens.extend(&double_nl);
             }
         } else {
             for msg in messages {
@@ -264,9 +273,9 @@ impl GgufBpeTokenizer {
             .and_then(|entry| entry.as_deref())
     }
 
-    /// Decode a slice of token IDs to UTF-8 text.
+    /// Decode a slice of token IDs into a UTF-8 string (lossy on partial sequences).
     pub fn decode(&self, token_ids: &[u32], skip_special: bool) -> String {
-        let mut bytes = Vec::with_capacity(token_ids.len() * 3);
+        let mut bytes = Vec::new();
         for &id in token_ids {
             if let Some(piece) = self.token_bytes(id, skip_special) {
                 bytes.extend_from_slice(piece);
@@ -275,106 +284,141 @@ impl GgufBpeTokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Encode a single pre-tokenized chunk using GPT-2 byte-unicode mapping and
+    /// `O(n log n)` indexed doubly-linked list + min-heap BPE merges.
+    ///
+    /// Always maps raw UTF-8 bytes through `byte_to_char` before querying
+    /// `token_to_id` so non-ASCII characters (e.g. `é`, `Ġ`, `Ċ`, `ā`) never
+    /// collide with single-byte GPT-2 byte-unicode keys.
     fn encode_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
-        // Fast path for exact whole-chunk vocabulary match (also covers synthetic
-        // word-level test vocabularies without per-byte entries).
-        if let Some(&id) = self.token_to_id.get(chunk) {
-            out.push(id);
+        if chunk.is_empty() {
             return;
         }
 
-        let raw_bytes = chunk.as_bytes();
-        let mut tokens: Vec<u32> = Vec::with_capacity(raw_bytes.len());
-        for &b in raw_bytes {
+        // Always run BPE merges on GPT-2 byte-unicode mapped symbols so merge
+        // priority matches the reference tokenizer even when whole-chunk entries
+        // appear in the vocabulary.
+        let bytes = chunk.as_bytes();
+        if bytes.len() == 1 {
+            if let Some(id) = self.byte_token_ids[bytes[0] as usize] {
+                out.push(id);
+                return;
+            }
+            let mapped = self.byte_to_char[bytes[0] as usize].to_string();
+            if let Some(&id) = self.token_to_id.get(&mapped) {
+                out.push(id);
+            }
+            return;
+        }
+
+        let mut token_ids: Vec<u32> = Vec::with_capacity(bytes.len());
+        let mut all_mapped = true;
+        for &b in bytes {
             if let Some(id) = self.byte_token_ids[b as usize] {
-                tokens.push(id);
+                token_ids.push(id);
+            } else {
+                all_mapped = false;
+                break;
             }
         }
-        if tokens.is_empty() {
-            return;
-        }
-        if self.merge_table.is_empty() || tokens.len() <= 1 {
-            out.extend_from_slice(&tokens);
+        if !all_mapped {
+            // Minimal fallback for tiny synthetic vocabularies lacking full 256-byte coverage:
+            // check GPT-2 byte-unicode mapped string first, then ASCII-only byte lookup.
+            let mapped: String = bytes
+                .iter()
+                .map(|&b| self.byte_to_char[b as usize])
+                .collect();
+            if let Some(&id) = self.token_to_id.get(&mapped)
+                && !self.special_token_ids.contains(&id)
+            {
+                out.push(id);
+                return;
+            }
+            for &b in bytes {
+                if let Some(id) = self.byte_token_ids[b as usize] {
+                    out.push(id);
+                }
+            }
             return;
         }
 
-        // O(n log n) doubly-linked list + min-heap BPE merge with zero String clones.
-        let n = tokens.len();
-        const NONE: usize = usize::MAX;
-        let mut prev = vec![NONE; n];
-        let mut next = vec![NONE; n];
+        if token_ids.len() == 1 || self.merge_table.is_empty() {
+            out.extend_from_slice(&token_ids);
+            return;
+        }
+
+        // Indexed doubly-linked list of token IDs + min-heap keyed by (rank, left_idx).
+        let n = token_ids.len();
+        let mut prev: Vec<usize> = (0..n)
+            .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+            .collect();
+        let mut next: Vec<usize> = (0..n)
+            .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
+            .collect();
         let mut alive = vec![true; n];
-        for i in 0..n {
-            if i > 0 {
-                prev[i] = i - 1;
-            }
-            if i + 1 < n {
-                next[i] = i + 1;
-            }
-        }
-
-        // Heap elements: Reverse<(rank, left_idx, left_tok, right_tok)>
+        // Reverse<(rank, left_index, expected_left_id, expected_right_id)>
         let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::with_capacity(n);
+
         for i in 0..(n - 1) {
-            let a = tokens[i];
-            let b = tokens[i + 1];
-            if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
-                heap.push(Reverse((rank, i, a, b)));
+            let left_id = token_ids[i];
+            let right_id = token_ids[i + 1];
+            if let Some(&(rank, _)) = self.merge_table.get(&(left_id, right_id)) {
+                heap.push(Reverse((rank, i, left_id, right_id)));
             }
         }
 
-        while let Some(Reverse((_, left, expected_a, expected_b))) = heap.pop() {
-            if !alive[left] {
+        while let Some(Reverse((_, left_idx, expected_left, expected_right))) = heap.pop() {
+            if !alive[left_idx] {
                 continue;
             }
-            let right = next[left];
-            if right == NONE || !alive[right] {
+            let right_idx = next[left_idx];
+            if right_idx == usize::MAX || !alive[right_idx] {
                 continue;
             }
-            if tokens[left] != expected_a || tokens[right] != expected_b {
+            if token_ids[left_idx] != expected_left || token_ids[right_idx] != expected_right {
                 continue;
             }
-            let Some(&(_, merged_id)) = self.merge_table.get(&(expected_a, expected_b)) else {
+            let Some(&(_, merged_id)) = self.merge_table.get(&(expected_left, expected_right))
+            else {
                 continue;
             };
 
-            tokens[left] = merged_id;
-            alive[right] = false;
-            let after = next[right];
-            next[left] = after;
-            if after != NONE {
-                prev[after] = left;
+            // Merge right_idx into left_idx.
+            token_ids[left_idx] = merged_id;
+            alive[right_idx] = false;
+            let after_right = next[right_idx];
+            next[left_idx] = after_right;
+            if after_right != usize::MAX {
+                prev[after_right] = left_idx;
             }
 
-            let before = prev[left];
-            if before != NONE && alive[before] {
-                let a = tokens[before];
-                let b = tokens[left];
-                if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
-                    heap.push(Reverse((rank, before, a, b)));
+            let before_left = prev[left_idx];
+            if before_left != usize::MAX && alive[before_left] {
+                let bl_id = token_ids[before_left];
+                if let Some(&(rank, _)) = self.merge_table.get(&(bl_id, merged_id)) {
+                    heap.push(Reverse((rank, before_left, bl_id, merged_id)));
                 }
             }
-            if after != NONE && alive[after] {
-                let a = tokens[left];
-                let b = tokens[after];
-                if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
-                    heap.push(Reverse((rank, left, a, b)));
+            if after_right != usize::MAX && alive[after_right] {
+                let ar_id = token_ids[after_right];
+                if let Some(&(rank, _)) = self.merge_table.get(&(merged_id, ar_id)) {
+                    heap.push(Reverse((rank, left_idx, merged_id, ar_id)));
                 }
             }
         }
 
         let mut cursor = 0usize;
-        while cursor != NONE {
+        while cursor != usize::MAX {
             if alive[cursor] {
-                out.push(tokens[cursor]);
+                out.push(token_ids[cursor]);
             }
             cursor = next[cursor];
         }
     }
 }
 
-/// Incremental UTF-8 byte decoder so streamed multi-byte CJK/emoji sequences
-/// are never split into replacement characters across token boundaries.
+/// Stateful incremental UTF-8 stream decoder that buffers incomplete trailing
+/// multi-byte code points until the next token completes them.
 #[derive(Default)]
 pub struct Utf8StreamDecoder {
     pending: Vec<u8>,
@@ -382,23 +426,7 @@ pub struct Utf8StreamDecoder {
 
 impl Utf8StreamDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> String {
-        if bytes.is_empty() {
-            return String::new();
-        }
         self.pending.extend_from_slice(bytes);
-        self.drain_valid()
-    }
-
-    pub fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let text = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        text
-    }
-
-    fn drain_valid(&mut self) -> String {
         let mut out = String::new();
         loop {
             match std::str::from_utf8(&self.pending) {
@@ -410,15 +438,16 @@ impl Utf8StreamDecoder {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid = std::str::from_utf8(&self.pending[..valid_up_to])
-                            .expect("valid UTF-8 prefix");
-                        out.push_str(valid);
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            out.push_str(prefix);
+                        }
                         self.pending.drain(..valid_up_to);
                     }
                     if let Some(error_len) = err.error_len() {
                         out.push(char::REPLACEMENT_CHARACTER);
                         self.pending.drain(..error_len);
                     } else {
+                        // Incomplete multi-byte sequence at the end; wait for next token.
                         break;
                     }
                 }
@@ -426,175 +455,276 @@ impl Utf8StreamDecoder {
         }
         out
     }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let remainder = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        remainder
+    }
 }
 
-/// Filters optional leading `<think>...</think>` reasoning blocks when thinking
-/// output is suppressed for non-reasoning calls like dictation polish.
-#[derive(Default)]
+/// Streaming filter that strips Qwen3 `<think>...</think>` scratchpad blocks
+/// when thinking is disabled, even if tag boundaries straddle token chunks.
 pub struct ThinkBlockFilter {
-    suppress: bool,
-    in_think: bool,
-    seen_non_ws: bool,
-    buffer: String,
+    strip_thinking: bool,
+    inside_think: bool,
+    leading_ws_stripped: bool,
+    carry: String,
 }
 
 impl ThinkBlockFilter {
-    pub fn new(suppress: bool) -> Self {
+    pub fn new(strip_thinking: bool) -> Self {
         Self {
-            suppress,
-            in_think: false,
-            seen_non_ws: false,
-            buffer: String::new(),
+            strip_thinking,
+            inside_think: false,
+            leading_ws_stripped: !strip_thinking,
+            carry: String::new(),
         }
     }
 
     pub fn push(&mut self, chunk: &str) -> String {
-        if !self.suppress {
+        if !self.strip_thinking {
             return chunk.to_owned();
         }
-        if chunk.is_empty() {
-            return String::new();
-        }
-        self.buffer.push_str(chunk);
-        self.drain(false)
-    }
-
-    pub fn finish(&mut self) -> String {
-        if !self.suppress {
-            return String::new();
-        }
-        self.drain(true)
-    }
-
-    fn drain(&mut self, eof: bool) -> String {
-        const OPEN: &str = "<think>";
-        const CLOSE: &str = "</think>";
-        let mut out = String::new();
+        self.carry.push_str(chunk);
+        let mut emitted = String::new();
 
         loop {
-            if self.in_think {
-                if let Some(end_idx) = self.buffer.find(CLOSE) {
-                    let after = end_idx + CLOSE.len();
-                    self.buffer.drain(..after);
-                    let trim_len = self
-                        .buffer
-                        .bytes()
-                        .take_while(|&b| b == b'\n' || b == b'\r')
-                        .count();
-                    if trim_len > 0 {
-                        self.buffer.drain(..trim_len);
+            if self.inside_think {
+                if let Some(close_idx) = self.carry.find("</think>") {
+                    self.carry.drain(..close_idx + "</think>".len());
+                    self.inside_think = false;
+                    self.leading_ws_stripped = false;
+                } else {
+                    // Retain up to `"</think>".len() - 1` trailing bytes for split tags.
+                    let keep = "</think>".len().saturating_sub(1);
+                    if self.carry.len() > keep {
+                        let drain_to = floor_char_boundary(&self.carry, self.carry.len() - keep);
+                        self.carry.drain(..drain_to);
                     }
-                    self.in_think = false;
-                    continue;
+                    break;
                 }
-                if eof {
-                    self.buffer.clear();
-                } else if self.buffer.len() > CLOSE.len() {
-                    let keep = CLOSE.len();
-                    let drain_to = floor_char_boundary(&self.buffer, self.buffer.len() - keep);
-                    self.buffer.drain(..drain_to);
+            } else if let Some(open_idx) = self.carry.find("<think>") {
+                let before = self.carry[..open_idx].to_owned();
+                self.carry.drain(..open_idx + "<think>".len());
+                self.append_visible(&before, &mut emitted);
+                self.inside_think = true;
+            } else {
+                let keep = "<think>".len().saturating_sub(1);
+                if self.carry.len() > keep {
+                    let emit_to = floor_char_boundary(&self.carry, self.carry.len() - keep);
+                    let prefix = self.carry[..emit_to].to_owned();
+                    self.carry.drain(..emit_to);
+                    self.append_visible(&prefix, &mut emitted);
                 }
                 break;
             }
-
-            if !self.seen_non_ws {
-                let trimmed = self.buffer.trim_start();
-                if trimmed.is_empty() {
-                    if eof {
-                        out.push_str(&self.buffer);
-                        self.buffer.clear();
-                    }
-                    break;
-                }
-                if trimmed.starts_with(OPEN) {
-                    let lead = self.buffer.len() - trimmed.len();
-                    self.buffer.drain(..lead + OPEN.len());
-                    self.in_think = true;
-                    continue;
-                }
-                if !eof && OPEN.starts_with(trimmed) {
-                    break;
-                }
-                self.seen_non_ws = true;
-            }
-
-            out.push_str(&self.buffer);
-            self.buffer.clear();
-            break;
         }
+        emitted
+    }
 
-        out
+    pub fn finish(&mut self) -> String {
+        if !self.strip_thinking || self.inside_think {
+            self.carry.clear();
+            return String::new();
+        }
+        let rest = std::mem::take(&mut self.carry);
+        let mut emitted = String::new();
+        self.append_visible(&rest, &mut emitted);
+        emitted
+    }
+
+    fn append_visible(&mut self, text: &str, out: &mut String) {
+        if self.leading_ws_stripped {
+            out.push_str(text);
+            return;
+        }
+        let trimmed = text.trim_start_matches(['\n', '\r']);
+        if !trimmed.is_empty() {
+            self.leading_ws_stripped = true;
+            out.push_str(trimmed);
+        }
     }
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
+    idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
     }
     idx
 }
 
-fn split_pretoken_chunks(text: &str) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
+#[inline]
+fn is_unicode_number(ch: char) -> bool {
+    ch.is_numeric()
+}
 
-    while i < bytes.len() {
-        let ch = text[i..].chars().next().unwrap();
-        let ch_len = ch.len_utf8();
-        if i > start {
-            let prev = text[start..i].chars().next_back().unwrap();
-            let boundary = match (classify_char(prev), classify_char(ch)) {
-                (CharClass::Whitespace, CharClass::Whitespace) => prev == '\n' || ch == '\n',
-                (CharClass::Whitespace, CharClass::Alpha) => false,
-                (CharClass::Alpha, CharClass::Alpha) => false,
-                (CharClass::Digit, CharClass::Digit) => true,
-                _ => true,
-            };
-            if boundary {
-                chunks.push(&text[start..i]);
-                start = i;
+#[inline]
+fn is_unicode_letter(ch: char) -> bool {
+    // Rust's `char::is_alphabetic()` includes Unicode `Nl` letter-numbers (e.g. Roman numerals),
+    // which Unicode regex `\p{N}` classifies as numbers rather than `\p{L}`.
+    ch.is_alphabetic() && !ch.is_numeric()
+}
+
+/// Exact zero-dependency scanner matching the official Qwen2 / Qwen3 pre-tokenizer regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+pub(crate) fn split_qwen2_pretoken_chunks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let len = text.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        let rest = &text[pos..];
+        let mut chars = rest.char_indices();
+        let Some((_, first)) = chars.next() else {
+            break;
+        };
+        let first_end = first.len_utf8();
+
+        // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if first == '\'' {
+            let after = rest.as_bytes();
+            if after.len() >= 3 {
+                let b1 = after[1].to_ascii_lowercase();
+                let b2 = after[2].to_ascii_lowercase();
+                if matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+                    out.push(&text[pos..pos + 3]);
+                    pos += 3;
+                    continue;
+                }
+            }
+            if after.len() >= 2 {
+                let b1 = after[1].to_ascii_lowercase();
+                if matches!(b1, b's' | b't' | b'm' | b'd') {
+                    out.push(&text[pos..pos + 2]);
+                    pos += 2;
+                    continue;
+                }
             }
         }
-        i += ch_len;
+
+        // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+        if is_unicode_letter(first) {
+            let mut end = first_end;
+            for (idx, ch) in chars {
+                if is_unicode_letter(ch) {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+        if first != '\r'
+            && first != '\n'
+            && !is_unicode_number(first)
+            && let Some((next_idx, second)) = chars.next()
+            && is_unicode_letter(second)
+        {
+            let mut end = next_idx + second.len_utf8();
+            for (idx, ch) in chars {
+                if is_unicode_letter(ch) {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+
+        // Branch 3: \p{N} (single digit/number character)
+        if is_unicode_number(first) {
+            out.push(&text[pos..pos + first_end]);
+            pos += first_end;
+            continue;
+        }
+
+        // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+        let is_punct_start =
+            !first.is_whitespace() && !is_unicode_letter(first) && !is_unicode_number(first);
+        let is_space_punct_start = first == ' '
+            && rest[first_end..].chars().next().is_some_and(|ch| {
+                !ch.is_whitespace() && !is_unicode_letter(ch) && !is_unicode_number(ch)
+            });
+        if is_punct_start || is_space_punct_start {
+            let scan_from = if is_space_punct_start { first_end } else { 0 };
+            let mut end = scan_from;
+            for (rel_idx, ch) in rest[scan_from..].char_indices() {
+                if !ch.is_whitespace() && !is_unicode_letter(ch) && !is_unicode_number(ch) {
+                    end = scan_from + rel_idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            for (_, ch) in rest[end..].char_indices() {
+                if ch == '\r' || ch == '\n' {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+
+        // Branch 5 / 6 / 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if first.is_whitespace() {
+            let mut ws_end = 0usize;
+            let mut prev_ws_start = 0usize;
+            let mut ws_count = 0usize;
+            let mut last_nl_end = None;
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_whitespace() {
+                    prev_ws_start = idx;
+                    ws_end = idx + ch.len_utf8();
+                    ws_count += 1;
+                    if ch == '\r' || ch == '\n' {
+                        last_nl_end = Some(ws_end);
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Branch 5: \s*[\r\n]+
+            if let Some(nl_end) = last_nl_end {
+                out.push(&text[pos..pos + nl_end]);
+                pos += nl_end;
+                continue;
+            }
+            // Branch 6: \s+(?!\S) — followed by non-whitespace and at least 2 whitespace chars
+            if pos + ws_end < len && ws_count > 1 {
+                out.push(&text[pos..pos + prev_ws_start]);
+                pos += prev_ws_start;
+                continue;
+            }
+            // Branch 7: \s+
+            out.push(&text[pos..pos + ws_end]);
+            pos += ws_end;
+            continue;
+        }
+
+        // Defensive fallback (unreachable for valid UTF-8)
+        out.push(&text[pos..pos + first_end]);
+        pos += first_end;
     }
-    if start < text.len() {
-        chunks.push(&text[start..]);
-    }
-    chunks
+
+    out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CharClass {
-    Whitespace,
-    Alpha,
-    Digit,
-    Punct,
-}
-
-fn classify_char(ch: char) -> CharClass {
-    if ch.is_whitespace() {
-        CharClass::Whitespace
-    } else if ch.is_ascii_digit() {
-        CharClass::Digit
-    } else if ch.is_alphabetic() {
-        CharClass::Alpha
-    } else {
-        CharClass::Punct
-    }
-}
-
-/// Standard OpenAI GPT-2 / Qwen2 byte-to-unicode mapping table.
 pub(crate) fn gpt2_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = Vec::with_capacity(256);
     bs.extend(b'!'..=b'~');
     bs.extend(0xA1u8..=0xACu8);
     bs.extend(0xAEu8..=0xFFu8);
-
     let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
     let mut n = 0u32;
     for b in 0u8..=255u8 {
@@ -604,50 +734,49 @@ pub(crate) fn gpt2_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
             n += 1;
         }
     }
-
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs) {
-        let ch = char::from_u32(c).expect("valid GPT-2 unicode codepoint");
-        byte_to_char[b as usize] = ch;
-        char_to_byte.insert(ch, b);
+    for (b, c_u32) in bs.into_iter().zip(cs) {
+        if let Some(ch) = char::from_u32(c_u32) {
+            byte_to_char[b as usize] = ch;
+            char_to_byte.insert(ch, b);
+        }
     }
     (byte_to_char, char_to_byte)
 }
 
 fn read_string_array(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<Vec<String>> {
-    let GgufValue::Array(items) = metadata.get(key)? else {
-        return None;
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let GgufValue::String(s) = item else {
-            return None;
-        };
-        out.push(s.clone());
+    match metadata.get(key)? {
+        GgufValue::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    GgufValue::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => None,
     }
-    Some(out)
 }
 
 fn read_u32_array(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<Vec<u32>> {
-    let GgufValue::Array(items) = metadata.get(key)? else {
-        return None;
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let v = match item {
-            GgufValue::U32(v) => *v,
-            GgufValue::I32(v) => u32::try_from(*v).ok()?,
-            GgufValue::U8(v) => u32::from(*v),
-            _ => return None,
-        };
-        out.push(v);
+    match metadata.get(key)? {
+        GgufValue::Array(items) => Some(items.iter().filter_map(value_as_u32).collect()),
+        _ => None,
     }
-    Some(out)
 }
 
-fn read_u32_scalar(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<u32> {
-    match metadata.get(key)? {
+fn read_u32(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<u32> {
+    metadata.get(key).and_then(value_as_u32)
+}
+
+fn value_as_u32(val: &GgufValue) -> Option<u32> {
+    match val {
+        GgufValue::U8(v) => Some(u32::from(*v)),
+        GgufValue::I8(v) => u32::try_from(*v).ok(),
+        GgufValue::U16(v) => Some(u32::from(*v)),
+        GgufValue::I16(v) => u32::try_from(*v).ok(),
         GgufValue::U32(v) => Some(*v),
         GgufValue::I32(v) => u32::try_from(*v).ok(),
         GgufValue::U64(v) => u32::try_from(*v).ok(),

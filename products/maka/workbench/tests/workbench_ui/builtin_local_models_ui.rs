@@ -114,4 +114,10 @@ fn builtin_local_models_section_renders_acceleration_install_polish_linkage_and_
     // Switching offline dictation polish to Qwen3 1.7B (Balanced) works in one click.
     app.press("role:button[Use for dictation polish]").unwrap();
     app.wait_for("text:Dictation polish").unwrap();
+
+    // Deleting a model requires explicit two-step confirmation (Cancel restores Delete; Confirm delete removes).
+    app.press("role:button[Delete] >> nth=0").unwrap();
+    app.wait_for("role:button[Confirm delete]").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    assert_eq!(app.screen().count("role:button[Delete]").unwrap(), 2);
 }

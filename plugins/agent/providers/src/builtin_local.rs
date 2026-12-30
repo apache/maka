@@ -36,6 +36,7 @@ use maka_agent_ports::provider::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 pub const ID: &str = "maka.builtin-local";
@@ -48,13 +49,23 @@ pub const ADAPTER: &str = "builtin-local";
 /// `BuiltinLocalAdapter` executes 100% in-process and never performs network I/O.
 pub const BASE_URL: &str = "http://127.0.0.1/maka-builtin-local";
 
-/// Curated Apache-2.0 built-in local GGUF model catalog metadata.
+/// Single source of truth for curated Apache-2.0 built-in local GGUF models.
+///
+/// Shared across `maka-providers`, `maka-model`, and `maka-settings-native` so
+/// model IDs, relative paths, pinned HuggingFace URLs, SHA-256 checksums, byte
+/// sizes, and GGUF context windows (`40960`) cannot drift across crates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltinLocalModelEntry {
     pub id: &'static str,
     pub display_name: &'static str,
     pub description: &'static str,
     pub tier: &'static str,
+    pub version: &'static str,
+    pub license: &'static str,
+    pub relative_path: &'static str,
+    pub download_url: &'static str,
+    pub sha256: &'static str,
+    pub expected_bytes: u64,
     pub context_window: u64,
     pub max_output_tokens: u64,
 }
@@ -68,7 +79,13 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
         display_name: "Qwen3 0.6B (Fast)",
         description: "Ultra-fast Apache-2.0 local Q4_K_M model ideal for offline dictation polishing and lightweight tasks.",
         tier: "fast",
-        context_window: 32_768,
+        version: "qwen3-0.6b-q4km-50968a44",
+        license: "Apache-2.0",
+        relative_path: "llm/qwen3-0.6b-q4km/Qwen3-0.6B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf",
+        sha256: "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+        expected_bytes: 396_705_472,
+        context_window: 40_960,
         max_output_tokens: 4_096,
     },
     BuiltinLocalModelEntry {
@@ -76,7 +93,13 @@ pub const BUILTIN_LOCAL_MODELS: &[BuiltinLocalModelEntry] = &[
         display_name: "Qwen3 1.7B (Balanced)",
         description: "Balanced Apache-2.0 local Q4_K_M model for higher-quality offline polishing and general chat.",
         tier: "balanced",
-        context_window: 32_768,
+        version: "qwen3-1.7b-q4km-d7f544ee",
+        license: "Apache-2.0",
+        relative_path: "llm/qwen3-1.7b-q4km/Qwen3-1.7B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf",
+        sha256: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+        expected_bytes: 1_107_409_472,
+        context_window: 40_960,
         max_output_tokens: 4_096,
     },
 ];
@@ -85,6 +108,58 @@ pub fn builtin_local_model_entry(model_id: &str) -> Option<&'static BuiltinLocal
     BUILTIN_LOCAL_MODELS
         .iter()
         .find(|entry| entry.id == model_id)
+}
+
+/// Relative GGUF weight path inside the unified local asset root for a built-in LLM ID.
+pub fn relative_gguf_path_for_model(model_id: &str) -> Option<&'static str> {
+    builtin_local_model_entry(model_id).map(|entry| entry.relative_path)
+}
+
+/// Canonical root directory for Maka's unified local voice & LLM assets.
+///
+/// Honors `MAKA_VOICE_ASSETS_DIR` when explicitly set; otherwise resolves under
+/// the OS standard application data directory (`~/Library/Application Support/Maka/voice-assets`,
+/// `$XDG_DATA_HOME/maka/voice-assets`, or `%LOCALAPPDATA%\Maka\voice-assets`).
+pub fn default_local_models_root_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("MAKA_VOICE_ASSETS_DIR")
+        && !override_dir.is_empty()
+    {
+        return Some(PathBuf::from(override_dir));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Maka")
+                .join("voice-assets")
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|dir| PathBuf::from(dir).join("Maka").join("voice-assets"))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("maka").join("voice-assets"));
+        }
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("maka")
+                .join("voice-assets")
+        })
+    }
 }
 
 pub fn builtin_local_model_info(entry: &BuiltinLocalModelEntry) -> ModelInfo {

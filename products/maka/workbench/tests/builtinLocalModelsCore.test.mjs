@@ -98,7 +98,8 @@ test('extractBuiltinLocalModelViews maps curated models with progress and instal
 });
 
 test('acceleration resolution, byte formatting, and dictation polish matching work cleanly', () => {
-  assert.equal(resolveLocalLlmAcceleration(null), 'cpu');
+  assert.equal(resolveLocalLlmAcceleration(null), null);
+  assert.deepEqual(extractBuiltinLocalModelViews(null), []);
   // Must not fall back to qwen3Acceleration when localLlmAcceleration is absent.
   assert.equal(
     resolveLocalLlmAcceleration({

@@ -981,6 +981,23 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     });
 
   /**
+   * Atomically enable dictation polishing and bind a specific target model in one
+   * revision-checked write so concurrent edits cannot enable a cloud model unexpectedly.
+   */
+  const enablePolishWithModel = (selection: { connectionId: string; modelId: string }) =>
+    patchDiscreteField((latest) => {
+      const currentPolish = normalizeDictationPolishPolicy(latest.policy.polish);
+      return {
+        polish: {
+          ...currentPolish,
+          enabled: true,
+          connectionId: selection.connectionId,
+          modelId: selection.modelId,
+        },
+      };
+    });
+
+  /**
    * Multi-field text save (model, language, prompt, optional polish dictionary)
    * against the revision the user edited from. Never blindly replays on
    * revision_conflict: refreshes the latest snapshot and returns { kind: 'conflict' }
@@ -1132,6 +1149,14 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       selection: { connectionId: string; modelId: string } | null,
     ): Promise<DiscreteCommitOutcome | null> =>
       setPolishModel(selection).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    enablePolishWithModel: (selection: {
+      connectionId: string;
+      modelId: string;
+    }): Promise<DiscreteCommitOutcome | null> =>
+      enablePolishWithModel(selection).catch((e) => {
         setError(String(e), 'save');
         return null;
       }),

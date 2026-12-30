@@ -297,12 +297,18 @@ impl VoiceAssetsCoordinator {
             .collect()
     }
 
-    /// Synchronously unload cached built-in local Candle LLM weights for any affected
-    /// LLM assets before removing or reinstalling GGUF files on disk.
-    pub async fn unload_local_llm_assets_and_wait(&self, asset_ids: &[String]) {
+    /// Evict cached built-in local Candle LLM weights, drain active inferences/loads,
+    /// and return RAII mutation guards that keep the per-model unload barrier active
+    /// until disk delete/replace commits finish.
+    pub async fn lock_local_llm_assets_for_mutation(
+        &self,
+        asset_ids: &[String],
+    ) -> Vec<maka_model::local::ModelMutationGuard> {
+        let mut guards = Vec::new();
         for id in self.llm_asset_ids_in(asset_ids) {
-            maka_model::local::unload_model_and_wait(&id).await;
+            guards.push(maka_model::local::lock_model_for_mutation(&id).await);
         }
+        guards
     }
 
     /// Returns whether `target_id` refers to a built-in local LLM asset in the catalog.
@@ -338,11 +344,6 @@ impl VoiceAssetsCoordinator {
         })
         .await
         .map_err(|err| format!("Local LLM asset inspection task failed: {err}"))?
-    }
-
-    /// Evict any idle built-in local LLM weights from the shared Candle runtime.
-    pub fn evict_idle_local_llms(&self) -> usize {
-        maka_model::local::evict_idle_models()
     }
 
     fn touches_qwen3_assets(target_id: &str, asset_ids: &[String]) -> bool {
@@ -426,9 +427,18 @@ impl VoiceAssetsCoordinator {
         }
     }
 
-    fn invalidate_engine_cache(&self) {
-        self.unload_whisper_engine();
-        self.unload_qwen3_engine();
+    /// Invalidate only the ASR engine cache family affected by `target_id` / `asset_ids`.
+    /// Installing or removing a built-in LLM never evicts loaded Whisper or Qwen3-ASR engines.
+    fn invalidate_engine_cache_for_assets(&self, target_id: &str, asset_ids: &[String]) {
+        let touches_qwen3 = Self::touches_qwen3_assets(target_id, asset_ids);
+        let llm_ids = self.llm_asset_ids_in(asset_ids);
+        let llm_only = !llm_ids.is_empty() && llm_ids.len() == asset_ids.len();
+        if touches_qwen3 {
+            self.unload_qwen3_engine();
+        }
+        if !touches_qwen3 && !llm_only {
+            self.unload_whisper_engine();
+        }
     }
 
     /// Inspect local ASR readiness (used by `dictationStatus`).
@@ -788,7 +798,9 @@ impl VoiceAssetsCoordinator {
                 _ = self.unload_qwen3_engine_and_wait() => {}
             }
         }
-        if !self.llm_asset_ids_in(&asset_ids).is_empty() {
+        // Hold per-model LLM mutation guards across the entire install/replace commit
+        // so concurrent `acquire(model_id)` calls fail closed until weights are committed.
+        let _llm_install_guards = if !self.llm_asset_ids_in(&asset_ids).is_empty() {
             tokio::select! {
                 biased;
                 _ = download_cancel.cancelled() => {
@@ -800,9 +812,11 @@ impl VoiceAssetsCoordinator {
                         message: Some("Download cancelled".into()),
                     });
                 }
-                _ = self.unload_local_llm_assets_and_wait(&asset_ids) => {}
+                guards = self.lock_local_llm_assets_for_mutation(&asset_ids) => guards
             }
-        }
+        } else {
+            Vec::new()
+        };
 
         let mut installed_any = false;
         let mut outcome: Result<VoiceAssetActionResult, String> = Ok(VoiceAssetActionResult {
@@ -1016,9 +1030,10 @@ impl VoiceAssetsCoordinator {
             }
         }
 
+        drop(_llm_install_guards);
         drop(cleanup);
         if installed_any {
-            self.invalidate_engine_cache();
+            self.invalidate_engine_cache_for_assets(target_id, &asset_ids);
         }
         outcome
     }
@@ -1066,9 +1081,13 @@ impl VoiceAssetsCoordinator {
         }
         let llm_ids = self.llm_asset_ids_in(&ids_for_task);
         let llm_only = !llm_ids.is_empty() && llm_ids.len() == ids_for_task.len();
-        if !llm_ids.is_empty() {
-            self.unload_local_llm_assets_and_wait(&ids_for_task).await;
-        }
+        // Hold per-model LLM mutation guards across the entire spawn_blocking file removal
+        // so concurrent acquire() cannot open weight files being deleted on disk.
+        let _llm_remove_guards = if !llm_ids.is_empty() {
+            self.lock_local_llm_assets_for_mutation(&ids_for_task).await
+        } else {
+            Vec::new()
+        };
         if !remove_qwen3_gguf && !llm_only {
             self.unload_whisper_engine();
         }
@@ -1118,7 +1137,8 @@ impl VoiceAssetsCoordinator {
         .await
         .map_err(|_| "Voice asset removal task panicked".to_owned())??;
 
-        self.invalidate_engine_cache();
+        drop(_llm_remove_guards);
+        self.invalidate_engine_cache_for_assets(target_id, &asset_ids);
 
         Ok(VoiceAssetActionResult {
             asset_id: target_id.trim().to_owned(),
@@ -3128,7 +3148,7 @@ mod tests {
         std::fs::create_dir_all(mirror_file.parent().unwrap()).unwrap();
         std::fs::write(&mirror_file, payload).unwrap();
 
-        let catalog = VoiceAssetCatalog::from_specs([llm_spec]).unwrap();
+        let catalog = VoiceAssetCatalog::from_specs([llm_spec.clone()]).unwrap();
         let coordinator = VoiceAssetsCoordinator::with_root_and_source(
             root.path().to_path_buf(),
             catalog,
@@ -3239,6 +3259,56 @@ mod tests {
             still_enabled.enabled_model_ids,
             vec![QWEN3_0_6B_Q4KM_ASSET_ID]
         );
+
+        // Concurrent sync_builtin_local_connection calls after installing a second model
+        // must retry RevisionConflict/ConnectionExists cleanly and retain BOTH models.
+        let second_id = crate::dictation::assets::QWEN3_1_7B_Q4KM_ASSET_ID;
+        let second_bytes = b"fake-qwen3-1-7b-gguf-payload-for-concurrent-sync";
+        let mut second_spec = VoiceAssetSpec::qwen3_1_7b_q4km();
+        second_spec.expected_bytes = second_bytes.len() as u64;
+        second_spec.sha256 = hex::encode(Sha256::digest(second_bytes));
+        second_spec.download_url = "https://example.invalid/qwen3-1.7b.gguf".into();
+        let second_mirror = mirror.path().join(&second_spec.relative_path);
+        std::fs::create_dir_all(second_mirror.parent().unwrap()).unwrap();
+        std::fs::write(&second_mirror, second_bytes).unwrap();
+        let two_model_catalog =
+            VoiceAssetCatalog::from_specs([llm_spec.clone(), second_spec]).unwrap();
+        let coord2 = VoiceAssetsCoordinator::with_root_and_source(
+            root.path().to_path_buf(),
+            two_model_catalog,
+            Arc::new(LocalFileAssetSource::new(mirror.path().to_path_buf())),
+        );
+        coord2
+            .install(
+                second_id,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let (r1, r2) = tokio::join!(
+            crate::connections::sync_builtin_local_connection(&store, &coord2),
+            crate::connections::sync_builtin_local_connection(&store, &coord2),
+        );
+        r1.expect("concurrent sync 1 should succeed");
+        r2.expect("concurrent sync 2 should succeed");
+        let after_both = store
+            .catalog()
+            .await
+            .unwrap()
+            .connections
+            .into_iter()
+            .find(|c| c.connection_id == conn_id)
+            .unwrap();
+        assert!(after_both.enabled);
+        assert_eq!(
+            after_both.enabled_model_ids,
+            vec![QWEN3_0_6B_Q4KM_ASSET_ID, second_id]
+        );
+        coord2.remove(second_id).await.unwrap();
+        crate::connections::sync_builtin_local_connection(&store, &coord2)
+            .await
+            .expect("sync after removing 1.7B should succeed");
 
         // Removing the LLM asset disables Built-in Local connection cleanly
         coordinator.remove(QWEN3_0_6B_Q4KM_ASSET_ID).await.unwrap();

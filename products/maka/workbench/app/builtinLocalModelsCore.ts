@@ -30,31 +30,6 @@ export const QWEN3_1_7B_Q4KM_ASSET_ID = 'qwen3-1.7b-q4km';
 
 export type LocalLlmAcceleration = 'metal' | 'cpu';
 
-export type CuratedBuiltinLocalModel = {
-  id: string;
-  displayName: string;
-  tierKey: 'fast' | 'balanced';
-  expectedBytes: number;
-  license: string;
-};
-
-export const CURATED_BUILTIN_LOCAL_MODELS: readonly CuratedBuiltinLocalModel[] = [
-  {
-    id: QWEN3_0_6B_Q4KM_ASSET_ID,
-    displayName: 'Qwen3 0.6B (Fast)',
-    tierKey: 'fast',
-    expectedBytes: 396_705_472,
-    license: 'Apache-2.0',
-  },
-  {
-    id: QWEN3_1_7B_Q4KM_ASSET_ID,
-    displayName: 'Qwen3 1.7B (Balanced)',
-    tierKey: 'balanced',
-    expectedBytes: 1_107_409_472,
-    license: 'Apache-2.0',
-  },
-];
-
 export type BuiltinLocalModelView = {
   id: string;
   displayName: string;
@@ -69,10 +44,15 @@ export type BuiltinLocalModelView = {
   error: string | null;
 };
 
+/**
+ * Resolve reported local LLM hardware acceleration from backend status.
+ * Returns `null` while initial status has not resolved so the UI never flashes a fake CPU badge.
+ */
 export function resolveLocalLlmAcceleration(
   status: VoiceAssetsStatus | null,
-): LocalLlmAcceleration {
-  return status?.localLlmAcceleration === 'metal' ? 'metal' : 'cpu';
+): LocalLlmAcceleration | null {
+  if (!status) return null;
+  return status.localLlmAcceleration === 'metal' ? 'metal' : 'cpu';
 }
 
 export function formatAccelerationLabelKey(
@@ -91,46 +71,41 @@ export function formatModelBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / mib))} MB`;
 }
 
+function inferTierKey(asset: VoiceAssetItemSummary): 'fast' | 'balanced' {
+  if (asset.id === QWEN3_0_6B_Q4KM_ASSET_ID || asset.id.includes('0.6b')) {
+    return 'fast';
+  }
+  return 'balanced';
+}
+
+/**
+ * Project built-in local LLM models directly from backend `voiceAssetsStatus.assets`
+ * (single source of truth; no duplicated catalog or byte sizes in frontend code).
+ * Returns an empty array while `status` is `null` (loading).
+ */
 export function extractBuiltinLocalModelViews(
   status: VoiceAssetsStatus | null,
 ): BuiltinLocalModelView[] {
-  const byId = new Map<string, VoiceAssetItemSummary>();
-  for (const item of status?.assets ?? []) {
-    if (item.kind === 'llm_model' || item.modality === 'llm') {
-      byId.set(item.id, item);
-    }
-  }
-
-  return CURATED_BUILTIN_LOCAL_MODELS.map((curated) => {
-    const live = byId.get(curated.id);
-    if (!live) {
-      return {
-        id: curated.id,
-        displayName: curated.displayName,
-        tierKey: curated.tierKey,
-        license: curated.license,
-        state: 'not_installed',
-        expectedBytes: curated.expectedBytes,
-        installedBytes: 0,
-        downloadedBytes: 0,
-        progressPercent: 0,
-        verified: false,
-        error: null,
-      };
-    }
-    const expected = live.expectedBytes > 0 ? live.expectedBytes : curated.expectedBytes;
-    const downloaded = Math.max(0, Math.min(live.downloadedBytes, expected));
+  if (!status) return [];
+  const views: BuiltinLocalModelView[] = [];
+  for (const live of status.assets) {
+    if (live.kind !== 'llm_model' && live.modality !== 'llm') continue;
+    const expected = Math.max(0, live.expectedBytes);
+    const downloaded = Math.max(
+      0,
+      Math.min(live.downloadedBytes, expected || live.downloadedBytes),
+    );
     const progressPercent =
       live.state === 'installed'
         ? 100
         : live.state === 'downloading' && expected > 0
           ? Math.max(0, Math.min(100, Math.round((downloaded / expected) * 100)))
           : 0;
-    return {
+    views.push({
       id: live.id,
-      displayName: live.displayName || curated.displayName,
-      tierKey: curated.tierKey,
-      license: live.license || curated.license,
+      displayName: live.displayName || live.id,
+      tierKey: inferTierKey(live),
+      license: live.license || 'Apache-2.0',
       state: live.state,
       expectedBytes: expected,
       installedBytes: live.installedBytes,
@@ -138,8 +113,9 @@ export function extractBuiltinLocalModelViews(
       progressPercent,
       verified: live.verified,
       error: live.error ?? null,
-    };
-  });
+    });
+  }
+  return views;
 }
 
 export function isActiveBuiltinPolishModel(

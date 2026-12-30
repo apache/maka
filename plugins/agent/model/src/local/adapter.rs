@@ -24,17 +24,17 @@ use super::qwen3_gguf::{GenerationOptions, GenerationStopReason};
 use super::tokenizer::ChatMessage;
 use super::{LocalModelRuntime, global_runtime};
 use futures_util::future::BoxFuture;
-use maka_agent_facts::model::prompt::{AssistantPart, ContentPart, Message};
+use maka_agent_facts::model::prompt::{AssistantPart, ContentPart, Message, ToolOutput};
+use maka_agent_facts::model::prompt_source::source::{
+    AssistantRecipe, ChargedBuffer, ContentRecipe, JsonSource, MessageRecipe, MessageSource,
+    RecipeSource, SourceBudget, SourceBytes, TextEncoding, TextSource, ToolOutputRecipe,
+};
 use maka_agent_facts::model::{ModelEvent, ModelFinishReason, ModelUsage, TextKind};
 use maka_agent_ports::model::{Context, Error, Lifetime, ProviderAdapter, Request, Session};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_MAX_OUTPUT_TOKENS: usize = 1024;
-const MAX_LOCAL_OUTPUT_TOKENS: usize = 4096;
-
-#[derive(Clone)]
 pub struct Adapter {
     runtime: Arc<LocalModelRuntime>,
 }
@@ -83,8 +83,8 @@ impl Session for LocalSession {
             let max_new_tokens = request
                 .max_output_tokens
                 .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-                .clamp(1, MAX_LOCAL_OUTPUT_TOKENS);
+                .unwrap_or(1024)
+                .clamp(1, 4096);
 
             let disable_thinking = request
                 .provider_options
@@ -102,18 +102,18 @@ impl Session for LocalSession {
             let response_id = format!("local-{}", uuid::Uuid::new_v4());
             let part_id = format!("text-{}", uuid::Uuid::new_v4());
 
+            context.events.progress();
             context
                 .events
                 .emit(
                     ModelEvent::ResponseMetadata {
                         id: Some(response_id),
-                        model: Some(model_id.clone()),
+                        model: Some(model_id),
                         timestamp: None,
                     }
                     .into(),
                 )
                 .await?;
-
             context
                 .events
                 .emit(
@@ -129,10 +129,11 @@ impl Session for LocalSession {
             let (tx, mut rx) = mpsc::channel::<String>(32);
             let gen_cancel = context.cancellation.child_token();
             let _gen_cancel_guard = gen_cancel.clone().drop_guard();
+            let worker_cancel = gen_cancel.clone();
             let gen_handle = tokio::task::spawn_blocking(move || {
                 let model = Arc::clone(lease.model());
                 let result =
-                    model.generate_chat_stream(&messages, &options, &gen_cancel, |delta| {
+                    model.generate_chat_stream(&messages, &options, &worker_cancel, |delta| {
                         tx.blocking_send(delta.to_owned())
                             .map_err(|_| "local stream consumer closed".to_owned())
                     });
@@ -140,12 +141,25 @@ impl Session for LocalSession {
                 result
             });
 
-            while let Some(delta) = rx.recv().await {
+            let mut cancelled = false;
+            loop {
+                let next_delta = tokio::select! {
+                    biased;
+                    _ = context.cancellation.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    item = rx.recv() => item,
+                };
+                let Some(delta) = next_delta else {
+                    break;
+                };
                 if context.cancellation.is_cancelled() {
+                    cancelled = true;
                     break;
                 }
                 context.events.progress();
-                context
+                if let Err(err) = context
                     .events
                     .emit(
                         ModelEvent::PartDelta {
@@ -155,17 +169,33 @@ impl Session for LocalSession {
                         }
                         .into(),
                     )
-                    .await?;
+                    .await
+                {
+                    gen_cancel.cancel();
+                    drop(rx);
+                    let _ = gen_handle.await;
+                    return Err(err);
+                }
             }
 
-            let summary = gen_handle
-                .await
-                .map_err(|err| Error::Adapter(format!("Local inference worker panicked: {err}")))?
-                .map_err(Error::Adapter)?;
+            if cancelled || context.cancellation.is_cancelled() {
+                gen_cancel.cancel();
+            }
+            // Drop the bounded channel receiver BEFORE awaiting the blocking worker
+            // so a full channel can never deadlock `tx.blocking_send` or pin `ActiveModelLease`.
+            drop(rx);
 
-            if summary.stop_reason == GenerationStopReason::Cancelled
-                || context.cancellation.is_cancelled()
-            {
+            let worker_result = gen_handle
+                .await
+                .map_err(|err| Error::Adapter(format!("Local inference worker panicked: {err}")))?;
+
+            if cancelled || context.cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
+            let summary = worker_result.map_err(Error::Adapter)?;
+
+            if summary.stop_reason == GenerationStopReason::Cancelled {
                 return Err(Error::Cancelled);
             }
 
@@ -211,22 +241,183 @@ impl Session for LocalSession {
     }
 }
 
+struct UnboundedBudget;
+
+impl SourceBudget for UnboundedBudget {
+    fn allocate(
+        &self,
+        bytes: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<ChargedBuffer>> + Send + '_>,
+    > {
+        Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; bytes], ())) })
+    }
+}
+
+async fn read_source_bytes(bytes: &SourceBytes) -> Result<Vec<u8>, Error> {
+    match bytes {
+        SourceBytes::Inline(b) => Ok(b.to_vec()),
+        SourceBytes::Source(src) => {
+            let budget: Arc<dyn SourceBudget> = Arc::new(UnboundedBudget);
+            let mut cursor = src.open(budget.clone());
+            let mut out = Vec::new();
+            loop {
+                let buf = budget
+                    .allocate(64 * 1024)
+                    .await
+                    .map_err(|err| Error::Adapter(err.to_string()))?;
+                let read = cursor
+                    .read_chunk(buf)
+                    .await
+                    .map_err(|err| Error::Adapter(err.to_string()))?;
+                if read.bytes_read > 0 {
+                    out.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+                }
+                if read.eof {
+                    break;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+async fn read_text_source(source: &TextSource) -> Result<String, Error> {
+    let raw = read_source_bytes(source.bytes()).await?;
+    match source.encoding() {
+        TextEncoding::Utf8 => String::from_utf8(raw).map_err(|err| Error::Adapter(err.to_string())),
+        TextEncoding::JsonString => {
+            serde_json::from_slice(&raw).map_err(|err| Error::Adapter(err.to_string()))
+        }
+    }
+}
+
+async fn read_json_text(source: &JsonSource) -> Result<String, Error> {
+    let raw = read_source_bytes(source.bytes()).await?;
+    String::from_utf8(raw).map_err(|err| Error::Adapter(err.to_string()))
+}
+
+async fn flatten_content_recipes(
+    source: &Arc<dyn RecipeSource<ContentRecipe>>,
+) -> Result<String, Error> {
+    let mut cursor = source.open(0);
+    let mut buf = String::new();
+    while let Some(recipe) = cursor
+        .next()
+        .await
+        .map_err(|err| Error::Adapter(err.to_string()))?
+    {
+        if let ContentRecipe::Text { text, .. } = recipe {
+            let chunk = read_text_source(&text).await?;
+            if !buf.is_empty() && !chunk.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&chunk);
+        }
+    }
+    Ok(buf)
+}
+
+async fn flatten_tool_output_recipe(output: &ToolOutputRecipe) -> Result<String, Error> {
+    match output {
+        ToolOutputRecipe::Text(t) | ToolOutputRecipe::ErrorText(t) => read_text_source(t).await,
+        ToolOutputRecipe::Json(j) | ToolOutputRecipe::ErrorJson(j) => read_json_text(j).await,
+        ToolOutputRecipe::Content(parts) => flatten_content_recipes(parts).await,
+    }
+}
+
+async fn collect_messages_from_recipes(
+    source: &Arc<dyn MessageSource>,
+) -> Result<Vec<ChatMessage>, Error> {
+    let mut cursor = source.open(0);
+    let mut out = Vec::with_capacity(source.len());
+    while let Some(recipe) = cursor
+        .next()
+        .await
+        .map_err(|err| Error::Adapter(err.to_string()))?
+    {
+        match recipe {
+            MessageRecipe::System { content, .. } => {
+                let text = read_text_source(&content).await?;
+                if !text.trim().is_empty() {
+                    out.push(ChatMessage {
+                        role: "system",
+                        content: text,
+                    });
+                }
+            }
+            MessageRecipe::User { content, .. } => {
+                let text = flatten_content_recipes(&content).await?;
+                if !text.is_empty() {
+                    out.push(ChatMessage {
+                        role: "user",
+                        content: text,
+                    });
+                }
+            }
+            MessageRecipe::Assistant { content, .. } => {
+                let mut part_cursor = content.open(0);
+                let mut buf = String::new();
+                while let Some(part) = part_cursor
+                    .next()
+                    .await
+                    .map_err(|err| Error::Adapter(err.to_string()))?
+                {
+                    if let AssistantRecipe::Text { text, .. } = part {
+                        let chunk = read_text_source(&text).await?;
+                        if !buf.is_empty() && !chunk.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&chunk);
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(ChatMessage {
+                        role: "assistant",
+                        content: buf,
+                    });
+                }
+            }
+            MessageRecipe::Tool { content, .. } => {
+                let mut part_cursor = content.open(0);
+                let mut buf = String::new();
+                while let Some(result) = part_cursor
+                    .next()
+                    .await
+                    .map_err(|err| Error::Adapter(err.to_string()))?
+                {
+                    let name = read_text_source(&result.tool_name).await?;
+                    let body = flatten_tool_output_recipe(&result.output).await?;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[{name}] {body}"));
+                }
+                if !buf.is_empty() {
+                    out.push(ChatMessage {
+                        role: "user",
+                        content: buf,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn collect_chat_messages(
     prompt: &maka_agent_facts::model::prompt_source::Prompt,
 ) -> Result<Vec<ChatMessage>, Error> {
-    let mut out = Vec::new();
-    let mut has_system = false;
+    if let Some(recipes) = prompt.recipes() {
+        return collect_messages_from_recipes(recipes).await;
+    }
 
     let mut cursor = prompt.open();
-    while let Some(message) = cursor
-        .next()
-        .await
-        .map_err(|err| Error::Adapter(format!("Failed reading prompt: {err}")))?
-    {
-        match message {
+    let mut out = Vec::new();
+    while let Some(msg) = cursor.next().await? {
+        match msg {
             Message::System { content, .. } => {
                 if !content.trim().is_empty() {
-                    has_system = true;
                     out.push(ChatMessage {
                         role: "system",
                         content,
@@ -234,15 +425,7 @@ async fn collect_chat_messages(
                 }
             }
             Message::User { content, .. } => {
-                let mut text = String::new();
-                for part in content {
-                    if let ContentPart::Text { text: t, .. } = part {
-                        if !text.is_empty() && !t.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&t);
-                    }
-                }
+                let text = flatten_content_parts(&content);
                 if !text.is_empty() {
                     out.push(ChatMessage {
                         role: "user",
@@ -251,38 +434,56 @@ async fn collect_chat_messages(
                 }
             }
             Message::Assistant { content, .. } => {
-                let mut text = String::new();
+                let mut buf = String::new();
                 for part in content {
-                    if let AssistantPart::Text { text: t, .. } = part {
-                        if !text.is_empty() && !t.is_empty() {
-                            text.push('\n');
+                    if let AssistantPart::Text { text, .. } = part {
+                        if !buf.is_empty() && !text.is_empty() {
+                            buf.push('\n');
                         }
-                        text.push_str(&t);
+                        buf.push_str(&text);
                     }
                 }
-                if !text.is_empty() {
+                if !buf.is_empty() {
                     out.push(ChatMessage {
                         role: "assistant",
-                        content: text,
+                        content: buf,
                     });
                 }
             }
-            Message::Tool { .. } => {}
+            Message::Tool { content, .. } => {
+                let mut buf = String::new();
+                for res in content {
+                    let body = match res.output {
+                        ToolOutput::Text(t) | ToolOutput::ErrorText(t) => t,
+                        ToolOutput::Json(v) | ToolOutput::ErrorJson(v) => v.to_string(),
+                        ToolOutput::Content(parts) => flatten_content_parts(&parts),
+                    };
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("[{}] {body}", res.tool_name));
+                }
+                if !buf.is_empty() {
+                    out.push(ChatMessage {
+                        role: "user",
+                        content: buf,
+                    });
+                }
+            }
         }
     }
-
-    if !has_system
-        && let Some(instructions) = prompt.instructions()
-        && !instructions.trim().is_empty()
-    {
-        out.insert(
-            0,
-            ChatMessage {
-                role: "system",
-                content: instructions.to_owned(),
-            },
-        );
-    }
-
     Ok(out)
+}
+
+fn flatten_content_parts(parts: &[ContentPart]) -> String {
+    let mut buf = String::new();
+    for part in parts {
+        if let ContentPart::Text { text, .. } = part {
+            if !buf.is_empty() && !text.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(text);
+        }
+    }
+    buf
 }

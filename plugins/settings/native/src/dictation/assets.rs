@@ -247,25 +247,13 @@ pub const ORT_WINDOWS_ARM64_LIB_BYTES: u64 = 12_679_728;
 pub const ORT_WINDOWS_ARM64_LIB_SHA256: &str =
     "79281671a386ed1baab9dbdbb09fe55f99577011472e9526cf9d0b468bb6bcc7";
 
-pub const QWEN3_0_6B_Q4KM_ASSET_ID: &str = "qwen3-0.6b-q4km";
-pub const QWEN3_0_6B_Q4KM_RELATIVE_PATH: &str = "llm/qwen3-0.6b-q4km/Qwen3-0.6B-Q4_K_M.gguf";
-pub const QWEN3_0_6B_Q4KM_VERSION: &str = "qwen3-0.6b-q4km-50968a44";
-pub const QWEN3_0_6B_Q4KM_LICENSE: &str = "Apache-2.0";
-/// Pinned Apache-2.0 Qwen3-0.6B Q4_K_M GGUF weights (verified via HuggingFace API + HEAD).
-pub const QWEN3_0_6B_Q4KM_URL: &str = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf";
-pub const QWEN3_0_6B_Q4KM_SHA256: &str =
-    "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a";
-pub const QWEN3_0_6B_Q4KM_BYTES: u64 = 396_705_472;
-
-pub const QWEN3_1_7B_Q4KM_ASSET_ID: &str = "qwen3-1.7b-q4km";
-pub const QWEN3_1_7B_Q4KM_RELATIVE_PATH: &str = "llm/qwen3-1.7b-q4km/Qwen3-1.7B-Q4_K_M.gguf";
-pub const QWEN3_1_7B_Q4KM_VERSION: &str = "qwen3-1.7b-q4km-d7f544ee";
-pub const QWEN3_1_7B_Q4KM_LICENSE: &str = "Apache-2.0";
-/// Pinned Apache-2.0 Qwen3-1.7B Q4_K_M GGUF weights (verified via HuggingFace API + HEAD).
-pub const QWEN3_1_7B_Q4KM_URL: &str = "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf";
-pub const QWEN3_1_7B_Q4KM_SHA256: &str =
-    "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897";
-pub const QWEN3_1_7B_Q4KM_BYTES: u64 = 1_107_409_472;
+// Re-exported from the single source of truth in `maka_providers::builtin_local`.
+pub const QWEN3_0_6B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+pub const QWEN3_0_6B_Q4KM_RELATIVE_PATH: &str =
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[0].relative_path;
+pub const QWEN3_1_7B_Q4KM_ASSET_ID: &str = maka_providers::builtin_local::QWEN3_1_7B_MODEL_ID;
+pub const QWEN3_1_7B_Q4KM_RELATIVE_PATH: &str =
+    maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1].relative_path;
 
 pub const STAGING_DIR_NAME: &str = ".staging";
 pub const MAX_ASSET_ID_CHARS: usize = 64;
@@ -303,8 +291,6 @@ pub enum LocalModelModality {
     Asr,
     /// General-purpose & post-processing local language models (Qwen3 GGUF).
     Llm,
-    /// Reserved extension point for on-device text-to-speech models.
-    Tts,
 }
 
 impl LocalModelModality {
@@ -312,7 +298,6 @@ impl LocalModelModality {
         match self {
             Self::Asr => "asr",
             Self::Llm => "llm",
-            Self::Tts => "tts",
         }
     }
 }
@@ -329,8 +314,6 @@ pub enum VoiceAssetKind {
     AsrModel,
     /// Built-in local causal language model weights (Pure-Rust Candle GGUF).
     LlmModel,
-    /// Reserved category for future on-device text-to-speech model weights.
-    TtsModel,
 }
 
 impl VoiceAssetKind {
@@ -339,7 +322,6 @@ impl VoiceAssetKind {
         match self {
             Self::AsrModel => Some(LocalModelModality::Asr),
             Self::LlmModel => Some(LocalModelModality::Llm),
-            Self::TtsModel => Some(LocalModelModality::Tts),
             Self::VadModel | Self::OnnxRuntime => None,
         }
     }
@@ -350,7 +332,6 @@ impl VoiceAssetKind {
             Self::OnnxRuntime => "onnx_runtime",
             Self::AsrModel => "asr_model",
             Self::LlmModel => "llm_model",
-            Self::TtsModel => "tts_model",
         }
     }
 }
@@ -449,51 +430,11 @@ pub fn current_onnxruntime_dylib_filename() -> &'static str {
         .unwrap_or("libonnxruntime.so")
 }
 
-/// Resolve Maka's default application data directory for on-demand voice assets.
+/// Resolve Maka's default application data directory for unified local voice & LLM assets.
 ///
-/// Honors `MAKA_VOICE_ASSETS_DIR` when explicitly set; otherwise resolves under
-/// the OS standard application data directory (`~/Library/Application Support/Maka/voice-assets`,
-/// `$XDG_DATA_HOME/maka/voice-assets`, or `%LOCALAPPDATA%\Maka\voice-assets`).
+/// Delegates to the single source of truth in `maka_providers::builtin_local`.
 pub fn default_voice_assets_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("MAKA_VOICE_ASSETS_DIR")
-        && !override_dir.is_empty()
-    {
-        return Some(PathBuf::from(override_dir));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Maka")
-                .join("voice-assets")
-        })
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|dir| PathBuf::from(dir).join("Maka").join("voice-assets"))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("maka").join("voice-assets"));
-        }
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("maka")
-                .join("voice-assets")
-        })
-    }
+    maka_providers::builtin_local::default_local_models_root_dir()
 }
 
 /// Archive container format for assets extracted from official upstream releases.
@@ -888,38 +829,33 @@ impl VoiceAssetSpec {
         }
     }
 
-    /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
-    pub fn qwen3_0_6b_q4km() -> Self {
+    /// Build a local LLM asset spec from the single source of truth in `maka_providers::builtin_local`.
+    pub fn from_builtin_local_entry(
+        entry: &maka_providers::builtin_local::BuiltinLocalModelEntry,
+    ) -> Self {
         Self {
-            id: QWEN3_0_6B_Q4KM_ASSET_ID.into(),
+            id: entry.id.into(),
             kind: VoiceAssetKind::LlmModel,
-            display_name: "Qwen3 0.6B (Fast)".into(),
-            version: QWEN3_0_6B_Q4KM_VERSION.into(),
-            license: QWEN3_0_6B_Q4KM_LICENSE.into(),
-            relative_path: QWEN3_0_6B_Q4KM_RELATIVE_PATH.into(),
-            download_url: QWEN3_0_6B_Q4KM_URL.into(),
-            sha256: QWEN3_0_6B_Q4KM_SHA256.into(),
-            expected_bytes: QWEN3_0_6B_Q4KM_BYTES,
+            display_name: entry.display_name.into(),
+            version: entry.version.into(),
+            license: entry.license.into(),
+            relative_path: entry.relative_path.into(),
+            download_url: entry.download_url.into(),
+            sha256: entry.sha256.into(),
+            expected_bytes: entry.expected_bytes,
             platform: None,
             archive_extract: None,
         }
     }
 
+    /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
+    pub fn qwen3_0_6b_q4km() -> Self {
+        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[0])
+    }
+
     /// Curated built-in Apache-2.0 Qwen3-1.7B Q4_K_M GGUF model (Balanced tier).
     pub fn qwen3_1_7b_q4km() -> Self {
-        Self {
-            id: QWEN3_1_7B_Q4KM_ASSET_ID.into(),
-            kind: VoiceAssetKind::LlmModel,
-            display_name: "Qwen3 1.7B (Balanced)".into(),
-            version: QWEN3_1_7B_Q4KM_VERSION.into(),
-            license: QWEN3_1_7B_Q4KM_LICENSE.into(),
-            relative_path: QWEN3_1_7B_Q4KM_RELATIVE_PATH.into(),
-            download_url: QWEN3_1_7B_Q4KM_URL.into(),
-            sha256: QWEN3_1_7B_Q4KM_SHA256.into(),
-            expected_bytes: QWEN3_1_7B_Q4KM_BYTES,
-            platform: None,
-            archive_extract: None,
-        }
+        Self::from_builtin_local_entry(&maka_providers::builtin_local::BUILTIN_LOCAL_MODELS[1])
     }
 
     /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
@@ -1220,8 +1156,6 @@ pub struct VoiceAssetsDiskUsage {
     pub total_bytes: u64,
     pub installed_bytes: u64,
     pub staging_bytes: u64,
-    #[serde(default)]
-    pub modality_bytes: BTreeMap<LocalModelModality, u64>,
     pub assets: Vec<InstalledAssetUsage>,
 }
 
@@ -2338,15 +2272,10 @@ impl VoiceAssetManager {
     pub fn disk_usage(&self) -> Result<VoiceAssetsDiskUsage, AssetError> {
         let mut assets = Vec::new();
         let mut installed_bytes = 0u64;
-        let mut modality_bytes: BTreeMap<LocalModelModality, u64> = BTreeMap::new();
         for spec in self.catalog.list() {
             if let Some(path) = self.installed_path(&spec.id)? {
                 let size_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
                 installed_bytes = installed_bytes.saturating_add(size_bytes);
-                if let Some(modality) = spec.kind.modality() {
-                    let entry = modality_bytes.entry(modality).or_insert(0);
-                    *entry = entry.saturating_add(size_bytes);
-                }
                 assets.push(InstalledAssetUsage {
                     asset_id: spec.id.clone(),
                     kind: spec.kind,
@@ -2379,8 +2308,6 @@ impl VoiceAssetManager {
                 && meta.is_file()
             {
                 installed_bytes = installed_bytes.saturating_add(meta.len());
-                let entry = modality_bytes.entry(LocalModelModality::Asr).or_insert(0);
-                *entry = entry.saturating_add(meta.len());
             }
             if let Ok(sha_path) = ensure_descendant_without_symlinks(
                 &canonical_root,
@@ -2418,7 +2345,6 @@ impl VoiceAssetManager {
             total_bytes: installed_bytes.saturating_add(staging_bytes),
             installed_bytes,
             staging_bytes,
-            modality_bytes,
             assets,
         })
     }
@@ -4573,11 +4499,6 @@ mod tests {
             assert!(spec.download_url.starts_with("https://huggingface.co/"));
         }
 
-        // TTS extension point is cleanly represented with zero regressions to ASR
-        assert_eq!(
-            VoiceAssetKind::TtsModel.modality(),
-            Some(LocalModelModality::Tts)
-        );
         assert_eq!(
             VoiceAssetKind::AsrModel.modality(),
             Some(LocalModelModality::Asr)
@@ -4585,7 +4506,7 @@ mod tests {
         assert_eq!(VoiceAssetKind::VadModel.modality(), None);
         assert!(!catalog.by_modality(LocalModelModality::Asr).is_empty());
 
-        // Verify per-modality disk usage breakdown
+        // Verify disk usage tracks both LLM and ASR assets together
         let root = TempDir::new().unwrap();
         let llm_path = root.path().join(QWEN3_0_6B_Q4KM_RELATIVE_PATH);
         fs::create_dir_all(llm_path.parent().unwrap()).unwrap();
@@ -4600,14 +4521,7 @@ mod tests {
             maka_network::Policy::default(),
         );
         let usage = manager.disk_usage().unwrap();
-        assert_eq!(
-            usage.modality_bytes.get(&LocalModelModality::Llm),
-            Some(&2048)
-        );
-        assert_eq!(
-            usage.modality_bytes.get(&LocalModelModality::Asr),
-            Some(&512)
-        );
         assert_eq!(usage.installed_bytes, 2560);
+        assert_eq!(usage.assets.len(), 2);
     }
 }

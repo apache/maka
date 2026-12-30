@@ -5434,7 +5434,6 @@
   "Open-weight Apache-2.0 models run privately on this device on CPU (slower than Metal GPU). Downloaded models work for offline dictation polishing and regular chats.": "오픈 웨이트 Apache-2.0 모델이 이 기기의 CPU에서 비공개 실행됩니다(Metal GPU보다 느림). 다운로드한 모델은 오프라인 받아쓰기 다듬기와 일반 채팅에 사용할 수 있습니다.",
   "Fast offline dictation polish and lightweight tasks": "빠른 오프라인 받아쓰기 다듬기 및 경량 작업",
   "Higher-quality offline polishing and general local chat": "고품질 오프라인 다듬기 및 일반 로컬 채팅",
-  "{note} · Downloading {percent}% ({downloaded} / {total})": "{note} · 다운로드 중 {percent}% ({downloaded} / {total})",
   "{note} · {meta} · Installed": "{note} · {meta} · 설치됨",
   "{note} · {meta} · Verification failed": "{note} · {meta} · 검증 실패",
   "Dictation polish": "받아쓰기 다듬기",
@@ -5442,5 +5441,9 @@
   "Built-in local model connection is not ready yet. Try again.": "내장 로컬 모델 연결이 아직 준비되지 않았습니다. 다시 시도하세요.",
   "Could not set built-in local model for dictation polishing.": "내장 로컬 모델을 받아쓰기 다듬기용으로 설정할 수 없습니다.",
   "Audio and transcript polishing both run locally on this device. Nothing leaves your machine.": "음성 인식과 텍스트 다듬기가 모두 이 기기에서 로컬로 실행됩니다. 외부로 데이터가 전송되지 않습니다.",
-  "Download": "다운로드"
+  "Download": "다운로드",
+  "Loading local models…": "로컬 모델 불러오는 중…",
+  "Open-weight Apache-2.0 models run privately on this device for offline dictation polishing and regular chats.": "오픈 웨이트 Apache-2.0 모델이 이 기기에서 비공개로 실행되어 오프라인 받아쓰기 다듬기와 일반 대화에 사용할 수 있습니다.",
+  "Downloading {percent}% ({downloaded} / {total})": "다운로드 중 {percent}% ({downloaded} / {total})",
+  "Remove {size}?": "{size}를 삭제할까요?"
 }
