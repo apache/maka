@@ -40,6 +40,14 @@ Cap the store when disk is tight:
 ~/.forge/bin/forge store gc --max-size 2G
 ```
 
+The embedded NSH Web build normally targets `third-party/nsh/target` (about 7 GB with debug info). To share it across worktrees, point it at one absolute directory before building:
+
+```sh
+export MAKA_NSH_TARGET_DIR="$HOME/.cache/maka-nsh-target"
+```
+
+`MAKA_NSH_TARGET_DIR` cannot be combined with `NSH_BIN`; leave it unset to keep the default per-checkout target directory.
+
 ## Dependency and notice inventories
 
 After changing Cargo or bundled JavaScript dependencies, regenerate and verify the license inventories:
@@ -63,7 +71,7 @@ node scripts/ci.mjs plan --base origin/main
 node scripts/ci.mjs run bridge
 ```
 
-Pull requests run the fast `test` gate (`node scripts/ci.mjs check pr`). Pushes to `main` trace reverse Cargo dependencies plus declared runtime assets (`skills/`, product bundles, helper binaries) with full root coverage, and a daily schedule runs the full suite matrix. The root build job produces a single `cargo nextest` archive (including embedded runtime assets) that downstream OS test runners partition and execute. CI publishes the shared Forge store (`~/.forge/store` and `native-cache`, trimmed to 2 GB before each save) instead of a full `target/` cache; only trusted pushes on producer workers publish it.
+Pull requests run the fast `test` gate (`node scripts/ci.mjs check pr`). Pushes to `main` trace reverse Cargo dependencies plus declared runtime assets (`skills/`, product bundles, helper binaries) with full root coverage, and a daily schedule runs the full suite matrix. The root build job produces a single `cargo nextest` archive (including embedded runtime assets) that downstream OS test runners partition and execute. CI publishes the shared Forge store (`~/.forge/store` and `native-cache`, trimmed to 2 GB before each save) and the nested NSH Web target directories instead of a full `target/` cache; only trusted pushes on producer workers publish them.
 
 ## Benchmarks
 

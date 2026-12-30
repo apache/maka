@@ -40,6 +40,14 @@
 ~/.forge/bin/forge store gc --max-size 2G
 ```
 
+内嵌 NSH Web 构建默认写入 `third-party/nsh/target`（含调试信息时约 7 GB）。如需跨 worktree 共享，可在构建前指定一个绝对路径：
+
+```sh
+export MAKA_NSH_TARGET_DIR="$HOME/.cache/maka-nsh-target"
+```
+
+`MAKA_NSH_TARGET_DIR` 不能与 `NSH_BIN` 同时使用；不设置时仍使用每个 checkout 默认的 target 目录。
+
 ## 依赖与许可证清单
 
 增删改 Cargo 依赖或前端打包依赖后，重新生成并校验许可证与 Notice 清单：
@@ -63,7 +71,7 @@ node scripts/ci.mjs plan --base origin/main
 node scripts/ci.mjs run bridge
 ```
 
-PR 仅运行轻量 `test` 门禁（`node scripts/ci.mjs check pr`）；合入 `main` 后按 Cargo 反向依赖图与声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）执行全量 root 验证，并由每日定时任务跑全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。CI 改为发布共享 Forge store（`~/.forge/store` 与 `native-cache`，保存前裁剪到 2 GB），而不是完整 `target/` 缓存；仅受信任的 push 由生产者 worker 发布。
+PR 仅运行轻量 `test` 门禁（`node scripts/ci.mjs check pr`）；合入 `main` 后按 Cargo 反向依赖图与声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）执行全量 root 验证，并由每日定时任务跑全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。CI 改为发布共享 Forge store（`~/.forge/store` 与 `native-cache`，保存前裁剪到 2 GB）以及嵌套 NSH Web 的构建目录，而不是完整 `target/` 缓存；仅受信任的 push 由生产者 worker 发布。
 
 ## 性能基准测试
 
