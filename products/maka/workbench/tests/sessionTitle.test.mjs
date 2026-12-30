@@ -112,6 +112,13 @@ test('session title summaries recognize system wrappers and bound long titles', 
     ),
     'System prompt',
   );
+  assert.equal(
+    sessionTitleSummary(
+      'You are running as a service and the database cannot see the home directory',
+      labels,
+    ),
+    'You are running as a service and the database cannot see the home directory',
+  );
   const long = sessionTitleSummary('a'.repeat(90), labels);
   assert.equal(Array.from(long).length, 80);
   assert.equal(long.endsWith('…'), true);

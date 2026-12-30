@@ -99,7 +99,7 @@ function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
   if (/^<(?:environment_context|app-context)\b/i.test(normalized)) return labels.context;
   if (/^<user_instructions\b/i.test(normalized)) return labels.instructions;
   if (
-    /^You are (?:Codex|Claude|ChatGPT|Gemini|an? (?:AI )?(?:assistant|agent)|running as)/i.test(
+    /^You are (?:Codex|Claude|ChatGPT|Gemini|an? (?:AI )?(?:assistant|agent))\b/i.test(
       normalized,
     ) &&
     normalized.length > 60
