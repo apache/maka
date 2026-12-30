@@ -32,9 +32,13 @@ import {
   createVoiceAssetsController,
   summarizeVoiceAssetGroup,
   hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
   selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
@@ -2227,5 +2231,63 @@ test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsuppor
   assert.deepEqual(resolveRecordingTarget(unsupportedStatus, false), {
     kind: 'blocked',
     messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+  });
+});
+
+test('Whisper Small INT8 tier helpers resolve model ID, bundle states, and ONNX runtime classification', () => {
+  assert.equal(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID, 'whisper-small-int8');
+  assert.equal(WHISPER_BASE_BUNDLE_IDS.length, 3);
+  assert.equal(WHISPER_SMALL_BUNDLE_IDS.length, 3);
+  assert.equal(isOnnxWhisperModelId(null), true);
+  assert.equal(isOnnxWhisperModelId('whisper-base-int8'), true);
+  assert.equal(isOnnxWhisperModelId(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID), true);
+  assert.equal(isOnnxWhisperModelId(QWEN3_ASR_LOCAL_VOICE_MODEL_ID), false);
+  assert.equal(
+    selectedLocalVoiceModelId({
+      kind: 'local_native',
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+    }),
+    'whisper-small-int8',
+  );
+
+  const smallAssets = WHISPER_SMALL_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'openai-whisper-small-int8-8f3c18b3',
+    license: 'MIT',
+    expectedBytes: 1000,
+    installedBytes: idx < 2 ? 1000 : 0,
+    downloadedBytes: idx < 2 ? 1000 : 0,
+    state: idx < 2 ? 'installed' : 'not_installed',
+    verified: idx < 2,
+    error: null,
+  }));
+  const partial = summarizeVoiceAssetGroup(smallAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 2000);
+
+  const readyStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-small-int8',
   });
 });
