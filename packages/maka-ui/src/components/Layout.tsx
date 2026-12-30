@@ -21,7 +21,7 @@ import { Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
-import { resolveListRowDangerRecipe } from './recipes.ts';
+import { resolveButtonRecipe, resolveListRowDangerRecipe } from './recipes.ts';
 import { Surface } from './Surface.tsx';
 
 export type DividerProps = {
@@ -164,7 +164,18 @@ export type ListRowProps = {
 export function ListRow(props: ListRowProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const isDanger = () => props.tone === 'danger';
-  const dangerColor = () => resolveListRowDangerRecipe(theme()).foregroundColor;
+  const dangerColor = () =>
+    props.onPress !== undefined
+      ? resolveButtonRecipe(theme(), {
+          emphasis: 'subtle',
+          tone: 'danger',
+          selected: props.selected,
+          disabled: props.disabled,
+        }).foregroundColor
+      : resolveListRowDangerRecipe(theme(), {
+          selected: props.selected,
+          disabled: props.disabled,
+        }).foregroundColor;
   const titleSize = () => theme().typography.fontSizes.body;
   const subSize = () => theme().typography.fontSizes.small;
 

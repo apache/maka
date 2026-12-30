@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use nsh_core::{
     Size,
@@ -47,7 +50,7 @@ fn start_maka_ui_fixture() -> nsh_testing::Headless {
         ..Default::default()
     })
     .unwrap();
-    let config = nsh_engine::EngineConfig {
+    let mut config = nsh_engine::EngineConfig {
         viewport: Size::new(px(900.0), px(900.0)),
         environment: Environment {
             os: Os::MacOs,
@@ -57,6 +60,7 @@ fn start_maka_ui_fixture() -> nsh_testing::Headless {
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     };
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
     nsh_testing::Headless::start(config).unwrap()
 }
 
@@ -98,11 +102,61 @@ fn nested_maka_ui_provider_overrides_outer_runtime_during_setup_and_in_browser_t
         "Select trigger must not request unregistered 'chevronDown'"
     );
 
-    // Clicking Switch label toggles Switch state.
+    // Clicking Switch label toggles Switch state and translates the thumb +16pt (LTR).
     assert!(app.shows("off"));
+    app.press("id:switch-thumb-marker").unwrap();
+    let ltr_before: i32 = app
+        .screen()
+        .match_texts("id:ltr-thumb-x")
+        .unwrap()
+        .into_iter()
+        .next()
+        .and_then(|s| s.strip_prefix("ltrX:").and_then(|n| n.parse().ok()))
+        .expect("LTR thumb pageX before toggle should be recorded");
     app.press("Toggle me").unwrap();
     app.wait_for("on").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
     assert!(app.shows("on"));
+    app.press("id:switch-thumb-marker").unwrap();
+    let ltr_after: i32 = app
+        .screen()
+        .match_texts("id:ltr-thumb-x")
+        .unwrap()
+        .into_iter()
+        .next()
+        .and_then(|s| s.strip_prefix("ltrX:").and_then(|n| n.parse().ok()))
+        .expect("LTR thumb pageX after toggle should be recorded");
+    assert_eq!(
+        ltr_after - ltr_before,
+        16,
+        "expected LTR Switch thumb to translate +16pt on check (before={ltr_before}, after={ltr_after})"
+    );
+
+    // RTL + reducedMotion Switch translates -16pt immediately without waiting for animation.
+    app.press("id:rtl-switch-thumb-marker").unwrap();
+    let rtl_before: i32 = app
+        .screen()
+        .match_texts("id:rtl-thumb-x")
+        .unwrap()
+        .into_iter()
+        .next()
+        .and_then(|s| s.strip_prefix("rtlX:").and_then(|n| n.parse().ok()))
+        .expect("RTL thumb pageX before toggle should be recorded");
+    app.press("RTL toggle").unwrap();
+    app.press("id:rtl-switch-thumb-marker").unwrap();
+    let rtl_after: i32 = app
+        .screen()
+        .match_texts("id:rtl-thumb-x")
+        .unwrap()
+        .into_iter()
+        .next()
+        .and_then(|s| s.strip_prefix("rtlX:").and_then(|n| n.parse().ok()))
+        .expect("RTL thumb pageX after toggle should be recorded");
+    assert_eq!(
+        rtl_after - rtl_before,
+        -16,
+        "expected RTL reducedMotion Switch thumb to translate -16pt immediately (before={rtl_before}, after={rtl_after})"
+    );
 
     // Clicking TextField clear button invokes both onChange and onChangeEvent.
     assert!(app.shows("hello|0"));
@@ -110,8 +164,28 @@ fn nested_maka_ui_provider_overrides_outer_runtime_during_setup_and_in_browser_t
     app.wait_for("|1").unwrap();
     assert!(app.shows("|1"));
 
-    // EmptyState action opens ModalDialog cleanly (respecting reducedMotion + animation="none").
+    // EmptyState action opens ModalDialog, keeps it mounted during <Presence> exit, then unmounts.
+    assert!(app.shows("closed:0"));
     app.press("role:button[Open modal]").unwrap();
     app.wait_for("Dialog body").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
     assert!(app.shows("Dialog body"));
+
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(75)).unwrap();
+    assert!(
+        app.shows("Dialog body"),
+        "ModalDialog should stay mounted mid-exit while <Presence> plays endingStyle"
+    );
+    assert!(app.shows("closed:0"));
+
+    app.run_for(Duration::from_millis(125)).unwrap();
+    assert!(
+        !app.shows("Dialog body"),
+        "ModalDialog should unmount after <Presence> exit completes"
+    );
+    assert!(
+        app.shows("closed:1"),
+        "ModalDialog onClose should fire once <Presence> exit finishes"
+    );
 }

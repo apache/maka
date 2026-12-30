@@ -278,15 +278,47 @@ test('Switch unchecked/checked, ListRow danger, MenuItem destructive, TextField 
     for (const bg of [
       theme.surfaces.panel.background,
       theme.surfaces.group.background,
+      theme.surfaces.sheet.background,
       theme.surfaces.group.states.selected,
       theme.surfaces.group.states.hover,
       theme.surfaces.group.states.press,
+      compositeOver(
+        resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).hoverBackgroundColor,
+        theme.surfaces.group.background,
+      ),
+      compositeOver(
+        resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).pressBackgroundColor,
+        theme.surfaces.group.background,
+      ),
     ]) {
       const ratio = contrast(listDanger, bg);
       assert.ok(
         ratio >= minRatio,
         `${label} ListRow danger below ${minRatio}: ${ratio.toFixed(2)}`,
       );
+    }
+    assert.equal(
+      listDanger,
+      resolveButtonRecipe(theme, { emphasis: 'subtle', tone: 'danger' }).foregroundColor,
+      `${label} ListRow danger must stay in sync with hosting subtle danger Button`,
+    );
+
+    // Callout: verify textColor, titleColor, and detailColor against the real tinted bg across all 360 combos.
+    for (const surface of ['panel', 'canvas']) {
+      for (const tone of ['info', 'warning', 'danger', 'success', 'neutral']) {
+        const callout = resolveCalloutRecipe(theme, { tone, surface });
+        for (const [role, fg] of [
+          ['textColor', callout.textColor],
+          ['titleColor', callout.titleColor],
+          ['detailColor', callout.detailColor],
+        ]) {
+          const ratio = contrast(fg, callout.backgroundColor);
+          assert.ok(
+            ratio >= minRatio,
+            `${label} Callout(${surface}/${tone}) ${role} below ${minRatio}: ${ratio.toFixed(2)}`,
+          );
+        }
+      }
     }
 
     const menuDanger = resolveMenuItemRecipe(theme, { destructive: true });
@@ -333,6 +365,29 @@ test('Switch unchecked/checked, ListRow danger, MenuItem destructive, TextField 
         }
       }
     }
+  }
+});
+
+test('Switch recipe translates thumb on toggle for LTR, RTL, and reducedMotion', () => {
+  const std = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { reducedMotion: false },
+  });
+  const reduced = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { reducedMotion: true },
+  });
+
+  for (const theme of [std, reduced]) {
+    const off = resolveSwitchRecipe(theme, { checked: false, rtl: false });
+    const onLtr = resolveSwitchRecipe(theme, { checked: true, rtl: false });
+    const onRtl = resolveSwitchRecipe(theme, { checked: true, rtl: true });
+    assert.equal(off.thumbTranslateX, 0);
+    assert.equal(onLtr.thumbTranslateX, 16);
+    assert.equal(onRtl.thumbTranslateX, -16);
+    assert.notEqual(off.thumbTranslateX, onLtr.thumbTranslateX);
   }
 });
 

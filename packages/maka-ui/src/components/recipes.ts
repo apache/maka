@@ -416,6 +416,8 @@ export function resolveButtonRecipe(
         : surface === 'canvas'
           ? surfaceRecipe.states.press
           : theme.states.press;
+    const sheetBg =
+      surface === 'canvas' ? surfaceRecipe.background : theme.surfaces.sheet.background;
     const fg =
       terminal && disabled
         ? c.muted
@@ -425,7 +427,10 @@ export function resolveButtonRecipe(
               [
                 restBg,
                 groupBg,
+                sheetBg,
                 resolveOpaqueLayer(selectedBg, groupBg),
+                resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
+                resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg),
                 resolveOpaqueLayer(hoverBg, restBg),
                 resolveOpaqueLayer(pressBg, restBg),
                 resolveOpaqueLayer(hoverBg, groupBg),
@@ -874,20 +879,25 @@ export type SwitchRecipe = {
   thumbSize: number;
   thumbRadius: number;
   thumbBackgroundColor: string;
+  /** Horizontal thumb offset in points (0 unchecked, +/-travel checked for LTR/RTL). */
+  thumbTranslateX: number;
 };
 
 /**
- * Resolves `Switch` geometry and contrast-verified track/thumb colors.
+ * Resolves `Switch` geometry, thumb displacement, and contrast-verified track/thumb colors.
  * Guarantees >= 3.0:1 non-text contrast (WCAG 1.4.11) between thumb and track in both
  * checked and unchecked states across all light and dark Looks.
  */
 export function resolveSwitchRecipe(
   theme: ResolvedTheme,
-  options: { checked: boolean; disabled?: boolean },
+  options: { checked: boolean; disabled?: boolean; rtl?: boolean },
 ): SwitchRecipe {
+  const trackWidth = 32;
   const trackHeight = 16;
   const trackPadding = 3;
   const thumbSize = trackHeight - trackPadding * 2;
+  const travel = trackWidth - trackPadding * 2 - thumbSize;
+  const thumbTranslateX = options.checked ? (options.rtl ? -travel : travel) : 0;
   const c = theme.colors;
   const panelBg = theme.surfaces.panel.background;
   const groupBg = theme.surfaces.group.background;
@@ -898,7 +908,7 @@ export function resolveSwitchRecipe(
         ? c.onAccent
         : resolveOnSolidColor(c.accent, theme).foreground;
     return {
-      trackWidth: 32,
+      trackWidth,
       trackHeight,
       trackPadding,
       trackRadius: capsuleRadius(trackHeight),
@@ -911,6 +921,7 @@ export function resolveSwitchRecipe(
         capsuleRadius(thumbSize),
       ),
       thumbBackgroundColor: thumbColor,
+      thumbTranslateX,
     };
   }
 
@@ -934,7 +945,7 @@ export function resolveSwitchRecipe(
   );
 
   return {
-    trackWidth: 32,
+    trackWidth,
     trackHeight,
     trackPadding,
     trackRadius: capsuleRadius(trackHeight),
@@ -947,6 +958,7 @@ export function resolveSwitchRecipe(
       capsuleRadius(thumbSize),
     ),
     thumbBackgroundColor: thumbColor,
+    thumbTranslateX,
   };
 }
 
@@ -954,24 +966,22 @@ export type ListRowDangerRecipe = {
   foregroundColor: string;
 };
 
-/** Solves danger text/icon color for `ListRow` across panel, group, selected, hover, and press states. */
-export function resolveListRowDangerRecipe(theme: ResolvedTheme): ListRowDangerRecipe {
-  const group = theme.surfaces.group;
-  const panel = theme.surfaces.panel;
-  const fg = resolveReadableToneAcross(
-    theme.colors.danger,
-    [
-      panel.background,
-      group.background,
-      group.states.selected,
-      group.states.hover,
-      group.states.press,
-      resolveOpaqueLayer(theme.states.quiet, panel.background),
-      resolveOpaqueLayer(theme.states.press, panel.background),
-    ],
-    theme,
-  );
-  return { foregroundColor: fg };
+/**
+ * Resolves danger text/icon color for `ListRow` and sheet-hosted error titles by delegating
+ * directly to the hosting `Button(emphasis="subtle", tone="danger")` recipe so static and
+ * interactive rows share a single contrast-verified derivation across panel, group, and sheet.
+ */
+export function resolveListRowDangerRecipe(
+  theme: ResolvedTheme,
+  options: { selected?: boolean; disabled?: boolean } = {},
+): ListRowDangerRecipe {
+  const button = resolveButtonRecipe(theme, {
+    emphasis: 'subtle',
+    tone: 'danger',
+    selected: options.selected,
+    disabled: options.disabled,
+  });
+  return { foregroundColor: button.foregroundColor };
 }
 
 export type MenuItemRecipe = {
@@ -1082,8 +1092,16 @@ export function resolveCalloutRecipe(
           highContrast: theme.highContrast,
         });
   const textColor = tone === 'neutral' ? hostSurface.foregrounds.text : readableAccent;
-  const titleColor = hostSurface.foregrounds.text;
-  const detailColor = hostSurface.foregrounds.muted;
+  const titleColor = resolveReadableToneAcross(
+    hostSurface.foregrounds.text,
+    [bg, hostSurface.background],
+    { dark: bgDark, highContrast: theme.highContrast },
+  );
+  const detailColor = resolveReadableToneAcross(
+    hostSurface.foregrounds.muted,
+    [bg, hostSurface.background],
+    { dark: bgDark, highContrast: theme.highContrast },
+  );
 
   return {
     backgroundColor: bg,

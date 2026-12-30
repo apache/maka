@@ -22,7 +22,9 @@ import {
   effect,
   keyboardFrame,
   safeArea,
+  signal,
   Text,
+  untracked,
   View,
   type JSX,
   type ViewStyle,
@@ -149,9 +151,25 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
   const open = () => props.open !== false;
   const dismissOnBackdrop = () => Boolean(props.dismissOnBackdrop);
   const animated = () => !theme().terminal && !theme().reducedMotion;
+  const phase = signal<'open' | 'closing' | 'closed'>(open() ? 'open' : 'closed');
 
   effect(() => {
-    if (!open()) return;
+    if (open()) {
+      phase.set('open');
+      return;
+    }
+    if (untracked(phase) === 'open') {
+      if (animated()) {
+        phase.set('closing');
+      } else {
+        phase.set('closed');
+        props.onClose?.();
+      }
+    }
+  });
+
+  effect(() => {
+    if (phase() === 'closed') return;
     const release = overlays.trackModalSurface();
     cleanup(release);
   });
@@ -166,17 +184,25 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
     });
 
   const handleCancel = ({ reason }: { reason: DialogChangeReason }) => {
+    if (untracked(phase) !== 'open') return;
     if (!dismissOnBackdrop() && reason === 'backdropPress') return;
     props.onCancel();
   };
 
+  const backdropFill: ViewStyle = {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  };
+
   return (
-    <If when={open()}>
+    <If when={phase() !== 'closed'}>
       <BaseDialog
         open
         animation="none"
         testID={props.testID}
-        backdropTestID={props.backdropTestID}
         role={props.role ?? 'dialog'}
         accessibilityLabel={props.accessibilityLabel ?? props.title}
         accessibilityDescription={props.accessibilityDescription ?? props.description}
@@ -185,9 +211,7 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
         closeOnBackdropPress={false}
         closeOnSwipe={false}
         onOpen={props.onOpen}
-        onClose={props.onClose}
         onCancel={handleCancel}
-        backdropStyle={{ backgroundColor: theme().colors.scrim }}
         style={{
           flex: 1,
           justifyContent: 'center',
@@ -200,7 +224,43 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
         }}
       >
         <Presence
-          when={open()}
+          when={phase() === 'open'}
+          startingStyle={animated() ? { opacity: 0 } : undefined}
+          endingStyle={
+            animated()
+              ? {
+                  opacity: 0,
+                  transition: `opacity ${theme().motion.overlayExit}ms ${theme().motion.easeExit}`,
+                }
+              : undefined
+          }
+          style={{
+            ...backdropFill,
+            ...(animated()
+              ? {
+                  transition:
+                    phase() === 'open'
+                      ? `opacity ${theme().motion.overlayEnter}ms ${theme().motion.ease}`
+                      : `opacity ${theme().motion.overlayExit}ms ${theme().motion.easeExit}`,
+                }
+              : {}),
+            ...(phase() === 'open' ? {} : { pointerEvents: 'none' }),
+          }}
+        >
+          <View
+            testID={props.backdropTestID}
+            style={{
+              ...backdropFill,
+              backgroundColor: theme().colors.scrim,
+              ...(phase() === 'open' ? {} : { pointerEvents: 'none' }),
+            }}
+            focusable={false}
+            accessibilityElementsHidden
+            onPress={() => handleCancel({ reason: 'backdropPress' })}
+          />
+        </Presence>
+        <Presence
+          when={phase() === 'open'}
           startingStyle={animated() ? { opacity: 0, scale: theme().motion.scaleModal } : undefined}
           endingStyle={
             animated()
@@ -211,6 +271,12 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
                 }
               : undefined
           }
+          onClose={() => {
+            if (untracked(phase) === 'closing') {
+              phase.set('closed');
+              props.onClose?.();
+            }
+          }}
           style={[
             {
               width: '100%',
@@ -226,9 +292,13 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
               ...(cardSurface().boxShadow ? { boxShadow: cardSurface().boxShadow } : {}),
               ...(animated()
                 ? {
-                    transition: `opacity ${theme().motion.overlayEnter}ms ${theme().motion.ease}, transform ${theme().motion.overlayEnter}ms ${theme().motion.ease}`,
+                    transition:
+                      phase() === 'open'
+                        ? `opacity ${theme().motion.overlayEnter}ms ${theme().motion.ease}, transform ${theme().motion.overlayEnter}ms ${theme().motion.ease}`
+                        : `opacity ${theme().motion.overlayExit}ms ${theme().motion.easeExit}, transform ${theme().motion.overlayExit}ms ${theme().motion.easeExit}`,
                   }
                 : {}),
+              ...(phase() === 'open' ? {} : { pointerEvents: 'none' }),
             },
             props.style,
           ]}

@@ -48,11 +48,15 @@ function makeRuntime(
   dark: boolean,
   locale: string,
   onToast: (msg: string) => void,
+  options?: { readonly rtl?: boolean; readonly reducedMotion?: boolean },
 ): UiToolkit<JSX.Element> {
+  const rtl = Boolean(options?.rtl);
+  const reducedMotion = Boolean(options?.reducedMotion);
   const resolved = () =>
     resolveTheme({
       look: dark ? presetLooks.paper : null,
       environment: { systemColorScheme: dark ? 'dark' : 'light', os: 'macos', idiom: 'desktop' },
+      accessibility: { reducedMotion },
     });
   const toast: UiToolkit<JSX.Element>['toast'] = (input) => onToast(`${tag}:${input.message}`);
   return {
@@ -70,9 +74,9 @@ function makeRuntime(
     },
     shared: {
       locale: () => locale,
-      isRtl: () => false,
+      isRtl: () => rtl,
       highContrast: () => false,
-      reducedMotion: () => true,
+      reducedMotion: () => reducedMotion,
       uiScale: () => 1,
       isTouchIdiom: () => false,
     },
@@ -118,17 +122,27 @@ function NestedProbe(props: { testID: string; onToastLog(msg: string): void }) {
 mount(() => {
   const lastToast = signal('none');
   const switchChecked = signal(false);
+  const rtlSwitchChecked = signal(false);
+  const ltrThumbX = signal('unset');
+  const rtlThumbX = signal('unset');
   const selectedChoice = signal<string | null>('alpha');
   const segment = signal<'a' | 'b'>('a');
   const fieldText = signal('hello');
   const clearEvents = signal(0);
   const modalOpen = signal(false);
+  const modalClosed = signal(0);
 
   const outerUi = assertDirectContractAssignability(
     makeRuntime('OUTER', false, 'en', (msg) => lastToast.set(msg)),
   );
   const innerUi = assertDirectContractAssignability(
     makeRuntime('INNER', true, 'zh-CN', (msg) => lastToast.set(msg)),
+  );
+  const rtlReducedUi = assertDirectContractAssignability(
+    makeRuntime('RTL', false, 'ar', (msg) => lastToast.set(msg), {
+      rtl: true,
+      reducedMotion: true,
+    }),
   );
 
   const wrapLazy = (ui: UiToolkit<JSX.Element>, render: () => JSX.Element): JSX.Element => (
@@ -169,8 +183,34 @@ mount(() => {
           onChange={(v) => switchChecked.set(v)}
           label="Toggle me"
           description="Click label to toggle"
+          thumb={
+            <View
+              testID="switch-thumb-marker"
+              style={{ width: 10, height: 10 }}
+              onPress={(e) => ltrThumbX.set(`ltrX:${Math.round(e.pagePosition.x)}`)}
+            />
+          }
         />
         <Text testID="switch-state">{switchChecked() ? 'on' : 'off'}</Text>
+        <Text testID="ltr-thumb-x">{ltrThumbX()}</Text>
+        {wrapLazy(rtlReducedUi, () => (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Switch
+              testID="rtl-switch"
+              checked={rtlSwitchChecked()}
+              onChange={(v) => rtlSwitchChecked.set(v)}
+              label="RTL toggle"
+              thumb={
+                <View
+                  testID="rtl-switch-thumb-marker"
+                  style={{ width: 10, height: 10 }}
+                  onPress={(e) => rtlThumbX.set(`rtlX:${Math.round(e.pagePosition.x)}`)}
+                />
+              }
+            />
+            <Text testID="rtl-thumb-x">{rtlThumbX()}</Text>
+          </View>
+        ))}
         <Select
           testID="test-select"
           options={[
@@ -207,7 +247,14 @@ mount(() => {
           description="Sidebar empty"
           actions={[{ label: 'Open modal', emphasis: 'quiet', onPress: () => modalOpen.set(true) }]}
         />
-        <ModalDialog open={modalOpen()} title="Confirm" onCancel={() => modalOpen.set(false)}>
+        <Text testID="modal-closed">{`closed:${modalClosed()}`}</Text>
+        <ModalDialog
+          open={modalOpen()}
+          title="Confirm"
+          backdropTestID="test-modal-scrim"
+          onClose={() => modalClosed.set(modalClosed() + 1)}
+          onCancel={() => modalOpen.set(false)}
+        >
           <Text>Dialog body</Text>
         </ModalDialog>
       </View>

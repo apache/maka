@@ -74,8 +74,13 @@ export function Switch(props: SwitchProps): JSX.Element {
     'accessibilityLabel',
   ]);
   const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const recipe = () =>
-    resolveSwitchRecipe(theme(), { checked: own.checked, disabled: rest.disabled });
+    resolveSwitchRecipe(theme(), {
+      checked: own.checked,
+      disabled: rest.disabled,
+      rtl: shared.isRtl(),
+    });
   const animated = () => !theme().terminal && !theme().reducedMotion;
   const labelSize = () => theme().typography.fontSizes.body;
   const descSize = () => theme().typography.fontSizes.small;
@@ -117,6 +122,7 @@ export function Switch(props: SwitchProps): JSX.Element {
           height: recipe().thumbSize,
           borderRadius: recipe().thumbRadius,
           backgroundColor: recipe().thumbBackgroundColor,
+          translate: [recipe().thumbTranslateX, 0],
           ...(animated()
             ? {
                 transition: `transform ${theme().motion.hoverIn}ms ${theme().motion.ease}, colors ${theme().motion.hoverIn}ms ${theme().motion.easeOut}`,
@@ -228,6 +234,7 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
     'popupStyle',
     'backdropStyle',
     'itemClass',
+    'itemStyle',
     'onOpenChange',
     'trigger',
     'renderItem',
@@ -381,10 +388,9 @@ export function Select<T extends string = string>(props: SelectProps<T>): JSX.El
       trigger={own.trigger ?? defaultTrigger}
       itemClass={
         own.itemClass ??
-        (theme().terminal
-          ? undefined
-          : `rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`)
+        (theme().terminal ? undefined : `focus:bg-[${theme().surfaces.floating.states.hover}]`)
       }
+      itemStyle={[{ borderRadius: rowRadius() }, own.itemStyle]}
       backdropStyle={[{ backgroundColor: theme().colors.scrim }, own.backdropStyle]}
       popupStyle={[floatingPopupStyle(), own.popupStyle]}
       renderItem={
