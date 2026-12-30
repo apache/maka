@@ -65,6 +65,34 @@ async fn discovery_tracks_authenticated_generation_without_losing_edits_or_accep
                 .unwrap(),
             LoginCompletion::Committed(_)
         ));
+        let row = store
+            .catalog()
+            .await
+            .unwrap()
+            .connections
+            .into_iter()
+            .find(|row| row.connection_id == id)
+            .unwrap();
+        assert!(matches!(
+            store
+                .update_connection(UpdateCatalogConnectionInput {
+                    expected: ConnectionVersionBasis {
+                        connection_id: id.clone(),
+                        revision: row.revision,
+                    },
+                    changes: ConnectionCatalogEntryUpdate {
+                        name: None,
+                        configuration: None,
+                        enabled: None,
+                        enabled_model_ids: Some(vec!["discovered".into()]),
+                        model_overrides: Patch::Keep,
+                        request_body_overlay: Patch::Keep,
+                    },
+                })
+                .await
+                .unwrap(),
+            CatalogMutationResult::Committed { .. }
+        ));
         let mut observation = fetch(&store, &id).await;
         let mut verification = test(&store, &id).await;
         let admitted = observation.provider_credential().unwrap().unwrap();
