@@ -38,6 +38,13 @@ export type DictationRecordingTarget =
   | { localNative: true; modelId: string; language?: string };
 
 export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
+export const QWEN3_ASR_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-0.6b-q8';
+export const QWEN3_ASR_BUNDLE_IDS = [
+  'qwen3-asr-0.6b-config',
+  'qwen3-asr-0.6b-vocab',
+  'qwen3-asr-0.6b-merges',
+  'qwen3-asr-0.6b-weights',
+] as const;
 
 export type DictationPolicyPatch = {
   target?: DictationTarget | null;
@@ -127,6 +134,18 @@ export function buildLocalNativeTarget(modelId?: string | null): DictationTarget
     kind: 'local_native',
     modelId: normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID,
   };
+}
+
+export function selectedLocalVoiceModelId(target?: DictationTarget | null): string {
+  if (target?.kind === 'local_native') {
+    return normalizeOptionalText(target.modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
+  }
+  return DEFAULT_LOCAL_VOICE_MODEL_ID;
+}
+
+export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {
+  const assets = status?.assets ?? [];
+  return assets.some((item) => (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id));
 }
 
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
@@ -260,6 +279,7 @@ export type DictationBlockedMessageKey =
   | 'Download the local voice model below to use on-device dictation.'
   | 'Local voice model failed verification. Reinstall it below.'
   | 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.'
+  | 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.'
   | 'The selected local voice model is not supported.';
 
 export function blockedReasonMessageKey(
@@ -287,6 +307,8 @@ export function blockedReasonMessageKey(
       return 'Local voice model failed verification. Reinstall it below.';
     case 'local_runtime_missing':
       return 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.';
+    case 'local_metal_unsupported':
+      return 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.';
     case 'local_model_unknown':
       return 'The selected local voice model is not supported.';
     case null:
