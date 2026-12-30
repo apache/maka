@@ -315,6 +315,7 @@ async fn says_whether_an_unfinished_call_had_started() {
             {"role": "system", "actions": {"toolDispatch": {"providerToolCallId": "b"}}},
             {"role": "model", "modelVisibility": "hidden",
              "content": {"kind": "text", "text": "Both"}},
+            {"role": "model", "content": {"kind": "text", "text": "Both ran"}},
             {"role": "system", "runId": "subagent", "content": {
                 "kind": "invocation_opened", "source": {"kind": "fresh"},
                 "lineage": {"parentRunId": "r"},
@@ -334,6 +335,7 @@ async fn says_whether_an_unfinished_call_had_started() {
             "0 maka02_0_0_0 failed: TOOL_NOT_STARTED: The session was interrupted before the tool started.",
             "0 maka02_0_0_1 failed: TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.",
             "0 says: Both\n\n[Response stream ended before completion]",
+            "0 says: Both ran",
         ]
     );
 }
