@@ -17,11 +17,27 @@
  * under the License.
  */
 
+import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Output } from '../host';
 import type { DesktopRect } from './windowBounds';
 
 export type OverlayState = Output<'agent', 'watchDesktopOverlay'>;
 export type Shown = Extract<OverlayState, { kind: 'shown' }>;
+export function floatingTargetKey(item: Shown['target']) {
+  return item.kind === 'session'
+    ? `session:${item.sessionId}`
+    : `${item.kind}:${item.sessionId}:${item.sequence}`;
+}
+
+export function resourceSessions(
+  mounted: readonly string[],
+  floating: FloatingSessionInput | null,
+) {
+  if (floating?.open() && !mounted.includes(floating.target.sessionId))
+    return [...mounted, floating.target.sessionId];
+  return mounted;
+}
+
 type Point = { x: number; y: number };
 type Bounds = { origin: Point; size: { width: number; height: number } };
 type Screen = { id: string; visibleBounds: Bounds; cutouts: Bounds[] };
@@ -35,6 +51,7 @@ export type Layout = {
 };
 
 const margin = 16;
+export const capsuleWindowId = 'baka-capsule';
 export const headerHeight = 56;
 export const glassRadius = 24;
 export const glassInset = 12;

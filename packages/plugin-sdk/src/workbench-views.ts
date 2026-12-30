@@ -26,6 +26,7 @@ import type {
   ModelSelection,
   QuoteRef,
 } from './generated/runtime.js';
+import type { AgentWatchDesktopOverlayOutput_DesktopTarget } from './generated/methods.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
 import type { SelectionConversation } from './workspace-view.js';
@@ -469,7 +470,14 @@ export const composerViewContract = defineUiViewContract<ComposerViewInput>('mak
 export const conversationNavigationView = defineUiViewContract<ConversationNavigationInput>(
   'maka.conversations.navigation',
 );
-export type SessionViewInput = ConversationSessionInput | { chrome: 'floating'; sessionId: string };
+export interface FloatingSessionInput {
+  chrome: 'floating';
+  target: AgentWatchDesktopOverlayOutput_DesktopTarget;
+  open(): boolean;
+  editNote(note: string): Promise<string | null>;
+  engage(): void;
+}
+export type SessionViewInput = ConversationSessionInput | FloatingSessionInput;
 export const conversationSessionView = defineUiViewContract<SessionViewInput>(
   'maka.conversations.session',
 );

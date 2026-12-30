@@ -1,4 +1,9 @@
 {
+  "Retract or stop": "Retirar o detener",
+  "Quick reply": "Respuesta rápida",
+  "Sent": "Enviado",
+  "Could not retract the message.": "No se pudo retirar el mensaje.",
+  "Add a note": "Añadir una nota",
   "(empty)": "(vacío)",
   "(no commit message)": "(sin mensaje de commit)",
   "+ Col": "+ Col",

@@ -685,7 +685,7 @@ export declare class ApplicationHost {
   /** The optional WSL distribution initially requested by the launcher. */
   get initialWslDistro(): string | null;
   /** Capture a session without rebinding another view's editor or sends. */
-  session(sessionId: string): ScopedHost;
+  session(sessionId: string, draftSlot?: string | null): ScopedHost;
   refresh(): Promise<void>;
   /** Whether this Host published the service in its captured catalogue. */
   hasService(endpoint: string): Promise<boolean>;

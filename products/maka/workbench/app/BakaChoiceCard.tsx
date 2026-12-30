@@ -608,7 +608,7 @@ export function BakaChoiceCard(props: {
               }}
             >
               <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                {draft().note || tr('Add a note (optional)')}
+                {draft().note || tr('Add a note')}
               </Text>
             </Button>
           </If>

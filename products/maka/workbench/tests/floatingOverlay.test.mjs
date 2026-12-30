@@ -19,10 +19,13 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { registerMediaOpener, openMediaInStage } from '../app/viewers/mediaOpener.ts';
 import { contrast, compositeOver } from '../../../../packages/maka-ui/src/tokens/color.ts';
 import { defaultRuntimePalette } from '../../../../packages/maka-ui/src/tokens/look.ts';
 import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
+  floatingTargetKey,
+  resourceSessions,
   glassFrame,
   interpolateFrame,
   parsePin,
@@ -135,4 +138,55 @@ test('a single glass surface grows inward at the bottom right and returns to its
     assert.equal(midway.y + midway.height, 864);
   }
   assert.equal(glassFrame(layout, 1000).height, 436);
+});
+
+test('overlay identity survives decoding, while different publications and sessions remount', () => {
+  const targets = [
+    { kind: 'session', sessionId: 'a' },
+    { kind: 'session', sessionId: 'b' },
+    { kind: 'message', sessionId: 'a', sequence: 1 },
+    { kind: 'message', sessionId: 'a', sequence: 2 },
+    { kind: 'stage', sessionId: 'a', sequence: 2 },
+  ];
+  const mounted = new Map(targets.map((target) => [floatingTargetKey(target), target]));
+  assert.equal(mounted.size, targets.length);
+  for (const target of targets)
+    assert.equal(mounted.get(floatingTargetKey(structuredClone(target))), target);
+});
+
+test('a floating attachment owner joins only its mounted workspace without replacing the main selection', () => {
+  const main = Object.freeze(['b']);
+  let active = true;
+  for (const kind of ['session', 'message', 'stage']) {
+    const floating = { target: { kind, sessionId: 'a' }, open: () => active };
+    active = true;
+    assert.deepEqual(resourceSessions(main, floating), ['b', 'a']);
+    assert.deepEqual(resourceSessions(['b', 'a'], floating), ['b', 'a']);
+    assert.deepEqual(resourceSessions(['c'], null), ['c']);
+    active = false;
+    assert.deepEqual(resourceSessions(main, floating), ['b']);
+  }
+});
+
+test('floating audio and video open in their own Stage without taking the main keyboard', (t) => {
+  const opened = [];
+  t.after(
+    registerMediaOpener((media, focus) => {
+      if (media.sessionId !== 'a') return false;
+      opened.push([media.mimeType, focus]);
+      return true;
+    }),
+  );
+  for (const mimeType of ['audio/wav', 'video/mp4']) {
+    const media = { sessionId: 'a', mimeType };
+    assert.ok(openMediaInStage(media, 'baka-capsule'));
+    assert.ok(openMediaInStage(media, 'main'));
+    assert.equal(openMediaInStage({ ...media, sessionId: 'b' }, 'baka-capsule'), false);
+  }
+  assert.deepEqual(opened, [
+    ['audio/wav', false],
+    ['audio/wav', true],
+    ['video/mp4', false],
+    ['video/mp4', true],
+  ]);
 });

@@ -1,4 +1,9 @@
 {
+  "Retract or stop": "Zurückziehen oder stoppen",
+  "Quick reply": "Schnellantwort",
+  "Sent": "Gesendet",
+  "Could not retract the message.": "Nachricht konnte nicht zurückgezogen werden.",
+  "Add a note": "Notiz hinzufügen",
   "(empty)": "(leer)",
   "(no commit message)": "(keine Commit-Nachricht)",
   "+ Col": "+ Spalte",

@@ -1,4 +1,9 @@
 {
+  "Retract or stop": "收回 / 停止",
+  "Quick reply": "快速回覆",
+  "Sent": "已傳送",
+  "Could not retract the message.": "無法收回訊息。",
+  "Add a note": "補充說明",
   "(empty)": "（空）",
   "(no commit message)": "（無提交說明）",
   "+ Col": "+ 欄",

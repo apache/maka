@@ -17,104 +17,66 @@
  * under the License.
  */
 
-import { Scroll, signal, Text, View, type JSX } from 'nsh';
-import { BakaChoiceCard } from '../BakaChoiceCard';
-import { BakaHandoffCard } from '../BakaReply';
-import { createBakaChoiceDispatcher } from '../bakaChoicesCore';
-import { useHost, type Output } from '../host';
-import { tr } from '../locale';
-import { SpecView } from '../SpecView';
-import { ArtifactAttachments } from '../Attachments';
-import { bodyTextStyle, C } from '../ui';
-import { glassInset, type Shown, type Layout } from './FloatingOverlayController';
-import { watchFloating } from './watchFloating';
-
-type Target = Shown['target'];
-type Publication = Exclude<Target, { kind: 'session' }>;
-type Message = Output<'agent', 'watchBakaOutbox'>['messages'][number];
-
-function Outbox(props: { target: Publication; engage(): void }) {
-  const host = useHost();
-  const { sessionId, sequence, kind } = props.target;
-  const message = signal<Message | null | undefined>(undefined);
-  const actions = createBakaChoiceDispatcher((method, input) => host.control(method, input));
-  watchFloating(
-    host.subscribe('agent', 'watchBakaOutbox', { sessionId, after: sequence - 1, limit: 1 }),
-    (page) => message.set(page.messages[0]?.sequence === sequence ? page.messages[0] : null),
-    () => message.set(null),
-  );
-  const text = () => message()?.text ?? '';
-  return (
-    <View style={{ gap: 12 }}>
-      <If when={!message()}>
-        <Text style={{ color: C.text }}>
-          {message() === undefined ? tr('Loading…') : tr('Unavailable')}
-        </Text>
-      </If>
-      <If when={message() && kind === 'stage'}>
-        <SpecView
-          source={() => text().match(/^```spec[ \t]*\r?\n([\s\S]*?)^```[ \t]*$/m)?.[1] ?? text()}
-          sessionId={sessionId}
-        />
-      </If>
-      <If when={message() && kind === 'message'}>
-        <If when={text()}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{text()}</Text>
-        </If>
-        <If when={message()?.attachments?.length}>
-          <ArtifactAttachments
-            sessionId={sessionId}
-            attachments={message()!.attachments!}
-            userScroll={props.engage}
-          />
-        </If>
-        <If when={message()?.choices}>
-          <BakaChoiceCard
-            floating
-            compact
-            sessionId={sessionId}
-            sequence={sequence}
-            choices={() => message()!.choices!}
-            onSubmit={actions.submit}
-            onDismiss={actions.dismiss}
-          />
-        </If>
-        <If when={message()?.handoff}>
-          <BakaHandoffCard handoff={message()!.handoff!} />
-        </If>
-      </If>
-    </View>
-  );
-}
+import { Scroll, View, type JSX, type ScrollRef } from 'nsh';
+import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
+import { glassInset, type Layout } from './FloatingOverlayController';
+import { RelayBar } from './RelayBar';
+import type { Editor } from './voiceRelay';
 
 export function BakaFloatingPanel(props: {
-  target: Target;
+  input: FloatingSessionInput;
+  editor: Editor | null;
+  edit(): void;
+  release(note?: string | null): void;
   layout: Layout;
-  conversation(id: string): JSX.Element;
+  conversation(input: FloatingSessionInput): JSX.Element;
   engaged: boolean;
-  engage(): void;
   measure(height: number): void;
 }) {
-  const target = props.target;
+  const { input } = props;
+  let scroll: ScrollRef | undefined;
+  let follow = input.target.kind === 'session';
+  let height = 0;
+  const tail = () => {
+    if (follow) scroll?.scrollTo({ y: height, animated: false });
+  };
   return (
     <View
       style={{
         width: props.layout.panel.width - 2 * glassInset,
-        flexShrink: 0,
+        maxHeight: props.layout.panel.height,
         paddingBottom: glassInset,
       }}
       onLayout={({ bounds }) => props.measure(bounds.size.height)}
     >
       <Scroll
+        ref={(node) => {
+          scroll = node;
+        }}
+        onLayout={tail}
+        onScroll={({ contentSize, size, offset }) => {
+          follow =
+            input.target.kind === 'session' && offset.y + size.height >= contentSize.height - 1;
+        }}
         scrollable={props.engaged}
-        style={{ maxHeight: props.layout.panel.height - glassInset }}
+        style={{ flexShrink: 1 }}
       >
-        {target.kind === 'session' ? (
-          props.conversation(target.sessionId)
-        ) : (
-          <Outbox target={target} engage={props.engage} />
-        )}
+        <View
+          onLayout={({ bounds }) => {
+            height = bounds.size.height;
+            tail();
+          }}
+        >
+          {props.conversation(input)}
+        </View>
       </Scroll>
+      <RelayBar
+        sessionId={input.target.sessionId}
+        open={input.open}
+        editor={props.editor}
+        edit={props.edit}
+        release={props.release}
+      />
     </View>
   );
 }

@@ -35,9 +35,11 @@ import {
   type ConversationNavigationInput,
   type ConversationSessionInput,
   type SessionViewInput,
+  type FloatingSessionInput,
   type ConversationPreviewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createConversationUi, SessionSurface, type ConversationWindow } from './SessionSurface';
+import { resourceSessions } from '../../../../products/maka/workbench/app/floating/FloatingOverlayController';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { StageComposerOutlet } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
@@ -83,6 +85,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       deliverPrompt(action: Parameters<typeof views.deliverPrompt>[0]): boolean;
     }[]
   >([]);
+  const floating = signal<FloatingSessionInput | null>(null);
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
     forwardTarget(sessionId) {
@@ -94,13 +97,17 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
       return null;
     },
-    sessions: () => [
-      ...[views, ...sides()].flatMap((pane) => {
-        const id = pane.sessionId();
-        return id === null ? [] : [id];
-      }),
-      ...rooms().map((room) => room.id),
-    ],
+    sessions: () =>
+      resourceSessions(
+        [
+          ...[views, ...sides()].flatMap((pane) => {
+            const id = pane.sessionId();
+            return id === null ? [] : [id];
+          }),
+          ...rooms().map((room) => room.id),
+        ],
+        floating(),
+      ),
     sideViewing: (id) =>
       sides().some((pane) => pane.viewing(id)) || rooms().some((room) => room.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
@@ -476,15 +483,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         kind: 'view',
         contract: conversationSessionView.id,
         render({ input }: UiEmbeddedViewProps<SessionViewInput, JSX.Element>) {
+          if ('chrome' in input) {
+            floating.set(input);
+            cleanup(() => floating.update((current) => (current === input ? null : current)));
+          }
           return (
             <HostProvider value={host}>
               {'chrome' in input ? (
-                <SessionSurface
-                  chrome={input.chrome}
-                  sessionId={input.sessionId}
-                  host={host}
-                  workspace={window.workspace}
-                />
+                <SessionSurface input={input} host={host} workspace={window.workspace} />
               ) : (
                 <Session input={input} />
               )}

@@ -10292,6 +10292,55 @@ async fn upgrade_draft_reply_auto_mention_schema_and_older_writer_compat() {
 
     verify_reply_auto_mention_older_writer(&app, &db_path, session).await;
 
+    let composer = app
+        .save_draft("agent", session, "composer", None, "unfinished".into())
+        .await
+        .unwrap();
+    let relay = app
+        .save_draft("agent", session, "voice_relay", None, "review".into())
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let send = app
+        .reserve_send_draft(
+            id,
+            "agent",
+            session,
+            "voice_relay",
+            relay.revision,
+            json!({"delivery":"steer"}),
+        )
+        .await
+        .unwrap();
+    drop(send);
+    assert!(
+        app.operation_for_draft("agent", session, "composer", id)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.operation_for_draft("agent", session, "voice_relay", id)
+            .await
+            .is_ok()
+    );
+    let kept = app
+        .load_draft("agent", session, "composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (kept.text, kept.revision),
+        (composer.text, composer.revision)
+    );
+    assert!(
+        app.load_draft("agent", session, "voice_relay")
+            .await
+            .unwrap()
+            .unwrap()
+            .text
+            .is_empty()
+    );
+
     app.close().await.unwrap();
     host.quit(&mut client).await.expect("Host quit");
     host.cleanup().await.expect("Host cleanup");

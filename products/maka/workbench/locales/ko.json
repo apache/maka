@@ -1,4 +1,9 @@
 {
+  "Retract or stop": "회수 또는 중지",
+  "Quick reply": "빠른 답장",
+  "Sent": "전송됨",
+  "Could not retract the message.": "메시지를 회수하지 못했습니다.",
+  "Add a note": "메모 추가",
   "(empty)": "(비어 있음)",
   "(no commit message)": "(커밋 메시지 없음)",
   "+ Col": "+ 열",
