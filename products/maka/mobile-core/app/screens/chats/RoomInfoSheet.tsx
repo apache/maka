@@ -454,6 +454,7 @@ export function RoomInfoSheet(props: {
                   divider
                   trailing={
                     <MenuButton
+                      title={ownerDisplayName() || tr('You')}
                       accessibilityLabel={tr('More') + ' · ' + (ownerDisplayName() || tr('You'))}
                       disabled={disabled()}
                       items={[
@@ -573,8 +574,8 @@ export function RoomInfoSheet(props: {
                             >
                               <View
                                 style={{
-                                  minWidth: 48,
-                                  minHeight: 48,
+                                  minWidth: 44,
+                                  minHeight: 44,
                                   alignItems: 'center',
                                   justifyContent: 'center',
                                 }}
@@ -1129,6 +1130,7 @@ export function JoinedRoomInfoSheet(props: {
                       trailing={
                         !canEditOwn() ? undefined : (
                           <MenuButton
+                            title={label()}
                             accessibilityLabel={tr('More') + ' · ' + label()}
                             disabled={!canMutate()}
                             items={ownActions()}
