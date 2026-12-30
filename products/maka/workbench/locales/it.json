@@ -5409,5 +5409,9 @@
   "Recently checked": "Controllato di recente",
   "When sidebar is hidden": "Quando la barra laterale è nascosta",
   "Show tasks above composer": "Mostra attività sopra il campo di input",
-  "Show active Baka tasks in a compact row above the composer.": "Mostra le attività Baka attive in una riga compatta sopra il campo di input."
+  "Show active Baka tasks in a compact row above the composer.": "Mostra le attività Baka attive in una riga compatta sopra il campo di input.",
+  "Default Agent": "Agent predefinito",
+  "No default Agent": "Nessun Agent predefinito",
+  "Remove as default Agent": "Rimuovi come Agent predefinito",
+  "Set as default Agent": "Imposta come Agent predefinito"
 }

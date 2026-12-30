@@ -5409,5 +5409,9 @@
   "Recently checked": "Recently checked",
   "When sidebar is hidden": "When sidebar is hidden",
   "Show tasks above composer": "Show tasks above composer",
-  "Show active Baka tasks in a compact row above the composer.": "Show active Baka tasks in a compact row above the composer."
+  "Show active Baka tasks in a compact row above the composer.": "Show active Baka tasks in a compact row above the composer.",
+  "Default Agent": "Default Agent",
+  "No default Agent": "No default Agent",
+  "Remove as default Agent": "Remove as default Agent",
+  "Set as default Agent": "Set as default Agent"
 }

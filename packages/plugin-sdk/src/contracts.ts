@@ -52922,6 +52922,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'set_default_responder',
+                      },
+                      memberSessionId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'add_members',
                       },
                       memberSessionIds: {
@@ -53415,6 +53429,20 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'topic'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'default_responder_updated',
+                  },
+                  defaultResponder: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind'],
               },
               {
                 type: 'object',
@@ -55848,6 +55876,9 @@ export const contracts: {
               },
               topic: {
                 type: 'string',
+              },
+              defaultResponder: {
+                type: ['string', 'null'],
               },
               ownerDisplayName: {
                 type: ['string', 'null'],
@@ -66772,6 +66803,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'topic'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'default_responder_updated',
+                      },
+                      defaultResponder: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     type: 'object',

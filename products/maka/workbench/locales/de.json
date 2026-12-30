@@ -5409,5 +5409,9 @@
   "Recently checked": "Kürzlich geprüft",
   "When sidebar is hidden": "Wenn Seitenleiste ausgeblendet",
   "Show tasks above composer": "Aufgaben über dem Eingabefeld anzeigen",
-  "Show active Baka tasks in a compact row above the composer.": "Aktive Baka-Aufgaben in einer kompakten Zeile über dem Eingabefeld anzeigen."
+  "Show active Baka tasks in a compact row above the composer.": "Aktive Baka-Aufgaben in einer kompakten Zeile über dem Eingabefeld anzeigen.",
+  "Default Agent": "Standard-Agent",
+  "No default Agent": "Kein Standard-Agent",
+  "Remove as default Agent": "Standard-Agent entfernen",
+  "Set as default Agent": "Als Standard-Agent festlegen"
 }

@@ -5409,5 +5409,9 @@
   "Recently checked": "최근 확인됨",
   "When sidebar is hidden": "사이드바가 숨겨진 경우",
   "Show tasks above composer": "입력창 위에 작업 표시",
-  "Show active Baka tasks in a compact row above the composer.": "입력창 위에 활성 Baka 작업을 간결한 한 줄로 표시합니다."
+  "Show active Baka tasks in a compact row above the composer.": "입력창 위에 활성 Baka 작업을 간결한 한 줄로 표시합니다.",
+  "Default Agent": "기본 Agent",
+  "No default Agent": "기본 Agent 없음",
+  "Remove as default Agent": "기본 Agent 해제",
+  "Set as default Agent": "기본 Agent로 설정"
 }

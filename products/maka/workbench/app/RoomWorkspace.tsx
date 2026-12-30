@@ -2047,6 +2047,7 @@ export function RoomTimeline(props: {
 
   const messages = signal<AgentRoomMessage[]>([]);
   const topic = signal('');
+  const defaultResponder = signal<string | null>(null);
   const ownerDisplayName = signal<string | undefined>(undefined);
   const ownerAvatarId = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
@@ -2512,6 +2513,7 @@ export function RoomTimeline(props: {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
+      defaultResponder.set(state.defaultResponder ?? null);
       ownerDisplayName.set(state.ownerDisplayName ?? undefined);
       ownerAvatarId.set(state.ownerAvatarId ?? undefined);
       members.set(state.members);
@@ -3589,6 +3591,21 @@ export function RoomTimeline(props: {
     }
   };
 
+  const setDefaultResponder = async (memberSessionId: string | null) => {
+    const result = roomResult<RoomManageOutput>(
+      (
+        await props.host.control('roomManage', {
+          sessionId: props.sessionId,
+          action: { kind: 'set_default_responder', memberSessionId },
+        })
+      ).reply,
+    );
+    if (alive && result.kind === 'default_responder_updated') {
+      defaultResponder.set(result.defaultResponder ?? null);
+    }
+    await runTimeline(loadState);
+  };
+
   const dayLabelOf = (at: number) => dayLabel(at);
 
   const scheduledCount = () => roomScheduleCount();
@@ -4240,6 +4257,8 @@ export function RoomTimeline(props: {
             workspacePath={props.workspacePath}
             activeStageContext={props.activeStageContext}
             members={members}
+            defaultResponder={defaultResponder}
+            onSetDefaultResponder={guest ? undefined : setDefaultResponder}
             waitingMembers={waitingMembers}
             promptHistory={promptHistory}
             streamError={() =>
@@ -4441,6 +4460,8 @@ export function RoomTimeline(props: {
           name={name}
           ownerAvatarId={ownerAvatarId}
           members={members}
+          defaultResponder={defaultResponder}
+          onSetDefaultResponder={guest ? undefined : setDefaultResponder}
           searchSessions={props.searchSessions}
           onOpenAgent={openAgent}
           onChanged={loadState}

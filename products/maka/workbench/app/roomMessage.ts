@@ -108,6 +108,31 @@ export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): b
   return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
 }
 
+export function roomDefaultResponderCandidates(
+  members: readonly AgentRoomMember[],
+  roomId: string,
+): AgentRoomMember[] {
+  return members.filter(
+    (member) =>
+      !member.unavailable &&
+      !member.archived &&
+      !isHumanRoomMember(member) &&
+      roomMemberId(member) !== roomId,
+  );
+}
+
+export function effectiveRoomDeliveryTargets(input: {
+  mentions: readonly string[];
+  inlineRoles?: readonly string[];
+  replyTo: string | null;
+  defaultResponder: string | null | undefined;
+}): string[] {
+  if (input.mentions.length > 0) return [...input.mentions];
+  if ((input.inlineRoles?.length ?? 0) > 0) return [];
+  if (input.replyTo !== null) return [];
+  return input.defaultResponder ? [input.defaultResponder] : [];
+}
+
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
   const trimmed = memberTitle?.trim();
   return trimmed && trimmed !== 'Human' ? trimmed : fallback;
