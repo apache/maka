@@ -260,6 +260,7 @@ import {
   replyQuoteRows,
   rowAnchor,
   sentQuoteSource,
+  uniqueQuoteSource,
   type SentQuote,
 } from './quoteSelection';
 import { createSpecSessions } from '../../spec/SpecView';
@@ -4346,7 +4347,8 @@ export function ChatScreen(
       let matches: (row: AgentHistoryChunk) => boolean;
       if ('quote' in target) {
         const source = sentQuoteSource(target.quote, sessionId);
-        if (!source) return unavailable();
+        if (!source || (platform.os === 'ios' && !target.quote.sourceMessageId))
+          return unavailable();
         matches = (row) => source(row) && compareHistoryRows(row, target.from) < 0;
       } else {
         const address = historyAddressKey(target.position);
@@ -4388,7 +4390,9 @@ export function ChatScreen(
         };
         const head = ctrl.chunks()[0];
         const findSource = () =>
-          turns().findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+          platform.os === 'ios' && 'quote' in target
+            ? (uniqueQuoteSource(turns(), matches) ?? -1)
+            : turns().findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
         let index = findSource();
         if (index < 0 && head && hasMoreBefore() && !reached(head)) {
           if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();

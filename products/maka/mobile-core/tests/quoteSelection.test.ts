@@ -25,6 +25,7 @@ import {
   lastAnchoredRow,
   replyQuoteRows,
   sentQuoteSource,
+  uniqueQuoteSource,
 } from '../app/screens/chats/quoteSelection.ts';
 import { earlierPages, joinHistory } from '../app/state/earlierPages.ts';
 import type { AgentHistoryChunk } from '../app/bridge';
@@ -136,4 +137,34 @@ test('quote seek keeps duplicate excerpts in order and stops at the original pag
     joinHistory(result.value.chunks, [tail]).map((chunk) => chunk.messageId),
     ['original', 'other', 'new'],
   );
+});
+
+test('a history quote never jumps to an ambiguous or incomplete source body', () => {
+  const quote = { text: 'same', truncated: false, sourceMessageId: 'original', sourceTurnId: 't' };
+  const source = sentQuoteSource(quote, 'chat')!;
+  const body = (key: string, messageId: string, totalBytes = 4) => {
+    const chunk = {
+      role: 'assistant',
+      field: 'body',
+      messageId,
+      turnId: 't',
+      offset: 0,
+      text: 'same',
+      totalBytes,
+    } as AgentHistoryChunk;
+    return { key, text: chunk.text, first: chunk, last: chunk } as HistoryRow;
+  };
+  const original = body('original', 'original');
+  const other = body('other', 'other');
+  const turns = [{ bodies: [other] }, { bodies: [original] }];
+  assert.equal(uniqueQuoteSource(turns, source), 1);
+  assert.equal(
+    uniqueQuoteSource([{ bodies: [body('partial', 'original', 8)] }], source),
+    undefined,
+  );
+  assert.equal(
+    uniqueQuoteSource([...turns, { bodies: [body('duplicate', 'original')] }], source),
+    undefined,
+  );
+  assert.equal(uniqueQuoteSource([{ bodies: [other] }], source), undefined);
 });

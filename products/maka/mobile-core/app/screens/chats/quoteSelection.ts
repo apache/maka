@@ -20,6 +20,7 @@
 import { trimHostWhitespace } from '../../hostText.ts';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { HistoryRow, SideAnchor } from '../../state/chat';
+import { isCompleteHistoryRow } from '../../state/earlierPages.ts';
 
 export type SentQuote = NonNullable<AgentHistoryChunk['quotes']>[number];
 
@@ -43,6 +44,21 @@ export function sentQuoteSource(quote: SentQuote, sessionId: string) {
     !row.sourceCitation &&
     (sourceTurnId == null || row.turnId === sourceTurnId) &&
     (sourceMessageId == null ? row.role === 'assistant' : row.messageId === sourceMessageId);
+}
+
+export function uniqueQuoteSource(
+  turns: readonly { bodies: readonly HistoryRow[] }[],
+  matches: (row: AgentHistoryChunk) => boolean,
+): number | undefined {
+  let found: number | undefined;
+  for (const [index, turn] of turns.entries()) {
+    for (const body of turn.bodies) {
+      if (!matches(body.first)) continue;
+      if (found !== undefined || !isCompleteHistoryRow(body)) return;
+      found = index;
+    }
+  }
+  return found;
 }
 
 export const replySource = (row: HistoryRow) =>
