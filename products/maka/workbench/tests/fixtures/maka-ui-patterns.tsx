@@ -136,6 +136,7 @@ mount(() => {
   const showPrimaryBar1 = signal(true);
   const bar1HasActions = signal(true);
   const siblingViolations = signal(0);
+  const siblingLastDemoted = signal('none');
 
   // 8. P2-6 vague destructive confirmLabel detection
   const vagueLabelCaught = signal('none');
@@ -145,6 +146,7 @@ mount(() => {
   const slowLeaveOpen = signal(false);
 
   // 10. Blocking 5 BrowserToolCard queued status preservation
+  const queuedOpenCount = signal(0);
   const queuedOpenedUrl = signal('none');
   const browserUiContext = { ui } as unknown as UiContext<UiHost, JSX.Element>;
   const filteredItems = () => {
@@ -373,7 +375,10 @@ mount(() => {
 
         <TaskPatternScope
           pattern="SiblingHandoff"
-          onPrimaryCtaViolation={() => siblingViolations.set(siblingViolations() + 1)}
+          onPrimaryCtaViolation={(v) => {
+            siblingViolations.set(siblingViolations() + 1);
+            siblingLastDemoted.set(v.duplicateLabel);
+          }}
         >
           <View style={{ flexDirection: 'row', gap: 8 }}>
             <If when={showPrimaryBar1()}>
@@ -396,6 +401,11 @@ mount(() => {
               onPress={() => bar1HasActions.set(false)}
             />
             <Button
+              testID="restore-bar1-btn"
+              label="Restore bar 1"
+              onPress={() => bar1HasActions.set(true)}
+            />
+            <Button
               testID="unmount-bar1-btn"
               label="Unmount bar 1"
               onPress={() => showPrimaryBar1.set(false)}
@@ -403,6 +413,7 @@ mount(() => {
           </View>
         </TaskPatternScope>
         <Text testID="sibling-violations">{`siblingViolations:${siblingViolations()}`}</Text>
+        <Text testID="sibling-last-demoted">{`siblingLastDemoted:${siblingLastDemoted()}`}</Text>
 
         {/* Blocking 4: Escape while saving=true must NOT dismiss SettingsPattern leave dialog */}
         <Button
@@ -451,7 +462,11 @@ mount(() => {
               (key: string) => (key === 'toolCardOpenButton' ? 'Open queued' : key),
               { keywords: () => [] as string[] },
             )}
-            openInBrowser={(url) => queuedOpenedUrl.set(`queuedOpen:${url}`)}
+            openInBrowser={(url) => {
+              const nextCount = queuedOpenCount() + 1;
+              queuedOpenCount.set(nextCount);
+              queuedOpenedUrl.set(`queuedOpen:${nextCount}:${url}`);
+            }}
           />
         </View>
         <Text testID="queued-opened-url">{queuedOpenedUrl()}</Text>

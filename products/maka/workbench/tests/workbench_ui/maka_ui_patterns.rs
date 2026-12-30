@@ -51,7 +51,7 @@ fn start_patterns_fixture() -> nsh_testing::Headless {
     })
     .unwrap();
     let mut config = nsh_engine::EngineConfig {
-        viewport: Size::new(px(1100.0), px(1400.0)),
+        viewport: Size::new(px(1100.0), px(2200.0)),
         environment: Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
@@ -233,5 +233,56 @@ fn task_patterns_enforce_invariants_and_interactive_flows_in_quickjs() {
         dot_bounds.size.height,
         px(6.0),
         "AgentActivity StatusDot height must be 6pt"
+    );
+
+    // 9. PatternActionBar empty-actions lock release: emptying Bar 1 (without unmounting)
+    //    hands primary ownership to sibling Bar 2; restoring Bar 1 then demotes Bar 1.
+    assert!(app.shows("siblingViolations:1"));
+    assert!(app.shows("siblingLastDemoted:Bar 2 Primary"));
+    app.press("id:empty-bar1-btn").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.shows("siblingViolations:1"),
+        "Emptying Bar 1 must release primary slot cleanly so Bar 2 claims it without a new violation"
+    );
+    app.press("id:restore-bar1-btn").unwrap();
+    app.wait_for("text:siblingViolations:2").unwrap();
+    assert!(
+        app.shows("siblingLastDemoted:Bar 1 Primary"),
+        "After Bar 2 took over the primary slot, restoring Bar 1 must demote Bar 1 Primary"
+    );
+
+    // 10. BrowserToolCard queued payload maps to queued (not completed) and preserves Open CTA.
+    assert!(
+        app.screen().matches("label:Queued page: Queued").unwrap(),
+        "Queued BrowserToolCard must expose Queued status accessibility label"
+    );
+    assert!(
+        app.screen()
+            .matches("id:queued-browser-card >> label:Queued")
+            .unwrap(),
+        "Queued BrowserToolCard StatusDot must expose Queued accessibility label"
+    );
+    assert!(
+        !app.screen()
+            .matches("label:Queued page: Completed")
+            .unwrap(),
+        "Queued BrowserToolCard must not report Completed status"
+    );
+    app.press("id:queued-browser-card >> Open queued").unwrap();
+    app.wait_for("text:queuedOpen:1:https://queued.example.com/")
+        .unwrap();
+    app.press("id:queued-browser-card >> Open queued").unwrap();
+    app.wait_for("text:queuedOpen:2:https://queued.example.com/")
+        .unwrap();
+
+    // 11. SettingsPattern leave confirmation dialog ignores Escape while saving=true.
+    app.press("id:open-saving-leave-btn").unwrap();
+    app.wait_for("id:saving-leave-dialog").unwrap();
+    app.press_key("Escape").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.screen().matches("id:saving-leave-dialog").unwrap(),
+        "Pressing Escape must not dismiss SettingsPattern leave dialog while saving=true"
     );
 }

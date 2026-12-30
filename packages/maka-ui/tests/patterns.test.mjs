@@ -57,6 +57,7 @@ import {
   resolvePillRecipe,
   resolveStatusDotColor,
 } from '../src/components/recipes.ts';
+import { resolveThemeCornerRadius } from '../src/runtime/contract.ts';
 import {
   resolveAgentActivityRecipe,
   resolveAsyncProgressRecipe,
@@ -1000,43 +1001,108 @@ test('P1-3 & P2-7: StatusDot, Divider, and primary Button on mixed dark canvas (
   }
 });
 
-test('R1 Blocking 1, 2, 4 & Non-blocking 1: Settings immediate B->C race, cancelLeave while saving, undo double-trigger, and Async dismissError', async () => {
-  // Blocking 1: immediate mode A -> update(B) succeeds -> update(C) fails => rolls back to B (not stale A)
+test('R1/R2 Settings immediate serialized write queue, cancelLeave while saving, undo double-trigger, Async dismissError, and concentric optionRadius', async () => {
+  // Serialized instant writes: at most one onApply in flight at a time while UI stays optimistic.
   const pending = {};
+  const callLog = [];
+  let inFlightCount = 0;
+  let maxConcurrency = 0;
   const immCtrl = createSettingsController({
     mode: 'instant',
     initialValue: 'A',
-    onApply: async (next) => {
-      await new Promise((res, rej) => {
-        pending[next] = { res, rej };
-      });
+    onApply: async (next, previous) => {
+      inFlightCount++;
+      maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+      callLog.push({ next, previous });
+      try {
+        await new Promise((res, rej) => {
+          pending[next] = { res, rej };
+        });
+      } finally {
+        inFlightCount--;
+      }
     },
   });
+
+  // (a) update(B) in flight while update(C) arrives: UI optimistically shows C,
+  //     but onApply(C) strictly waits until onApply(B) completes.
   const pB = immCtrl.update('B');
   const pC = immCtrl.update('C');
   assert.equal(immCtrl.snapshot().value, 'C');
-  // B persists first while C is still in flight
+  assert.equal(immCtrl.snapshot().saving, true);
+  assert.equal(callLog.length, 1);
+  assert.deepEqual(callLog[0], { next: 'B', previous: 'A' });
+  assert.equal(pending.C, undefined);
+
+  // (b) B resolves -> committed advances to B and onApply(C, B) starts; C rejects -> rolls back to B (not stale A).
   pending.B.res();
   assert.equal(await pB, true);
   assert.equal(immCtrl.snapshot().committed, 'B');
   assert.equal(immCtrl.snapshot().value, 'C');
-  // C fails -> must roll back to latest persisted value B, NOT stale A!
+  assert.equal(immCtrl.snapshot().saving, true);
+  assert.equal(callLog.length, 2);
+  assert.deepEqual(callLog[1], { next: 'C', previous: 'B' });
+
   pending.C.rej(new Error('C failed'));
   assert.equal(await pC, false);
   assert.equal(immCtrl.snapshot().committed, 'B');
   assert.equal(immCtrl.snapshot().value, 'B');
+  assert.equal(immCtrl.snapshot().saving, false);
   assert.equal(immCtrl.snapshot().rolledBack, true);
 
-  // Out-of-order resolution: E succeeds first, older D succeeds later -> stays E
+  // (c) Intermediate updates coalesce: D starts immediately, E is superseded by F, only D then F run.
   const pD = immCtrl.update('D');
   const pE = immCtrl.update('E');
-  pending.E.res();
-  assert.equal(await pE, true);
-  assert.equal(immCtrl.snapshot().committed, 'E');
+  const pF = immCtrl.update('F');
+  assert.equal(await pE, false);
+  assert.equal(immCtrl.snapshot().value, 'F');
+  assert.equal(callLog.length, 3);
   pending.D.res();
   assert.equal(await pD, true);
-  assert.equal(immCtrl.snapshot().committed, 'E');
-  assert.equal(immCtrl.snapshot().value, 'E');
+  assert.equal(callLog.length, 4);
+  assert.deepEqual(callLog[3], { next: 'F', previous: 'D' });
+  pending.F.res();
+  assert.equal(await pF, true);
+  assert.equal(immCtrl.snapshot().committed, 'F');
+  assert.equal(immCtrl.snapshot().value, 'F');
+
+  // (d) Earlier write fails while a newer value is queued -> controller flushes the newer intent cleanly.
+  const pG = immCtrl.update('G');
+  const pH = immCtrl.update('H');
+  pending.G.rej(new Error('G transient failure'));
+  assert.equal(await pG, false);
+  assert.equal(immCtrl.snapshot().committed, 'F');
+  assert.equal(immCtrl.snapshot().value, 'H');
+  assert.deepEqual(callLog[5], { next: 'H', previous: 'F' });
+  pending.H.res();
+  assert.equal(await pH, true);
+  assert.equal(immCtrl.snapshot().committed, 'H');
+  assert.equal(immCtrl.snapshot().value, 'H');
+
+  // (e) syncCommitted mid-flight cancels queued follow-up and ignores stale in-flight settlement.
+  const pI = immCtrl.update('I');
+  const pJ = immCtrl.update('J');
+  immCtrl.syncCommitted('X');
+  assert.equal(await pJ, false);
+  assert.equal(immCtrl.snapshot().committed, 'X');
+  assert.equal(immCtrl.snapshot().value, 'X');
+  assert.equal(immCtrl.snapshot().saving, false);
+  pending.I.res();
+  assert.equal(await pI, false);
+  assert.equal(immCtrl.snapshot().committed, 'X');
+  assert.equal(immCtrl.snapshot().value, 'X');
+  assert.equal(pending.J, undefined);
+  assert.equal(maxConcurrency, 1);
+
+  // (f) ChoiceApproval optionRadius never exceeds containerRadius across all 36 themes (no Paper inversion).
+  for (const { label, theme } of allThemeMatrix()) {
+    const containerRadius = resolveThemeCornerRadius(theme, { kind: 'group' });
+    const opt = resolveChoiceOptionRecipe(theme, { surface: 'panel', selected: false });
+    assert.ok(
+      opt.borderRadius <= containerRadius,
+      `ChoiceApproval optionRadius (${opt.borderRadius}) must not exceed containerRadius (${containerRadius}) for ${label}`,
+    );
+  }
 
   // Blocking 4: cancelLeave() is ignored while saveAndLeave() is in flight
   let resolveSaveLeave = null;

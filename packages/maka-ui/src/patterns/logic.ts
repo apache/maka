@@ -363,8 +363,14 @@ export function createSettingsController<T>(
   let pendingLeaveProceed: (() => void) | null = null;
   let generation = 0;
   let invalidatedGen = 0;
-  let lastCommittedOpGen = 0;
   let draftVersion = 0;
+  // Serialized per-setting write queue for instant mode: at most one onApply/onSave
+  // runs at a time while intermediate updates coalesce onto pendingInstantValue.
+  let flushEpoch = 0;
+  let instantInFlight = false;
+  let hasPendingInstant = false;
+  let pendingInstantValue = options.initialValue;
+  let pendingInstantResolvers: Array<(ok: boolean) => void> = [];
 
   const isDirty = () => options.mode === 'draft' && !equals(current, committed);
 
@@ -381,51 +387,121 @@ export function createSettingsController<T>(
 
   const emit = () => options.onChange?.(snapshot());
 
-  const update = async (next: T): Promise<boolean> => {
+  const invalidateInstantQueue = () => {
+    invalidatedGen = ++generation;
+    flushEpoch++;
+    instantInFlight = false;
+    hasPendingInstant = false;
+    const queued = pendingInstantResolvers;
+    pendingInstantResolvers = [];
+    for (const resolve of queued) resolve(false);
+  };
+
+  const runInstantWrite = (
+    target: T,
+    resolvers: readonly ((ok: boolean) => void)[],
+    epoch: number,
+  ): void => {
+    const previous = committed;
+    const opGen = ++generation;
+    const handler = options.onApply ?? options.onSave;
+
+    const finishIteration = (ok: boolean, reason?: unknown) => {
+      if (epoch !== flushEpoch || opGen <= invalidatedGen) {
+        for (const resolve of resolvers) resolve(false);
+        return;
+      }
+
+      if (ok) {
+        committed = target;
+        if (hasPendingInstant) {
+          const nextTarget = pendingInstantValue;
+          const nextResolvers = pendingInstantResolvers;
+          hasPendingInstant = false;
+          pendingInstantResolvers = [];
+          emit();
+          for (const resolve of resolvers) resolve(true);
+          runInstantWrite(nextTarget, nextResolvers, epoch);
+          return;
+        }
+        instantInFlight = false;
+        current = committed;
+        saving = false;
+        error = null;
+        rolledBack = false;
+        emit();
+        for (const resolve of resolvers) resolve(true);
+        return;
+      }
+
+      // If a newer value was queued while this write failed, flush the newer user intent next
+      // (against the still-unchanged committed value) instead of clobbering it.
+      if (hasPendingInstant) {
+        const nextTarget = pendingInstantValue;
+        const nextResolvers = pendingInstantResolvers;
+        hasPendingInstant = false;
+        pendingInstantResolvers = [];
+        for (const resolve of resolvers) resolve(false);
+        runInstantWrite(nextTarget, nextResolvers, epoch);
+        return;
+      }
+
+      instantInFlight = false;
+      current = committed;
+      saving = false;
+      rolledBack = true;
+      error = formatError(reason, 'Could not apply setting. Previous value restored.');
+      emit();
+      for (const resolve of resolvers) resolve(false);
+    };
+
+    let pendingPromise: Promise<void>;
+    try {
+      pendingPromise = Promise.resolve(handler?.(target, previous));
+    } catch (reason) {
+      finishIteration(false, reason);
+      return;
+    }
+    pendingPromise.then(
+      () => finishIteration(true),
+      (reason) => finishIteration(false, reason),
+    );
+  };
+
+  const update = (next: T): Promise<boolean> => {
     rolledBack = false;
     error = null;
     if (options.mode === 'draft') {
       draftVersion++;
       current = next;
       emit();
-      return true;
+      return Promise.resolve(true);
     }
 
-    const previous = committed;
-    const opGen = ++generation;
     draftVersion++;
     current = next;
     saving = true;
-    emit();
 
-    try {
-      const handler = options.onApply ?? options.onSave;
-      await handler?.(next, previous);
-      if (opGen <= invalidatedGen) return false;
-      if (opGen > lastCommittedOpGen) {
-        committed = next;
-        lastCommittedOpGen = opGen;
+    if (instantInFlight) {
+      if (hasPendingInstant) {
+        const superseded = pendingInstantResolvers;
+        pendingInstantResolvers = [];
+        for (const resolve of superseded) resolve(false);
       }
-      if (opGen !== generation) {
-        emit();
-        return true;
-      }
-      current = committed;
-      saving = false;
-      error = null;
-      rolledBack = false;
+      hasPendingInstant = true;
+      pendingInstantValue = next;
       emit();
-      return true;
-    } catch (reason) {
-      if (opGen <= invalidatedGen || opGen !== generation) return false;
-      // Roll back to the latest persisted value (e.g. B if update(B) succeeded before update(C) failed).
-      current = committed;
-      saving = false;
-      rolledBack = true;
-      error = formatError(reason, 'Could not apply setting. Previous value restored.');
-      emit();
-      return false;
+      return new Promise<boolean>((resolve) => {
+        pendingInstantResolvers.push(resolve);
+      });
     }
+
+    instantInFlight = true;
+    const myEpoch = flushEpoch;
+    emit();
+    return new Promise<boolean>((resolve) => {
+      runInstantWrite(next, [resolve], myEpoch);
+    });
   };
 
   const save = async (): Promise<boolean> => {
@@ -471,8 +547,7 @@ export function createSettingsController<T>(
   };
 
   const discard = () => {
-    invalidatedGen = ++generation;
-    lastCommittedOpGen = invalidatedGen;
+    invalidateInstantQueue();
     draftVersion++;
     saveInFlight = false;
     current = committed;
@@ -485,8 +560,7 @@ export function createSettingsController<T>(
   };
 
   const rollback = () => {
-    invalidatedGen = ++generation;
-    lastCommittedOpGen = invalidatedGen;
+    invalidateInstantQueue();
     draftVersion++;
     saveInFlight = false;
     current = committed;
@@ -504,8 +578,7 @@ export function createSettingsController<T>(
 
   const syncCommitted = (next: T) => {
     if (options.mode === 'instant') {
-      invalidatedGen = ++generation;
-      lastCommittedOpGen = invalidatedGen;
+      invalidateInstantQueue();
       draftVersion++;
       committed = next;
       current = next;
@@ -537,8 +610,7 @@ export function createSettingsController<T>(
 
   const confirmLeave = () => {
     const proceed = pendingLeaveProceed;
-    invalidatedGen = ++generation;
-    lastCommittedOpGen = invalidatedGen;
+    invalidateInstantQueue();
     draftVersion++;
     saveInFlight = false;
     saving = false;

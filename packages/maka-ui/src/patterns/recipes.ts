@@ -290,7 +290,14 @@ export function resolveChoiceOptionRecipe(
   const indicatorMarkColor = selectedSolid ? selectedSolid.foreground : titleColor;
 
   const containerRadius = resolveThemeCornerRadius(theme, { kind: 'group' });
-  const optionRadius = theme.terminal ? 0 : concentricRadius(containerRadius, 4, 6);
+  const containerPadding = theme.terminal ? 10 : 12;
+  const minOptionRadius = Math.min(Math.max(0, containerRadius - 1), 6);
+  const optionRadius = theme.terminal
+    ? 0
+    : Math.min(
+        containerRadius,
+        concentricRadius(containerRadius, containerPadding, minOptionRadius),
+      );
 
   return {
     backgroundColor,
