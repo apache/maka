@@ -89,6 +89,8 @@ pub struct DictationPolishTargetSummary {
     pub provider_name: String,
     pub model_id: String,
     pub is_loopback: bool,
+    #[serde(default)]
+    pub is_builtin_local: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_host: Option<String>,
 }
@@ -181,6 +183,10 @@ pub enum VoiceAssetInstallState {
 pub struct VoiceAssetItemSummary {
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     pub display_name: String,
     pub version: String,
     pub license: String,
@@ -212,6 +218,10 @@ pub struct VoiceAssetsStatus {
     pub local_asr: DictationLocalNativeStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen3_acceleration: Option<Qwen3AccelerationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_llm_acceleration: Option<Qwen3AccelerationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_local_connection_id: Option<String>,
     pub assets: Vec<VoiceAssetItemSummary>,
 }
 
