@@ -56,8 +56,8 @@ export const pendingDockLimits = { delivery: 152, compactDelivery: 56, queue: 22
 
 const actions = { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } as const;
 const queueActionStyle = {
-  width: 48,
-  height: 48,
+  width: spacing.rowMinHeight,
+  height: spacing.rowMinHeight,
   borderRadius: spacing.controlRadius,
   alignItems: 'center',
   justifyContent: 'center',
@@ -603,11 +603,18 @@ export function ComposerPendingDock(props: {
                               label: tr('Move down'),
                               icon: 'arrow.down',
                             });
-                          options.push({
+                          const remove: MenuButtonItem = {
                             id: 'remove:' + key,
                             label: tr('Remove queued message'),
                             icon: 'trash',
                             destructive: true,
+                          };
+                          if (!options.length) return [remove];
+                          options.push({
+                            id: 'remove-section',
+                            label: '',
+                            inline: true,
+                            items: [remove],
                           });
                           return options;
                         };
@@ -641,12 +648,16 @@ export function ComposerPendingDock(props: {
                             <Button
                               accessibilityLabel={tr('Edit queued message') + ' · ' + label()}
                               disabled={disabled() || props.dictating}
+                              disabledStyle={{ opacity: disabled() ? 0.45 : 1 }}
                               onPress={() => props.onEdit(messageId)}
                               activeStyle={{ backgroundColor: token('glass-action-bg') }}
                               style={{
                                 flex: 1,
                                 minWidth: 0,
-                                minHeight: 48,
+                                minHeight: spacing.rowMinHeight,
+                                paddingVertical: 4,
+                                paddingHorizontal: 6,
+                                marginLeft: -6,
                                 flexDirection: 'row',
                                 alignItems: 'center',
                                 gap: 8,
@@ -664,7 +675,9 @@ export function ComposerPendingDock(props: {
                               >
                                 {label()}
                               </Text>
-                              <Icon name="compose" size={16} color={token('glass-muted')} />
+                              <View style={{ opacity: props.dictating && !disabled() ? 0.45 : 1 }}>
+                                <Icon name="compose" size={16} color={token('glass-muted')} />
+                              </View>
                             </Button>
                             <Button
                               accessibilityLabel={tr('Steer now') + ' · ' + label()}
@@ -682,8 +695,7 @@ export function ComposerPendingDock(props: {
                               items={items()}
                               onSelect={select}
                               style={queueActionStyle}
-                              class="disabled:opacity-40"
-                              activeStyle={{ backgroundColor: token('glass-action-bg') }}
+                              class="disabled:opacity-45"
                             >
                               <Icon name="more" size={18} color={token('glass-muted')} />
                             </MenuButton>
