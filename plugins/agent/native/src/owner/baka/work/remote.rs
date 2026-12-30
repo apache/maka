@@ -521,7 +521,7 @@ impl Owner {
     pub(in crate::owner) async fn receive_work_update(
         &self,
         inbox: Inbox,
-        mut update: WorkUpdate,
+        update: WorkUpdate,
         request: Uuid,
     ) -> Result<NativeMutation<Value>, String> {
         let member = WorkMemberRef {
