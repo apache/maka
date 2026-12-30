@@ -41,7 +41,12 @@ import {
 } from './SettingsPage';
 import { capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopLeaseHost, type ActiveDesktopLease } from './desktopLeaseHost';
-import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
@@ -97,9 +102,9 @@ function NotificationPermissionRow({
                   fontWeight: FONT_WEIGHTS.medium,
                   color:
                     row.status() === 'granted'
-                      ? theme().colors.success
+                      ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
                       : row.blocked()
-                        ? theme().colors.warning
+                        ? resolveSurfaceStatusForeground(theme(), 'group', 'warning')
                         : theme().surfaces.group.foregrounds.muted,
                 }}
               >
@@ -300,7 +305,12 @@ export function SystemPermissionSettings({
               </Text>
             </If>
             <If when={pendingHost()}>
-              <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
+                }}
+              >
                 {tr(
                   owner.host()?.local ? 'permissionGuide.pending' : 'permissionGuide.pendingRemote',
                   { application: host()?.application ?? '' },
@@ -308,7 +318,12 @@ export function SystemPermissionSettings({
               </Text>
             </If>
             <If when={pendingDesktop()}>
-              <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
+                }}
+              >
                 {tr(
                   desktop()?.canRestart ? 'permissionGuide.restartHint' : 'permissionGuide.pending',
                   {
@@ -329,9 +344,9 @@ export function SystemPermissionSettings({
                     fontWeight: FONT_WEIGHTS.medium,
                     color:
                       value() === true || value() === 'granted'
-                        ? theme().colors.success
+                        ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
                         : blocked()
-                          ? theme().colors.warning
+                          ? resolveSurfaceStatusForeground(theme(), 'group', 'warning')
                           : theme().surfaces.group.foregrounds.muted,
                   }}
                 >

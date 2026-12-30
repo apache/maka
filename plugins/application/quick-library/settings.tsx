@@ -42,7 +42,12 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { SettingsEditor, SettingsField } from '../../../products/maka/workbench/app/SettingsField';
 import { tr } from '../../../products/maka/workbench/app/locale';
-import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
@@ -335,7 +340,7 @@ export function LibrarySettings(props: {
                     theme().typography.fontSizes.small,
                     theme().terminal,
                   ),
-                  color: theme().colors.danger,
+                  color: resolveSurfaceStatusForeground(theme(), 'panel', 'danger'),
                   userSelect: 'text',
                 }}
               >

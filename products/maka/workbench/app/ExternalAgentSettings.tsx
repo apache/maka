@@ -33,7 +33,11 @@ import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
-import { proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+import {
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
@@ -329,7 +333,11 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
                   }}
                 >
                   <View style={{ flexShrink: 0 }}>
-                    <Icon name="statusSuccess" size={14} color={theme().colors.success} />
+                    <Icon
+                      name="statusSuccess"
+                      size={14}
+                      color={resolveSurfaceStatusForeground(theme(), 'group', 'success')}
+                    />
                   </View>
                   <Text
                     style={[

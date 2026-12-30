@@ -444,9 +444,9 @@ export function Button(props: ButtonProps): JSX.Element {
 
 export type IconButtonProps = Omit<
   ButtonProps,
-  'label' | 'children' | 'icon' | 'trailingIcon' | 'textStyle'
+  'label' | 'children' | 'icon' | 'trailingIcon' | 'textStyle' | 'tooltip'
 > & {
-  /** Required accessible name (also used as default tooltip). */
+  /** Required accessible name (also used as default tooltip unless `tooltip={false}`). */
   label: string;
   /** Host icon name resolved via `UiContext.ui.icon`. */
   icon: string;
@@ -456,6 +456,8 @@ export type IconButtonProps = Omit<
   iconSize?: number;
   /** Whether the icon uses filled style when selected. */
   filled?: boolean;
+  /** Custom tooltip string/element, or `false` to suppress the default tooltip (e.g. open menu triggers). */
+  tooltip?: string | JSX.Element | false;
 };
 
 /**
@@ -509,7 +511,7 @@ export function IconButton(props: IconButtonProps): JSX.Element {
       surface={own.surface ?? 'panel'}
       pressScale={rest.pressScale ?? 'icon'}
       accessibilityLabel={rest.accessibilityLabel ?? own.label}
-      tooltip={own.tooltip ?? own.label}
+      tooltip={own.tooltip === false ? undefined : (own.tooltip ?? own.label)}
       style={[
         {
           width: boxSize(),

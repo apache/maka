@@ -64,6 +64,7 @@ export function SettingsPreset(props: {
         paddingHorizontal: 4,
         paddingVertical: 4,
         borderRadius: outerRadius(),
+        backgroundColor: 'transparent',
         alignItems: 'center',
         justifyContent: 'center',
       }}

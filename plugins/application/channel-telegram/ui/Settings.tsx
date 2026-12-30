@@ -35,6 +35,7 @@ import { createSettingsDiscard } from '../../../../products/maka/workbench/app/s
 import {
   FONT_WEIGHTS,
   proportionalLineHeight,
+  resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
 } from '@maka-agent/ui';
@@ -82,21 +83,32 @@ export function telegramSettingsSearch(t: TelegramTranslator): SettingsSearchIte
 
 function statusMeta(account: TelegramChannelAccount, t: TelegramTranslator, theme: ResolvedTheme) {
   const groupFg = theme.surfaces.group.foregrounds;
-  const colors = theme.colors;
   if (!account.enabled) {
     return { label: t('status.disabled'), color: groupFg.muted };
   }
   switch (account.status) {
     case 'connected':
-      return { label: t('status.connected'), color: colors.success };
+      return {
+        label: t('status.connected'),
+        color: resolveSurfaceStatusForeground(theme, 'group', 'success'),
+      };
     case 'connecting':
       return { label: t('status.connecting'), color: groupFg.secondary };
     case 'reconnecting':
-      return { label: t('status.reconnecting'), color: colors.warning };
+      return {
+        label: t('status.reconnecting'),
+        color: resolveSurfaceStatusForeground(theme, 'group', 'warning'),
+      };
     case 'session_expired':
-      return { label: t('status.sessionExpired'), color: colors.danger };
+      return {
+        label: t('status.sessionExpired'),
+        color: resolveSurfaceStatusForeground(theme, 'group', 'danger'),
+      };
     case 'error':
-      return { label: t('status.error'), color: colors.danger };
+      return {
+        label: t('status.error'),
+        color: resolveSurfaceStatusForeground(theme, 'group', 'danger'),
+      };
     default:
       return {
         label: account.credentialConfigured ? t('status.connecting') : t('status.awaitingToken'),
@@ -126,9 +138,12 @@ function probeMessage(
     const label = probe.username
       ? t('probe.okUsername', { username: probe.username })
       : t('probe.okName', { name: probe.firstName || probe.botId });
-    return { text: label, color: theme.colors.success };
+    return { text: label, color: resolveSurfaceStatusForeground(theme, 'group', 'success') };
   }
-  return { text: t(probe.messageKey), color: theme.colors.danger };
+  return {
+    text: t(probe.messageKey),
+    color: resolveSurfaceStatusForeground(theme, 'group', 'danger'),
+  };
 }
 
 export function TelegramSettings(props: {
@@ -302,7 +317,12 @@ export function TelegramSettings(props: {
                             </Text>
                           </If>
                           <If when={detailHint() !== null}>
-                            <Text style={{ ...captionStyle(), color: theme().colors.warning }}>
+                            <Text
+                              style={{
+                                ...captionStyle(),
+                                color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
+                              }}
+                            >
                               {detailHint() ?? ''}
                             </Text>
                           </If>

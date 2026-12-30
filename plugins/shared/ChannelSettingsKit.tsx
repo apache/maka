@@ -25,6 +25,7 @@ import {
   MenuItem,
   MenuSeparator,
   proportionalLineHeight,
+  resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import { tr } from '../../products/maka/workbench/app/locale';
@@ -59,13 +60,15 @@ export function channelStatusMeta(
 ): { label: string; color: string } {
   const theme = useResolvedTheme();
   const groupFg = theme.surfaces.group.foregrounds;
-  const colors = theme.colors;
   if (!account.enabled) {
     return { label: labels.disabled, color: groupFg.muted };
   }
   switch (account.status) {
     case 'connected':
-      return { label: labels.connected, color: colors.success };
+      return {
+        label: labels.connected,
+        color: resolveSurfaceStatusForeground(theme, 'group', 'success'),
+      };
     case 'connecting':
       return { label: labels.connecting, color: groupFg.secondary };
     case 'reconnecting':
@@ -78,7 +81,10 @@ export function channelStatusMeta(
         color: groupFg.muted,
       };
     case 'error':
-      return { label: labels.error, color: colors.danger };
+      return {
+        label: labels.error,
+        color: resolveSurfaceStatusForeground(theme, 'group', 'danger'),
+      };
     default:
       return { label: labels.unknown(account.status), color: groupFg.secondary };
   }
@@ -104,7 +110,11 @@ export function ChannelTestBanner(props: {
                   theme().terminal,
                 ),
                 fontWeight: FONT_WEIGHTS.medium,
-                color: props.message()!.ok ? theme().colors.success : theme().colors.danger,
+                color: resolveSurfaceStatusForeground(
+                  theme(),
+                  'group',
+                  props.message()!.ok ? 'success' : 'danger',
+                ),
               }}
             >
               {props.message()!.ok ? props.connectedLabel : props.errorLabel}
@@ -135,6 +145,8 @@ export function ChannelAccountActions(props: {
   onCancelRemove: () => void;
   moreLabel?: string;
 }) {
+  const theme = () => useResolvedTheme();
+  const menuOpen = signal(false);
   const isTestDisabled = () => (props.testDisabled ? props.testDisabled() : props.busy());
   return (
     <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
@@ -148,13 +160,17 @@ export function ChannelAccountActions(props: {
           align="end"
           offset={6}
           margin={8}
+          onOpenChange={({ open }) => menuOpen.set(open)}
           trigger={
             <IconButton
               icon="more"
               label={props.moreLabel ?? tr('More')}
+              tooltip={menuOpen() ? false : undefined}
               emphasis="quiet"
               surface="group"
               size="md"
+              iconSize={theme().terminal ? 16 : 14}
+              style={theme().terminal ? { width: 32, minHeight: 16, height: 16 } : undefined}
               disabled={props.busy()}
             />
           }
@@ -296,7 +312,7 @@ export function ChannelPairingsSections<
                         ...captionStyle(),
                         fontWeight: FONT_WEIGHTS.medium,
                         color: approved()
-                          ? theme().colors.success
+                          ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
                           : theme().surfaces.group.foregrounds.muted,
                       }}
                     >

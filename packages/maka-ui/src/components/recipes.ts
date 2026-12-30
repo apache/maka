@@ -185,6 +185,25 @@ export function resolveReadableToneForeground(
   );
 }
 
+export type SemanticStatusTone = 'success' | 'warning' | 'danger';
+
+/**
+ * Resolves a semantic status foreground color (`success` | `warning` | `danger`) against
+ * the actual backing surface (`panel`, `group`, `sheet`, `canvas`, etc.), guaranteeing
+ * WCAG AA (>= 4.5:1) in standard contrast and AAA (>= 7.0:1) in high contrast across all Looks.
+ */
+export function resolveSurfaceStatusForeground(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel,
+  tone: SemanticStatusTone,
+): string {
+  return resolveReadableToneForeground(
+    theme.colors[tone],
+    theme.surfaces[surface].background,
+    theme,
+  );
+}
+
 /**
  * Resolves orthogonal `emphasis x tone` visual recipe for `Button` and `IconButton`.
  * Intentionally does NOT enforce Single Primary CTA inside `Button` (reserved for PR 3 Task Patterns).

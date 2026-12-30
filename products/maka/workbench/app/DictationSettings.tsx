@@ -97,7 +97,7 @@ import {
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
-import { useResolvedTheme } from '@maka-agent/ui';
+import { resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -1122,7 +1122,7 @@ export function DictationSettings(props: {
                         style={{
                           fontSize: theme().typography.fontSizes.caption,
                           color: draft.dictionaryError()
-                            ? theme().colors.danger
+                            ? resolveSurfaceStatusForeground(theme(), 'group', 'danger')
                             : theme().surfaces.group.foregrounds.muted,
                           fontVariant: ['tabular-nums'],
                           alignSelf: 'flex-start',

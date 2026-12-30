@@ -31,6 +31,7 @@ import {
 import {
   FONT_WEIGHTS,
   proportionalLineHeight,
+  resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
 } from '@maka-agent/ui';
@@ -71,14 +72,13 @@ function statusMeta(
 ): { label: string; color: string } {
   const display = accountStatusDisplay(account);
   const groupFg = theme.surfaces.group.foregrounds;
-  const colors = theme.colors;
   const color =
     display.tone === 'success'
-      ? colors.success
+      ? resolveSurfaceStatusForeground(theme, 'group', 'success')
       : display.tone === 'warning'
-        ? colors.warning
+        ? resolveSurfaceStatusForeground(theme, 'group', 'warning')
         : display.tone === 'danger'
-          ? colors.danger
+          ? resolveSurfaceStatusForeground(theme, 'group', 'danger')
           : display.tone === 'muted'
             ? groupFg.muted
             : groupFg.secondary;

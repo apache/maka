@@ -61,7 +61,8 @@ export const LEGACY_SETTINGS_UI_ALLOWED = new Set([
 ]);
 
 const LEGACY_UI_CANONICAL_PATH = 'products/maka/workbench/app/ui';
-const PLUGIN_SETTINGS_RE = /^plugins\/(?:.+\/)?(?:[Ss]ettings|ChannelSettingsKit)\.tsx$/u;
+const PLUGIN_SETTINGS_RE =
+  /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
 const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
 const MIGRATED_PLUGIN_UI_FILES = new Set([
   'plugins/application/stage-browser/ui/BrowserToolCard.tsx',
@@ -97,8 +98,122 @@ function walk(dir, files = []) {
 const EMITTED_IMPORT_RE =
   /^import\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*"nsh\/base";$/gmu;
 
-// Matches any emitted top-level import statement (named, default, namespace, or side-effect).
-const EMITTED_ANY_IMPORT_RE = /^import\s+(?:[^;]+?\s+from\s+)?"([^"]+)";$/gmu;
+// Matches any emitted top-level import or re-export statement (named, default, namespace, star, or side-effect).
+const EMITTED_STATIC_MODULE_RE = /^(?:import|export)\s+(?:[^;]+?\s+from\s+)?"([^"]+)";$/gmu;
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+/**
+ * Extracts string-literal specifiers from dynamic `import("...")` expressions in esbuild-lowered
+ * ESM code (comments, JSX, and template literals already stripped/lowered), skipping string and
+ * regex literals so strings like `"import('./ui')"` never produce false positives.
+ */
+function extractDynamicImportSpecifiers(code) {
+  const specifiers = [];
+  const len = code.length;
+  let i = 0;
+  let canStartRegex = true;
+
+  const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
+  const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
+
+  while (i < len) {
+    const ch = code[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (code[i] === '\\') {
+          i += 2;
+        } else if (code[i] === quote) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i += 1;
+      let inClass = false;
+      while (i < len) {
+        if (code[i] === '\\') {
+          i += 2;
+        } else if (code[i] === '[') {
+          inClass = true;
+          i += 1;
+        } else if (code[i] === ']') {
+          inClass = false;
+          i += 1;
+        } else if (code[i] === '/' && !inClass) {
+          i += 1;
+          while (i < len && /[a-z]/i.test(code[i])) i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(code[i])) i += 1;
+      const ident = code.slice(start, i);
+      if (ident === 'import') {
+        let j = i;
+        while (j < len && /\s/.test(code[j])) j += 1;
+        if (code[j] === '(') {
+          j += 1;
+          while (j < len && /\s/.test(code[j])) j += 1;
+          const quote = code[j];
+          if (quote === '"' || quote === "'") {
+            j += 1;
+            const specStart = j;
+            while (j < len && code[j] !== quote) {
+              if (code[j] === '\\') j += 2;
+              else j += 1;
+            }
+            if (j < len && code[j] === quote) {
+              specifiers.push(code.slice(specStart, j));
+            }
+          }
+        }
+      }
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(ident);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < len && /[0-9a-zA-Z._]/.test(code[i])) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    canStartRegex = ch !== ')' && ch !== ']' && ch !== '}';
+    i += 1;
+  }
+  return specifiers;
+}
 
 function transformImports(source, loader = 'tsx') {
   return transformSync(source, {
@@ -127,12 +242,15 @@ export function hasBareButtonImport(source, loader = 'tsx') {
   return false;
 }
 
-/** Returns true if `source` at `relPath` imports legacy `products/maka/workbench/app/ui(.tsx)`. */
+/** Returns true if `source` at `relPath` imports, re-exports, or dynamically imports legacy `products/maka/workbench/app/ui(.tsx)`. */
 export function hasLegacyWorkbenchUiImport(source, relPath, loader = 'tsx') {
   const code = transformImports(source, loader);
   const fileDir = dirname(resolve('/', relPath));
-  for (const match of code.matchAll(EMITTED_ANY_IMPORT_RE)) {
-    const specifier = match[1];
+  const specifiers = [
+    ...Array.from(code.matchAll(EMITTED_STATIC_MODULE_RE), (match) => match[1]),
+    ...extractDynamicImportSpecifiers(code),
+  ];
+  for (const specifier of specifiers) {
     if (!specifier.startsWith('.')) continue;
     const resolved = relative('/', resolve(fileDir, specifier))
       .replace(/\\/gu, '/')

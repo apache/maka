@@ -28,7 +28,12 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
-import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { entryLabel, groupEnabledState, visibleDetailFieldSections } from './pluginGrouping';
 import {
@@ -452,7 +457,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
                           ...captionStyle(),
                           fontWeight: FONT_WEIGHTS.medium,
                           color: activeLease()
-                            ? theme().colors.success
+                            ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
                             : theme().surfaces.group.foregrounds.muted,
                         }}
                       >

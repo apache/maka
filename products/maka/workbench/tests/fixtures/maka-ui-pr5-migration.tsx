@@ -33,7 +33,11 @@ import {
 import {
   Button,
   createUiThemeAdapter,
+  IconButton,
   MakaUiProvider,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   Pill,
   presetLooks,
   registerHostUiRuntime,
@@ -50,7 +54,7 @@ import {
   SettingsAnchorProvider,
   type AnchorRequest,
 } from '../../app/SettingsAnchor';
-import { SettingsBody, SettingsRow, SettingsSection } from '../../app/SettingsPage';
+import { SettingsRow, SettingsSection, settingsColumnStyle } from '../../app/SettingsPage';
 import { SettingsPreset, SettingsPresetGrid } from '../../app/SettingsPreset';
 import { RootUiSettings } from '../../app/RootUiSettings';
 import type { RootUiSettingsOwner } from '../../app/rootUiSettingsState';
@@ -183,28 +187,13 @@ mount(() => {
       // Headless QuickJS test environments without full theme storage keep local runtime state.
     }
   });
-  const stopHostMode = host.on('pr5.setMode', (payload) => {
-    const data = payload as { mode?: string; seq?: number } | null;
-    const next = data?.mode;
-    if (next === 'light' || next === 'dark' || next === 'paper-mixed' || next === 'high-contrast') {
-      mode.set(next);
-    }
-    if (typeof data?.seq === 'number') {
-      setTimeout(() => {
-        void host.call('pr5.rendered', { seq: data.seq }).catch(() => {});
-      }, 60);
-    }
-  });
-  cleanup(stopHostMode);
-  setTimeout(() => {
-    void host.call('pr5.ready', {}).catch(() => {});
-  }, 80);
   const { ui, resolved } = makeRuntime(mode);
   registerHostUiRuntime(ui);
 
   // 1. ChannelSettingsKit state
   const channelEnabled = signal(true);
   const channelConfirming = signal(false);
+  const overlayMenuOpen = signal(false);
   const channelEvent = signal('idle');
   const channelBanner = signal<{ ok: boolean; text: string } | null>({
     ok: true,
@@ -274,6 +263,40 @@ mount(() => {
   // 5. SettingsAnchor state
   const anchorRequest = signal<AnchorRequest | null>(null);
   const anchorFinished = signal(0);
+
+  const stopHostMode = host.on('pr5.setMode', (payload) => {
+    const data = payload as {
+      mode?: string;
+      seq?: number;
+      interactiveOverlay?: boolean;
+    } | null;
+    const next = data?.mode;
+    if (next === 'light' || next === 'dark' || next === 'paper-mixed' || next === 'high-contrast') {
+      mode.set(next);
+    }
+    if (data?.interactiveOverlay) {
+      channelConfirming.set(true);
+      overlayMenuOpen.set(true);
+      anchorRequest.set({
+        id: 'migrated-anchor-row',
+        finish: () => {
+          anchorRequest.set(null);
+        },
+      });
+    } else {
+      channelConfirming.set(false);
+      overlayMenuOpen.set(false);
+    }
+    if (typeof data?.seq === 'number') {
+      setTimeout(() => {
+        void host.call('pr5.rendered', { seq: data.seq }).catch(() => {});
+      }, 60);
+    }
+  });
+  cleanup(stopHostMode);
+  setTimeout(() => {
+    void host.call('pr5.ready', {}).catch(() => {});
+  }, 80);
 
   return (
     <ErrorBoundary fallback={(error) => <Text testID="migration-error">{String(error)}</Text>}>
@@ -389,9 +412,17 @@ mount(() => {
             </Text>
           </View>
 
-          <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
             <SettingsAnchorProvider value={anchorRequest}>
-              <SettingsBody>
+              <View
+                style={{
+                  ...settingsColumnStyle(),
+                  paddingTop: 12,
+                  paddingBottom: 4,
+                  gap: 16,
+                  flexShrink: 0,
+                }}
+              >
                 <ChannelTestBanner
                   message={channelBanner}
                   connectedLabel="Connected"
@@ -492,7 +523,38 @@ mount(() => {
                       label="/review"
                       description="Code review prompt template"
                       trailing={
-                        <Pill icon="pin" size="sm" surface="group" label="Pinned · Insert" />
+                        <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                          <Pill icon="pin" size="sm" surface="group" label="Pinned · Insert" />
+                          <Menu
+                            open={overlayMenuOpen()}
+                            onOpenChange={({ open }) => overlayMenuOpen.set(open)}
+                            align="end"
+                            offset={6}
+                            margin={8}
+                            trigger={
+                              <IconButton
+                                icon="more"
+                                label="Template actions"
+                                tooltip={overlayMenuOpen() ? false : undefined}
+                                emphasis="quiet"
+                                surface="group"
+                                size="md"
+                              />
+                            }
+                          >
+                            <MenuItem
+                              label="Test connection"
+                              onSelect={() => overlayMenuOpen.set(false)}
+                            />
+                            <MenuItem label="Disable" onSelect={() => overlayMenuOpen.set(false)} />
+                            <MenuSeparator />
+                            <MenuItem
+                              label="Remove"
+                              destructive
+                              onSelect={() => overlayMenuOpen.set(false)}
+                            />
+                          </Menu>
+                        </View>
                       }
                     />
                   </SettingsAnchor>
@@ -534,8 +596,8 @@ mount(() => {
                     </SettingsPreset>
                   </SettingsPresetGrid>
                 </SettingsSection>
-              </SettingsBody>
-              <View style={{ height: 340, flexShrink: 0 }}>
+              </View>
+              <View style={{ flex: 1, minHeight: 360 }}>
                 <ScreenshotSettingsPage settings={screenshotSettings} />
               </View>
             </SettingsAnchorProvider>

@@ -34,7 +34,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { Button, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
+import { Button, contrast, lookRadius, PILL, useResolvedTheme } from '@maka-agent/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -147,7 +147,12 @@ function Swatches(props: { value: string; change(color: string): void }) {
                 height: 20,
                 borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
                 borderWidth: 2,
-                borderColor: props.value === hex ? theme().colors.text : theme().colors.line,
+                borderColor:
+                  props.value === hex
+                    ? theme().colors.text
+                    : contrast(hex, theme().surfaces.group.background) < 1.6
+                      ? theme().surfaces.group.foregrounds.muted
+                      : theme().colors.line,
                 backgroundColor: hex,
               }}
               hoverStyle={{ borderColor: theme().colors.text }}

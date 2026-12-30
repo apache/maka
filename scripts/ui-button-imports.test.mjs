@@ -86,6 +86,9 @@ test('allows packages/maka-ui/src/components/Button.tsx while flagging bare Butt
 test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin settings domains', () => {
   assert.equal(isLegacyUiGuardedFile('plugins/application/channel-slack/ui/Settings.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('plugins/application/screenshot/settings.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/demo/ui/ExtraSettingsCard.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/application/demo/ui/settings/Row.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('plugins/settings/settings/ui.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('plugins/shared/ChannelSettingsKit.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/NewFeatureSettings.tsx'), true);
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/SettingsPreset.tsx'), true);
@@ -107,7 +110,50 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
   );
   assert.equal(
     hasLegacyWorkbenchUiImport(
-      "// import { C } from './ui';\nimport { useResolvedTheme } from '@maka-agent/ui';\nexport const x = useResolvedTheme;",
+      "export * from './ui';",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export { Button } from '../../../../products/maka/workbench/app/ui.tsx';",
+      'plugins/application/demo/ui/ExtraSettingsCard.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export const loadUi = () => import('./ui');",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      'export const loadUi = () => import(`../../../../../products/maka/workbench/app/ui.tsx`);',
+      'plugins/application/demo/ui/settings/Row.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      "export {\n  Button,\n  C,\n} from './ui';",
+      'products/maka/workbench/app/NewFeatureSettings.tsx',
+    ),
+    true,
+  );
+  assert.equal(
+    hasLegacyWorkbenchUiImport(
+      [
+        "// import { C } from './ui';",
+        "// export * from './ui';",
+        'const sample1 = "import(\'./ui\')";',
+        'const sample2 = "export * from \'./ui\'";',
+        'export const X = () => <Text>import("./ui")</Text>;',
+        "import { useResolvedTheme } from '@maka-agent/ui';",
+        'export const x = useResolvedTheme;',
+      ].join('\n'),
       'products/maka/workbench/app/NewFeatureSettings.tsx',
     ),
     false,
