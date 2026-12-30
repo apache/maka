@@ -205,12 +205,12 @@ export function BakaTitle(props: {
           <View
             style={{
               minHeight: 44,
-              maxWidth: hasLiquidGlass ? titleWidth() : undefined,
+              width: hasLiquidGlass ? titleWidth() : undefined,
               justifyContent: 'center',
               alignItems: 'center',
             }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length === 1}>
                 <BakaAvatar rootId={props.rootId} state={props.avatarState} size={21} />
               </If>

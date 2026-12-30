@@ -1244,13 +1244,15 @@ export function ChatScreen(
     });
   };
   const assistantName = () => (isBaka() ? 'Baka' : 'Maka');
+  // A disconnect invalidates the live Baka head, not the home route.
+  const bakaChrome = () => !!props.bakaHome || isBaka();
   const subtitleLine = () =>
     resolveChatSubtitleLine({
       forking: ctrl.forking(),
       pendingMainTitle: pending?.request.main.session.title,
       mainChatTitle: props.mainChat?.session.title,
       side: side(),
-      isBaka: isBaka(),
+      isBaka: bakaChrome(),
       manualLabel: manualWorkMode() ? tr('Manual') : undefined,
       hostName: hostName(),
       workspacePath: session().workspace?.path,
@@ -1584,7 +1586,7 @@ export function ChatScreen(
     inputRef?.blur();
   };
   const composerCommands = () => [
-    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).composerCommand
+    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).composerCommand
       ? [{ trigger: navigationTriggers.files, title: tr('Files'), run: openFiles }]
       : []),
     {
@@ -3685,7 +3687,7 @@ export function ChatScreen(
           icon: 'magnifyingglass',
           disabled: dictation.active(),
         },
-        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem
+        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).menuItem
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
@@ -4017,7 +4019,7 @@ export function ChatScreen(
                     onPress: () => openDetails(),
                   },
                 ]
-              : showChatFilesEntry({ isRoom: false, isBaka: isBaka() }).headerButton
+              : showChatFilesEntry({ isRoom: false, isBaka: bakaChrome() }).headerButton
                 ? [
                     {
                       key: 'files',
@@ -4113,7 +4115,7 @@ export function ChatScreen(
 
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem}>
+      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() }).menuItem}>
         <Button
           accessibilityLabel={tr('Files & Changes')}
           style={{
@@ -6069,7 +6071,7 @@ export function ChatScreen(
                       opacity:
                         !dropHint() &&
                         !foldedStatus() &&
-                        hostOnline() &&
+                        (props.bakaHome || hostOnline()) &&
                         !ctrl.forking() &&
                         (folded() ||
                           !subtitleLine() ||
@@ -6803,7 +6805,7 @@ export function ChatScreen(
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If
                   when={
-                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() })
+                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: bakaChrome() })
                       .keyboardAccessory
                   }
                 >
