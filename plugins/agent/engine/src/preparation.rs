@@ -459,9 +459,7 @@ pub fn prepare_request(
     let format = match settings.provider.kind {
         maka_model::ProviderKind::OpenaiChatCompletions
         | maka_model::ProviderKind::OpenaiCompatible { .. }
-        | maka_model::ProviderKind::BuiltinLocal => {
-            maka_model::prompt::WireFormat::ChatCompletions
-        }
+        | maka_model::ProviderKind::BuiltinLocal => maka_model::prompt::WireFormat::ChatCompletions,
         maka_model::ProviderKind::OpenaiResponses | maka_model::ProviderKind::OpenResponses(_) => {
             maka_model::prompt::WireFormat::Responses
         }
