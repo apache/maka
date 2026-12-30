@@ -1017,7 +1017,8 @@ impl DriverModel {
             notification_sources,
         ) = box_future(|| async {
             let delivery = if let Some(cut) = &mut cut {
-                driver.owner
+                driver
+                    .owner
                     .prepare_steering_delivery(&view.spec.session_id, cut)
                     .await
                     .map_err(RunError::InvalidInput)?
