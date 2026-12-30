@@ -17,24 +17,18 @@
  * under the License.
  */
 
-import * as workbenchUi from '../../workbench/app/App';
-import * as conversationsUi from '../../../../plugins/agent/conversations/ui/index';
-import * as composerUi from '../../../../plugins/agent/composer/ui/index';
-import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
-import * as notesUi from '../../../../plugins/application/notes/ui/index';
-import * as settingsUi from '../../../../plugins/settings/settings/ui';
 import { buildWebUiCatalog, WEB_UI_PACKAGES, type WebUiPackageKey } from './webCatalogManifest';
 import { webHostRuntime } from './webHost';
 
 export { buildWebUiCatalog };
 
 const WEB_UI_MODULE_LOADERS: Record<WebUiPackageKey, () => Promise<unknown>> = {
-  workbench: async () => workbenchUi,
-  conversations: async () => conversationsUi,
-  composer: async () => composerUi,
-  workspaceFiles: async () => workspaceFilesUi,
-  notes: async () => notesUi,
-  settings: async () => settingsUi,
+  workbench: () => import('../../workbench/app/App'),
+  conversations: () => import('../../../../plugins/agent/conversations/ui/index'),
+  composer: () => import('../../../../plugins/agent/composer/ui/index'),
+  workspaceFiles: () => import('../../../../plugins/workspace/workspace-files/ui/index'),
+  notes: () => import('../../../../plugins/application/notes/ui/index'),
+  settings: () => import('../../../../plugins/settings/settings/ui'),
 };
 
 let installed = false;

@@ -564,15 +564,17 @@ export type LocaleCatalogBundle<K extends string> = {
 /** Build a locale-aware translator with overlay inheritance (e.g. zh-HK -> zh-TW -> en) and ICU formatting. */
 export function createI18n<K extends string>(bundle: LocaleCatalogBundle<K>) {
   const resolved = new Map<SupportedLocaleTag, LocaleMessages<K>>();
+  const chainFor = (tag: SupportedLocaleTag): SupportedLocaleTag[] => [
+    ...[...LOCALE_INFO_BY_TAG[tag].fallbacks].reverse(),
+    tag,
+  ];
 
   const catalogFor = (locale: string): LocaleMessages<K> => {
     const tag = negotiateLocale(locale);
     const hit = resolved.get(tag);
     if (hit) return hit;
 
-    const info = LOCALE_INFO_BY_TAG[tag];
-    const chain: SupportedLocaleTag[] = [...info.fallbacks].reverse();
-    chain.push(tag);
+    const chain = chainFor(tag);
     const merged: Record<string, string> = { ...bundle.en };
     for (const step of chain) {
       const layer = step === 'en' ? bundle.en : bundle[step];
@@ -597,8 +599,20 @@ export function createI18n<K extends string>(bundle: LocaleCatalogBundle<K>) {
       : formatMessage(message, locale, values);
   };
 
+  const invalidate = (locale?: string) => {
+    if (locale === undefined) {
+      resolved.clear();
+      return;
+    }
+    const target = negotiateLocale(locale);
+    for (const tag of resolved.keys()) {
+      if (chainFor(tag).includes(target)) resolved.delete(tag);
+    }
+  };
+
   return {
     catalogFor,
+    invalidate,
     t,
     /** Bind to a reactive locale getter (such as UiContext.locale). */
     bind(getLocale: () => string) {

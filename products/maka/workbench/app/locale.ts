@@ -73,6 +73,14 @@ export function resolveUiLocale(raw: string): string {
   return rawLang === builtinLang ? normalized : builtin;
 }
 
+let localeLoader: ((locale: string) => Promise<void>) | null = null;
+const localeApplyGenerations = new Map<string, number>();
+
+/** Web hosts load locale catalogs on demand; native hosts keep the synchronous path. */
+export function registerWorkbenchLocaleLoader(loader: ((locale: string) => Promise<void>) | null) {
+  localeLoader = loader;
+}
+
 const globals = globalThis as Record<symbol, WorkbenchLocaleState | undefined>;
 const state: WorkbenchLocaleState =
   globals[WORKBENCH_LOCALE_KEY] ??
@@ -100,7 +108,9 @@ export function isRtlLayout() {
 }
 
 export function setLocaleAuthorityRoot(rootId: string | null): void {
-  state.authorityRootId = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  const next = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  if (next === state.authorityRootId) return;
+  state.authorityRootId = next;
 }
 
 export function localeAuthorityRoot(): string | null {
@@ -125,21 +135,37 @@ export function applyLanguagePreference(
   revision: number,
   resolvedLanguage?: string,
   rootId?: string | null,
-) {
-  const key = typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_LOCALE_ROOT;
+): Promise<void> {
+  const authorityRoot = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+  const key = authorityRoot ?? DEFAULT_LOCALE_ROOT;
   const previous = state.observedRevisions.get(key) ?? -1;
-  if (revision < previous) return;
+  if (revision < previous) return Promise.resolve();
   state.observedRevisions.set(key, revision);
+  let target: string;
   if (preference !== 'auto') {
-    currentLocale.set(resolveUiLocale(resolveLocale(preference, state.nativeLocale)));
-    return;
-  }
-  const local = resolveUiLocale(resolveLocale('auto', state.nativeLocale));
-  if (resolvedLanguage && negotiateLocale(local) !== negotiateLocale(resolvedLanguage)) {
-    currentLocale.set(resolveUiLocale(resolvedLanguage));
+    target = resolveUiLocale(resolveLocale(preference, state.nativeLocale));
   } else {
-    currentLocale.set(local);
+    const local = resolveUiLocale(resolveLocale('auto', state.nativeLocale));
+    target =
+      resolvedLanguage && negotiateLocale(local) !== negotiateLocale(resolvedLanguage)
+        ? resolveUiLocale(resolvedLanguage)
+        : local;
   }
+  if (!localeLoader) {
+    currentLocale.set(target);
+    return Promise.resolve();
+  }
+  const generation = (localeApplyGenerations.get(key) ?? 0) + 1;
+  localeApplyGenerations.set(key, generation);
+  return localeLoader(target)
+    .then(() => {
+      if (localeApplyGenerations.get(key) !== generation) return;
+      if (authorityRoot && state.authorityRootId && state.authorityRootId !== authorityRoot) return;
+      currentLocale.set(target);
+    })
+    .catch((reason: unknown) => {
+      console.error(`Could not load locale catalog ${target}:`, reason);
+    });
 }
 
 /**

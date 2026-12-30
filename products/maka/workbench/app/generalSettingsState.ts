@@ -259,13 +259,14 @@ export function createGeneralSettings(
       observePredictionPreferences(result, host.rootId);
       promptTemplates.observe(result, host.rootId);
       if (ownsWindowLocale(host)) {
-        applyLanguagePreference(
+        void applyLanguagePreference(
           result.language ?? 'auto',
           result.revision,
           result.resolvedLanguage,
           host.rootId,
-        );
-        languageChanged?.(currentLocale());
+        ).then(() => {
+          if (alive && ownsWindowLocale(host)) languageChanged?.(currentLocale());
+        });
       }
       const currentFacts = facts();
       if (owns() && (currentFacts === null || result.revision >= currentFacts.revision)) {
@@ -299,8 +300,14 @@ export function createGeneralSettings(
         case 'committed':
           invalidatePredictionPreferences(result.revision, host.rootId);
           if (mutation.kind === 'language' && ownsWindowLocale(host)) {
-            applyLanguagePreference(mutation.preference, result.revision, undefined, host.rootId);
-            languageChanged?.(currentLocale());
+            void applyLanguagePreference(
+              mutation.preference,
+              result.revision,
+              undefined,
+              host.rootId,
+            ).then(() => {
+              if (alive && ownsWindowLocale(host)) languageChanged?.(currentLocale());
+            });
           }
           // Retire the submitted editor before reading new facts. A failed read
           // cannot leave a committed draft available to submit a second time.
@@ -560,13 +567,14 @@ export function createGeneralSettings(
     observePredictionPreferences(result, host.rootId);
     promptTemplates.observe(result, host.rootId);
     if (ownsWindowLocale(host)) {
-      applyLanguagePreference(
+      void applyLanguagePreference(
         result.language ?? 'auto',
         result.revision,
         result.resolvedLanguage,
         host.rootId,
-      );
-      languageChanged?.(currentLocale());
+      ).then(() => {
+        if (alive && ownsWindowLocale(host)) languageChanged?.(currentLocale());
+      });
     }
     preferencesObserved?.(result);
     const previous = facts();
