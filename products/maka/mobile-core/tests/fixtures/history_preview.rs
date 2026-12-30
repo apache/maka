@@ -424,6 +424,74 @@ fn loaded_history_is_not_exposed_if_the_new_fence_fails_revalidation() {
     probe.resolve(json!({"value":{"kind":"missing"}}));
     app.wait_for("text:inline failed").unwrap();
     assert!(reads.try_recv().is_err());
+    // A stale gallery can still evict its own URL after the current row failed.
+    app.press("role:button[Original]").unwrap();
+    app.wait_for("text:gallery ready").unwrap();
+    app.press("role:button[Decode failure]").unwrap();
+    app.wait_for("text:gallery failed").unwrap();
+    assert!(app.shows("inline failed"));
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn reopening_while_the_previous_gallery_probe_is_pending_uses_the_new_probe() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    app.press("role:button[Advance]").unwrap();
+    app.press("role:button[Open]").unwrap();
+    let stale = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(stale.data(), 21, 0);
+    second.resolve(page(20, 32768, &png));
+    app.wait_for("role:button[Original]").unwrap();
+    assert!(app.shows("gallery loading"));
+    app.press("role:button[Close]").unwrap();
+    app.press("role:button[Open]").unwrap();
+    let current = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(current.data(), 21, 0);
+    stale.resolve(json!({"value":{"kind":"missing"}}));
+    app.wait_for("text:gallery loading").unwrap();
+    current.resolve(page(21, 0, &png));
+    app.wait_for("text:gallery ready").unwrap();
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[test]
+fn closing_after_a_fence_advance_keeps_the_partial_image_for_the_bubble() {
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/historyPreview.tsx", host);
+    app.wait_for("role:button[Show]").unwrap();
+    let png = image();
+    app.press("role:button[Show]").unwrap();
+    let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(first.data(), 20, 0);
+    first.resolve(page(20, 0, &png));
+    let second = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(second.data(), 20, 32768);
+    app.press("role:button[Open]").unwrap();
+    app.press("role:button[Advance]").unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for("text:gallery closed").unwrap();
+    assert!(reads.try_recv().is_err(), "closing restarted the read");
+    second.resolve(page(20, 32768, &png));
+    let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_request(probe.data(), 21, 0);
+    assert!(app.shows("inline loading"));
+    probe.resolve(page(21, 0, &png));
+    app.wait_for("text:inline ready").unwrap();
+    assert!(reads.try_recv().is_err());
 }
 
 #[test]

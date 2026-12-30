@@ -355,7 +355,8 @@ export function createAttachmentPreview(
     cache.delete(key);
     cacheRevision.update((n) => n + 1);
     cachedBytes -= entry.blob.size;
-    for (const notify of rows.get(key)?.listeners ?? []) notify();
+    const row = rows.get(key);
+    if (row) for (const notify of row.listeners) notify(undefined, row.failed);
     URL.revokeObjectURL(entry.url);
   };
   const clearCache = () => {
@@ -398,7 +399,7 @@ export function createAttachmentPreview(
     source: PreviewSource;
     info?: AttachmentInfo;
     done?: Promise<void>;
-    abandoned?: boolean;
+    phase: 'assembling' | 'awaitingProbe' | 'abandoned';
     handoff?: {
       preview: Preview;
       source: PreviewSource;
@@ -549,7 +550,7 @@ export function createAttachmentPreview(
         if (row.listeners.size || rows.get(key) !== row) return;
         rows.delete(key);
         if (reading?.key === key && !reading.preview && !reading.handoff) {
-          reading.abandoned = true;
+          reading.phase = 'abandoned';
           releaseDownload(reading);
         }
         untracked(pump);
@@ -579,7 +580,7 @@ export function createAttachmentPreview(
     info?: AttachmentInfo,
     first?: Page,
   ) {
-    const job: Read = { key, source, preview, info: preview?.info ?? info };
+    const job: Read = { phase: 'assembling', key, source, preview, info: preview?.info ?? info };
     reading = job;
     job.done = load(job, source, epoch, first);
     return job.done;
@@ -590,7 +591,8 @@ export function createAttachmentPreview(
     const source =
       address.kind === 'artifact' ? { kind: 'artifact' as const, id: address.id } : address;
     const { key } = job;
-    const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
+    const current = () =>
+      reading === job && job.phase !== 'abandoned' && active() && generation() === epoch;
     const expectedSource = JSON.stringify(sourceKey(source));
     try {
       const input =
@@ -681,6 +683,7 @@ export function createAttachmentPreview(
       for (const notify of mounted?.listeners ?? []) notify(entry);
       const handoff = job.handoff;
       if (handoff) {
+        job.phase = 'awaitingProbe';
         const probe = await handoff.probe;
         if (!current() || job.handoff !== handoff || !probe) return;
         if (
@@ -712,6 +715,7 @@ export function createAttachmentPreview(
       if (!current()) return;
       const handoff = job.handoff;
       if (handoff) {
+        job.phase = 'awaitingProbe';
         const probe = await handoff.probe;
         if (!current() || job.handoff !== handoff || !probe) return;
         console.warn('Could not load attachment', cause);
@@ -736,24 +740,31 @@ export function createAttachmentPreview(
     }
   }
 
+  // Both callers already matched keyFor(source). A fence change affects
+  // authorization, not whether the remaining bytes can still be assembled.
+  function sameHistoryImage(job: Read, info: AttachmentInfo | undefined) {
+    return (
+      job.source.kind === 'history' &&
+      !!info &&
+      job.info?.mimeType === info.mimeType &&
+      job.info.bytes === info.bytes
+    );
+  }
+
   function close() {
-    if (reading?.handoff) {
-      reading.handoff.finish();
-      reading.handoff = undefined;
-      if (!rows.has(reading.key)) cancelDownload();
-    }
-    if (reading?.preview) {
+    if (reading?.handoff || reading?.preview) {
       const row = rows.get(reading.key);
       if (
+        reading.phase === 'assembling' &&
         row &&
-        (row.source.kind === 'artifact' ||
-          reading.preview.imageOnly ||
-          row.source.kind === 'history') &&
-        (row.source.kind !== 'history' ||
-          matches(row.source, row.info, reading.source, reading.info))
-      )
+        (row.source.kind === 'history'
+          ? sameHistoryImage(reading, row.info)
+          : row.source.kind === 'artifact' || reading.preview?.imageOnly)
+      ) {
+        reading.handoff?.finish();
+        reading.handoff = undefined;
         reading.preview = undefined;
-      else cancelDownload();
+      } else cancelDownload();
     }
     state.set(null);
     pump();
@@ -792,11 +803,9 @@ export function createAttachmentPreview(
         source.kind === 'history' &&
         preview.info &&
         reading?.key === key &&
-        reading.source.kind === 'history' &&
-        !reading.abandoned &&
-        !matches(reading.source, reading.info, source, preview.info) &&
-        reading.info?.mimeType === preview.info.mimeType &&
-        reading.info.bytes === preview.info.bytes
+        reading.phase === 'assembling' &&
+        sameHistoryImage(reading, preview.info) &&
+        !matches(reading.source, reading.info, source, preview.info)
       ) {
         const job = reading;
         const info = preview.info;
@@ -852,7 +861,7 @@ export function createAttachmentPreview(
           source.kind === 'history' ||
           (source.kind === 'workspace' && preview.imageOnly && !reading?.preview)) &&
         reading?.key === key &&
-        !reading.abandoned &&
+        reading.phase === 'assembling' &&
         (source.kind !== 'history' || matches(reading.source, reading.info, source, preview.info))
       ) {
         reading.handoff?.finish();

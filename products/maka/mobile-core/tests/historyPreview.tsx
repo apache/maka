@@ -64,6 +64,7 @@ mount(() => {
     position: { kind: 'live' as const, sequence: 3, fact: 'five', itemIndex: 1 },
     attachmentIndex: 0,
   });
+  const original = source();
   const inlineAttachment: AttachmentPreview['inlineAttachment'] = (address) => {
     const result = preview.inlineAttachment(address);
     effect(() => {
@@ -104,6 +105,14 @@ mount(() => {
       >
         <Text>Decode failure</Text>
       </Button>
+      <If when={preview.cachedUrl(info, original)}>
+        <Button
+          accessibilityLabel="Original"
+          onPress={() => preview.open({ info, location: { kind: 'remote', source: original } })}
+        >
+          <Text>Original</Text>
+        </Button>
+      </If>
       <HistoryAttachments
         items={[info]}
         source={source}
