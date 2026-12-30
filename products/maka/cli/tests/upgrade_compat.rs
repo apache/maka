@@ -2129,7 +2129,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "Baka Memory v2 tables missing after v114 upgrade in {rel}"
                 );
             }
-            if has_runs > 0 && versions.contains(&125) {
+            if has_runs > 0 && versions.contains(&126) {
                 let inconsistent: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM agent_catalog_sessions s
@@ -2149,7 +2149,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     .unwrap();
                 assert_eq!(
                     inconsistent, 0,
-                    "v125 Room unread projection mismatch in {rel}"
+                    "v126 Room unread projection mismatch in {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&72) {
@@ -7403,6 +7403,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&126));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

@@ -24,6 +24,11 @@ import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
 import { tr } from './locale';
+import {
+  notificationNoticeFor,
+  shouldCompleteWorkingExit,
+  type NotificationNotice,
+} from './notificationRules';
 import { sessionStatusCaption } from './sessionStatus';
 
 import {
@@ -52,9 +57,7 @@ export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: u
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
-type SessionNotice =
-  | { kind: 'waiting' }
-  | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal']; fallback?: BrowserSession };
+type SessionNotice = NotificationNotice<BrowserSession>;
 type Notice = ReadyNotice | SessionNotice;
 
 const READ_TIMEOUT_MS = 2000;
@@ -304,52 +307,18 @@ export function watchNotifications(props: {
     pending = new Map();
     if (!sessions) cancelInFlight();
     for (const session of sessions ?? []) {
-      const { id, activity, hasUnread, tailMessageId, unreadCount, kind } = session;
+      const { id } = session;
       if (id === head.sessionId || session.archived || session.muted) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
       if (props.viewing(id)) continue;
-      if (activity === 'waiting' && previous && (!before || before.activity !== activity)) {
-        pending.set(id, { kind: 'waiting' });
-      } else if (
-        kind === 'room' &&
-        previous &&
-        hasUnread &&
-        (unreadCount ?? 0) > (before?.unreadCount ?? 0)
-      ) {
-        if (session.lastRunTerminal !== 'cancelled') {
-          pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
-        }
-      } else if (
-        kind !== 'room' &&
-        activity === 'idle' &&
-        previous &&
-        (before?.activity === 'working' ||
-          (hasUnread && tailMessageId && tailMessageId !== before?.tailMessageId))
-      ) {
-        if (session.lastRunTerminal !== 'cancelled') {
-          pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
-        }
-      } else if (
-        (before === undefined || before.activity === activity || kind === 'room') &&
-        queued.has(id) &&
-        (queued.get(id)!.kind === 'waiting' ||
-          (session.lastRunTerminal !== 'cancelled' && !(before?.hasUnread && !hasUnread)))
-      ) {
-        pending.set(id, queued.get(id)!);
-      }
+      const notice = notificationNoticeFor(session, before, previous, queued);
+      if (notice) pending.set(id, notice);
     }
 
     if (seen && previous) {
       for (const [id, before] of previous) {
-        if (
-          before.activity !== 'working' ||
-          before.archived ||
-          before.muted ||
-          seen.has(id) ||
-          id === head.sessionId ||
-          props.viewing(id)
-        ) {
+        if (!shouldCompleteWorkingExit(before, seen, head.sessionId ?? null, props.viewing)) {
           continue;
         }
         pending.set(id, { kind: 'idle', fallback: before });
