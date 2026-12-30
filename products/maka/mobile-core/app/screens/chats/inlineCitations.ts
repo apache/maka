@@ -60,7 +60,6 @@ export function standaloneCitation(
 export function inlineCitations(rows: readonly HistoryRow[]) {
   const parts = new Map<string, HistoryRow>();
   const markers = new Map<string, InlineCitation[]>();
-  const hidden = new Set<string>();
   const key = (row: HistoryRow, ordinal: number) => {
     const part = row.first.modelPart!;
     return JSON.stringify([row.first.runId, part.stepId, part.attemptId, ordinal]);
@@ -116,14 +115,43 @@ export function inlineCitations(rows: readonly HistoryRow[]) {
       const rows = sourceRows.get(id) ?? [];
       rows.push(source.key);
       sourceRows.set(id, rows);
-      hidden.add(source.key);
     }
     if (dedup.size) {
       markers.set(target.key, [...dedup.values()]);
       sources.set(target.key, sourceRows);
     }
   }
-  return { markers, hidden, sources };
+  return { markers, sources };
+}
+
+export function citationsInDocument(
+  entries: readonly InlineCitation[],
+  sources: ReadonlyMap<string, readonly string[]>,
+  document: TextViewDocument,
+) {
+  const mounted = new Set<string>();
+  const visit = (value: unknown) => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    const node = value as Record<string, unknown>;
+    if (node.type === 'custom' && typeof node.name === 'string') mounted.add(node.name);
+    for (const [key, child] of Object.entries(node)) {
+      if (node.type === 'details' && key === 'children') continue;
+      visit(child);
+    }
+  };
+  visit(document.blocks);
+  const hidden = new Set<string>();
+  const markers = entries.filter((entry, index) => {
+    if (!mounted.has(`source-${index}`)) return false;
+    const id = JSON.stringify([entry.afterByte, entry.url]);
+    for (const key of sources.get(id)!) hidden.add(key);
+    return true;
+  });
+  return { markers, hidden };
 }
 
 export function mountedCitations(
@@ -141,27 +169,12 @@ export function mountedCitations(
       afterByte: entry.afterByte,
     }));
     const document = parse(row.text, extensions);
-    const mounted = new Set<string>();
-    const visit = (value: unknown) => {
-      if (!value || typeof value !== 'object') return;
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      const node = value as Record<string, unknown>;
-      if (node.type === 'custom' && typeof node.name === 'string') mounted.add(node.name);
-      for (const [key, child] of Object.entries(node)) {
-        if (node.type === 'details' && key === 'children') continue;
-        visit(child);
-      }
-    };
-    visit(document.blocks);
-    const accepted = entries.filter((entry, index) => {
-      if (!mounted.has(`source-${index}`)) return false;
-      const id = JSON.stringify([entry.afterByte, entry.url]);
-      for (const key of result.sources.get(row.key)!.get(id)!) hidden.add(key);
-      return true;
-    });
+    const { markers: accepted, hidden: mounted } = citationsInDocument(
+      entries,
+      result.sources.get(row.key)!,
+      document,
+    );
+    for (const key of mounted) hidden.add(key);
     if (accepted.length) markers.set(row.key, accepted);
   }
   return { markers, hidden };

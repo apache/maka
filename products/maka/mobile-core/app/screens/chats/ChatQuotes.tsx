@@ -29,7 +29,6 @@ import {
   reduceMotion,
   Image,
   List,
-  platform,
   Scroll,
   signal,
   Text,
@@ -470,6 +469,7 @@ function CitationChip(props: {
       role="link"
       accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
       onPress={() => props.onLink(props.citation.url)}
+      hitSlop={{ top: 2, bottom: 2 }}
       class="active:opacity-60"
       style={{ ...pill(), verticalAlign: 'middle', alignSelf: 'flex-start', marginHorizontal: 2 }}
     >
@@ -647,7 +647,6 @@ export function ReplyMarkdown(
 }
 
 export type ReplyOutline = {
-  key: string;
   view: TextViewRef;
   headings: readonly TextViewHeading[];
 };
@@ -702,7 +701,7 @@ export function MessageBody(props: {
     const parsed = outline();
     const view = document();
     if (!parsed || !view || sourceId()) return;
-    return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
+    return props.publishOutline?.({ view, headings: parsed });
   });
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
   const showMenu = computed(() => !props.selecting && isQuotable(props.row));
