@@ -610,6 +610,65 @@ test('a refreshed model override hides badges verified on the previous protocol'
   assert.equal(h.owner.representativeTest(connectionId), undefined);
 });
 
+test('restoring a changed probe scope does not resurrect old badges', async (t) => {
+  const responses = editing({
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-responses' } },
+  });
+  const completions = editing({
+    modelOverrides: { 'existing-model': { apiProtocol: 'openai-chat-completions' } },
+  });
+  let currentFacts = responses;
+  const h = createHarness(t, {
+    editor: editorState(1, responses),
+    mutate({ endpoint, method, setDetail }) {
+      if (endpoint === 'setup' && method === 'discoverModels') {
+        setDetail(detail(2, currentFacts));
+        return { kind: 'ready', connection: { connectionId, revision: 2 } };
+      }
+      if (endpoint === 'setup' && method === 'testConnection') {
+        return committedTest();
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.discover(h.owner.action());
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'verified');
+  assert.equal(h.owner.representativeTest(connectionId)?.kind, 'verified');
+
+  currentFacts = completions;
+  h.setDetail(detail(4, completions));
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model'), undefined);
+  assert.equal(h.owner.representativeTest(connectionId), undefined);
+
+  currentFacts = responses;
+  h.setDetail(detail(5, responses));
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 5);
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model'), undefined);
+  assert.equal(h.owner.representativeTest(connectionId), undefined);
+
+  const failed = editing({
+    modelOverrides: responses.modelOverrides,
+    lastTest: {
+      status: 'error',
+      checkedAt: '2026-12-23T02:00:00Z',
+      errorClass: 'network',
+    },
+  });
+  currentFacts = failed;
+  h.setDetail(detail(6, failed));
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.editor()?.baseline?.editing?.lastTest?.status, 'error');
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model'), undefined);
+  assert.equal(h.owner.representativeTest(connectionId), undefined);
+});
+
 test('a superseded probe keeps its feedback when newer settings arrive before the reply', async (t) => {
   const ids = ['existing-model', 'secondary-model'];
   const responses = editing({

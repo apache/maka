@@ -334,6 +334,7 @@ export function createModelSettings(
     const status = credential();
     const facts = detail.editing;
     return canonicalValue([
+      detail.target.connectionId,
       detail.target.provider,
       detail.target.configuration,
       detail.enabled,
@@ -361,10 +362,17 @@ export function createModelSettings(
     scope: string,
   ) => {
     const key = connectionModelTestKey(connectionId, modelId);
+    const prefix = `${connectionId}\u0000`;
     const next = { ...connectionModelTests() };
+    for (const [entryKey, cached] of Object.entries(next)) {
+      if (entryKey.startsWith(prefix) && cached.scope !== scope) delete next[entryKey];
+    }
     if (state) next[key] = { scope, state };
     else delete next[key];
     connectionModelTests.set(next);
+  };
+  const clearModelTestsOnScopeChange = (previousScope: string) => {
+    if (connectionTestScope() !== previousScope) connectionModelTests.set({});
   };
   const clearModelTest = (connectionId: string, modelId: string | null, scope: string) => {
     const key = connectionModelTestKey(connectionId, modelId);
@@ -787,6 +795,7 @@ export function createModelSettings(
   };
   const openConnection = async (target: { connectionId: string; revision?: number }) => {
     if (!alive || !active() || busy() || openingProvider() || page() !== 'connections') return;
+    const previousScope = connectionTestScope();
     const generation = ++read;
     loading.set(true);
     error.set('');
@@ -811,6 +820,7 @@ export function createModelSettings(
         apiKey: '',
       });
       credential.set(status);
+      clearModelTestsOnScopeChange(previousScope);
       model.set(null);
       confirmation.set(null);
       selectedExternal.set(null);
@@ -888,6 +898,7 @@ export function createModelSettings(
     captured: number,
     key: 'unchanged' | 'committed' | 'refresh' = 'refresh',
   ) => {
+    const previousScope = connectionTestScope();
     let detail: Detail;
     try {
       detail = await readDetail(target, key === 'committed');
@@ -908,10 +919,13 @@ export function createModelSettings(
     // Advance the basis before the independent credential stage. A key failure
     // must retry this existing connection, never create another one.
     editor.set({ ...editor()!, baseline: detail, ...fields(detail, editor()!.provider) });
+    clearModelTestsOnScopeChange(previousScope);
     if (key !== 'unchanged') {
+      const editorScope = connectionTestScope();
       const status = await readCredential(detail);
       if (!alive || editor()?.instance !== captured) return null;
       credential.set(status);
+      clearModelTestsOnScopeChange(editorScope);
     }
     return detail;
   };
@@ -1032,11 +1046,13 @@ export function createModelSettings(
       try {
         const latest = await readDetail({ connectionId }, true);
         if (alive && editor()?.instance === instance) {
+          const previousScope = connectionTestScope();
           editor.set({
             ...editor()!,
             baseline: latest,
             ...fields(latest, editor()!.provider),
           });
+          clearModelTestsOnScopeChange(previousScope);
           reportSuperseded();
           await loadConnections();
         }
@@ -1287,6 +1303,7 @@ export function createModelSettings(
   const refreshConnection = async () => {
     const form = editor();
     if (!form?.baseline || dirty()) return;
+    const previousScope = connectionTestScope();
     const generation = ++read;
     try {
       const detail = await readDetail({ connectionId: form.baseline.target.connectionId });
@@ -1302,6 +1319,7 @@ export function createModelSettings(
         return;
       editor.set({ ...editor()!, baseline: detail, ...fields(detail, editor()!.provider) });
       credential.set(status);
+      clearModelTestsOnScopeChange(previousScope);
     } catch (reason) {
       if (generation === read) report(reason);
     }
