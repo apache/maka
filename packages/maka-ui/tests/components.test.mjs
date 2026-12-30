@@ -183,53 +183,72 @@ test('orthogonal Button emphasis x tone matrix maintains WCAG contrast across al
   }
 });
 
-test('mixed dark-sidebar (Paper Light + #101010 sidebar) maintains readable contrast on canvas controls, EmptyState, and Callout', () => {
-  const mixedPaperLook = {
-    ...presetLooks.paper,
-    cssVars: {
-      ...presetLooks.paper.cssVars,
-      light: {
-        ...presetLooks.paper.cssVars.light,
-        card: '#101010',
+test('mixed dark-sidebar (Paper Light + #101010 / #333333 sidebar) maintains readable contrast on canvas controls, EmptyState, and Callout', () => {
+  for (const sidebarHex of ['#101010', '#333333']) {
+    const mixedPaperLook = {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: {
+          ...presetLooks.paper.cssVars.light,
+          card: sidebarHex,
+        },
       },
-    },
-  };
+    };
 
-  for (const highContrast of [false, true]) {
-    const minRatio = highContrast ? 7.0 : 4.5;
-    const theme = resolveTheme({
-      look: mixedPaperLook,
-      environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
-      accessibility: { highContrast },
-    });
-    const canvasBg = theme.surfaces.canvas.background;
-    assert.equal(canvasBg, '#101010');
+    for (const highContrast of [false, true]) {
+      const minRatio = highContrast ? 7.0 : 4.5;
+      const theme = resolveTheme({
+        look: mixedPaperLook,
+        environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+        accessibility: { highContrast },
+      });
+      const canvasBg = theme.surfaces.canvas.background;
+      assert.equal(canvasBg, sidebarHex);
 
-    for (const tone of ['neutral', 'info', 'warning', 'danger', 'success']) {
-      const c = resolveCalloutRecipe(theme, { tone, surface: 'canvas' });
-      assert.ok(
-        contrast(c.titleColor, canvasBg) >= minRatio,
-        `mixed canvas EmptyState title (${tone}) below ${minRatio}: ${contrast(c.titleColor, canvasBg).toFixed(2)}`,
-      );
-      assert.ok(
-        contrast(c.detailColor, canvasBg) >= minRatio,
-        `mixed canvas EmptyState detail (${tone}) below ${minRatio}: ${contrast(c.detailColor, canvasBg).toFixed(2)}`,
-      );
-      assert.ok(
-        contrast(c.textColor, c.backgroundColor) >= minRatio,
-        `mixed canvas Callout text (${tone}) below ${minRatio}: ${contrast(c.textColor, c.backgroundColor).toFixed(2)}`,
-      );
-    }
-
-    for (const emphasis of ['quiet', 'subtle', 'default']) {
-      for (const tone of ['neutral', 'danger']) {
-        const btn = resolveButtonRecipe(theme, { emphasis, tone, surface: 'canvas' });
-        const bg = resolveOpaqueLayer(btn.backgroundColor, canvasBg);
-        const ratio = contrast(btn.foregroundColor, bg);
+      for (const tone of ['neutral', 'info', 'warning', 'danger', 'success']) {
+        const c = resolveCalloutRecipe(theme, { tone, surface: 'canvas' });
         assert.ok(
-          ratio >= minRatio,
-          `mixed canvas Button ${emphasis}+${tone} below ${minRatio}: ${ratio.toFixed(2)}`,
+          contrast(c.titleColor, canvasBg) >= minRatio,
+          `mixed canvas(${sidebarHex}) EmptyState title (${tone}) below ${minRatio}: ${contrast(c.titleColor, canvasBg).toFixed(2)}`,
         );
+        assert.ok(
+          contrast(c.detailColor, canvasBg) >= minRatio,
+          `mixed canvas(${sidebarHex}) EmptyState detail (${tone}) below ${minRatio}: ${contrast(c.detailColor, canvasBg).toFixed(2)}`,
+        );
+        assert.ok(
+          contrast(c.textColor, c.backgroundColor) >= minRatio,
+          `mixed canvas(${sidebarHex}) Callout text (${tone}) below ${minRatio}: ${contrast(c.textColor, c.backgroundColor).toFixed(2)}`,
+        );
+      }
+
+      for (const emphasis of ['quiet', 'subtle', 'default']) {
+        for (const tone of ['neutral', 'danger']) {
+          for (const selected of [false, true]) {
+            const btn = resolveButtonRecipe(theme, {
+              emphasis,
+              tone,
+              surface: 'canvas',
+              selected,
+            });
+            const states =
+              emphasis === 'default' && tone === 'neutral' && highContrast
+                ? [['rest', btn.backgroundColor]]
+                : [
+                    ['rest', btn.backgroundColor],
+                    ['hover', btn.hoverBackgroundColor],
+                    ['press', btn.pressBackgroundColor],
+                  ];
+            for (const [stateName, layer] of states) {
+              const bg = resolveOpaqueLayer(layer, canvasBg);
+              const ratio = contrast(btn.foregroundColor, bg);
+              assert.ok(
+                ratio >= minRatio,
+                `mixed canvas(${sidebarHex}) Button ${emphasis}+${tone} (selected=${selected}, ${stateName}) below ${minRatio}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
+        }
       }
     }
   }

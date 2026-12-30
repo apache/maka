@@ -429,8 +429,12 @@ export function resolveButtonRecipe(
                 groupBg,
                 sheetBg,
                 resolveOpaqueLayer(selectedBg, groupBg),
-                resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
-                resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg),
+                ...(surface === 'canvas'
+                  ? []
+                  : [
+                      resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
+                      resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg),
+                    ]),
                 resolveOpaqueLayer(hoverBg, restBg),
                 resolveOpaqueLayer(pressBg, restBg),
                 resolveOpaqueLayer(hoverBg, groupBg),
@@ -500,7 +504,16 @@ export function resolveButtonRecipe(
               { dark: surfaceDark, highContrast: theme.highContrast },
             )
           : selected
-            ? surfaceFg.accentText
+            ? resolveReadableToneAcross(
+                surfaceFg.accentText,
+                [
+                  restBg,
+                  resolveOpaqueLayer(selectedBg, restBg),
+                  resolveOpaqueLayer(hoverBg, restBg),
+                  resolveOpaqueLayer(pressBg, restBg),
+                ],
+                { dark: surfaceDark, highContrast: theme.highContrast },
+              )
             : surfaceFg.secondary;
     return {
       emphasis,
