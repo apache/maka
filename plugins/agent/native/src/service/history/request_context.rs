@@ -781,6 +781,7 @@ struct ReconstructConfig {
     include_user_message_ids: bool,
     media_projection: MediaProjection,
     target_origin: Option<ReplayOrigin>,
+    chat_completions: bool,
 }
 
 #[expect(
@@ -855,6 +856,8 @@ async fn reconstruct_messages_offline(
         include_user_message_ids,
         media_projection,
         target_origin,
+        chat_completions: frozen
+            .is_some_and(|frozen| frozen.wire.format == WireFormat::ChatCompletions),
     };
 
     let mut entries: Vec<ReconstructedEntry> = Vec::new();
@@ -1163,6 +1166,7 @@ fn reconstruct_history_source<'a>(
                     snapshot,
                     reader.source_path(),
                     config.media_projection,
+                    config.chat_completions,
                     resources,
                     cancellation,
                     &mut imported,
@@ -1530,6 +1534,7 @@ async fn reconstruct_imported_snapshot(
     snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
     path: &[RunId],
     media_projection: MediaProjection,
+    chat_completions: bool,
     resources: &ModelPreparationResources,
     cancellation: &tokio_util::sync::CancellationToken,
     out: &mut Vec<ReconstructedMessage>,
@@ -1541,7 +1546,7 @@ async fn reconstruct_imported_snapshot(
         resources,
         cancellation,
     };
-    let mut calls = ImportedCalls::default();
+    let mut calls = ImportedCalls::new(chat_completions);
     let mut assistant = Vec::new();
     let mut after = None;
     loop {

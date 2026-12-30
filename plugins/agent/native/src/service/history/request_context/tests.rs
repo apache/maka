@@ -4570,6 +4570,7 @@ fn imported_return(id: &str, text: &str) -> ImportedPart {
 
 async fn shown_shapes(
     h: &TestHarness,
+    chat_completions: bool,
     chat: Vec<(HistoricalRole, Vec<ImportedPart>)>,
 ) -> Vec<String> {
     let snapshot = import_chat(h, chat).await;
@@ -4578,6 +4579,7 @@ async fn shown_shapes(
         &snapshot,
         &[],
         MediaProjection::new(Default::default(), false),
+        chat_completions,
         &h.resources,
         &CancellationToken::new(),
         &mut shown,
@@ -4648,6 +4650,7 @@ async fn imported_results_stay_with_their_calls() {
 
     let shapes = shown_shapes(
         &h,
+        false,
         vec![
             (User, vec![user("start")]),
             // The id of an open call is used again in the middle of the next message.
@@ -4739,6 +4742,27 @@ async fn imported_results_stay_with_their_calls() {
             "tool n eleven",
             "assistant h",
             "tool h unrecorded",
+        ]
+    );
+
+    // Chat Completions has only ordinary calls, so this one is another use of the id there.
+    let shapes = shown_shapes(
+        &h,
+        true,
+        vec![
+            (Assistant, vec![call("g")]),
+            (Assistant, vec![imported_call("g", true)]),
+            (Tool, vec![imported_return("g", "six")]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        shapes,
+        [
+            "assistant g",
+            "tool g unrecorded",
+            "assistant g",
+            "tool g six",
         ]
     );
 }

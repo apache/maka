@@ -108,7 +108,7 @@ impl DriverModel {
             language,
         };
         let mut assistant = Vec::new();
-        let mut calls = ImportedCalls::default();
+        let mut calls = ImportedCalls::new(target.is_chat_completions());
         let mut custom = CustomCalls::default();
         let mut after = None;
         loop {

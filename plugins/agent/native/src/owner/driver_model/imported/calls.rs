@@ -95,6 +95,8 @@ pub(crate) enum Placed {
 
 #[derive(Default)]
 pub(crate) struct ImportedCalls {
+    /// Whether calls that a provider ran itself need a result behind them too.
+    all_need_results: bool,
     /// The calls without a result, in their order.
     open: BTreeMap<u64, (String, String)>,
     open_ids: HashMap<String, u64>,
@@ -114,6 +116,16 @@ pub(crate) struct ImportedCalls {
 }
 
 impl ImportedCalls {
+    /// `chat_completions` tells whether the chat goes out in that format. It has no calls that
+    /// the provider runs itself, so they are sent as ordinary ones. The other formats keep
+    /// them apart, and their results become ordinary context.
+    pub(crate) fn new(chat_completions: bool) -> Self {
+        Self {
+            all_need_results: chat_completions,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.open.is_empty()
     }
@@ -126,7 +138,9 @@ impl ImportedCalls {
         !self.open.is_empty()
             && (self.answering
                 || match part {
-                    ModelPart::ToolCall { call } if !call.provider_executed => {
+                    ModelPart::ToolCall { call }
+                        if self.all_need_results || !call.provider_executed =>
+                    {
                         self.open_ids.contains_key(&call.id)
                     }
                     _ => position.1 == 0,
@@ -140,7 +154,7 @@ impl ImportedCalls {
             provider_executed,
             ..
         } = part
-            && *provider_executed != Some(true)
+            && (self.all_need_results || *provider_executed != Some(true))
         {
             self.opened += 1;
             self.open_ids.insert(tool_call_id.clone(), self.opened);
@@ -258,7 +272,14 @@ impl ImportedCalls {
                 if position < next {
                     continue;
                 }
-                let Some((id, is_result)) = call_of(snapshot, ordinal, &content, resources).await?
+                let Some((id, is_result)) = call_of(
+                    snapshot,
+                    ordinal,
+                    &content,
+                    self.all_need_results,
+                    resources,
+                )
+                .await?
                 else {
                     continue;
                 };
@@ -286,6 +307,7 @@ async fn call_of(
     snapshot: &Snapshot,
     ordinal: u64,
     content: &ContentRef,
+    all_need_results: bool,
     resources: &ModelPreparationResources,
 ) -> Result<Option<(String, bool)>, RunError> {
     #[derive(serde::Deserialize)]
@@ -324,7 +346,7 @@ async fn call_of(
     let call = part.part.and_then(|part| part.call);
     Ok(match (part.call_id, call) {
         (Some(id), _) => Some((id, true)),
-        (None, Some(call)) if !call.provider_executed => Some((call.id, false)),
+        (None, Some(call)) if all_need_results || !call.provider_executed => Some((call.id, false)),
         _ => None,
     })
 }

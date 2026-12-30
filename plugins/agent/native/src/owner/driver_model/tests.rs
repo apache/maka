@@ -3539,6 +3539,27 @@ fn inspected_shapes(messages: &[Value]) -> Vec<String> {
     shapes
 }
 
+fn claude_chat(rows: Vec<(&str, Value)>) -> Vec<Value> {
+    let mut parent = Value::Null;
+    let mut chat = Vec::new();
+    for (index, (role, block)) in rows.into_iter().enumerate() {
+        let id = format!("row-{index}");
+        let content = if block.is_array() {
+            block
+        } else {
+            json!([block])
+        };
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:{:02}:{:02}.000Z", index / 60, index % 60),
+            "message": {"id": id, "role": role, "content": content},
+        });
+        parent = json!(id);
+        chat.push(row);
+    }
+    chat
+}
+
 #[tokio::test]
 async fn imported_calls_are_followed_by_their_results() {
     let text = |text: &str| json!({"type": "text", "text": text});
@@ -3611,23 +3632,7 @@ async fn imported_calls_are_followed_by_their_results() {
         "tool one unrecorded",
         "user text",
     ]);
-    let mut parent = Value::Null;
-    let mut chat = Vec::new();
-    for (index, (role, block)) in rows.into_iter().enumerate() {
-        let id = format!("row-{index}");
-        let content = if block.is_array() {
-            block
-        } else {
-            json!([block])
-        };
-        let row = json!({
-            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
-            "timestamp": format!("2026-12-27T00:{:02}:{:02}.000Z", index / 60, index % 60),
-            "message": {"id": id, "role": role, "content": content},
-        });
-        parent = json!(id);
-        chat.push(row);
-    }
+    let chat = claude_chat(rows);
 
     for (provider, protocol) in [
         ("anthropic-compatible", "anthropic-messages"),
@@ -3638,6 +3643,61 @@ async fn imported_calls_are_followed_by_their_results() {
         assert_eq!(request_shapes(&body), expected, "{protocol}");
         assert_eq!(inspected_shapes(&inspected), expected, "{protocol}");
     }
+}
+
+#[tokio::test]
+async fn imported_calls_that_the_provider_ran_have_results_in_chat_completions() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| {
+        json!({
+            "type": "tool_use", "id": id, "name": "web_search", "input": {"query": id},
+            "provider_executed": true
+        })
+    };
+    let chat = claude_chat(vec![
+        ("user", text("Search twice")),
+        ("assistant", call("one")),
+        (
+            "user",
+            json!({"type": "tool_result", "tool_use_id": "one", "content": "first"}),
+        ),
+        ("assistant", call("two")),
+        ("user", text("That is enough")),
+    ]);
+
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await;
+    let expected = [
+        "user text",
+        "assistant one",
+        "tool one first",
+        "assistant two",
+        "tool two unrecorded",
+        "user text",
+    ];
+    assert_eq!(request_shapes(&body), expected);
+    assert_eq!(inspected_shapes(&inspected), expected);
+
+    // Anthropic doesn't take an ordinary result for a call that it ran itself.
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    for shapes in [request_shapes(&body), inspected_shapes(&inspected)] {
+        assert!(
+            shapes.iter().all(|shape| !shape.starts_with("tool")),
+            "{shapes:?}"
+        );
+    }
+    assert!(body["messages"].to_string().contains("first"), "{body}");
 }
 
 #[tokio::test]
