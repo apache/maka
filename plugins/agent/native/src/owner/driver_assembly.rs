@@ -153,6 +153,7 @@ impl Owner {
                 }
                 (None, Some(self.run_content(view.run, descriptor).await?))
             }
+            BackendSpec::Realtime { .. } => (None, None),
             BackendSpec::Historical { .. } => {
                 return Err(RunError::InvalidInput(
                     "Static history cannot obtain a live backend".into(),
@@ -243,6 +244,7 @@ impl Owner {
                 Trigger::Message { .. }
                 | Trigger::CheckpointHandoff { .. }
                 | Trigger::Continuation { .. }
+                | Trigger::Realtime
                 | Trigger::ContextCompact => BackgroundKind::Interactive,
             },
             tool_discovery: view.spec.tool_discovery,

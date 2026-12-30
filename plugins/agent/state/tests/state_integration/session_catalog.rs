@@ -6291,3 +6291,251 @@ async fn catalog_status_blocked_tracks_only_live_runs() {
     assert!(!after_resolved.status.working);
     assert!(!after_resolved.status.blocked);
 }
+
+#[tokio::test]
+async fn realtime_run_keeps_main_prefix_and_uses_occurrence_for_voice_choices() {
+    use maka_agent_facts::{
+        durable::{CallSpeaker, CallUtterance, FactId},
+        tool_call::ToolSettlement,
+    };
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let session = "s_baka";
+    create_session(&root, session, "Baka", 1, None).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let first = admit_user_message(&store, &owner, session, "first", 2).await;
+    terminate_run(&store, first, 3).await;
+    let history = store.session_history(owner.clone(), session.into());
+    let prefix = history.capture().await.unwrap();
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::Realtime {
+        provider: "voice".into(),
+        model: "live".into(),
+    })
+    .unwrap();
+    let mut spec = run_spec(
+        session,
+        &owner,
+        input.reference().clone(),
+        empty.reference(),
+    );
+    spec.backend = BackendSpec::Realtime {
+        provider: "voice".into(),
+        model: "live".into(),
+    };
+    spec.trigger = Trigger::Realtime;
+    let before = catalog.record(session).await.unwrap().unwrap();
+    let opened = store
+        .admit(Admission::new(
+            spec.clone(),
+            UnixMillis(4),
+            vec![empty.clone(), input.clone()],
+        ))
+        .await
+        .unwrap();
+    let call = opened.facts[0].run;
+    assert_eq!(store.latest_run(session.into()).await.unwrap(), Some(first));
+    assert!(!store.latest_run_is_active(session.into()).await.unwrap());
+    let only = catalog.record(session).await.unwrap().unwrap();
+    assert_eq!(only.status, before.status);
+    assert_eq!(only.read_state, before.read_state);
+    assert!(!only.status.working);
+    let delegate = admit_user_message(&store, &owner, session, "delegate", 5).await;
+    assert_eq!(
+        store.latest_run(session.into()).await.unwrap(),
+        Some(delegate)
+    );
+    let claim = store.claim(call).await.unwrap();
+    let tool = Change::new(
+        Fact::CallToolAdmitted {
+            name: "GetRuntimeSnapshot".into(),
+            input_digest: "abc".into(),
+        },
+        UnixMillis(8),
+    );
+    let returned = Change::new(
+        Fact::CallToolSettled {
+            operation: tool.id,
+            settlement: ToolSettlement::Returned,
+            output: json!("ok"),
+        },
+        UnixMillis(9),
+    );
+    let line = |speaker, sequence| {
+        Change::new(
+            Fact::CallUtterance(CallUtterance {
+                call_id: call,
+                sequence,
+                occurred_at: UnixMillis(7),
+                speaker,
+                text: "确认".into(),
+                interrupted: false,
+                outbox_ref: None,
+            }),
+            UnixMillis(10),
+        )
+    };
+    let user = line(CallSpeaker::User, 4);
+    let assistant = line(CallSpeaker::Baka, 5);
+    let (yes, no) = (user.id, assistant.id);
+    store
+        .append(
+            &claim,
+            opened.head,
+            vec![tool, returned, user, assistant],
+            vec![],
+        )
+        .await
+        .unwrap();
+    store.rebuild(call).await.unwrap();
+    let lines = store
+        .recent_utterances(owner.clone(), session.into(), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .map(|(_, v)| (v.sequence, v.occurred_at.0))
+            .collect::<Vec<_>>(),
+        [(4, 7), (5, 7)]
+    );
+    assert_eq!(
+        history
+            .capture_at(prefix.through_sequence)
+            .await
+            .unwrap()
+            .digest,
+        prefix.digest
+    );
+    store
+        .check_voice_choice(owner.clone(), session.into(), yes, 6)
+        .await
+        .unwrap();
+    for (id, shown) in [(yes, 7), (yes, 8), (no, 6), (FactId::new(), 6)] {
+        assert!(
+            store
+                .check_voice_choice(owner.clone(), session.into(), id, shown)
+                .await
+                .is_err()
+        );
+    }
+    let both = catalog.record(session).await.unwrap().unwrap();
+    assert!(both.status.working);
+    assert_eq!(both.status.latest.unwrap().run, delegate);
+    let head = maka_agent_state::Head::from(&store.frontier(call).await.unwrap());
+    store
+        .append(
+            &claim,
+            head,
+            (6..=132).map(|seq| line(CallSpeaker::User, seq)).collect(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let calls = store
+        .call_summaries(owner.clone(), session.into())
+        .await
+        .unwrap();
+    assert_eq!(calls[0].count, 129);
+    let page = store
+        .call_page(owner.clone(), session.into(), call, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 100);
+    let rest = store
+        .call_page(
+            owner.clone(),
+            session.into(),
+            call,
+            page.last().unwrap().sequence,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 29);
+    let mut seq = 0;
+    let mut delivered = Vec::new();
+    while let Some((next, text)) = store
+        .call_delta(owner.clone(), session.into(), seq)
+        .await
+        .unwrap()
+    {
+        assert!(next > seq && text.len() <= 32768);
+        seq = next;
+        delivered.extend(serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap());
+    }
+    assert_eq!(delivered.len(), 130);
+    assert_eq!(delivered[0]["tool"], "GetRuntimeSnapshot");
+    assert!(delivered[0]["result"]["fact"].is_string());
+    assert!(delivered[0].get("output").is_none());
+    for (i, item) in delivered[1..].iter().enumerate() {
+        assert_eq!(item["sequence"], i + 4);
+    }
+    terminate_run(&store, delegate, 11).await;
+    let main_done = catalog.record(session).await.unwrap().unwrap();
+    assert!(!main_done.status.working);
+    terminate_run(&store, call, 12).await;
+    let all_done = catalog.record(session).await.unwrap().unwrap();
+    assert_eq!(main_done.status, all_done.status);
+    assert_eq!(main_done.read_state, all_done.read_state);
+    let (second, _) = store
+        .admit_call(spec, UnixMillis(13), vec![empty, input])
+        .await
+        .unwrap();
+    let main = admit_user_message(&store, &owner, session, "next", 14).await;
+    let running = catalog.record(session).await.unwrap().unwrap();
+    terminate_run(&store, second.run(), 15).await;
+    let after = catalog.record(session).await.unwrap().unwrap();
+    assert!(after.status.working);
+    assert_eq!(running.status, after.status);
+    assert_eq!(running.read_state, after.read_state);
+    terminate_run(&store, main, 16).await;
+    let data = root.data_writer().unwrap();
+    let freeze = async || {
+        let policy = maka_agent_facts::configuration::policy::StorageLifecyclePolicy {
+            cold_archive_after_days: Some(14),
+            archive_explicitly_archived: true,
+            prune_stale_traces_after_days: None,
+        };
+        let sweep = maka_agent_state::cold_archive::apply_storage_lifecycle(
+            &data,
+            policy,
+            20 * 86_400_000,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sweep.frozen_sessions, 1);
+    };
+    freeze().await;
+    let thawed = store
+        .call_summaries(owner.clone(), session.into())
+        .await
+        .unwrap();
+    assert_eq!(thawed.len(), 1);
+    assert_eq!(thawed[0].count, 129);
+    assert_eq!(thawed[0].ended_at, Some(UnixMillis(12)));
+    freeze().await;
+    assert_eq!(
+        store
+            .call_page(owner.clone(), session.into(), call, 0, 100)
+            .await
+            .unwrap(),
+        page
+    );
+    assert_eq!(
+        store
+            .call_summaries(owner.clone(), session.into())
+            .await
+            .unwrap(),
+        thawed
+    );
+    assert!(
+        store
+            .check_voice_choice(owner, session.into(), yes, 6)
+            .await
+            .is_err()
+    );
+}

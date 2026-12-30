@@ -4868,6 +4868,7 @@
   "Local · {host}": "로컬 · {host}",
   "Cloud · {host}": "클라우드 · {host}",
   "Custom prompt": "사용자 지정 프롬프트",
+  "Voice call": "음성 통화",
   "Transcription": "음성 변환",
   "Add a connection": "연결 추가",
   "Add a supported speech-to-text connection in Models.": "모델에서 지원되는 음성 변환 연결을 추가하세요.",

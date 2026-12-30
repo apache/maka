@@ -1170,7 +1170,8 @@ impl Service {
                                 .map_err(|error| ToolError::Persistence(error.to_string()))?;
                         owner_model.editing_tools
                     }
-                    maka_agent_facts::durable::BackendSpec::Executor { .. } => None,
+                    maka_agent_facts::durable::BackendSpec::Realtime { .. }
+                    | maka_agent_facts::durable::BackendSpec::Executor { .. } => None,
                     maka_agent_facts::durable::BackendSpec::Historical {} => {
                         return Err(ToolError::Failed(
                             "historical runs cannot execute native tools".into(),

@@ -4868,6 +4868,7 @@
   "Local · {host}": "本機 · {host}",
   "Cloud · {host}": "雲端 · {host}",
   "Custom prompt": "自訂提示詞",
+  "Voice call": "語音通話",
   "Transcription": "語音轉寫",
   "Add a connection": "新增連線",
   "Add a supported speech-to-text connection in Models.": "請在「模型」中新增支援語音轉寫的連線。",

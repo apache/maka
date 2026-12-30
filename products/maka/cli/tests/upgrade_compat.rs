@@ -2105,6 +2105,13 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "negative activity_at after v100 upgrade in {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&127) {
+                let mismatches: u64 = conn.query_row(
+                    "SELECT count(*) FROM agent_runs r JOIN agent_run_specs s ON s.run=r.run JOIN contents c ON c.id=s.spec_content_id WHERE r.realtime IS NOT (maka_content_text(c.payload,c.encoding)->>'$.backend.kind'='realtime')",
+                    [],|row| row.get(0)
+                ).unwrap();
+                assert_eq!(mismatches, 0, "wrong realtime projection in {rel}");
+            }
             if has_runs > 0 && versions.contains(&114) {
                 let legacy_memory_objects: u32 = conn
                     .query_row(
@@ -8411,7 +8418,20 @@ async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Cl
 
 fn revert_room_agent_migration(db: &Connection) {
     db.execute_batch(
-        "DROP INDEX agent_session_home_room;
+        "DROP INDEX agent_active_call;
+         ALTER TABLE agent_runs DROP COLUMN realtime;
+         ALTER TABLE agent_runs DROP COLUMN utterance_count;
+         DROP TRIGGER agent_room_default_responder_update;
+         DROP TRIGGER agent_room_member_delete_default_responder;
+         DROP TRIGGER agent_room_remote_member_delete_default_responder;
+         DROP TRIGGER agent_room_session_archive_default_responder;
+         DROP TRIGGER agent_room_session_retire_default_responder;
+         DROP TRIGGER agent_room_membership_inactive_default_responder;
+         DROP TRIGGER agent_room_membership_delete_default_responder;
+         DROP TRIGGER agent_room_actor_delete_default_responder;
+         ALTER TABLE agent_rooms DROP COLUMN default_responder;
+         DELETE FROM _sqlx_migrations WHERE version IN (123,124,127);
+         DROP INDEX agent_session_home_room;
          DROP INDEX agent_joined_room_actors_session;
          ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
          DELETE FROM _sqlx_migrations WHERE version=119;",

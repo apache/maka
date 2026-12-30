@@ -2940,7 +2940,7 @@ fn format_backend_spec(spec: &BackendSpec) -> Option<String> {
     match spec {
         BackendSpec::Model { binding, .. } => non_empty(Some(binding.model.as_str())),
         BackendSpec::Executor { selection, .. } => format_executor_selection(selection),
-        BackendSpec::Historical {} => None,
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
     }
 }
 

@@ -1194,6 +1194,16 @@ async fn older_tool_matches_remain_reachable_across_backfill_and_budgeted_pages(
 
 async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
     let mut fx = Fixture::open_through(105).await;
+    let db = fx
+        .root
+        .owned_root()
+        .unwrap()
+        .canonical_path()
+        .join(maka_event_log::root::ROOT_DATABASE);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0")
+        .unwrap();
     fx.create_session("ma_mixed", 1000).await;
     let turns = [("alpha", "dialog alpha"), ("bravo", "dialog bravo")];
     for (i, (turn, prompt)) in turns.into_iter().enumerate() {
@@ -1209,6 +1219,7 @@ async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
     {
         let mut conn = Connection::open(&db).unwrap();
         let c = conn.transaction().unwrap();
+        crate::restore_legacy_run_schema(&c).unwrap();
         c.execute_batch("INSERT INTO agent_recall_heads(owner,session,sequence,digest)
             SELECT ns.owner,ns.session,h.sequence,
                    CASE typeof(h.prefix_digest) WHEN 'blob' THEN 'sha256:'||lower(hex(h.prefix_digest)) ELSE h.prefix_digest END

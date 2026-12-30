@@ -4868,6 +4868,7 @@
   "Local · {host}": "Locale · {host}",
   "Cloud · {host}": "Cloud · {host}",
   "Custom prompt": "Prompt personalizzato",
+  "Voice call": "Chiamata vocale",
   "Transcription": "Trascrizione",
   "Add a connection": "Aggiungi connessione",
   "Add a supported speech-to-text connection in Models.": "Aggiungi una connessione di riconoscimento vocale supportata in Modelli.",

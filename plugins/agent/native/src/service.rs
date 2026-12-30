@@ -1258,6 +1258,7 @@ impl Handler for Agent {
                             .as_ref()
                             .map(|update| update.revision),
                         page.open_choices.len(),
+                        page.call_revision,
                     );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);
