@@ -17,22 +17,27 @@
  * under the License.
  */
 
-//! Apple Silicon Metal Q8_0 inference backend for Qwen3-ASR-0.6B powered by Candle.
+//! Cross-platform Q8_0 inference backend for Qwen3-ASR-0.6B powered by Candle.
 //!
-//! Strictly compiled only on `aarch64-apple-darwin`. Incorporates:
+//! Automatically selects Apple Silicon Metal GPU on `aarch64-apple-darwin` when available
+//! and falls back to multi-threaded CPU execution on Windows, Linux, Intel Mac, or headless hosts.
+//! Incorporates:
 //! - Atomic local `model.safetensors` -> `qwen3-asr-0.6b-q8_0.gguf` quantization cache
-//! - Row-level Q8_0 `embed_tokens` lookup via `pread` (`read_exact_at`), eliminating ~622 MB
-//!   of redundant F32 GPU embedding memory while preserving bit-exact dequantization
+//! - Row-level Q8_0 `embed_tokens` lookup via cross-platform positional reads (`read_exact_at`),
+//!   eliminating ~622 MB of redundant F32 embedding memory while preserving bit-exact dequantization
+//! - Device-appropriate `AudioEncoder` precision (F16 on Metal GPU, native F32 on CPU)
 //! - Incremental `AudioEncoder` attention-window caching (`EncoderCache`)
 //! - Precomputed 4D MRoPE tables, last-token `lm_head` prefill, mask-free 1-token decode,
-//!   and decoupled streaming/final stable Token-ID prefix reuse.
+//!   and decoupled streaming/final stable Token-ID prefix reuse with CPU backlog coalescing.
 
 use super::mel::Qwen3MelExtractor;
 use super::tokenizer::{
     ASR_TEXT_SEP_TOKEN_ID, ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID, IM_START_TOKEN_ID, Qwen3Tokenizer,
     TOK_ASSISTANT, TOK_NEWLINE, TOK_SYSTEM, TOK_USER, normalize_qwen3_language_hint,
 };
-use super::{AudioEncoderConfig, Qwen3AsrAssetPaths, Qwen3AsrConfig, TextDecoderConfig};
+use super::{
+    AudioEncoderConfig, Qwen3AsrAssetPaths, Qwen3AsrConfig, Qwen3DeviceMode, TextDecoderConfig,
+};
 use crate::dictation::streaming::VoiceError;
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, gguf_file};
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -41,7 +46,6 @@ use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module, RmsNorm};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -54,16 +58,110 @@ use super::{GGUF_META_ARCH, GGUF_META_PRESET, GGUF_META_SOURCE_SHA256};
 const BATCH_WINDOW_SAMPLES: usize = 16_000 * 30;
 const DEFAULT_STREAMING_MAX_WINDOW_SAMPLES: usize = 16_000 * 30;
 const BATCH_MAX_NEW_TOKENS: usize = 448;
+/// Default streaming stride on Apple Silicon Metal GPU (0.8 s @ 16 kHz).
+pub(crate) const METAL_STREAMING_CHUNK_SAMPLES: usize = 12_800;
+/// Streaming stride on cross-platform CPU (2.0 s @ 16 kHz) to avoid saturating CPU cores.
+pub(crate) const CPU_STREAMING_CHUNK_SAMPLES: usize = 32_000;
 
 fn map_candle_err(context: &str, err: candle_core::Error) -> VoiceError {
-    VoiceError::Backend(format!("Qwen3-ASR Metal {context}: {err}"))
+    VoiceError::Backend(format!("Qwen3-ASR {context}: {err}"))
 }
 
-/// Probe whether an Apple Silicon Metal GPU device can be acquired.
-pub(crate) fn probe_metal_device() -> Result<(), String> {
-    Device::new_metal(0)
-        .map(|_| ())
-        .map_err(|err| format!("Apple Silicon Metal device unavailable: {err}"))
+/// Cross-platform positional exact read helper.
+///
+/// Uses `pread` (`std::os::unix::fs::FileExt::read_exact_at`) on Unix and loops over
+/// `std::os::windows::fs::FileExt::seek_read` on Windows until `buf` is filled.
+/// Callers own each `File` handle exclusively on a single blocking worker thread and never
+/// mix sequential `Read` calls on the same handle.
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut remaining = buf;
+        let mut cur_offset = offset;
+        while !remaining.is_empty() {
+            let n = match file.seek_read(remaining, cur_offset) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer via seek_read",
+                ));
+            }
+            let (_, rest) = remaining.split_at_mut(n);
+            remaining = rest;
+            cur_offset = cur_offset.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "file offset overflow during seek_read",
+                )
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positional file reads are unsupported on this target",
+        ))
+    }
+}
+
+/// Probe the best available Candle execution device on this host.
+///
+/// Prefers Apple Silicon Metal GPU on `aarch64-apple-darwin` when a Metal device can be
+/// acquired, falling back to cross-platform CPU on all other targets or headless hosts.
+pub(crate) fn probe_device() -> Qwen3DeviceMode {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if Device::new_metal(0).is_ok() {
+            return Qwen3DeviceMode::Metal;
+        }
+    }
+    Qwen3DeviceMode::Cpu
+}
+
+/// Acquire a Candle `Device` for the requested mode (`None` auto-selects Metal on Apple
+/// Silicon when available and falls back to CPU).
+pub(crate) fn acquire_device(
+    requested: Option<Qwen3DeviceMode>,
+) -> Result<(Device, Qwen3DeviceMode), VoiceError> {
+    match requested {
+        Some(Qwen3DeviceMode::Cpu) => Ok((Device::Cpu, Qwen3DeviceMode::Cpu)),
+        Some(Qwen3DeviceMode::Metal) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let device = Device::new_metal(0)
+                    .map_err(|err| map_candle_err("initialize Metal GPU device", err))?;
+                Ok((device, Qwen3DeviceMode::Metal))
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                Err(VoiceError::Backend(
+                    "Qwen3-ASR Metal device is unavailable on this platform".into(),
+                ))
+            }
+        }
+        None => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                if let Ok(device) = Device::new_metal(0) {
+                    return Ok((device, Qwen3DeviceMode::Metal));
+                }
+            }
+            Ok((Device::Cpu, Qwen3DeviceMode::Cpu))
+        }
+    }
 }
 
 /// Exact IEEE 754 binary16 -> binary32 conversion (matching `half::f16::to_f32`).
@@ -95,14 +193,8 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(out_bits)
 }
 
-/// Dequantize a single Q8_0 row (34 bytes per 32-element block) into `out`.
-fn dequantize_q8_0_row(raw_row: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(raw_row.len() % Q8_0_BLOCK_BYTES, 0);
-    debug_assert_eq!(
-        out.len(),
-        (raw_row.len() / Q8_0_BLOCK_BYTES) * Q8_0_BLOCK_ELEMS
-    );
-
+#[inline(always)]
+fn dequantize_q8_0_row_inner(raw_row: &[u8], out: &mut [f32]) {
     for (block_idx, block) in raw_row.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
         let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let dst = &mut out[block_idx * Q8_0_BLOCK_ELEMS..(block_idx + 1) * Q8_0_BLOCK_ELEMS];
@@ -110,6 +202,35 @@ fn dequantize_q8_0_row(raw_row: &[u8], out: &mut [f32]) {
             *slot = (block[2 + j] as i8 as f32) * scale;
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_q8_0_row_avx2(raw_row: &[u8], out: &mut [f32]) {
+    dequantize_q8_0_row_inner(raw_row, out);
+}
+
+/// Dequantize a single Q8_0 row (34 bytes per 32-element block) into `out`.
+///
+/// Dispatches via runtime `is_x86_feature_detected!("avx2")` on `x86_64` so portable
+/// binaries benefit from AVX2 auto-vectorization without compile-time `SIGILL` risk.
+pub(crate) fn dequantize_q8_0_row(raw_row: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(raw_row.len() % Q8_0_BLOCK_BYTES, 0);
+    debug_assert_eq!(
+        out.len(),
+        (raw_row.len() / Q8_0_BLOCK_BYTES) * Q8_0_BLOCK_ELEMS
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime CPUID check above guarantees AVX2 is available on this CPU.
+            unsafe { dequantize_q8_0_row_avx2(raw_row, out) };
+            return;
+        }
+    }
+
+    dequantize_q8_0_row_inner(raw_row, out);
 }
 
 struct TempFileGuard {
@@ -162,7 +283,7 @@ fn parse_safetensors_dtype(name: &str) -> Result<DType, VoiceError> {
 
 /// Stream-quantize `src_safetensors` one tensor at a time into an atomic Q8_0 GGUF cache.
 ///
-/// Reads only the JSON header and one tensor slice at a time via `FileExt::read_exact_at`
+/// Reads only the JSON header and one tensor slice at a time via cross-platform `read_exact_at`
 /// (never loading the entire 1.88 GB safetensors buffer into RAM), skipping `thinker.lm_head.weight`
 /// without reading its bytes from disk.
 pub(crate) fn quantize_safetensors_to_q8_gguf(
@@ -200,7 +321,7 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         return Err(VoiceError::Backend("Safetensors file is truncated".into()));
     }
     let mut len_bytes = [0u8; 8];
-    file.read_exact_at(&mut len_bytes, 0).map_err(|err| {
+    read_exact_at(&file, &mut len_bytes, 0).map_err(|err| {
         VoiceError::Backend(format!("Failed reading safetensors header length: {err}"))
     })?;
     let header_len = u64::from_le_bytes(len_bytes);
@@ -214,7 +335,7 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         .filter(|&end| end <= file_len)
         .ok_or_else(|| VoiceError::Backend("Safetensors header exceeds file length".into()))?;
     let mut header_buf = vec![0u8; header_len as usize];
-    file.read_exact_at(&mut header_buf, 8).map_err(|err| {
+    read_exact_at(&file, &mut header_buf, 8).map_err(|err| {
         VoiceError::Backend(format!("Failed reading safetensors JSON header: {err}"))
     })?;
     let header_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
@@ -280,7 +401,7 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
 
         raw_buf.resize(expected_bytes, 0);
         if expected_bytes > 0 {
-            file.read_exact_at(&mut raw_buf, abs_start).map_err(|err| {
+            read_exact_at(&file, &mut raw_buf, abs_start).map_err(|err| {
                 VoiceError::Backend(format!("Failed reading safetensors tensor '{key}': {err}"))
             })?;
         }
@@ -937,7 +1058,7 @@ impl EmbeddingTable {
                     }
                     let offset =
                         data_offset.saturating_add((token_idx as u64) * (*row_bytes as u64));
-                    file.read_exact_at(&mut raw_row, offset).map_err(|err| {
+                    read_exact_at(file, &mut raw_row, offset).map_err(|err| {
                         VoiceError::Backend(format!(
                             "Failed reading Q8_0 embedding row {id}: {err}"
                         ))
@@ -1428,6 +1549,9 @@ pub(crate) struct Qwen3StreamingOptions {
     pub unfixed_token_num_final: usize,
     pub max_new_tokens_streaming: usize,
     pub max_new_tokens_final: usize,
+    /// Coalesce multi-chunk backlogs within a single window into one streaming decode step
+    /// instead of re-running intermediate passes (prevents CPU core saturation).
+    pub coalesce_backlog: bool,
 }
 
 impl Default for Qwen3StreamingOptions {
@@ -1435,13 +1559,38 @@ impl Default for Qwen3StreamingOptions {
         Self {
             language: None,
             enable_second_pass: true,
-            chunk_size_samples: 12_800,
+            chunk_size_samples: METAL_STREAMING_CHUNK_SAMPLES,
             max_window_samples: DEFAULT_STREAMING_MAX_WINDOW_SAMPLES,
             unfixed_chunk_num: 2,
             unfixed_token_num: 5,
             unfixed_token_num_final: 1,
             max_new_tokens_streaming: 32,
             max_new_tokens_final: 96,
+            coalesce_backlog: false,
+        }
+    }
+}
+
+impl Qwen3StreamingOptions {
+    /// Select streaming cadence tuned for the active execution device.
+    ///
+    /// Metal GPU runs 0.8 s incremental steps with exact chunk stepping; CPU runs a 2.0 s
+    /// stride with backlog coalescing so slow CPUs never enter a recomputation spiral.
+    pub(crate) fn for_device(mode: Qwen3DeviceMode) -> Self {
+        match mode {
+            Qwen3DeviceMode::Metal => Self::default(),
+            Qwen3DeviceMode::Cpu => Self {
+                language: None,
+                enable_second_pass: true,
+                chunk_size_samples: CPU_STREAMING_CHUNK_SAMPLES,
+                max_window_samples: DEFAULT_STREAMING_MAX_WINDOW_SAMPLES,
+                unfixed_chunk_num: 1,
+                unfixed_token_num: 4,
+                unfixed_token_num_final: 1,
+                max_new_tokens_streaming: 48,
+                max_new_tokens_final: 128,
+                coalesce_backlog: true,
+            },
         }
     }
 }
@@ -1540,13 +1689,14 @@ fn compute_prefix_ids(state: &Qwen3StreamingState, is_final: bool) -> Option<&[u
     }
 }
 
-pub(crate) struct Qwen3MetalModel {
+pub(crate) struct Qwen3CandleModel {
     audio_encoder: AudioEncoder,
     text_decoder: TextDecoder,
     mel_extractor: Qwen3MelExtractor,
     tokenizer: Qwen3Tokenizer,
     config: Qwen3AsrConfig,
     device: Device,
+    device_mode: Qwen3DeviceMode,
     cos_table_4d: Tensor,
     sin_table_4d: Tensor,
     max_rope_pos: usize,
@@ -1554,7 +1704,11 @@ pub(crate) struct Qwen3MetalModel {
 
 /// Advance streaming audio in fixed `chunk_size` increments (respecting the hard
 /// `max_window_samples` rollover boundary) so multi-second feeds produce the exact same
-/// step schedule as incremental 0.8s chunks and never truncate at the per-step token cap.
+/// step schedule as incremental chunks and never truncate at the per-step token cap.
+///
+/// When `options.coalesce_backlog` is enabled (CPU mode), multiple queued chunks within the
+/// current window are drained together so slow CPUs execute a single partial decode instead
+/// of compounding backlog latency.
 pub(crate) fn feed_streaming_with<F>(
     state: &mut Qwen3StreamingState,
     samples: &[f32],
@@ -1580,10 +1734,15 @@ where
             latest_active.clear();
             continue;
         }
-        let drain_len = chunk_size.min(remaining_window);
+        let drain_len = if state.options.coalesce_backlog {
+            let whole_chunks = (state.buffer.len() / chunk_size) * chunk_size;
+            whole_chunks.min(remaining_window)
+        } else {
+            chunk_size.min(remaining_window)
+        };
         let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
         state.audio_accum.extend_from_slice(&chunk);
-        state.chunk_id += 1;
+        state.chunk_id += (drain_len / chunk_size).max(1);
 
         if state.audio_accum.len() >= max_window {
             let final_max = state.options.max_new_tokens_final;
@@ -1620,10 +1779,14 @@ where
             appended_tail = false;
             continue;
         }
-        let take = state.buffer.len().min(chunk_size).min(remaining_window);
+        let take = if state.options.coalesce_backlog {
+            state.buffer.len().min(remaining_window)
+        } else {
+            state.buffer.len().min(chunk_size).min(remaining_window)
+        };
         let rem: Vec<f32> = state.buffer.drain(..take).collect();
         state.audio_accum.extend_from_slice(&rem);
-        state.chunk_id += 1;
+        state.chunk_id += (take / chunk_size).max(1);
         appended_tail = true;
         if state.audio_accum.len() >= max_window {
             let final_max = state.options.max_new_tokens_final;
@@ -1654,16 +1817,16 @@ where
     Ok(state.composed_text(&active_text))
 }
 
-impl Qwen3MetalModel {
-    pub(crate) fn load(
+impl Qwen3CandleModel {
+    pub(crate) fn load_with_device(
         paths: &Qwen3AsrAssetPaths,
+        requested_device: Option<Qwen3DeviceMode>,
         cancel: &CancellationToken,
     ) -> Result<Self, VoiceError> {
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
         }
-        let device = Device::new_metal(0)
-            .map_err(|err| map_candle_err("initialize Metal GPU device", err))?;
+        let (device, device_mode) = acquire_device(requested_device)?;
         let config = Qwen3AsrConfig::from_file(&paths.config_path)?;
         let tokenizer = Qwen3Tokenizer::from_files(&paths.vocab_path, &paths.merges_path)?;
 
@@ -1695,9 +1858,16 @@ impl Qwen3MetalModel {
                 let qt = ct
                     .tensor(&mut reader, name, &device)
                     .map_err(|err| map_candle_err(&format!("read encoder tensor '{name}'"), err))?;
-                let t = qt
-                    .dequantize_f16(&device)
-                    .map_err(|err| map_candle_err(&format!("dequantize f16 '{name}'"), err))?;
+                // Use native F16 on Apple Silicon Metal GPU and native F32 on CPU to avoid
+                // slow software F16 conversion across Conv2d/LayerNorm/GEMM ops on CPU.
+                let t = match device_mode {
+                    Qwen3DeviceMode::Metal => qt
+                        .dequantize_f16(&device)
+                        .map_err(|err| map_candle_err(&format!("dequantize f16 '{name}'"), err))?,
+                    Qwen3DeviceMode::Cpu => qt
+                        .dequantize(&device)
+                        .map_err(|err| map_candle_err(&format!("dequantize f32 '{name}'"), err))?,
+                };
                 enc_weights.insert(name.clone(), t);
             }
         }
@@ -1733,10 +1903,15 @@ impl Qwen3MetalModel {
             tokenizer,
             config,
             device,
+            device_mode,
             cos_table_4d,
             sin_table_4d,
             max_rope_pos: DEFAULT_MAX_ROPE_POS,
         })
+    }
+
+    pub(crate) fn device_mode(&self) -> Qwen3DeviceMode {
+        self.device_mode
     }
 
     fn build_rope_tables(
@@ -2455,5 +2630,113 @@ languag e
         assert!(state.raw_token_ids.is_empty());
         assert!(state.has_audio());
         assert_eq!(state.composed_text("第二段文字"), "第一段文字第二段文字");
+    }
+
+    #[test]
+    fn read_exact_at_reads_arbitrary_offsets_and_detects_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("random_read.bin");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        fs::write(&path, &payload).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut buf = [0u8; 64];
+        read_exact_at(&file, &mut buf, 137).unwrap();
+        assert_eq!(&buf, &payload[137..137 + 64]);
+
+        // Reading across EOF must fail with UnexpectedEof.
+        let mut eof_buf = [0u8; 32];
+        let err = read_exact_at(&file, &mut eof_buf, 4080).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn dequantize_q8_0_row_matches_exact_values() {
+        // 2 blocks (64 floats): block 0 scale = 0.5 (f16 0x3800), block 1 scale = 2.0 (f16 0x4000)
+        let mut raw = Vec::with_capacity(Q8_0_BLOCK_BYTES * 2);
+        raw.extend_from_slice(&0x3800u16.to_le_bytes());
+        for i in 0..32i8 {
+            raw.push((i - 16) as u8);
+        }
+        raw.extend_from_slice(&0x4000u16.to_le_bytes());
+        for i in 0..32i8 {
+            raw.push((i - 10) as u8);
+        }
+
+        let mut out = vec![0.0f32; 64];
+        dequantize_q8_0_row(&raw, &mut out);
+        for i in 0..32 {
+            assert!((out[i] - ((i as i8 - 16) as f32) * 0.5).abs() < 1e-6);
+            assert!((out[32 + i] - ((i as i8 - 10) as f32) * 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn cpu_streaming_options_use_larger_stride_and_coalesce_backlog() {
+        let metal = Qwen3StreamingOptions::for_device(Qwen3DeviceMode::Metal);
+        let cpu = Qwen3StreamingOptions::for_device(Qwen3DeviceMode::Cpu);
+        assert_eq!(metal.chunk_size_samples, METAL_STREAMING_CHUNK_SAMPLES);
+        assert!(!metal.coalesce_backlog);
+        assert_eq!(cpu.chunk_size_samples, CPU_STREAMING_CHUNK_SAMPLES);
+        assert!(cpu.chunk_size_samples > metal.chunk_size_samples);
+        assert!(cpu.coalesce_backlog);
+    }
+
+    #[test]
+    fn coalesce_backlog_collapses_multi_chunk_burst_into_single_step_and_preserves_window_rollover()
+    {
+        use std::cell::Cell;
+
+        let mut opts = Qwen3StreamingOptions::for_device(Qwen3DeviceMode::Cpu);
+        opts.max_window_samples = CPU_STREAMING_CHUNK_SAMPLES * 4; // 8 s window for test
+        let mut state = Qwen3StreamingState::new(opts);
+
+        let partial_steps = Cell::new(0usize);
+        let final_steps = Cell::new(0usize);
+        let mut step_fn = |st: &mut Qwen3StreamingState, _max_new: usize, is_final: bool| {
+            if is_final {
+                final_steps.set(final_steps.get() + 1);
+                Ok(format!("win{}", final_steps.get()))
+            } else {
+                partial_steps.set(partial_steps.get() + 1);
+                let label = format!("p{}", partial_steps.get());
+                st.latest_text = label.clone();
+                Ok(label)
+            }
+        };
+
+        // Feed 3 full chunks (6 s) in one burst: CPU coalescing must invoke only 1 partial pass.
+        let burst = vec![0.02f32; CPU_STREAMING_CHUNK_SAMPLES * 3];
+        let out = feed_streaming_with(&mut state, &burst, &mut step_fn).unwrap();
+        assert_eq!(out.as_deref(), Some("p1"));
+        assert_eq!(partial_steps.get(), 1);
+        assert_eq!(state.chunk_id, 3);
+        assert_eq!(state.audio_accum.len(), CPU_STREAMING_CHUNK_SAMPLES * 3);
+
+        // Feed 3 more chunks (crossing the 4-chunk window boundary + 2 chunks into next window):
+        // must commit window 1 with is_final=true and execute 1 coalesced partial on window 2.
+        let out2 = feed_streaming_with(&mut state, &burst, &mut step_fn).unwrap();
+        assert_eq!(final_steps.get(), 1);
+        assert_eq!(partial_steps.get(), 2);
+        assert_eq!(out2.as_deref(), Some("win1 p2"));
+
+        // Finish with 1.5 chunks trailing: must drain into single final refinement step without
+        // wasting an extra intermediate partial step.
+        state
+            .buffer
+            .extend(vec![0.01f32; CPU_STREAMING_CHUNK_SAMPLES + 8_000]);
+        let final_text = finish_streaming_with(&mut state, &mut step_fn).unwrap();
+        assert_eq!(partial_steps.get(), 2);
+        assert_eq!(final_steps.get(), 2);
+        assert_eq!(final_text, "win1 win2");
+    }
+
+    #[test]
+    fn acquire_device_cpu_always_succeeds_and_auto_matches_probe() {
+        let (_dev, mode) = acquire_device(Some(Qwen3DeviceMode::Cpu)).unwrap();
+        assert_eq!(mode, Qwen3DeviceMode::Cpu);
+
+        let (_auto_dev, auto_mode) = acquire_device(None).unwrap();
+        assert_eq!(auto_mode, probe_device());
     }
 }

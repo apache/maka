@@ -298,6 +298,56 @@ export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {
   return assets.some((item) => (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id));
 }
 
+export type Qwen3Acceleration = 'metal' | 'cpu';
+
+export function resolveQwen3Acceleration(status?: VoiceAssetsStatus | null): Qwen3Acceleration {
+  return status?.qwen3Acceleration === 'metal' ? 'metal' : 'cpu';
+}
+
+export type Qwen3ModelOptionTitleKey =
+  | 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+  | 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+
+export function qwen3ModelOptionTitleKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelOptionTitleKey {
+  return acceleration === 'metal'
+    ? 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+    : 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+}
+
+export type Qwen3ModelDescriptionKey =
+  | 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+  | 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+
+export function qwen3ModelDescriptionKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelDescriptionKey {
+  return acceleration === 'metal'
+    ? 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+    : 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+}
+
+export type Qwen3AssetDescriptionKey =
+  | 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+  | 'Apple Silicon Metal GPU high-quality recognition'
+  | 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+  | 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+
+export function qwen3AssetDescriptionKey(
+  acceleration: Qwen3Acceleration,
+  isNotInstalled: boolean,
+): Qwen3AssetDescriptionKey {
+  if (acceleration === 'metal') {
+    return isNotInstalled
+      ? 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+      : 'Apple Silicon Metal GPU high-quality recognition';
+  }
+  return isNotInstalled
+    ? 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+    : 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+}
+
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
   if (!policy) return emptyDictationPolicy();
   let target: DictationTarget | null = null;

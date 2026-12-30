@@ -36,7 +36,7 @@ use super::assets::{
     WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID,
     WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION,
 };
-use super::qwen3_asr::probe_qwen3_metal_support;
+use super::qwen3_asr::{Qwen3DeviceMode, probe_qwen3_device};
 use super::silero_vad::{
     OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime, resolve_ort_dylib_path,
 };
@@ -102,8 +102,9 @@ const MAX_NGRAM_REPEAT_COUNT: usize = 4;
 pub enum LocalAsrBackendKind {
     /// Dynamically loaded ONNX Runtime Whisper encoder-decoder model (cross-platform CPU fast tier).
     OnnxWhisper,
-    /// Candle Metal Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon GPU high-quality tier).
-    CandleQwen3Metal,
+    /// Cross-platform Candle Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon Metal GPU or CPU quality tier).
+    #[serde(alias = "candle_qwen3_metal")]
+    CandleQwen3,
 }
 
 /// Declarative descriptor for a registered local ASR model.
@@ -151,10 +152,13 @@ impl LocalAsrRegistry {
                 },
                 LocalAsrModelDescriptor {
                     id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
-                    display_name: "Qwen3-ASR 0.6B (Q8_0 Metal)".into(),
+                    display_name: match probe_qwen3_device() {
+                        Qwen3DeviceMode::Metal => "Qwen3-ASR 0.6B (Q8_0 Metal)".into(),
+                        Qwen3DeviceMode::Cpu => "Qwen3-ASR 0.6B (Q8_0 CPU)".into(),
+                    },
                     version: QWEN3_ASR_0_6B_VERSION.into(),
                     license: QWEN3_ASR_0_6B_LICENSE.into(),
-                    backend: LocalAsrBackendKind::CandleQwen3Metal,
+                    backend: LocalAsrBackendKind::CandleQwen3,
                     required_asset_ids: QWEN3_ASR_0_6B_ASSET_IDS
                         .iter()
                         .map(|id| (*id).to_owned())
@@ -251,19 +255,6 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
             (false, Some(detail.clone()))
         }
     };
-
-    if descriptor.backend == LocalAsrBackendKind::CandleQwen3Metal
-        && let Err(metal_reason) = probe_qwen3_metal_support()
-    {
-        return LocalAsrReadiness {
-            model_id: resolved_model_id,
-            ready: false,
-            assets_ready: false,
-            ort_ready,
-            blocked_reason: Some("local_metal_unsupported".into()),
-            detail: Some(metal_reason),
-        };
-    }
 
     if assets.is_none() && prefetched.is_none() {
         return LocalAsrReadiness {

@@ -32,15 +32,15 @@ use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
 };
 use super::qwen3_asr::{
-    Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path,
-    qwen3_derived_gguf_sha256_path,
+    Qwen3AsrEngine, Qwen3DeviceMode, cleanup_stale_qwen3_gguf_temps, probe_qwen3_device,
+    qwen3_derived_gguf_path, qwen3_derived_gguf_sha256_path,
 };
 use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime_from_status};
 use super::streaming::VoiceError;
 use crate::contract::{
-    DictationLocalNativeStatus, VoiceAssetActionResult, VoiceAssetInstallState,
-    VoiceAssetItemSummary, VoiceAssetsStatus, VoiceRuntimeSourceKind, VoiceRuntimeState,
-    VoiceRuntimeStatus,
+    DictationLocalNativeStatus, Qwen3AccelerationKind, VoiceAssetActionResult,
+    VoiceAssetInstallState, VoiceAssetItemSummary, VoiceAssetsStatus, VoiceRuntimeSourceKind,
+    VoiceRuntimeState, VoiceRuntimeStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -89,12 +89,10 @@ struct ActiveInstallGuard {
 }
 
 impl ActiveInstallGuard {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn take_reservation(&mut self) -> Option<ActiveOpReservation> {
         self.reservation.take()
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn restore_reservation(&mut self, reservation: Option<ActiveOpReservation>) {
         self.reservation = reservation;
     }
@@ -540,6 +538,11 @@ impl VoiceAssetsCoordinator {
                 });
             }
 
+            let qwen3_acceleration = Some(match probe_qwen3_device() {
+                Qwen3DeviceMode::Metal => Qwen3AccelerationKind::Metal,
+                Qwen3DeviceMode::Cpu => Qwen3AccelerationKind::Cpu,
+            });
+
             Ok(VoiceAssetsStatus {
                 assets_dir: assets_dir_display,
                 total_disk_bytes,
@@ -547,6 +550,7 @@ impl VoiceAssetsCoordinator {
                 staging_bytes,
                 ort_runtime,
                 local_asr,
+                qwen3_acceleration,
                 assets,
             })
         })
@@ -700,7 +704,6 @@ impl VoiceAssetsCoordinator {
                 .await
             {
                 Ok(installed) => {
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     if is_qwen3_weights {
                         let gguf_path = qwen3_derived_gguf_path(&manager);
                         let gguf_sha_path = qwen3_derived_gguf_sha256_path(&manager);
@@ -746,7 +749,7 @@ impl VoiceAssetsCoordinator {
                             // Validates temp GGUF header and writes .sha256 sidecar BEFORE
                             // atomically renaming the final GGUF into place.
                             let step_res =
-                                super::qwen3_asr::metal_model::quantize_safetensors_to_q8_gguf(
+                                super::qwen3_asr::candle_model::quantize_safetensors_to_q8_gguf(
                                     &src_path,
                                     &gguf_path,
                                     Some(&gguf_sha_path),
@@ -800,8 +803,6 @@ impl VoiceAssetsCoordinator {
                             }
                         }
                     }
-                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                    let _ = installed;
 
                     installed_any = true;
                     let mut guard = self
@@ -935,7 +936,7 @@ impl VoiceAssetsCoordinator {
     }
 
     /// Transcribe WAV audio using the selected local on-device ASR engine
-    /// (Whisper Base INT8 CPU fast tier or Qwen3-ASR 0.6B Q8_0 Apple Silicon Metal GPU tier).
+    /// (Whisper Base INT8 CPU fast tier or cross-platform Qwen3-ASR 0.6B Q8_0 Metal GPU / CPU tier).
     pub async fn transcribe_local_wav(
         &self,
         wav: Vec<u8>,
@@ -1687,11 +1688,8 @@ mod tests {
             !qwen_dir.exists(),
             "empty asr/qwen3-asr-0.6b/ parent directory must be pruned after GGUF removal"
         );
-        let raw_st_len = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            0
-        } else {
-            minimal_qwen3_safetensors_bytes().len() as u64
-        };
+        // All platforms quantize model.safetensors -> qwen3-asr-0.6b-q8_0.gguf and remove raw safetensors.
+        let raw_st_len = 0u64;
         assert_eq!(
             removed.freed_bytes,
             2 + 2 + 1 + raw_st_len + gguf_len + existing_sha_len + 256
@@ -1748,7 +1746,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn install_qwen3_weights_quantizes_and_deletes_raw_safetensors() {
         let root = tempfile::tempdir().unwrap();
@@ -1847,7 +1844,6 @@ mod tests {
         assert!(!corrupted_item.verified);
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn cancelled_or_interrupted_qwen3_quantization_never_reports_installed_and_recovers_on_retry()
      {
@@ -2074,7 +2070,6 @@ mod tests {
         assert!(cancel_gguf.exists());
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn missing_gguf_sha256_sidecar_fails_closed_and_recovers_on_retry() {
         let root = tempfile::tempdir().unwrap();
@@ -2168,7 +2163,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn dropped_quantizing_install_holds_active_ops_until_cleanup_finishes() {
         let root = tempfile::tempdir().unwrap();

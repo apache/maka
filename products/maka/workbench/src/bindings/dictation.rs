@@ -433,6 +433,7 @@ fn vad_backend_label(backend: VadBackendKind) -> &'static str {
 fn voice_tier_label(tier: VoiceBackendTier) -> &'static str {
     match tier {
         VoiceBackendTier::FastCpu => "fast_cpu",
+        VoiceBackendTier::QualityCpu => "quality_cpu",
         VoiceBackendTier::QualityGpu => "quality_gpu",
         VoiceBackendTier::Remote => "remote",
     }

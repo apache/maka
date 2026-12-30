@@ -34,6 +34,10 @@ import {
   hasQwen3AsrAssets,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
@@ -2228,4 +2232,43 @@ test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsuppor
     kind: 'blocked',
     messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
   });
+
+  // Cross-platform Qwen3-ASR acceleration mode differentiation (Apple Silicon Metal vs CPU)
+  assert.equal(
+    resolveQwen3Acceleration({ qwen3Acceleration: 'metal', assets: qwenAssets }),
+    'metal',
+  );
+  assert.equal(resolveQwen3Acceleration({ qwen3Acceleration: 'cpu', assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration({ assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration(null), 'cpu');
+
+  assert.equal(
+    qwen3ModelOptionTitleKey('metal'),
+    'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)',
+  );
+  assert.equal(qwen3ModelOptionTitleKey('cpu'), 'Qwen3-ASR 0.6B (CPU · High quality, slower)');
+  assert.equal(
+    qwen3ModelDescriptionKey('metal'),
+    'High-quality offline recognition accelerated by Apple Silicon Metal GPU.',
+  );
+  assert.equal(
+    qwen3ModelDescriptionKey('cpu'),
+    'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', true),
+    'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', false),
+    'Apple Silicon Metal GPU high-quality recognition',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', true),
+    'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', false),
+    'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)',
+  );
 });
