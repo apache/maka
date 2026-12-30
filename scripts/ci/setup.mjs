@@ -40,17 +40,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { rustTarget } from '../rust/build-cli.mjs';
+import { resolveForgeHome } from '../rust/cargo.mjs';
 import { command } from './command.mjs';
 import { manifests } from './suites.mjs';
 
-export const FORGE_RELEASE_VERSION = 'v0.2.4';
 export const FORGE_STORE_MAX_SIZE = '2G';
 const hash = (input) => createHash('sha256').update(input).digest('hex');
-export function forgeHomeDir(env = process.env) {
-  const configured = env.MAKA_FORGE_HOME || env.FORGE_HOME;
-  if (configured) return resolve(configured);
-  return join(env.HOME || env.USERPROFILE || homedir(), '.forge');
-}
 const cargoHome = () => process.env.CARGO_HOME || join(homedir(), '.cargo');
 const role = process.env.MAKA_CI_ROLE;
 const cacheRole = process.env.MAKA_CI_CACHE_ROLE || role;
@@ -186,11 +181,11 @@ function toolRelease(spec, platform = process.platform, arch = process.arch) {
 export async function installForge({
   ci = true,
   targets = process.env.RUST_TARGETS,
-  home = forgeHomeDir(),
+  home = resolveForgeHome(),
 } = {}) {
   const suffix = `-${rustTarget()}.tar.gz`;
   const { asset, bytes } = await downloadReleaseAsset(
-    `/repos/0xtlt/forge/releases/tags/${FORGE_RELEASE_VERSION}`,
+    '/repos/0xtlt/forge/releases/latest',
     (entry) => entry.name.endsWith(suffix),
   );
   mkdirSync(home, { recursive: true });
@@ -205,9 +200,6 @@ export async function installForge({
   const { rustc_toolchain: toolchain, version } = JSON.parse(
     readFileSync(join(home, 'manifest.json'), 'utf8'),
   );
-  if (version !== FORGE_RELEASE_VERSION) {
-    throw new Error(`Forge ${FORGE_RELEASE_VERSION} manifest reports version ${version}`);
-  }
   await command('rustup', [
     'toolchain',
     'install',
@@ -224,15 +216,15 @@ export async function installForge({
   });
   const bin = join(home, 'bin');
   const ext = process.platform === 'win32' ? '.exe' : '';
-  const cargoLink = join(bin, `cargo${ext}`);
-  rmSync(cargoLink, { force: true });
-  linkSync(join(bin, `forge${ext}`), cargoLink);
   mkdirSync(join(home, 'store'), { recursive: true });
   mkdirSync(join(home, 'native-cache'), { recursive: true });
   if (ci) {
     if (!process.env.GITHUB_PATH || !process.env.GITHUB_ENV) {
       throw new Error('Forge CI install requires GITHUB_PATH and GITHUB_ENV');
     }
+    const cargoLink = join(bin, `cargo${ext}`);
+    rmSync(cargoLink, { force: true });
+    linkSync(join(bin, `forge${ext}`), cargoLink);
     appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
     appendFileSync(
       process.env.GITHUB_ENV,
@@ -429,17 +421,14 @@ async function main(action) {
   if (action === 'forge') {
     await installForge();
   } else if (action === 'forge-gc') {
-    const home = forgeHomeDir();
+    const home = resolveForgeHome();
     if (!existsSync(join(home, 'store'))) return;
     const forge = join(home, 'bin', process.platform === 'win32' ? 'forge.exe' : 'forge');
-    await command(existsSync(forge) ? forge : 'forge', [
-      'store',
-      'gc',
-      '--max-size',
-      FORGE_STORE_MAX_SIZE,
-      '--lock-timeout',
-      '60',
-    ]);
+    await command(
+      existsSync(forge) ? forge : 'forge',
+      ['store', 'gc', '--max-size', FORGE_STORE_MAX_SIZE, '--lock-timeout', '60'],
+      { env: { ...process.env, FORGE_HOME: home } },
+    );
   } else if (action === 'tool-list') {
     output({ tools: tools.join(' ') });
   } else if (action === 'tools') {

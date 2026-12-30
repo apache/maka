@@ -32,13 +32,15 @@ Scripts under `scripts/rust/` and `scripts/ci/` manage native cross-platform pac
 
 ## Faster local builds and disk use
 
-Run `just setup-forge` once to install the pinned Forge backend under `~/.forge`. `just build-forge` and `just run-forge` set `MAKA_USE_FORGE=1`, which runs the same Cargo commands through Forge and reuses compiled units from the content-addressed store in `~/.forge/store`. Checkouts and worktrees on the same machine share that store via copy-on-write clones instead of duplicating full target trees; plain `cargo` and Forge must not share the same `target/` directory (set `FORGE_HOME` to use another store location, or omit `MAKA_USE_FORGE` to keep using plain Cargo).
+Run `just setup-forge` once to install the current Forge release under `~/.forge`. `just build-forge` and `just run-forge` set `MAKA_USE_FORGE=1`, which runs the same Cargo commands through Forge and reuses compiled units from the content-addressed store in `~/.forge/store`. Checkouts and worktrees on the same machine share that store via copy-on-write clones instead of duplicating full target trees; plain `cargo` and Forge must not share the same `target/` directory (set `FORGE_HOME` to use another store location, or omit `MAKA_USE_FORGE` to keep using plain Cargo).
 
 Cap the store when disk is tight:
 
 ```sh
 ~/.forge/bin/forge store gc --max-size 2G
 ```
+
+On Unix, `forge store gc --max-size 2G` applies the 2 GB cap separately to `store` and `native-cache`, so the combined directory can reach about 4 GB.
 
 ## Dependency and notice inventories
 

@@ -774,7 +774,7 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
 
   const forgeTar = makeTarGz({
     [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
-    'manifest.json': JSON.stringify({ version: 'v0.2.4', rustc_toolchain: '1.101.0' }),
+    'manifest.json': JSON.stringify({ version: 'v0.42.0', rustc_toolchain: '1.101.0' }),
   });
   let corruptForge = true;
   let corruptNextest = false;
@@ -794,12 +794,12 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       res.writeHead(504).end('Gateway Time-out');
       return;
     }
-    if (req.url === '/repos/0xtlt/forge/releases/tags/v0.2.4') {
+    if (req.url === '/repos/0xtlt/forge/releases/latest') {
       res.end(
         JSON.stringify({
           assets: [
             {
-              name: `forge-v0.2.4-${hostTarget}.tar.gz`,
+              name: `forge-v0.42.0-${hostTarget}.tar.gz`,
               url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
               digest: sha256(forgeTar),
             },
@@ -972,7 +972,7 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
             'RUSTUP_TOOLCHAIN=1.101.0',
             `FORGE_HOME=${home}`,
             'FORGE_CARGO=real-cargo',
-            'MAKA_CI_FORGE_VERSION=v0.2.4',
+            'MAKA_CI_FORGE_VERSION=v0.42.0',
             'FORGE_NO_LLVM_FALLBACK=1',
             'FORGE_THREADS=1',
             ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
@@ -1978,11 +1978,11 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
     );
   };
   const llvmKeys = await readOutputs({});
-  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.4' });
+  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.42.0' });
   assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
   assert.equal(llvmKeys.downloads, forgeKeys.downloads);
   assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
-  assert.match(forgeKeys.forge_store, /^forge-store-Linux-ARM64-v0\.2\.4-[0-9a-f]{64}$/u);
+  assert.match(forgeKeys.forge_store, /^forge-store-Linux-ARM64-v0\.42\.0-[0-9a-f]{64}$/u);
   assert.equal(forgeKeys.forge_store_prefix, `${forgeKeys.forge_store}-`);
   assert.match(llvmKeys.forge_store, /^forge-store-Linux-ARM64-llvm-[0-9a-f]{64}$/u);
   assert.equal(forgeKeys.forge_writer, 'false');

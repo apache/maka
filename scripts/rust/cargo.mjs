@@ -23,6 +23,17 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
+export function resolveForgeHome(
+  env = process.env,
+  platform = process.platform,
+  fallback = homedir(),
+) {
+  const configured = env.MAKA_FORGE_HOME || env.FORGE_HOME;
+  if (configured) return resolve(configured);
+  const base = platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE;
+  return join(base || fallback, '.forge');
+}
+
 export function resolveCargo(env = process.env, platform = process.platform) {
   if (
     !['1', 'true', 'yes', 'on'].includes(
@@ -33,15 +44,16 @@ export function resolveCargo(env = process.env, platform = process.platform) {
   ) {
     return { command: 'cargo', env };
   }
-  const home =
-    env.MAKA_FORGE_HOME ||
-    env.FORGE_HOME ||
-    join(env.HOME || env.USERPROFILE || homedir(), '.forge');
+  const home = resolveForgeHome(env, platform);
   const forge = join(home, 'bin', platform === 'win32' ? 'forge.exe' : 'forge');
   if (!existsSync(forge)) {
     throw new Error(`MAKA_USE_FORGE requires Forge at ${forge}; run: just setup-forge`);
   }
-  const nextEnv = { ...env };
+  const nextEnv = { ...env, FORGE_HOME: home };
+  if (!nextEnv.FORGE_THREADS) nextEnv.FORGE_THREADS = '1';
+  if (platform === 'win32' && !nextEnv.FORGE_EXPERIMENTAL_WINDOWS) {
+    nextEnv.FORGE_EXPERIMENTAL_WINDOWS = '1';
+  }
   if (!nextEnv.RUSTUP_TOOLCHAIN) {
     try {
       const manifest = JSON.parse(readFileSync(join(home, 'manifest.json'), 'utf8'));

@@ -32,13 +32,15 @@
 
 ## 本地加速与磁盘占用
 
-运行一次 `just setup-forge`，把固定版本的 Forge 后端安装到 `~/.forge`。`just build-forge` 与 `just run-forge` 会设置 `MAKA_USE_FORGE=1`，用 Forge 执行同样的 Cargo 命令，并从 `~/.forge/store` 的内容寻址缓存复用编译结果。同一台机器上的多个 checkout / worktree 通过写时复制共享该缓存，不再各自保留完整 target 产物；普通 `cargo` 与 Forge 不能共用同一个 `target/` 目录（可用 `FORGE_HOME` 指定其他缓存位置，或不设置 `MAKA_USE_FORGE` 继续使用普通 Cargo）。
+运行一次 `just setup-forge`，把当前 Forge 发行版安装到 `~/.forge`。`just build-forge` 与 `just run-forge` 会设置 `MAKA_USE_FORGE=1`，用 Forge 执行同样的 Cargo 命令，并从 `~/.forge/store` 的内容寻址缓存复用编译结果。同一台机器上的多个 checkout / worktree 通过写时复制共享该缓存，不再各自保留完整 target 产物；普通 `cargo` 与 Forge 不能共用同一个 `target/` 目录（可用 `FORGE_HOME` 指定其他缓存位置，或不设置 `MAKA_USE_FORGE` 继续使用普通 Cargo）。
 
 磁盘紧张时限制缓存：
 
 ```sh
 ~/.forge/bin/forge store gc --max-size 2G
 ```
+
+在 Unix 下，`forge store gc --max-size 2G` 会分别对 `store` 和 `native-cache` 应用 2 GB 上限，因此两者合计最多约 4 GB。
 
 ## 依赖与许可证清单
 

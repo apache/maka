@@ -28,7 +28,6 @@ const installed = await installForge({
 console.log(`Forge ${installed.version} installed in ${installed.home}`);
 console.log(`Shared build store: ${join(installed.home, 'store')}`);
 console.log('Build with Forge: just build-forge (or MAKA_USE_FORGE=1 just build)');
-console.log(`Or put Forge first on PATH: export PATH="${installed.bin}:$PATH"`);
 console.log(
   `Cap shared cache size: "${installed.forge}" store gc --max-size ${FORGE_STORE_MAX_SIZE}`,
 );

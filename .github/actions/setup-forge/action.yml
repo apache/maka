@@ -16,7 +16,7 @@
 # under the License.
 
 name: Set up Forge
-description: Install the pinned Forge release and its Rust toolchain for Cargo builds.
+description: Install the latest Forge release and its Rust toolchain for Cargo builds.
 inputs:
   targets:
     description: Rust targets to install with the backend toolchain, separated by commas.

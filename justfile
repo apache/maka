@@ -41,7 +41,7 @@ build *args: setup
 setup-dev-signing:
     node scripts/rust/setup-dev-signing.mjs
 
-# Install the pinned Forge backend and shared compiler cache under ~/.forge.
+# Install the Forge backend and shared compiler cache under ~/.forge.
 [group('Development')]
 setup-forge:
     node scripts/rust/setup-forge.mjs
