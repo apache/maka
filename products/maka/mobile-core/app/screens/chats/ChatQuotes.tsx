@@ -651,7 +651,7 @@ export function ReplyMarkdown(
       replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
     );
     const view = signal<TextViewRef>();
-    const hasPassages = computed(() => !!props.passages?.length);
+    const hasPassages = computed(() => !!props.passages?.length && wholeReply());
     const plain = computed(() =>
       hasPassages()
         ? TextView.plainText(
@@ -665,11 +665,19 @@ export function ReplyMarkdown(
         return range ? [{ passage, range }] : [];
       }),
     );
+    const matched = signal<readonly string[]>([]);
     let revealed: PassageFocus | undefined;
     effect(() => {
       const focus = matches()?.find(({ passage }) => passage.reveal);
       const current = view();
-      if (!focus || !current || revealed === focus.passage.reveal || reduceMotion()) return;
+      if (
+        !focus ||
+        !current ||
+        !matched().includes(focus.passage.id) ||
+        revealed === focus.passage.reveal ||
+        reduceMotion()
+      )
+        return;
       revealed = focus.passage.reveal;
       current.revealRange(focus.range);
     });
@@ -687,6 +695,7 @@ export function ReplyMarkdown(
           quotes: [passage.text],
           active: passage.active,
         }))}
+        onMarksMatch={matches()?.length ? ({ ids }) => matched.set(ids) : undefined}
         onMarkPress={
           matches()?.length
             ? ({ id }) =>

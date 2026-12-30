@@ -200,6 +200,8 @@ test('a quote reveals one exact rendered UTF-16 range or leaves repeated prose u
   assert.equal(passageRange('same and same', 'same'), undefined);
   assert.equal(passageRange('aaaa', 'aaa'), undefined);
   assert.equal(passageRange('once', 'missing'), undefined);
+  assert.equal(passageRange('repeat\nrepeat\nend', 'repeat\nend'), undefined);
+  assert.equal(passageRange('ab ab ', ' ab '), undefined);
 });
 
 test('publication source survives reconnect and prepend without selecting another identical reply', () => {

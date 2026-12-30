@@ -48,7 +48,8 @@ export function sentQuoteSource(quote: SentQuote, sessionId: string) {
 }
 
 export function passageRange(plain: string, text: string) {
-  if (!text) return;
+  // NSH trims and matches each line/cell independently, taking its first hit.
+  if (!text || text.trim() !== text || /[\n\r\t]/.test(text)) return;
   const start = plain.indexOf(text);
   if (start < 0 || plain.indexOf(text, start + 1) >= 0) return;
   return { start, end: start + text.length };
