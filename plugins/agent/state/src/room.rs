@@ -18,6 +18,7 @@
  */
 
 pub mod core;
+pub use core::strip_guest_layout;
 pub mod guest;
 pub mod invite;
 pub mod lifecycle;
@@ -25,7 +26,7 @@ pub mod projection;
 
 use crate::{artifacts::PreparedUpload, store::invalid};
 use maka_agent_facts::{
-    durable::{BackendSpec, RunOwner, Terminal, UnixMillis},
+    durable::{BackendSpec, Fact, RunId, RunOwner, StopRequester, Terminal, UnixMillis},
     executor::{BackendPreference, NativeRuntime, Selection},
     input::MessageInput,
     room::{
@@ -35,7 +36,7 @@ use maka_agent_facts::{
     },
 };
 use maka_event_log::{
-    StoreError,
+    CommitTopic, StoreError,
     connection::Query,
     root_store::DataWriter,
     writeback::{Notification, Prepared, Statement},
@@ -117,6 +118,8 @@ impl RoomStore {
             owner: self.owner.clone(),
             post,
             hop: 0,
+            implicit_guest_target: None,
+            skip_auto_enroll: None,
         }
     }
 
@@ -125,6 +128,18 @@ impl RoomStore {
             owner: self.owner.clone(),
             session,
             topic,
+        }
+    }
+
+    pub fn set_default_responder_statement(
+        &self,
+        session: String,
+        default_responder: Option<String>,
+    ) -> SetDefaultResponderStatement {
+        SetDefaultResponderStatement {
+            owner: self.owner.clone(),
+            session,
+            default_responder,
         }
     }
 
@@ -274,6 +289,24 @@ impl RoomStore {
         }
     }
 
+    pub fn stop_message_statement(
+        &self,
+        session: String,
+        message_id: String,
+        member_session_id: Option<String>,
+        control_seed: Vec<u8>,
+        at: UnixMillis,
+    ) -> StopMessageStatement {
+        StopMessageStatement {
+            owner: self.owner.clone(),
+            session,
+            message_id,
+            member_session_id,
+            control_seed,
+            at,
+        }
+    }
+
     pub async fn exists(&self, session: &str) -> Result<bool, StoreError> {
         self.data
             .query(Exists(self.owner.clone(), session.to_owned()))
@@ -287,6 +320,16 @@ impl RoomStore {
     ) -> Result<Option<RoomMessage>, StoreError> {
         self.data
             .query(Get {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+                message_id: message_id.to_owned(),
+            })
+            .await
+    }
+
+    pub async fn has_message(&self, session: &str, message_id: &str) -> Result<bool, StoreError> {
+        self.data
+            .query(HasMessage {
                 owner: self.owner.clone(),
                 session: session.to_owned(),
                 message_id: message_id.to_owned(),
@@ -327,6 +370,28 @@ impl RoomStore {
                 session: session.to_owned(),
             })
             .await
+    }
+
+    pub async fn active_default_responder(
+        &self,
+        session: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.data
+            .query(DefaultResponderQuery {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+            })
+            .await
+    }
+
+    pub fn is_active_default_responder_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+        target: &str,
+    ) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(active_default_responder_tx(c, &owner, session)?.as_deref() == Some(target))
     }
 
     pub async fn context_snapshot(
@@ -417,11 +482,23 @@ pub struct PostStatement {
     owner: RunOwner,
     post: Post,
     hop: u8,
+    implicit_guest_target: Option<String>,
+    skip_auto_enroll: Option<String>,
 }
 
 impl PostStatement {
     pub fn with_hop(mut self, hop: u8) -> Self {
         self.hop = hop;
+        self
+    }
+
+    pub fn with_implicit_guest_target(mut self, target: Option<String>) -> Self {
+        self.implicit_guest_target = target;
+        self
+    }
+
+    pub fn with_skip_auto_enroll(mut self, target: Option<String>) -> Self {
+        self.skip_auto_enroll = target;
         self
     }
 }
@@ -466,7 +543,11 @@ impl Statement for PostStatement {
             _ => None,
         };
         let existing = get_raw(c, &owner, &session, &message.id)?;
-        for target in &message.mentions {
+        for target in message
+            .mentions
+            .iter()
+            .chain(self.implicit_guest_target.iter())
+        {
             let Some(member) = target.strip_prefix("guest_agent_") else {
                 continue;
             };
@@ -557,6 +638,7 @@ impl Statement for PostStatement {
         for delivery in &message.deliveries {
             if let RoomDelivery::Accepted { session_id, .. } = delivery
                 && !session_id.starts_with("guest_agent_")
+                && self.skip_auto_enroll.as_deref() != Some(session_id.as_str())
             {
                 auto_members.push(session_id);
             }
@@ -834,6 +916,135 @@ impl Statement for SetTopicStatement {
     }
 
     fn committed(value: String) -> String {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct SetDefaultResponderStatement {
+    owner: RunOwner,
+    session: String,
+    default_responder: Option<String>,
+}
+
+fn parse_remote_member_address(address: &str) -> Option<(&str, &str)> {
+    let rest = address.strip_prefix("maka://root/")?;
+    let (root_id, session_id) = rest.split_once("/session/")?;
+    if root_id.is_empty() || session_id.is_empty() || session_id.contains('/') {
+        return None;
+    }
+    Some((root_id, session_id))
+}
+
+pub(super) fn is_active_agent_member(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    target: &str,
+) -> Result<bool, StoreError> {
+    if target.is_empty()
+        || target == room
+        || target == "human"
+        || target.starts_with("guest_human_")
+    {
+        return Ok(false);
+    }
+    if let Some(membership_id) = target.strip_prefix("guest_agent_") {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_chat_members
+                WHERE owner=?1 AND room=?2 AND membership_id=?3
+                  AND status='active' AND mode='collaborate' AND agent_title IS NOT NULL
+            )",
+            params![owner, room, membership_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    if let Some((root_id, session_id)) = parse_remote_member_address(target) {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_remote_members
+                WHERE owner=?1 AND session=?2 AND member_root=?3 AND member_session=?4
+            )",
+            params![owner, room, root_id, session_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    let active: bool = c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_room_members m
+            JOIN session_control s ON s.id=m.member_session
+            WHERE m.owner=?1 AND m.session=?2 AND m.member_session=?3
+              AND s.archived=0
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+        )",
+        params![owner, room, target],
+        |row| row.get(0),
+    )?;
+    Ok(active)
+}
+
+pub(super) fn active_default_responder_tx(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<Option<String>, StoreError> {
+    let stored: Option<String> = c
+        .query_row(
+            "SELECT default_responder FROM agent_rooms WHERE owner=? AND session=?",
+            params![owner, room],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    match stored {
+        Some(target) if is_active_agent_member(c, owner, room, &target)? => Ok(Some(target)),
+        _ => Ok(None),
+    }
+}
+
+impl Statement for SetDefaultResponderStatement {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Option<String>>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        core::require_chat(c, &owner, &self.session)?;
+        let next = self
+            .default_responder
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(target) = next.as_deref()
+            && !is_active_agent_member(c, &owner, &self.session, target)?
+        {
+            return Err(invalid(
+                "Default responder must be an active agent member in this Room",
+            ));
+        }
+        let changed = c.execute(
+            "UPDATE agent_rooms SET default_responder=?1 WHERE owner=?2 AND session=?3 AND default_responder IS NOT ?1",
+            params![next, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: next,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: Option<String>) -> Option<String> {
         value
     }
 
@@ -1238,6 +1449,177 @@ impl Statement for DeleteMessageStatement {
     }
 }
 
+/// Outcome of conservatively stopping one Room message's local member tasks.
+pub struct StoppedRoomMessage {
+    pub message: RoomMessage,
+    pub retracted: Vec<String>,
+    pub stopped: Vec<String>,
+    pub skipped_shared: Vec<String>,
+}
+
+pub struct StopMessageStatement {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+    member_session_id: Option<String>,
+    control_seed: Vec<u8>,
+    at: UnixMillis,
+}
+
+impl Statement for StopMessageStatement {
+    type Value = StoppedRoomMessage;
+    type Output = StoppedRoomMessage;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<StoppedRoomMessage>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        core::require_chat(c, &owner, &self.session)?;
+        let Some(mut existing) = get_raw(c, &owner, &self.session, &self.message_id)? else {
+            return Err(invalid("Room message was not found"));
+        };
+        let mut changed = false;
+        let mut notification = Notification::NONE;
+        let mut retracted: Vec<String> = Vec::new();
+        let mut stopped: Vec<String> = Vec::new();
+        let mut skipped_shared: Vec<String> = Vec::new();
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for delivery in &existing.deliveries {
+            let RoomDelivery::Accepted {
+                session_id,
+                message_id: delivered_message_id,
+            } = delivery
+            else {
+                continue;
+            };
+            if session_id.starts_with("guest_agent_") {
+                continue;
+            }
+            if let Some(member) = &self.member_session_id
+                && member != session_id
+            {
+                continue;
+            }
+            match resolve_local_delivery(
+                c,
+                &owner,
+                &self.session,
+                &existing,
+                session_id,
+                delivered_message_id,
+            )? {
+                LocalDeliveryResolution::Pending { request } => {
+                    let command_id = crate::queue::derived_fact_id(
+                        b"room-stop-retract",
+                        &[
+                            &self.control_seed,
+                            session_id.as_bytes(),
+                            delivered_message_id.as_bytes(),
+                        ],
+                    );
+                    if crate::queue::retract_pending_request(
+                        c,
+                        session_id,
+                        crate::queue::RequestId(request),
+                        command_id,
+                        self.at,
+                    )? {
+                        changed = true;
+                        affected.insert(session_id.clone());
+                        retracted.push(session_id.clone());
+                    }
+                }
+                LocalDeliveryResolution::Delivered {
+                    run: Some(run),
+                    shared,
+                    live: true,
+                    stopped: false,
+                    ..
+                } => {
+                    // A shared delivery was steered into an already-running Run
+                    // (e.g. a direct chat); stopping that Run is out of scope.
+                    if shared {
+                        skipped_shared.push(session_id.clone());
+                        continue;
+                    }
+                    let stop_id = crate::queue::derived_fact_id(
+                        b"room-stop-run",
+                        &[
+                            &self.control_seed,
+                            session_id.as_bytes(),
+                            delivered_message_id.as_bytes(),
+                        ],
+                    );
+                    // Session-requested stop keeps the Room recorded as requester
+                    // without tripping user-stop session holding; retract_pending
+                    // keeps unrelated queued messages in the target session untouched.
+                    let outcome = crate::store::StopRun {
+                        run,
+                        change: crate::Change {
+                            id: stop_id,
+                            at: self.at,
+                            fact: Fact::StopRequested {
+                                diagnostic: crate::queue::SESSION_STOP.into(),
+                                requester: StopRequester::Session {
+                                    session_id: self.session.clone(),
+                                },
+                            },
+                        },
+                        retract_pending: false,
+                    }
+                    .execute(c)?;
+                    notification = notification.combine(outcome.notification);
+                    if matches!(outcome.value, crate::store::StopOutcome::Requested { .. }) {
+                        changed = true;
+                        affected.insert(session_id.clone());
+                        stopped.push(session_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        enrich_messages(
+            c,
+            &owner,
+            &self.session,
+            std::slice::from_mut(&mut existing),
+        )?;
+        if changed {
+            c.execute(
+                "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
+                params![&owner, &self.session],
+            )?;
+            let mut notice = Notification::METADATA.with_sessions(
+                affected
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(self.session.clone())),
+            );
+            if !retracted.is_empty() {
+                notice = notice.with_topic(CommitTopic::Queue);
+            }
+            notification = notification.combine(notice);
+        }
+        Ok(Prepared {
+            value: StoppedRoomMessage {
+                message: existing,
+                retracted,
+                stopped,
+                skipped_shared,
+            },
+            changed,
+            notification,
+        })
+    }
+
+    fn committed(value: StoppedRoomMessage) -> StoppedRoomMessage {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
 fn can_mutate_message(author: &RoomAuthor, actor: &RoomActor) -> bool {
     match (author, actor) {
         (_, RoomActor::Human) => true,
@@ -1297,6 +1679,21 @@ struct Get {
     owner: RunOwner,
     session: String,
     message_id: String,
+}
+
+struct HasMessage {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+}
+
+impl Query for HasMessage {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(message_sequence(c, &owner, &self.session, &self.message_id)?.is_some())
+    }
 }
 
 struct Capture(RunOwner, String);
@@ -1436,7 +1833,8 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
                     WHERE p.session=m.member_session AND spec.owner=?1 AND r.live=1),
                 COALESCE((SELECT r.admission_sequence FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), 0),
                 COALESCE((SELECT r.stopped FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), 0),
-                COALESCE((SELECT r.terminal FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), '')
+                COALESCE((SELECT r.terminal FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), ''),
+                COALESCE((SELECT h.revision FROM agent_queue_heads h WHERE h.session=m.member_session), 0)
          FROM agent_room_members m
          LEFT JOIN session_control s ON s.id=m.member_session
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
@@ -1458,6 +1856,7 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
             r.get::<_, i64>(9)?,
             r.get::<_, i64>(10)?,
             r.get::<_, String>(11)?,
+            r.get::<_, i64>(12)?,
         ))
     })?;
     for row in rows {
@@ -1474,6 +1873,7 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
             seq,
             stopped,
             terminal,
+            queue_revision,
         ) = row?;
         mix_bytes(&mut hash, id.as_bytes());
         if let Some(t) = title {
@@ -1489,6 +1889,7 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
         mix_u64(&mut hash, seq as u64);
         mix_u64(&mut hash, stopped as u64);
         mix_bytes(&mut hash, terminal.as_bytes());
+        mix_u64(&mut hash, queue_revision as u64);
     }
     let mut other_rooms = c.prepare_cached(WATCH_REVISION_SHARED_ROOMS_SQL)?;
     let mut rows = other_rooms.query(params![owner, session])?;
@@ -1663,12 +2064,20 @@ impl Query for StateQuery {
 
     fn execute(self, c: &Connection) -> Result<RoomState, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
-        core::require_chat(c, &owner, &self.session)?;
+        let layout = core::layout(c, &owner, &self.session)?;
+        if !layout
+            .spaces
+            .iter()
+            .any(|space| space.package.as_str() == maka_room_runtime::CHAT_PACKAGE)
+        {
+            return Err(invalid("Chat is not mounted in this Room"));
+        }
         let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
             "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let default_responder = active_default_responder_tx(c, &owner, &self.session)?;
         let owner_display_name =
             owner_display_name.and_then(|value| invite::non_empty_name(&value));
         let owner_avatar_id = owner_avatar_id.filter(|id| is_valid_room_avatar_id(id));
@@ -1689,11 +2098,27 @@ impl Query for StateQuery {
         Ok(RoomState {
             session_id: self.session,
             topic,
+            default_responder,
             owner_display_name,
             owner_avatar_id,
             members,
             pinned,
+            layout: Some(layout),
         })
+    }
+}
+
+struct DefaultResponderQuery {
+    owner: RunOwner,
+    session: String,
+}
+
+impl Query for DefaultResponderQuery {
+    type Output = Option<String>;
+
+    fn execute(self, c: &Connection) -> Result<Option<String>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        active_default_responder_tx(c, &owner, &self.session)
     }
 }
 
@@ -2576,6 +3001,166 @@ fn resolve_guest_authors(
     Ok(())
 }
 
+/// Resolution of one local Room delivery against the queue and its Run chain.
+/// Shared by the read projection and the stop write path so stoppability can
+/// never diverge between what clients see and what StopMessage acts on.
+enum LocalDeliveryResolution {
+    Replied {
+        reply_message_id: String,
+    },
+    Missing,
+    Pending {
+        request: String,
+    },
+    Cancelled,
+    Delivered {
+        run: Option<RunId>,
+        shared: bool,
+        live: bool,
+        blocked: bool,
+        stopped: bool,
+        terminal: Option<Terminal>,
+        pending_count: u32,
+    },
+}
+
+fn resolve_local_delivery(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    message: &RoomMessage,
+    target_session: &str,
+    delivered_message_id: &str,
+) -> Result<LocalDeliveryResolution, StoreError> {
+    let seq = integer(message.sequence)?;
+    if let Some(reply_message_id) = c
+        .prepare_cached(
+            "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
+             WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
+               AND reply_to=?4
+               AND json_extract(body_json, '$.author.execution.sessionId')=?5
+             ORDER BY sequence ASC
+             LIMIT 1",
+        )?
+        .query_row(params![owner, room, seq, message.id, target_session], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        return Ok(LocalDeliveryResolution::Replied { reply_message_id });
+    }
+    // The handoff CTE walks checkpoint_handoff successors from the delivered
+    // Run so a stopped Room message also covers the Run that took over its
+    // checkpoint; CROSS JOIN keeps SQLite driving from handoff into
+    // agent_queue_items_accepted_run(session, accepted_run) instead of scanning
+    // every historical accepted request for the session.
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+        Option<bool>,
+        Option<String>,
+        i64,
+        bool,
+    )> = c
+        .prepare_cached(
+            "WITH RECURSIVE handoff(run, depth) AS (
+                 SELECT COALESCE(q.accepted_run, q.target_run), 0
+                 FROM agent_queue_items q
+                 WHERE q.session=?1 AND q.message=?2
+                 UNION ALL
+                 SELECT x.run, h.depth + 1
+                 FROM handoff h
+                 JOIN agent_continuation_successors x ON x.source_run = h.run
+                 JOIN agent_run_specs s ON s.run = x.run
+                 JOIN contents b ON b.id = s.spec_content_id
+                 WHERE h.run IS NOT NULL
+                   AND json_extract(maka_content_text(b.payload, b.encoding), '$.trigger.kind') = 'checkpoint_handoff'
+             )
+             SELECT q.state, q.request,
+                    (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1),
+                    r.live, r.blocked, r.stopped, r.terminal,
+                    CASE WHEN q.state = 'delivered' AND COALESCE(r.live, 0) <> 0 THEN
+                        (SELECT COUNT(*) FROM agent_interaction_pending p
+                         JOIN agent_interaction_requests req ON req.request = p.request
+                         WHERE p.session = q.session
+                           AND req.run = (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1))
+                    ELSE 0 END,
+                    CASE WHEN q.state = 'delivered' AND COALESCE(r.live, 0) <> 0 THEN
+                        COALESCE(q.shared, 0) <> 0 OR EXISTS (
+                            SELECT 1 FROM handoff h
+                            CROSS JOIN agent_queue_items o
+                              ON o.session = q.session
+                             AND o.accepted_run = h.run
+                            WHERE h.run IS NOT NULL
+                              AND o.accepted_run IS NOT NULL
+                              AND o.message <> q.message
+                        )
+                    ELSE 0 END
+             FROM agent_queue_items q
+             LEFT JOIN agent_catalog_runs r
+               ON r.run = (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1)
+             WHERE q.session=?1 AND q.message=?2",
+        )?
+        .query_row(params![target_session, delivered_message_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        state,
+        request,
+        resolved_run,
+        live,
+        blocked,
+        stopped,
+        terminal_json,
+        pending_count,
+        shared,
+    )) = row
+    else {
+        return Ok(LocalDeliveryResolution::Missing);
+    };
+    match state.as_str() {
+        "pending" => Ok(LocalDeliveryResolution::Pending { request }),
+        "cancelled" => Ok(LocalDeliveryResolution::Cancelled),
+        _ => {
+            let run = match resolved_run {
+                Some(raw) => Some(
+                    RunId::try_from(
+                        uuid::Uuid::parse_str(&raw)
+                            .map_err(|_| invalid("invalid delivered Run"))?,
+                    )
+                    .map_err(invalid)?,
+                ),
+                None => None,
+            };
+            Ok(LocalDeliveryResolution::Delivered {
+                run,
+                shared,
+                live: live.unwrap_or(false),
+                blocked: blocked.unwrap_or(false),
+                stopped: stopped.unwrap_or(false),
+                terminal: terminal_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Terminal>(s).ok()),
+                pending_count: u32::try_from(pending_count.max(0)).unwrap_or(u32::MAX),
+            })
+        }
+    }
+}
+
 fn enrich_messages(
     c: &Connection,
     owner: &str,
@@ -2600,26 +3185,8 @@ fn enrich_messages(
         "SELECT actor, emoji FROM agent_room_reactions WHERE owner=? AND session=? AND message=? ORDER BY at ASC, actor ASC",
     )?;
     // Claim only explicit reply_to responses so a reply to message m2 never cross-attributes to m1.
-    let mut reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
-         WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
-           AND reply_to=?4
-           AND json_extract(body_json, '$.author.execution.sessionId')=?5
-         ORDER BY sequence ASC
-         LIMIT 1",
-    )?;
-    let mut queue_stmt = c.prepare_cached(
-        "SELECT q.state, r.live, r.blocked, r.stopped, r.terminal,
-                (SELECT COUNT(*) FROM agent_interaction_pending p
-                 JOIN agent_interaction_requests req ON req.request=p.request
-                 WHERE p.session=q.session AND req.run=r.run) AS pending_count
-         FROM agent_queue_items q
-         LEFT JOIN agent_catalog_runs r ON r.run=COALESCE(q.accepted_run, q.target_run)
-         WHERE q.session=?1 AND q.message=?2",
-    )?;
-
     let mut remote_reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.kind')='remote'
@@ -2737,11 +3304,14 @@ fn enrich_messages(
                                 _ if has_receipt => states.push(RoomDeliveryState::Working {
                                     session_id: qualified,
                                     message_id: delivery_id,
+                                    stoppable: false,
+                                    stopping: false,
                                 }),
                                 _ if next_attempt.is_some() => {
                                     states.push(RoomDeliveryState::Queued {
                                         session_id: qualified,
                                         message_id: delivery_id,
+                                        stoppable: false,
                                     })
                                 }
                                 _ => {}
@@ -2770,7 +3340,7 @@ fn enrich_messages(
                         )> = c
                             .prepare_cached(
                                 "SELECT acknowledged,status='cancelled',terminal,
-                                    (SELECT message FROM agent_room_messages WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
+                                    (SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
                                         AND body_json->>'$.author.kind'='guest_agent' AND body_json->>'$.author.membershipId'=?4 ORDER BY sequence LIMIT 1)
                                  FROM agent_room_membership_outbox WHERE membership_id=?4 AND op_id=?5",
                             )?
@@ -2814,123 +3384,118 @@ fn enrich_messages(
                                 None if ack => RoomDeliveryState::Working {
                                     session_id,
                                     message_id,
+                                    stoppable: false,
+                                    stopping: false,
                                 },
                                 None => RoomDeliveryState::Queued {
                                     session_id,
                                     message_id,
+                                    stoppable: false,
                                 },
                             }
                         });
                         continue;
                     }
-                    if let Some(reply_id) = reply_stmt
-                        .query_row(params![owner, session, seq, msg.id, target_session], |r| {
-                            r.get::<_, String>(0)
-                        })
-                        .optional()?
-                    {
-                        states.push(RoomDeliveryState::Replied {
-                            session_id: target_session.clone(),
-                            message_id: delivered_message_id.clone(),
-                            reply_message_id: reply_id,
-                        });
-                        continue;
-                    }
-                    let qrow = queue_stmt
-                        .query_row(params![target_session, delivered_message_id], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<bool>>(1)?,
-                                r.get::<_, Option<bool>>(2)?,
-                                r.get::<_, Option<bool>>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                                r.get::<_, Option<i64>>(5)?,
-                            ))
-                        })
-                        .optional()?;
-                    let state = match qrow {
-                        Some((qstate, live, blocked, stopped, terminal_json, pending_count)) => {
-                            match qstate.as_str() {
-                                "pending" => RoomDeliveryState::Queued {
-                                    session_id: target_session.clone(),
-                                    message_id: delivered_message_id.clone(),
-                                },
-                                "cancelled" => RoomDeliveryState::Stopped {
-                                    session_id: target_session.clone(),
-                                    message_id: delivered_message_id.clone(),
-                                },
-                                _ => {
-                                    let is_live = live.unwrap_or(false);
-                                    let is_blocked = blocked.unwrap_or(false);
-                                    let is_stopped = stopped.unwrap_or(false);
-                                    let pending = u32::try_from(pending_count.unwrap_or(0).max(0))
-                                        .unwrap_or(u32::MAX);
-                                    let terminal = terminal_json
-                                        .as_deref()
-                                        .and_then(|s| serde_json::from_str::<Terminal>(s).ok());
-                                    if is_live && (is_blocked || pending > 0) {
-                                        RoomDeliveryState::Waiting {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                            pending_count: pending.max(1),
-                                        }
-                                    } else if is_live {
-                                        RoomDeliveryState::Working {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    } else if matches!(terminal, Some(Terminal::Failed)) {
-                                        RoomDeliveryState::Failed {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                            reason: None,
-                                        }
-                                    } else if is_stopped
-                                        || matches!(terminal, Some(Terminal::Cancelled))
-                                    {
-                                        RoomDeliveryState::Stopped {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    } else if terminal.is_some() {
-                                        if let Some(reacted_emoji) =
-                                            msg.reactions.iter().find_map(|r| {
-                                                r.actors
-                                                    .iter()
-                                                    .any(|a| {
-                                                        matches!(
-                                                            a,
-                                                            RoomActor::Session { session_id }
-                                                                if session_id == target_session
-                                                        )
-                                                    })
-                                                    .then(|| r.emoji.clone())
-                                            })
-                                        {
-                                            RoomDeliveryState::Reacted {
-                                                session_id: target_session.clone(),
-                                                message_id: delivered_message_id.clone(),
-                                                emoji: reacted_emoji,
-                                            }
-                                        } else {
-                                            RoomDeliveryState::Silent {
-                                                session_id: target_session.clone(),
-                                                message_id: delivered_message_id.clone(),
-                                            }
-                                        }
-                                    } else {
-                                        RoomDeliveryState::Queued {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    }
-                                }
+                    let state = match resolve_local_delivery(
+                        c,
+                        owner,
+                        session,
+                        msg,
+                        target_session,
+                        delivered_message_id,
+                    )? {
+                        LocalDeliveryResolution::Replied { reply_message_id } => {
+                            RoomDeliveryState::Replied {
+                                session_id: target_session.clone(),
+                                message_id: delivered_message_id.clone(),
+                                reply_message_id,
                             }
                         }
-                        None => RoomDeliveryState::Queued {
+                        LocalDeliveryResolution::Missing => RoomDeliveryState::Queued {
+                            session_id: target_session.clone(),
+                            message_id: delivered_message_id.clone(),
+                            stoppable: false,
+                        },
+                        LocalDeliveryResolution::Pending { .. } => RoomDeliveryState::Queued {
+                            session_id: target_session.clone(),
+                            message_id: delivered_message_id.clone(),
+                            stoppable: true,
+                        },
+                        LocalDeliveryResolution::Cancelled => RoomDeliveryState::Stopped {
                             session_id: target_session.clone(),
                             message_id: delivered_message_id.clone(),
                         },
+                        LocalDeliveryResolution::Delivered {
+                            shared,
+                            live,
+                            blocked,
+                            stopped,
+                            terminal,
+                            pending_count,
+                            ..
+                        } => {
+                            if live {
+                                let stoppable = !shared && !stopped;
+                                let stopping = !shared && stopped;
+                                if blocked || pending_count > 0 {
+                                    RoomDeliveryState::Waiting {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        pending_count: pending_count.max(1),
+                                        stoppable,
+                                        stopping,
+                                    }
+                                } else {
+                                    RoomDeliveryState::Working {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        stoppable,
+                                        stopping,
+                                    }
+                                }
+                            } else if matches!(terminal, Some(Terminal::Failed)) {
+                                RoomDeliveryState::Failed {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                    reason: None,
+                                }
+                            } else if stopped || matches!(terminal, Some(Terminal::Cancelled)) {
+                                RoomDeliveryState::Stopped {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                }
+                            } else if terminal.is_some() {
+                                if let Some(reacted_emoji) = msg.reactions.iter().find_map(|r| {
+                                    r.actors
+                                        .iter()
+                                        .any(|a| {
+                                            matches!(
+                                                a,
+                                                RoomActor::Session { session_id }
+                                                    if session_id == target_session
+                                            )
+                                        })
+                                        .then(|| r.emoji.clone())
+                                }) {
+                                    RoomDeliveryState::Reacted {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        emoji: reacted_emoji,
+                                    }
+                                } else {
+                                    RoomDeliveryState::Silent {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                    }
+                                }
+                            } else {
+                                RoomDeliveryState::Queued {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                    stoppable: false,
+                                }
+                            }
+                        }
                     };
                     states.push(state);
                 }

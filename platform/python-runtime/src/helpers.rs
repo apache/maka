@@ -277,11 +277,12 @@ mod tests {
             &context,
         )
         .unwrap();
+        const VALID_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         invoke(
             "generated_image",
             vec![json!({
                 "ref": null,
-                "image_url": "data:image/png;base64,AA==",
+                "image_url": VALID_PNG,
                 "output_hint": "legacy hint"
             })],
             serde_json::Map::new(),
@@ -293,7 +294,7 @@ mod tests {
             vec![
                 json!({
                     "ref": null,
-                    "image_url": "data:image/png;base64,AA=="
+                    "image_url": VALID_PNG
                 }),
                 Value::Null,
             ],

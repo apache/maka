@@ -42,6 +42,7 @@ pub struct DictationCatalogSnapshot {
     pub policy_revision: u64,
     pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
     pub connections: Vec<maka_agent_facts::configuration::ConnectionCatalogEntry>,
+    pub default_target: Option<maka_agent_facts::configuration::ConnectionTarget>,
     pub provider_credential_ids: std::collections::BTreeSet<String>,
 }
 
@@ -365,6 +366,7 @@ impl ConfigurationStore {
                 policy_revision: runtime.revision,
                 policy: runtime.policy.dictation,
                 connections: catalog.connections,
+                default_target: catalog.default_target,
                 provider_credential_ids,
             })
         })

@@ -19,23 +19,30 @@
 
 import {
   cleanup,
+  createAnimatedValue,
   effect,
   keymap,
   Overlay,
   platform,
+  reduceMotion,
   signal,
   Text,
   View,
   type GestureResponderEvent,
   type ResponderGestureState,
+  untracked,
   type ViewRef,
+  type ViewStyle,
+  type AnimatedValue,
 } from 'nsh';
+import { Presence } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import {
   createDropCore,
   createReorderCore,
   DRAG_SLOP,
   intersectRect,
+  reorderShifts,
   type DragPoint,
   type DropDragState,
   type DropTargetBox,
@@ -51,6 +58,7 @@ import {
   floatingStyle,
   fontWeights,
   lineWidth,
+  motion,
   radius,
   stateLayer,
 } from './ui';
@@ -340,6 +348,8 @@ export interface ReorderSessionOptions<Id extends string> {
   onDrop?(id: Id): void;
   alongMargin?: number;
   crossMargin?: number;
+  /** The item itself moves with the hand and its neighbours make room: give each its `slotMotion`. */
+  carries?: boolean;
 }
 
 /**
@@ -352,6 +362,81 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const slotRefs = new Map<Id, ViewRef>();
   let trackRef: ViewRef | null = null;
   let invalidateScheduled = false;
+
+  // A slot that asked for its motion moves with the drag; `base` is the offset its value carries
+  // since a new order moved its laid-out place.
+  const slotMotions = new Map<Id, { value: AnimatedValue; base: number; to: number }>();
+  let held: ReorderDragState<Id> | null = null;
+  let released: ReorderDragState<Id> | null = null;
+  let catchUpUntil = 0;
+  // Let go of, it stays on top until it lies in its place.
+  const landing = signal<Id | null>(null);
+  const glide = (
+    slot: { value: AnimatedValue; base: number; to: number },
+    to: number,
+    spring: { stiffness: number; damping: number; mass: number } | null,
+  ) => {
+    if (slot.to === to) return;
+    slot.to = to;
+    if (spring && !reduceMotion()) return slot.value.spring(to - slot.base, spring);
+    slot.value.set(to - slot.base);
+  };
+  const land = (id: Id) => {
+    const slot = slotMotions.get(id);
+    const flight = slot && glide(slot, 0, motion.toss);
+    if (!flight) return;
+    landing.set(id);
+    void flight.then(({ finished }) => {
+      if (finished && untracked(landing) === id) landing.set(null);
+    });
+  };
+  const follow = (next: ReorderDragState<Id> | null) => {
+    const before = held;
+    held = next;
+    if (!slotMotions.size) return;
+    if (!next?.insideTrack) {
+      // Let go of, or carried away from the strip: everything goes back to its place.
+      const id = (next ?? before)?.id;
+      for (const [other, slot] of slotMotions) if (other !== id) void glide(slot, 0, motion.weight);
+      if (id) land(id);
+      return;
+    }
+    landing.set(null);
+    if (before && !before.insideTrack && before.slots.length) catchUpUntil = Date.now() + 160;
+    const shifts = reorderShifts(next.slots, next.id, next.targetIndex, next.carried);
+    for (const [id, slot] of slotMotions) {
+      const inHand = id === next.id;
+      void glide(
+        slot,
+        shifts.get(id) ?? 0,
+        inHand && Date.now() > catchUpUntil ? null : motion.weight,
+      );
+    }
+  };
+  /** The strip takes its new order without a jump: what moved in layout moves back in place. */
+  const commit = (id: Id, targetIndex: number, last: ReorderDragState<Id> | null) => {
+    const before = options.getOrder();
+    options.onCommit(id, targetIndex);
+    const after = options.getOrder();
+    if (!last || !slotMotions.size || before.every((item, index) => item === after[index])) return;
+    for (const [slotId, shift] of reorderShifts(last.slots, id, targetIndex)) {
+      const slot = slotMotions.get(slotId as Id);
+      if (!slot || shift === 0) continue;
+      slot.base -= shift;
+      slot.value.setOffset(slot.base);
+      slot.to = Number.NaN;
+      if (slotId === id) land(id);
+      else void glide(slot, 0, motion.weight);
+    }
+  };
+  const slotMotion = (id: Id) => {
+    const slot = { value: createAnimatedValue(0), base: 0, to: 0 };
+    slotMotions.set(id, slot);
+    cleanup(() => {
+      if (slotMotions.get(id) === slot) slotMotions.delete(id);
+    });
+    return slot.value;
+  };
 
   const measureTrack = (
     order: readonly Id[],
@@ -403,10 +488,15 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const core = createReorderCore<Id>({
     alongMargin: options.alongMargin,
     crossMargin: options.crossMargin,
+    carries: options.carries,
     onDrop: options.onDrop,
-    onCommit: options.onCommit,
+    onCommit: (id, targetIndex) => commit(id, targetIndex, released),
     onChange: (next) => {
-      if (!next) icon.set(undefined);
+      if (!next) {
+        released = held;
+        icon.set(undefined);
+      }
+      follow(next);
       state.set(next);
     },
   });
@@ -517,6 +607,19 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     state: () => state(),
     icon: () => icon(),
     isDragging: () => state() !== null,
+    /** In the hand, or on its way to its place: it lies above the others. */
+    lifted: (id: Id) => {
+      const current = state();
+      return (
+        landing() === id || (current?.id === id && (current.insideTrack || !current.slots.length))
+      );
+    },
+    /** The item is out of the strip, where only its label follows the pointer. */
+    away: () => {
+      const current = state();
+      return current !== null && current.slots.length > 0 && !current.insideTrack;
+    },
+    slotMotion,
     setTrackRef,
     registerSlot,
     invalidate,
@@ -525,95 +628,221 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   };
 }
 
+export interface DragScene {
+  readonly label: string;
+  readonly point: DragPoint;
+  readonly icon?: IconName;
+  readonly targetLabel?: string;
+  /** The item itself moves, or has nowhere to go from here: no label at the pointer. */
+  readonly unlabelled?: boolean;
+  /** What stays bright while the rest of the window steps back. */
+  readonly lit?: RectBox | null;
+  /** The place under the pointer that takes the whole item, and what letting go there does. */
+  readonly zone?: { readonly rect: RectBox; readonly label: string } | null;
+}
+
+/** The window without `lit`, in four parts around it. */
+function around(lit: RectBox | null): ViewStyle[] {
+  if (!lit) return [{ left: 0, top: 0, right: 0, bottom: 0 }];
+  const left = Math.round(lit.left);
+  const top = Math.round(lit.top);
+  const width = Math.round(lit.left + lit.width) - left;
+  const height = Math.round(lit.top + lit.height) - top;
+  return [
+    { left: 0, top: 0, right: 0, height: Math.max(0, top) },
+    { left: 0, top: top + height, right: 0, bottom: 0 },
+    { left: 0, top, width: Math.max(0, left), height },
+    { left: left + width, top, right: 0, height },
+  ];
+}
+
 /**
- * Floating pointer-following drag ghost rendered in an anchored non-interactive
- * Overlay so it stays above open Popovers on desktop backends.
+ * What a drag looks like, in Overlays that take no press: the window steps back, the item follows
+ * the pointer above open Popovers, and the place that would take it lights up.
  */
-export function DragGhostOverlay(props: {
-  active(): {
-    readonly label: string;
-    readonly point: DragPoint;
-    readonly icon?: IconName;
-    readonly targetLabel?: string;
-  } | null;
-}) {
+export function DragGhostOverlay(props: { active(): DragScene | null }) {
   const ghost = () => props.active();
+  // The last scene stays while the window comes back.
+  const veiled = signal(false);
+  effect(() => {
+    if (ghost() !== null) veiled.set(true);
+  });
+  const lit = () => ghost()?.lit ?? null;
+  const zone = () => ghost()?.zone ?? null;
 
   return (
-    <If when={ghost() !== null}>
-      <Overlay
-        anchor={{
-          origin: {
-            x: Math.round(ghost()!.point.pageX + 12),
-            y: Math.round(ghost()!.point.pageY - 12),
-          },
-          size: { width: 1, height: 1 },
-        }}
-        placement="bottom"
-        align="start"
-        offset={0}
-        margin={8}
-        focusable={false}
-        style={{ pointerEvents: 'none' }}
-      >
-        <View
-          accessibilityElementsHidden
-          style={[
-            {
-              ...floatingStyle(),
-              maxWidth: 240,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: radius(8),
-              borderWidth: lineWidth(),
-              borderColor: ghost()?.targetLabel ? C.accent : C.line,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              opacity: 0.94,
-            },
-            { pointerEvents: 'none' },
-          ]}
+    <>
+      <If when={veiled()}>
+        <Overlay
+          focusable={false}
+          closing={ghost() === null}
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'transparent',
+            pointerEvents: 'none',
+          }}
         >
-          <If when={Boolean(ghost()?.icon)}>
-            <Icon name={ghost()!.icon!} size={13} color={C.accentText} />
-          </If>
-          <Text
+          <Presence
+            when={ghost() !== null}
+            class={`transition-opacity duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+            startingClass="opacity-0"
+            endingClass={`opacity-0 duration-${motion.overlayExit}`}
+            style={{ flex: 1, pointerEvents: 'none' }}
+            onClose={() => veiled.set(false)}
+          >
+            <Each of={around(lit())}>
+              {(part) => (
+                <View
+                  accessibilityElementsHidden
+                  style={{
+                    position: 'absolute',
+                    ...part(),
+                    backgroundColor: C.background,
+                    opacity: 0.62,
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+            </Each>
+            <If when={zone() !== null}>
+              <View
+                style={{
+                  position: 'absolute',
+                  left: zone()!.rect.left + 8,
+                  top: zone()!.rect.top + 8,
+                  width: Math.max(0, zone()!.rect.width - 16),
+                  height: Math.max(0, zone()!.rect.height - 16),
+                  borderRadius: radius(14),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  pointerEvents: 'none',
+                }}
+              >
+                <View
+                  accessibilityElementsHidden
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    borderRadius: radius(14),
+                    borderWidth: lineWidth(),
+                    borderColor: C.accent,
+                    backgroundColor: C.accent,
+                    opacity: 0.1,
+                  }}
+                />
+                <View
+                  style={{
+                    ...floatingStyle(),
+                    maxWidth: '80%',
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderRadius: radius(10),
+                  }}
+                >
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: C.text,
+                        fontWeight: fontWeights.medium,
+                      },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {zone()!.label}
+                  </Text>
+                </View>
+              </View>
+            </If>
+          </Presence>
+        </Overlay>
+      </If>
+      <If when={ghost() !== null && !ghost()!.unlabelled}>
+        <Overlay
+          anchor={{
+            origin: {
+              x: Math.round(ghost()!.point.pageX + 12),
+              y: Math.round(ghost()!.point.pageY - 12),
+            },
+            size: { width: 1, height: 1 },
+          }}
+          placement="bottom"
+          align="start"
+          offset={0}
+          margin={8}
+          focusable={false}
+          style={{ pointerEvents: 'none' }}
+        >
+          <View
+            accessibilityElementsHidden
             style={[
               {
-                ...captionTextStyle,
-                color: C.text,
-                fontWeight: fontWeights.medium,
-                flexShrink: 1,
-                minWidth: 0,
+                ...floatingStyle(),
+                maxWidth: 240,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: ghost()?.targetLabel ? C.accent : C.line,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                opacity: 0.94,
               },
-              { numberOfLines: 1 },
+              { pointerEvents: 'none' },
             ]}
           >
-            {ghost()!.label}
-          </Text>
-          <If when={Boolean(ghost()?.targetLabel)}>
-            <View
-              style={{
-                paddingHorizontal: 6,
-                paddingVertical: 1,
-                borderRadius: radius(4),
-                backgroundColor: stateLayer('selected'),
-                flexShrink: 0,
-              }}
+            <If when={Boolean(ghost()?.icon)}>
+              <Icon name={ghost()!.icon!} size={13} color={C.accentText} />
+            </If>
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  color: C.text,
+                  fontWeight: fontWeights.medium,
+                  flexShrink: 1,
+                  minWidth: 0,
+                },
+                { numberOfLines: 1 },
+              ]}
             >
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium },
-                  { numberOfLines: 1 },
-                ]}
+              {ghost()!.label}
+            </Text>
+            <If when={Boolean(ghost()?.targetLabel)}>
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                  borderRadius: radius(4),
+                  backgroundColor: stateLayer('selected'),
+                  flexShrink: 0,
+                }}
               >
-                {`→ ${ghost()!.targetLabel}`}
-              </Text>
-            </View>
-          </If>
-        </View>
-      </Overlay>
-    </If>
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: C.accentText,
+                      fontWeight: fontWeights.medium,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {`→ ${ghost()!.targetLabel}`}
+                </Text>
+              </View>
+            </If>
+          </View>
+        </Overlay>
+      </If>
+    </>
   );
 }

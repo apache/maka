@@ -6499,3 +6499,103 @@ async fn custom_room_core_roundtrips_two_guest_actors_across_hosts() {
     let remaining = agent(&home, "roomManage", read(room)).await;
     assert_eq!(remaining["core"]["actors"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_room_state_and_core_strip_space_config_across_hosts() {
+    use crate::host_support::Host as Process;
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (home, _) = first.ready().await.unwrap();
+    let (guest, _) = second.ready().await.unwrap();
+    let layout = json!({
+        "primary": "chat",
+        "spaces": [
+            {
+                "id": "chat",
+                "package": "maka.room.chat",
+                "entry": "main",
+                "config": { "internalChatSecret": "home-only-chat" },
+                "authority": "home"
+            },
+            {
+                "id": "board",
+                "package": "demo.board",
+                "entry": "main",
+                "config": { "secretToken": "do-not-leak", "nested": { "key": 42 } },
+                "authority": "home"
+            }
+        ],
+        "bindings": []
+    });
+    let created = agent(
+        &home,
+        "create",
+        json!({
+            "kind": "room",
+            "layout": layout,
+            "title": "Secret Config Room",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": a.workspace }
+        }),
+    )
+    .await;
+    let room = &created["session"]["id"];
+
+    let home_state = agent(&home, "roomState", json!({ "sessionId": room })).await;
+    assert_eq!(
+        home_state["layout"]["spaces"][1]["config"]["secretToken"], "do-not-leak",
+        "{home_state}"
+    );
+
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let invite = agent(
+        &home,
+        "createRoomInvite",
+        json!({ "sessionId": room, "mode": "collaborate", "maxUses": 1, "expiresAtMs": expires }),
+    )
+    .await;
+    let joined = agent(
+        &guest,
+        "joinRoom",
+        json!({ "uri": invite["uri"], "name": "Guest" }),
+    )
+    .await;
+    let guest_session = &joined["sessionId"];
+
+    let guest_state = agent(&guest, "roomState", json!({ "sessionId": guest_session })).await;
+    let state_spaces = guest_state["layout"]["spaces"]
+        .as_array()
+        .expect("guest roomState must carry layout");
+    assert_eq!(state_spaces.len(), 2, "{guest_state}");
+    for space in state_spaces {
+        assert_eq!(
+            space["config"],
+            json!({}),
+            "guest roomState.layout must strip space.config: {guest_state}"
+        );
+    }
+
+    let guest_core = agent(&guest, "roomCore", json!({ "sessionId": guest_session })).await;
+    let core_spaces = guest_core["layout"]["spaces"]
+        .as_array()
+        .expect("guest roomCore must carry layout");
+    assert_eq!(core_spaces.len(), 2, "{guest_core}");
+    for space in core_spaces {
+        assert_eq!(
+            space["config"],
+            json!({}),
+            "guest roomCore.layout must strip space.config: {guest_core}"
+        );
+    }
+
+    let mut home = home;
+    let mut guest = guest;
+    first.quit(&mut home).await.unwrap();
+    second.quit(&mut guest).await.unwrap();
+}

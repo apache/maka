@@ -43,6 +43,7 @@ pub enum Misfire {
 pub enum PauseSource {
     User,
     Baka,
+    Archived,
 }
 
 /// Persist before submitting to Host. A retry uses these frozen bytes and ID,

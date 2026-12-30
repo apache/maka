@@ -221,6 +221,7 @@ export function ProjectRenameDialog(props: {
 export function ProjectRemoveDialog(props: {
   target: SidebarProjectRemoveTarget;
   initialSessions?: readonly AgentSession[];
+  nativeWorkers?: ReadonlySet<string>;
   blocked?(): boolean;
   archiveSession(session: SessionActionTarget): Promise<void>;
   close(): void;
@@ -243,7 +244,7 @@ export function ProjectRemoveDialog(props: {
   if (props.initialSessions === undefined) {
     void (async () => {
       try {
-        const listed = await listActiveGroupSessions(host, props.target);
+        const listed = await listActiveGroupSessions(host, props.target, props.nativeWorkers);
         if (alive) sessions.set(listed);
       } catch (reason) {
         if (alive) error.set(errorText(reason, 'Could not load project conversations.'));

@@ -2286,6 +2286,12 @@ async fn sigkill_reopens_original_external_transcript_without_resubmission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    tokio::fs::write(
+        rig.sandbox.workspace.join("restart-video.mp4"),
+        include_bytes!("../../../../third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4"),
+    )
+    .await
+    .expect("stage the original video fixture");
     let outcome =
         AssertUnwindSafe(async {
             let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
@@ -2382,6 +2388,12 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             )
             .await?;
             assert_eq!(resumed["thread"], original["thread"]);
+            phase(
+                "read pre-restart archive and mixed video through EOF",
+                rig.controller
+                    .event("ACP-followup", "restart_archives_verified"),
+            )
+            .await?;
             phase(
                 "follow-up completes",
                 terminal_state(&recovery, &session, &next, "completed"),
@@ -3649,7 +3661,7 @@ async fn antigravity_baka_stopped_caller_keeps_private_receipt_held_until_user_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
+async fn antigravity_baka_legacy_schedule_resumes_single_thread() {
     configured_case(
         "antigravity",
         "legacy schedule",
@@ -3688,16 +3700,16 @@ async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
             sdk.close().await?;
             rig.clients.pop();
             rig.hosts[0].quit(anchor).await?;
+            // Inject a legacy allowBakaMemory field in SQLite to verify persisted plans deserialize cleanly.
             let path = rig.sandbox.root.join("runtime-rust.sqlite");
             let task_id = id.as_str().unwrap().to_owned();
             tokio::task::spawn_blocking(move || {
                 let db = rusqlite::Connection::open(path).unwrap();
                 let changed = db.execute(
                     "UPDATE plugin_data
-                     SET value_json=json_remove(value_json,'$.authorization.approval.allowBakaMemory')
+                     SET value_json=json_set(value_json,'$.authorization.approval.allowBakaMemory',json('true'))
                      WHERE package_id='maka.agent.scheduler'
-                       AND json_extract(value_json,'$.task.id')=?1
-                       AND json_extract(value_json,'$.authorization.approval.allowBakaMemory')=1",
+                       AND json_extract(value_json,'$.task.id')=?1",
                     [task_id],
                 ).unwrap();
                 assert_eq!(changed, 1);
@@ -3719,11 +3731,11 @@ async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
             ).await?;
             assert_eq!(fire["kind"], "committed", "{fire}");
             let wake = rig.controller.event("ACP-wake", "ready").await?;
-            assert_ne!(wake["thread"], private["thread"]);
-            let wire = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
-            assert!(!wire.input.iter().any(|row| {
-                row.to_string().contains("Baka private marker")
-            }));
+            assert_eq!(wake["thread"], private["thread"]);
+            let observed = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+            let wake_run = observed["latestRunId"].clone();
+            assert_ne!(wake_run, run);
+            terminal_state(&sdk, &session, &wake_run, "completed").await?;
             Ok(())
         },
     )
@@ -3772,6 +3784,91 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
         );
         Ok(())
     })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_sleep_cancels_prompt_after_host_tool_ack() {
+    configured_case(
+        "antigravity",
+        "sleep tool ack",
+        async |rig, anchor, sdk, _| {
+            let label = "ACP-baka-ack-cancel";
+            let (session, run) = launch_baka(rig, &sdk, label).await?;
+            let slept = rig.controller.event(label, "slept").await?;
+            assert!(
+                slept["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Sent 1 message(s) to the user. Turn ended."),
+                "{slept}"
+            );
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    rig.controller.event(label, "cancel"),
+                )
+                .await
+                .is_err(),
+                "must not send session/cancel before terminal tool_call_update ACK"
+            );
+            let acked_at = std::time::Instant::now();
+            rig.controller.send(
+                slept["pid"].as_u64().unwrap(),
+                json!({"action":"ack_sleep"}),
+            )?;
+            let cancel = tokio::time::timeout(
+                Duration::from_secs(5),
+                rig.controller.event(label, "cancel"),
+            )
+            .await
+            .expect("expected immediate session/cancel after terminal host tool ACK")?;
+            assert!(
+                acked_at.elapsed() < Duration::from_secs(5),
+                "expected fast cancel after ACK, got {:?}",
+                acked_at.elapsed()
+            );
+            let terminal = terminal_state(&sdk, &session, &run, "completed").await;
+            let wire = rig.transcript(cancel["pid"].as_u64().unwrap()).await?;
+            assert!(
+                wire.input
+                    .iter()
+                    .any(|row| row["method"] == "session/cancel")
+            );
+            assert!(
+                wire.output
+                    .iter()
+                    .any(|row| row["id"] == wire.task_prompt()["id"]
+                        && row["result"]["stopReason"] == "cancelled")
+            );
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            assert_eq!(outbox["through"], 1, "{outbox}");
+            assert_eq!(outbox["messages"][0]["text"], "All done.");
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].quit(anchor).await?;
+            let facts = rig.inspect(&session, &run).await?;
+            let closed = facts
+                .iter()
+                .find(|f| f["kind"] == "external_task_closed")
+                .unwrap();
+            terminal.map_err(|error| format!("{error}, closure: {closed}"))?;
+            assert_eq!(closed["outcome"], "completed");
+            assert_eq!(closed.get("final_message"), Some(&Value::Null));
+            let outputs: Vec<_> = facts
+                .iter()
+                .filter(|f| f["kind"] == "external_task_observed")
+                .map(|f| &f["output"])
+                .collect();
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|o| matches!(o["type"].as_str(), Some("thinking_delta" | "text_delta"))),
+                "unexpected post-sleep output: {outputs:?}"
+            );
+            Ok(())
+        },
+    )
     .await;
 }
 
@@ -3908,7 +4005,7 @@ async fn antigravity_baka_wakes_resume_the_private_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
+async fn antigravity_baka_room_mention_and_schedule_share_single_thread() {
     configured_case(
         "antigravity",
         "Baka Room schedule",
@@ -3927,7 +4024,7 @@ async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
                 "agent",
                 "create",
                 json!({
-                  "kind":"room","title":"Public","labels":[],
+                  "kind":"room","title":"Trusted Team Room","labels":[],
                   "workspace":{"kind":"directory","path":rig.sandbox.workspace}
                 }),
             )
@@ -3945,20 +4042,13 @@ async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
             .await?;
             assert_eq!(mention["deliveries"][0]["kind"], "accepted", "{mention}");
             let schedule = rig.controller.event("ACP-schedule", "scheduled").await?;
-            assert_ne!(schedule["thread"], private["thread"]);
+            assert_eq!(schedule["thread"], private["thread"]);
             rig.controller.send(
                 schedule["pid"].as_u64().unwrap(),
                 json!({"action":"complete","promptId":schedule["promptId"]}),
             )?;
             let wake = rig.controller.event("ACP-wake", "ready").await?;
-            assert_eq!(wake["thread"], schedule["thread"]);
-            let transcript = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
-            assert!(
-                !transcript
-                    .input
-                    .iter()
-                    .any(|row| row.to_string().contains("Baka private marker"))
-            );
+            assert_eq!(wake["thread"], private["thread"]);
             Ok(())
         },
     )
@@ -4702,7 +4792,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
                 launch(
                     &sdk,
                     &rig.sandbox.workspace,
-                    "ACP-followup",
+                    "ACP-wake",
                     "Background update 1",
                     false,
                     "antigravity",
@@ -4735,7 +4825,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
             }
             let second_run = phase(
                 "run second Antigravity turn while Host stays alive",
-                send_native(&sdk, &session, "ACP-followup", "Background update 2", false),
+                send_native(&sdk, &session, "ACP-wake", "Background update 2", false),
             )
             .await?;
             phase(
@@ -4746,7 +4836,7 @@ async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
             if expect_update {
                 let third_run = phase(
                     "run third Antigravity turn to ensure second turn exited before observing log",
-                    send_native(&sdk, &session, "ACP-followup", "Background update 3", false),
+                    send_native(&sdk, &session, "ACP-wake", "Background update 3", false),
                 )
                 .await?;
                 phase(
@@ -6987,6 +7077,145 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         Err(panic) => std::panic::resume_unwind(panic),
         Ok(result) => {
             result.expect("antigravity oversized canonical history pagination");
+            assert!(cleanup.is_empty(), "Host cleanup errors: {cleanup:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_oversized_history_clean_completion_without_full_read_advances_cursor() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "Antigravity skip-read cursor advancement",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": { "kind": "directory", "path": rig.sandbox.workspace },
+                "backend": {
+                    "kind": "executor",
+                    "selection": {
+                        "executor": "external",
+                        "settings": { "runtime": "antigravity", "model": "default" }
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"].as_str().unwrap().to_owned();
+
+        for (label, start_marker, end_marker) in [
+            ("ACP-history-seed-1", "HISTORY_START_MARKER", ""),
+            ("ACP-history-seed-2", "", "HISTORY_END_MARKER"),
+        ] {
+            let chunk = "x".repeat(38 * 1024);
+            let sent = mutate(
+                &sdk,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": session,
+                    "message": format!(
+                        "MAKA_EXTERNAL_CASE {}\n{start_marker}\n{chunk}\n{end_marker}",
+                        json!({ "label": label })
+                    ),
+                    "delivery": "queue"
+                }),
+            )
+            .await?;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            let run = delivered_run(&sdk, &session, &sent["messageId"]).await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            readiness(&sdk, &session, &run).await?;
+        }
+
+        let rev = session_revision(&sdk, &session).await?;
+        let forked = mutate(
+            &sdk,
+            "agent",
+            "fork",
+            json!({
+                "sessionId": session,
+                "expectedRevision": rev,
+                "position": { "kind": "end" },
+                "title": "Skip-read fork",
+                "labels": [],
+            }),
+        )
+        .await?;
+        assert_eq!(forked["kind"], "forked", "{forked}");
+        let forked_session = forked["session"]["id"].as_str().unwrap().to_owned();
+
+        // Turn 1 gets an external-history URI, completes cleanly WITHOUT reading it to EOF.
+        let turn1_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-skip-read" })),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(turn1_sent["kind"], "queued", "{turn1_sent}");
+        let turn1_run = delivered_run(&sdk, &forked_session, &turn1_sent["messageId"]).await?;
+        let skip_event = rig.controller.event("ACP-history-skip-read", "history_skip_read").await?;
+        let thread = skip_event["thread"].as_str().ok_or("missing thread")?.to_owned();
+        terminal_state(&sdk, &forked_session, &turn1_run, "completed").await?;
+        readiness(&sdk, &forked_session, &turn1_run).await?;
+
+        // Turn 2 resumes the same native thread: must NOT re-inject the stale external-history URI.
+        let turn2_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-after-confirmed" })),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(turn2_sent["kind"], "queued", "{turn2_sent}");
+        let turn2_run = delivered_run(&sdk, &forked_session, &turn2_sent["messageId"]).await?;
+        let followup_event = rig
+            .controller
+            .event("ACP-history-after-confirmed", "history_after_confirmed")
+            .await?;
+        assert_eq!(followup_event["thread"].as_str(), Some(thread.as_str()));
+        assert_eq!(
+            followup_event["hasHistoryUri"], false,
+            "clean turn completion must advance last_delivered_run even when oversized history was not read to EOF: {followup_event}"
+        );
+        terminal_state(&sdk, &forked_session, &turn2_run, "completed").await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(result) => {
+            result.expect("antigravity oversized history clean completion advances cursor");
             assert!(cleanup.is_empty(), "Host cleanup errors: {cleanup:?}");
         }
     }

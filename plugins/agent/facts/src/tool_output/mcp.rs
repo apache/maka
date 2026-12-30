@@ -24,7 +24,6 @@ use crate::{
     capability::{CallResult, ContentBlock},
     event::ProjectionArtifactWrite,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::time::SystemTime;
 
@@ -98,9 +97,6 @@ fn image_artifact(
     time: SystemTime,
     execution: &ExecutionIdentity,
 ) -> Option<(ImageOutput, ProjectionArtifactWrite)> {
-    let bytes = STANDARD.decode(data).ok()?;
-    if STANDARD.encode(&bytes) != data {
-        return None;
-    }
+    let bytes = super::media::decode_strict_base64(data).ok()?;
     super::media::image_artifact(bytes, mime, event_id, part, time, execution).ok()
 }

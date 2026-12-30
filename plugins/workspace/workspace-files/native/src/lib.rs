@@ -78,6 +78,7 @@ pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
                         state_root,
                         root_id: root.root_id().to_owned(),
                         root_router: context.root_router(),
+                        archives: Arc::default(),
                     }))
                 })();
                 match opened {
@@ -101,6 +102,7 @@ pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
     )
 }
 struct Files {
+    archives: Arc<archive::ArchiveStreams>,
     store: Arc<RootStore>,
     writes: Arc<WriteCoordinator>,
     state_root: PathBuf,
@@ -118,6 +120,7 @@ impl Handler for Files {
         let local_root = self.root_id.clone();
         let root_router = self.root_router.clone();
         let writes = self.writes.clone();
+        let archives = self.archives.clone();
         let state_root = self.state_root.clone();
         let result = async move {
             if name == "publishChange" {
@@ -137,6 +140,7 @@ impl Handler for Files {
                 .map_err(|e| e.to_string())?;
             ticket.start();
             let result = execute(
+                &archives,
                 &store,
                 writes,
                 state_root,
@@ -303,6 +307,7 @@ pub enum Output {
     reason = "The file call uses the exact Root route, workspace, and work custody"
 )]
 async fn execute(
+    archives: &archive::ArchiveStreams,
     root: &RootStore,
     writes: Arc<WriteCoordinator>,
     state_root: PathBuf,
@@ -364,7 +369,7 @@ async fn execute(
                 );
                 let cut = history.capture().await.map_err(failed)?;
                 let tree =
-                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut, Some(cancellation))
                         .await
                         .map_err(failed)?;
                 let budget: Arc<dyn SourceBudget> = Arc::new(archive::Budget(Arc::new(
@@ -517,6 +522,7 @@ async fn execute(
                             .map_err(failed)?;
                     }
                     let page = archive::read(
+                        archives,
                         &history,
                         &cut,
                         &source.item,
@@ -579,7 +585,9 @@ async fn execute(
                     );
                     let cut = history.capture().await.map_err(failed)?;
                     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
-                        &history, &cut,
+                        &history,
+                        &cut,
+                        Some(cancellation),
                     )
                     .await
                     .map_err(failed)?;
@@ -639,6 +647,7 @@ async fn execute(
                         .data_writer_for_work(custody.as_ref(), &tool_context.execution.session_id)
                         .map_err(failed)?;
                     return resource::read_tool_result(
+                        archives,
                         writer,
                         access.run_owner().clone(),
                         session_id,

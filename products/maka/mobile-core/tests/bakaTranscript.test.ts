@@ -22,6 +22,9 @@ import test from 'node:test';
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
+  pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
   watchBakaTail,
@@ -44,6 +47,9 @@ test('a second publication in a visible turn needs its own visibility event', ()
 
 test('reconnect, replacement and the read receipt invalidate old visibility', () => {
   const visible = bakaRows(7, messages).get('turn')!;
+  const reconnected = bakaRows(8, messages).get('turn')!;
+  assert.notEqual(visible[0]!.part, visible[1]!.part);
+  assert.equal(reconnected[0]!.part, visible[0]!.part);
   assert.equal(visibleBakaRead(8, 'baka', head, visible), undefined);
   assert.equal(visibleBakaRead(7, 'other', head, visible), undefined);
   assert.equal(visibleBakaRead(7, 'baka', { ...head, readThrough: 3 }, visible), undefined);
@@ -144,4 +150,67 @@ test('a sparse outbox follows the host cursor and rejects a stuck page or replac
   const replacement = { ...publications(1, 2), sessionId: 'replacement' };
   assert.equal(watchBakaTail(latest, replacement, fullHistory), replacement);
   assert.equal(prependBakaPage(latest, 301, replacement), latest);
+});
+
+test('late worker publications keep their title and exact text on the original turn', () => {
+  const outbox = publications(1, 3);
+  const result = {
+    rootId: 'other',
+    sessionId: 'job',
+    runId: 'run',
+    title: 'Tests',
+    dispatchId: 'dispatch',
+    row: { kind: 'live', sequence: 1, fact: 'fact', itemIndex: 0 },
+    through: 2,
+  } as const;
+  const text = '   one\n    two';
+  outbox.messages[1] = {
+    ...outbox.messages[1]!,
+    turnId: 't1',
+    workerResult: result,
+    replyToMessageId: 'request-1',
+    text,
+  };
+  const rows = bakaRows(7, outbox.messages);
+  const delivered = rows.get('t1')![1];
+  assert.equal(delivered.workerTitle, 'Tests');
+  assert.equal(delivered.replyToMessageId, 'request-1');
+  assert.equal(delivered.text, text);
+  assert.equal(pendingWorkerReply(7, outbox)?.workerKey, delivered.key);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, rows.get('t3')!), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, [delivered]), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, [rows.get('t1')![0]]), 1);
+  assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 1 }, [delivered]), 2);
+  assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 2 }, rows.get('t3')!), 3);
+  const tail = { ...publications(2, 101), firstUnreadWorkerSequence: 1, readThrough: 0 };
+  const bottom = bakaRows(7, tail.messages).get('t101')!;
+  assert.equal(visibleBakaRead(7, 'baka', tail, bottom), undefined);
+  assert.equal(missingWorkerSequence(tail), 1);
+  const filled = insertWorkerReply(tail, { ...outbox.messages[0]!, workerResult: result });
+  assert.equal(missingWorkerSequence(filled), undefined);
+  assert.equal(filled.nextBefore, tail.nextBefore);
+  assert.equal(visibleBakaRead(7, 'baka', filled, bottom), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', filled, [rows.get('t1')![0]]), 1);
+  assert.equal(
+    visibleBakaRead(
+      7,
+      'baka',
+      { ...tail, readThrough: 1, firstUnreadWorkerSequence: null },
+      bottom,
+    ),
+    101,
+  );
+  const sparse = insertWorkerReply(
+    { ...publications(6, 105), firstUnreadWorkerSequence: 2 },
+    outbox.messages[1]!,
+  );
+  assert.equal(visibleBakaRead(7, 'baka', sparse, [delivered]), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', { ...sparse, readThrough: 1 }, [delivered]), 2);
+  const reordered = publications(1, 4);
+  reordered.readThrough = 1;
+  reordered.messages[2] = { ...reordered.messages[2]!, turnId: 't1', workerResult: result };
+  const seen = bakaRows(7, reordered.messages);
+  assert.equal(visibleBakaRead(7, 'baka', reordered, seen.get('t1')!), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', reordered, seen.get('t2')!), 2);
+  assert.equal(visibleBakaRead(7, 'baka', { ...reordered, readThrough: 2 }, seen.get('t1')!), 3);
 });

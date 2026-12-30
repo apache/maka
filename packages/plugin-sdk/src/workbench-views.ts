@@ -46,7 +46,20 @@ export interface RoomDirectory {
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;
   }>;
-  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  sessionMetadata(
+    rootId: string,
+    sessionIds: string[],
+  ): Promise<
+    {
+      id: string;
+      kind: 'agent' | 'room';
+      title: string;
+      workspacePath?: string | null;
+      parentSessionId?: string | null;
+      ancestorIds: string[];
+      archived: boolean;
+    }[]
+  >;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
   bakaSessionId?(rootId: string): string | null;
   openBaka?(rootId: string): Promise<string | null>;
@@ -349,6 +362,8 @@ export interface QuickPanelInput {
   close?(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri?(uri: string): Promise<boolean>;
 }
 
 export interface QuickToolInput {
@@ -470,6 +485,7 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   navigation(layout?: RoomNavigationLayout): Element;
   navigationExpanded?(): boolean;
   navigationContentHeight?(): number;
+  navigationUnfolded?(): boolean;
   sides(): readonly { render(): Element }[];
   closeSide(): void;
   preferredSide(): number;

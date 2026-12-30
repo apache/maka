@@ -590,11 +590,18 @@ fn search_ranked(
     }
 
     for needle in &substring_terms {
+        // SQLite lower() only handles ASCII. The FTS index already stores NFC lowercase tokens.
+        let prefix = (!needle.is_ascii()
+            && needle.chars().all(|ch| ch.is_alphanumeric() || ch == '_'))
+        .then(|| format!("\"{needle}\"*"));
         let mut stmt = c.prepare_cached(
             "SELECT id, content, pinned, source, source_session_id,
                     source_message_id, expires_at, created_at, updated_at
              FROM baka_memories
-             WHERE instr(lower(content), ?1) > 0
+             WHERE (instr(lower(content), ?1) > 0
+                    OR (?7 IS NOT NULL AND id IN (
+                        SELECT id FROM baka_memory_terms WHERE baka_memory_terms MATCH ?7
+                    )))
                AND (?2 = 1 OR expires_at IS NULL OR expires_at > ?3)
                AND (?4 = 0 OR pinned = 1)
                AND (?5 IS NULL OR updated_at >= ?5)
@@ -609,6 +616,7 @@ fn search_ranked(
                 pinned_only,
                 since_i64,
                 until_i64,
+                prefix,
             ],
             row_to_record,
         )?;

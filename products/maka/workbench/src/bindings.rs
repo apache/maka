@@ -1996,6 +1996,20 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn has_method(
+        this: Instance<Self>,
+        endpoint: String,
+        method: String,
+    ) -> Result<bool, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            Ok(client.has_method(&endpoint, &method).await)
+        })
+        .await
+    }
+
     /// Bind declared UI services locally; the first service call captures its
     /// child Host session from the latest observed deployment source.
     pub fn bind_ui(

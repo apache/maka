@@ -416,6 +416,11 @@ function applyHighlightsToPage(record: PageRecord): void {
   selection?.redraw(record);
 }
 
+function foldFindText(text: string): string {
+  // Lowercasing Σ depends on whether it ends a word, which can differ in a search prefix.
+  return text.toLowerCase().replace(/ς/g, 'σ');
+}
+
 function applyFindMatches(record: PageRecord): void {
   const allSpans = Array.from(
     record.textLayerDiv.querySelectorAll<HTMLSpanElement>('span:not(.markedContent)'),
@@ -443,7 +448,7 @@ function applyFindMatches(record: PageRecord): void {
   }
 
   if (!searchQuery || !searchMatches.length || !leafSpans.length) return;
-  const needle = searchQuery.toLowerCase();
+  const needle = foldFindText(searchQuery);
   if (!needle) return;
 
   const pageMatches: Array<{ start: number; end: number; active: boolean }> = [];
@@ -457,10 +462,8 @@ function applyFindMatches(record: PageRecord): void {
 
   // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
   // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
-  const domTextLower = leafSpans
-    .map((entry) => entry.raw)
-    .join('')
-    .toLowerCase();
+  const domText = leafSpans.map((entry) => entry.raw).join('');
+  const domTextLower = foldFindText(domText);
   let effectiveMatches = pageMatches;
   const offsetsAligned = pageMatches.every(
     (m) => m.end <= domTextLower.length && domTextLower.slice(m.start, m.end) === needle,
@@ -480,6 +483,25 @@ function applyFindMatches(record: PageRecord): void {
       idx += needle.length;
     }
     if (!effectiveMatches.length) return;
+  }
+
+  // Unicode lowercasing can expand one character (İ → i + combining dot) into two UTF-16 units.
+  if (domTextLower.length !== domText.length) {
+    let raw = 0;
+    let lower = 0;
+    let index = 0;
+    for (const ch of domText) {
+      const match = effectiveMatches[index];
+      if (!match) break;
+      const next = lower + ch.toLowerCase().length;
+      if (lower <= match.start && match.start < next) match.start = raw;
+      raw += ch.length;
+      if (match.end <= next) {
+        match.end = raw;
+        index += 1;
+      }
+      lower = next;
+    }
   }
 
   let matchCursor = 0;
@@ -755,11 +777,7 @@ function setZoom(mode: ZoomMode, requestedScale?: number): void {
 
 async function getPageText(pageNumber: number, docId: number): Promise<string> {
   const cached = pageTextCache.get(pageNumber);
-  if (cached !== undefined) {
-    pageTextCache.delete(pageNumber);
-    pageTextCache.set(pageNumber, cached);
-    return cached;
-  }
+  if (cached !== undefined) return cached;
   if (!pdfDoc || docId !== activeDocId) return '';
   const page = await pdfDoc.getPage(pageNumber);
   try {
@@ -769,13 +787,8 @@ async function getPageText(pageNumber: number, docId: number): Promise<string> {
       if ('str' in item && item.str.length > 0) parts.push(item.str);
     }
     const joined = parts.join('');
-    if (docId === activeDocId) {
+    if (docId === activeDocId && pageNumber <= MAX_CACHED_TEXT_PAGES) {
       pageTextCache.set(pageNumber, joined);
-      while (pageTextCache.size > MAX_CACHED_TEXT_PAGES) {
-        const oldestKey = pageTextCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        pageTextCache.delete(oldestKey);
-      }
     }
     return joined;
   } finally {
@@ -842,7 +855,7 @@ async function runSearch(query: string): Promise<void> {
     searching: true,
   });
 
-  const needle = trimmed.toLowerCase();
+  const needle = foldFindText(trimmed);
   const matches: SearchMatch[] = [];
 
   for (let p = 1; p <= pages.length; p += 1) {
@@ -854,7 +867,7 @@ async function runSearch(query: string): Promise<void> {
       continue;
     }
     if (gen !== searchGeneration || docId !== activeDocId) return;
-    const hay = pageText.toLowerCase();
+    const hay = foldFindText(pageText);
     let idx = 0;
     let occurrenceInPage = 0;
     while ((idx = hay.indexOf(needle, idx)) !== -1) {

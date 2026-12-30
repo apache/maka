@@ -23,13 +23,47 @@ import { projectInlines } from './bodyExport.ts';
 
 export type GalleryTile = { label: string; source: ReplyImageSource };
 
+export type ReplyGalleryResult = {
+  document: TextViewDocument;
+  groups: GalleryTile[][];
+  sources: ReplyImageSource[];
+};
+
+export function replyMarkdownInput(
+  body: string,
+  parsed: Pick<ReplyGalleryResult, 'document'> | undefined,
+): { markdown: string | undefined; document: TextViewDocument | undefined } {
+  if (parsed) return { markdown: undefined, document: parsed.document };
+  return { markdown: body, document: undefined };
+}
+
+// NSH also uses block flow for image-only table cells. Measure the parent,
+// not the source pixels or the conversation width.
+export function fitReplyImage(
+  image: { width: number; height: number },
+  width: number,
+  height: number,
+) {
+  if (!(image.width > 0 && image.height > 0 && width > 0 && height > 0)) return undefined;
+  const scale = Math.min(1, width / image.width, height / image.height);
+  return { width: image.width * scale, height: image.height * scale };
+}
+
 // Use the parsed nodes: code samples, link titles and hidden Markdown definitions are not images.
 export function collectReplyImages(
   document: TextViewDocument,
   resolve: (url: string) => ReplyImageSource | undefined,
+  groupPhotos = false,
 ) {
   const images = new Map<string, ReplyImageSource>();
   const groups: GalleryTile[][] = [];
+  function containsImage(nodes: TextViewInline[]): boolean {
+    return nodes.some(
+      (node) =>
+        node.type === 'image' ||
+        ('content' in node && !!node.content && containsImage(node.content)),
+    );
+  }
   function visit(nodes: TextViewInline[], tiles: Map<string, GalleryTile>) {
     let linksOnly = true;
     for (const node of nodes) {
@@ -42,6 +76,11 @@ export function collectReplyImages(
           const key = replyImageKey(source);
           images.set(key, source);
           if (node.type === 'link') {
+            // Keep linked images in TextView so the enclosing link still owns the tap.
+            if (groupPhotos && containsImage(node.content)) {
+              linksOnly = false;
+              continue;
+            }
             if (!tiles.has(key))
               tiles.set(key, { source, label: projectInlines(node.content, 'txt') || url });
             continue;
@@ -54,7 +93,47 @@ export function collectReplyImages(
   }
   function blocks(input: TextViewBlock[]): TextViewBlock[] {
     const output: TextViewBlock[] = [];
+    function gallery(tiles: GalleryTile[], name: 'reply-photos' | 'reply-gallery') {
+      output.push({
+        type: 'custom',
+        name,
+        attributes: { group: String(groups.length) },
+      });
+      groups.push(tiles);
+    }
+    let photos = new Map<string, GalleryTile>();
+    let photoCount = 0;
+    let single: TextViewBlock | undefined;
+    function flush() {
+      if (photoCount > 1) gallery(Array.from(photos.values()), 'reply-photos');
+      else if (single) output.push(single);
+      photos = new Map();
+      photoCount = 0;
+      single = undefined;
+    }
     for (const block of input) {
+      if (groupPhotos && block.type === 'paragraph') {
+        const batch: GalleryTile[] = [];
+        const onlyPhotos = block.content.every((node) => {
+          if (node.type === 'break' || (node.type === 'text' && !node.text.trim())) return true;
+          if (node.type !== 'image') return false;
+          const source = resolve(node.src);
+          if (!source) return false;
+          batch.push({ source, label: node.alt?.trim() || '' });
+          return true;
+        });
+        if (onlyPhotos && batch.length) {
+          for (const tile of batch) {
+            const key = replyImageKey(tile.source);
+            images.set(key, tile.source);
+            if (!photos.has(key)) photos.set(key, tile);
+            photoCount++;
+          }
+          single = block;
+          continue;
+        }
+      }
+      if (photoCount) flush();
       const tiles = new Map<string, GalleryTile>();
       const linksOnly =
         (block.type === 'paragraph' || block.type === 'heading') && visit(block.content, tiles);
@@ -67,15 +146,9 @@ export function collectReplyImages(
           for (const cell of row) visit(cell.content, tiles);
       }
       if (block.type !== 'paragraph' || !linksOnly || !tiles.size) output.push(block);
-      if (tiles.size) {
-        output.push({
-          type: 'custom',
-          name: 'reply-gallery',
-          attributes: { group: String(groups.length) },
-        });
-        groups.push(Array.from(tiles.values()));
-      }
+      if (tiles.size) gallery(Array.from(tiles.values()), 'reply-gallery');
     }
+    if (photoCount) flush();
     return output;
   }
   document.blocks = blocks(document.blocks);

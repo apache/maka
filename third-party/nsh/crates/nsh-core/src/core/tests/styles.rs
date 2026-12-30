@@ -699,6 +699,46 @@ fn inline_styles_resolve_longhands_whatever_their_order() {
 }
 
 #[test]
+fn replacing_and_releasing_breakpoint_classes_keeps_other_views_responsive() {
+    let mut c = core();
+    c.set_viewport(size_pt(520.0, 600.0));
+    view_with_classes(&mut c, 2, "md:bg-black");
+    view_with_classes(&mut c, 3, "bg-white");
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+            class_op(3, "bg-white md:bg-black"),
+        ],
+    );
+    c.commit();
+    c.set_viewport(size_pt(1024.0, 600.0));
+    let wide = c.commit().unwrap();
+    assert_eq!(
+        view_style_of(&wide, 3).unwrap().background_color,
+        Color(0x0000_00ff)
+    );
+    c.apply(class_op(3, "bg-white")).unwrap();
+    let plain = c.commit().unwrap();
+    assert_eq!(
+        view_style_of(&plain, 3).unwrap().background_color,
+        Color(0xffff_ffff)
+    );
+    c.set_viewport(size_pt(520.0, 600.0));
+    assert!(
+        c.commit()
+            .as_ref()
+            .and_then(|b| view_style_of(b, 3))
+            .is_none()
+    );
+}
+
+#[test]
 fn dark_mode_and_breakpoints_restyle_natively() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white dark:bg-black p-2 md:p-8");

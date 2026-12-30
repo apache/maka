@@ -114,7 +114,7 @@ test('group mode surfaces empty ungrouped drop target when showEmptyUngrouped is
   );
 });
 
-test('custom groups respect the 6-row fold limit, keep unread rows visible, and support projectUnreadSessions', () => {
+test('custom groups respect the 5-row fold limit, keep unread rows visible, and support projectUnreadSessions', () => {
   const customGroups = [{ id: 'g-1', name: 'Sprint' }];
   const sessions = Array.from({ length: 8 }, (_, index) =>
     makeSession(`s-${index + 1}`, {
@@ -130,9 +130,9 @@ test('custom groups respect the 6-row fold limit, keep unread rows visible, and 
     attachBubbles: false,
   });
 
-  assert.equal(projectSessionLimit(group), 6);
+  assert.equal(projectSessionLimit(group), 5);
   const shown = withinLimit(group, group.sessions, projectSessionLimit(group), new Set(['s-8']));
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8']);
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8']);
   assert.deepEqual(
     projectUnreadSessions(group, sessions).map((s) => s.id),
     ['s-8'],
@@ -167,7 +167,7 @@ test('explicitly grouped unpinned child session appears in its custom group with
   );
 });
 
-test('mergeGroupedSessions preserves recency order so newer grouped child stays above the 6-row fold', () => {
+test('mergeGroupedSessions preserves recency order so newer grouped child stays above the 5-row fold', () => {
   const customGroups = [{ id: 'g-1', name: 'Work' }];
   const loadedRoots = Array.from({ length: 6 }, (_, index) =>
     makeSession(`root-${index + 1}`, {
@@ -191,7 +191,7 @@ test('mergeGroupedSessions preserves recency order so newer grouped child stays 
   });
   const visible = withinLimit(group, group.sessions, projectSessionLimit(group));
   assert.equal(visible[0], 'child-new');
-  assert.equal(visible.length, 6);
+  assert.equal(visible.length, 5);
 });
 
 function makeFakeOps(overrides = {}) {

@@ -34,14 +34,15 @@ export interface ScopePillItem {
 export function ScopePills(props: {
   items: readonly ScopePillItem[];
   selectedId: string;
+  inset?: boolean;
   onSelect: (id: string) => void;
 }) {
   return (
     <Scroll
       horizontal
       scrollbar={false}
-      style={{ marginBottom: 12 }}
-      contentStyle={{ paddingHorizontal: spacing.pageX }}
+      style={{ marginBottom: props.inset ? 0 : 12 }}
+      contentStyle={{ paddingHorizontal: props.inset ? 0 : spacing.pageX }}
     >
       <View
         style={{

@@ -77,7 +77,7 @@ pub(crate) struct ServiceSelection {
 }
 
 /// Frozen declarations and binding evidence. These bytes are never live tool authority.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SelectionSnapshot {
     pub definitions: Vec<ToolDefinition>,
@@ -132,7 +132,110 @@ impl ServiceSelection {
     }
 }
 
+fn is_mcp_binding(binding: &Option<String>) -> bool {
+    binding.as_deref().is_none_or(|id| id.starts_with("mcp:"))
+}
+
+fn is_tool_provider_binding(binding: &Option<String>) -> bool {
+    binding
+        .as_deref()
+        .is_some_and(|id| id.starts_with("tool_provider:"))
+}
+
 impl SelectionSnapshot {
+    pub(crate) fn rebind_for_unadmitted(
+        &self,
+        live_tools: &Declarations,
+        live_services: &[SelectedTool],
+        live_bindings: &std::collections::BTreeMap<String, Option<String>>,
+        uses_host_services: bool,
+        excluded_host_tools: &[&str],
+    ) -> Self {
+        let live_by_name: std::collections::BTreeMap<&str, &ToolDefinition> = live_tools
+            .definitions()
+            .map(|definition| (definition.name.as_str(), definition))
+            .collect();
+        let live_direct_only: std::collections::BTreeSet<String> =
+            live_tools.direct_only_names().into_iter().collect();
+        let preserve_unloaded_provider = |name: &str, binding: &Option<String>| {
+            is_tool_provider_binding(binding) && !live_bindings.contains_key(name)
+        };
+
+        let mut definitions = Vec::new();
+        let mut direct_only = std::collections::BTreeSet::new();
+        for original_def in &self.definitions {
+            let name = original_def.name.as_str();
+            if uses_host_services
+                && self.internal_bindings.get(name).is_some_and(|binding| {
+                    is_mcp_binding(binding) || preserve_unloaded_provider(name, binding)
+                })
+            {
+                definitions.push(original_def.clone());
+                if self.direct_only.contains(name) {
+                    direct_only.insert(original_def.name.clone());
+                }
+                continue;
+            }
+            let Some(live_def) = live_by_name.get(name) else {
+                continue;
+            };
+            if original_def.provider != live_def.provider {
+                continue;
+            }
+            let is_direct_only = live_direct_only.contains(name);
+            if is_direct_only != self.direct_only.contains(name) {
+                continue;
+            }
+            if uses_host_services && !self.matches_service(name, live_services) {
+                continue;
+            }
+            if self.internal_bindings.get(name) != live_bindings.get(name) {
+                continue;
+            }
+            definitions.push((*live_def).clone());
+            if is_direct_only {
+                direct_only.insert(original_def.name.clone());
+            }
+        }
+
+        let services = if uses_host_services {
+            self.services
+                .iter()
+                .filter_map(|original| {
+                    live_services
+                        .iter()
+                        .find(|tool| {
+                            !excluded_host_tools.contains(&tool.name()) && original.matches(tool)
+                        })
+                        .map(SelectedTool::declaration)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let internal_bindings = if uses_host_services {
+            self.internal_bindings
+                .iter()
+                .filter(|(name, binding)| {
+                    is_mcp_binding(binding)
+                        || preserve_unloaded_provider(name.as_str(), binding)
+                        || live_bindings.get(name.as_str()) == Some(*binding)
+                })
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
+        Self {
+            definitions,
+            direct_only,
+            services,
+            internal_bindings,
+        }
+    }
+
     pub(crate) fn matches_service(&self, name: &str, actual: &[SelectedTool]) -> bool {
         let original = self.services.iter().find(|tool| tool.name() == name);
         let current = actual.iter().find(|tool| tool.name() == name);
@@ -374,6 +477,7 @@ struct PreparedServiceTool {
     selected: SelectedTool,
     services: NativeServices,
     target: String,
+    is_agent: bool,
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
@@ -413,6 +517,7 @@ impl PreparedServiceTool {
             target: self.target.clone(),
             tool_names,
             selection: self.selected.selection.clone(),
+            is_agent: self.is_agent,
             computer: self.computer,
             network_ceiling: self.network_ceiling,
             file_ceiling: self.file_ceiling,
@@ -788,6 +893,7 @@ pub(crate) fn catalog(
                 services: selected.services(&services)?,
                 selected: selected.clone(),
                 target,
+                is_agent: contract == agent_contract,
                 computer: contract == &computer_contract,
                 network_ceiling: if contract == &computer_contract {
                     selection.method == "browser"
@@ -912,6 +1018,7 @@ pub(crate) struct Service<A = Arc<RunAccess>> {
     binding: String,
     target: String,
     selection: ServiceTool,
+    is_agent: bool,
     computer: bool,
     /// Host Web effects and the workspace process tools ask for network per
     /// request, so their floor carries the Run's network approval ceiling.
@@ -1260,12 +1367,36 @@ impl<A> Service<A> {
         cancellation: CancellationToken,
     ) -> Result<ToolSuccess, ToolError> {
         let context = capsule.access().call();
+        let caller_session_id = context.execution.session_id.clone();
         let operation = operation_uuid(&context.execution, &context.operation_id);
         let mode = self.mode;
+        let is_agent = self.is_agent;
         let error_contract = self.error_contract;
         let selection = self.selection;
-        let request = self
-            .services
+        let read_only_call = if mode == MethodMode::Mutation {
+            match plan_read_only_query(
+                &selection,
+                is_agent,
+                error_contract,
+                &caller_session_id,
+                &input,
+            ) {
+                Some(Ok(ReadOnlyPlan::Immediate(value))) => return Ok(ToolSuccess::from(value)),
+                Some(Ok(ReadOnlyPlan::Call(call))) => Some(call),
+                Some(Err(error)) => return Err(error),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let services = match &read_only_call {
+            Some(call) => self
+                .services
+                .select_method(&selection.target, call.method)
+                .map_err(ToolError::Failed)?,
+            None => self.services,
+        };
+        let request = services
             .request_with_work_and_context(
                 Identity::Agent {
                     execution: context.execution.clone(),
@@ -1303,6 +1434,15 @@ impl<A> Service<A> {
                             Ok(ToolSuccess::from(result).reporting_error(failed))
                         }
                         MethodMode::Mutation => {
+                            if let Some(call) = read_only_call {
+                                return execute_read_only_query(
+                                    &request,
+                                    &selection,
+                                    error_contract,
+                                    call,
+                                )
+                                .await;
+                            }
                             let resources =
                                 maka_host_runtime::application::CallResources::default();
                             let recovery = if let Some(correlation) = correlation {
@@ -1426,6 +1566,259 @@ impl<A> Service<A> {
             (result, _) => result,
         }
     }
+}
+
+enum ReadOnlyPlan {
+    Immediate(Value),
+    Call(ReadOnlyCall),
+}
+
+struct ReadOnlyCall {
+    method: &'static str,
+    input: Value,
+    humanize_agent_error: bool,
+    transform: ReadOnlyTransform,
+}
+
+enum ReadOnlyTransform {
+    Passthrough,
+    SessionManageRoomCore,
+    RoomManageCore,
+    AgentRoleList,
+    AgentRoleRead,
+}
+
+fn plan_read_only_query(
+    selection: &ServiceTool,
+    is_agent: bool,
+    error_contract: ResultErrorContract,
+    caller_session_id: &str,
+    input: &Value,
+) -> Option<Result<ReadOnlyPlan, ToolError>> {
+    if is_agent {
+        match selection.method.as_str() {
+            "sessionManage" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::SessionManageInput>(
+                        input.clone(),
+                    )
+                    .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::SessionManageAction::RoomReadCore
+                ) {
+                    return None;
+                }
+                let Some(session_id) = parsed
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    return Some(Err(ToolError::Failed(
+                        "sessionId is required except for join_room".into(),
+                    )));
+                };
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "roomCore",
+                    input: serde_json::json!({ "sessionId": session_id }),
+                    humanize_agent_error: true,
+                    transform: ReadOnlyTransform::SessionManageRoomCore,
+                })));
+            }
+            "roomManage" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::RoomManage>(input.clone())
+                        .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::RoomManageAction::ReadCore
+                ) {
+                    return None;
+                }
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "roomCore",
+                    input: serde_json::json!({ "sessionId": parsed.session_id }),
+                    humanize_agent_error: false,
+                    transform: ReadOnlyTransform::RoomManageCore,
+                })));
+            }
+            "agentRole" => {
+                let parsed = serde_json::from_value::<maka_agent_api::role::AgentRoleToolInput>(
+                    input.clone(),
+                )
+                .ok()?;
+                match parsed.action {
+                    maka_agent_api::role::AgentRoleToolAction::List => {
+                        let query_input =
+                            match serde_json::to_value(maka_agent_api::role::RolesRead {
+                                session_id: Some(caller_session_id.to_owned()),
+                                workspace: None,
+                            }) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Some(Err(ToolError::Failed(error.to_string())));
+                                }
+                            };
+                        return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                            method: "roles",
+                            input: query_input,
+                            humanize_agent_error: false,
+                            transform: ReadOnlyTransform::AgentRoleList,
+                        })));
+                    }
+                    maka_agent_api::role::AgentRoleToolAction::Read => match parsed.slug {
+                        None => {
+                            let value = match serde_json::to_value(
+                                maka_agent_api::role::AgentRoleToolOutput::Result {
+                                    result: maka_agent_api::role::RoleResult::InvalidInput {
+                                        field: "slug".into(),
+                                    },
+                                },
+                            ) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Some(Err(ToolError::Failed(error.to_string())));
+                                }
+                            };
+                            return Some(Ok(ReadOnlyPlan::Immediate(value)));
+                        }
+                        Some(slug) => {
+                            let query_input =
+                                match serde_json::to_value(maka_agent_api::role::RoleRead {
+                                    slug,
+                                    location: parsed.location,
+                                    session_id: Some(caller_session_id.to_owned()),
+                                    workspace: None,
+                                }) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return Some(Err(ToolError::Failed(error.to_string())));
+                                    }
+                                };
+                            return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                                method: "role",
+                                input: query_input,
+                                humanize_agent_error: false,
+                                transform: ReadOnlyTransform::AgentRoleRead,
+                            })));
+                        }
+                    },
+                    _ => return None,
+                }
+            }
+            "manageMemory" => {
+                let parsed =
+                    serde_json::from_value::<maka_agent_api::contract::ManageMemory>(input.clone())
+                        .ok()?;
+                if !matches!(
+                    parsed.action,
+                    maka_agent_api::contract::ManageMemoryAction::List
+                ) {
+                    return None;
+                }
+                let query_input =
+                    match serde_json::to_value(maka_agent_api::contract::ManageMemoryList {
+                        pinned_only: parsed.pinned_only,
+                        query: parsed.query,
+                        limit: parsed.limit,
+                    }) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(ToolError::Failed(error.to_string()))),
+                    };
+                return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+                    method: "manageMemoryList",
+                    input: query_input,
+                    humanize_agent_error: false,
+                    transform: ReadOnlyTransform::Passthrough,
+                })));
+            }
+            _ => return None,
+        }
+    }
+    if error_contract == ResultErrorContract::Processes && selection.method == "health" {
+        let parsed =
+            serde_json::from_value::<maka_workspace_api::processes::Health>(input.clone()).ok()?;
+        if parsed.url.is_some() {
+            return None;
+        }
+        let query_input = match serde_json::to_value(maka_workspace_api::processes::HealthStatus {
+            reference: parsed.reference,
+            include_logs: parsed.include_logs,
+        }) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(ToolError::Failed(error.to_string()))),
+        };
+        return Some(Ok(ReadOnlyPlan::Call(ReadOnlyCall {
+            method: "healthStatus",
+            input: query_input,
+            humanize_agent_error: false,
+            transform: ReadOnlyTransform::Passthrough,
+        })));
+    }
+    None
+}
+
+async fn execute_read_only_query(
+    request: &maka_host_runtime::application::NativeRequest,
+    selection: &ServiceTool,
+    error_contract: ResultErrorContract,
+    call: ReadOnlyCall,
+) -> Result<ToolSuccess, ToolError> {
+    let raw = request
+        .call_target(
+            &selection.target,
+            call.method.into(),
+            call.input,
+            Attachments::default(),
+        )
+        .map_err(ToolError::Failed)?
+        .await
+        .map_err(|error| {
+            if call.humanize_agent_error {
+                ToolError::Failed(crate::owner::session_tools::humanize_agent_error(error))
+            } else {
+                ToolError::Failed(error)
+            }
+        })?;
+    let value = match call.transform {
+        ReadOnlyTransform::Passthrough => {
+            let failed = error_contract.is_error(call.method, &raw);
+            return Ok(ToolSuccess::from(raw).reporting_error(failed));
+        }
+        ReadOnlyTransform::SessionManageRoomCore => {
+            let core: maka_agent_facts::room::RoomCore = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::contract::SessionManageOutput::RoomUpdated {
+                result: maka_agent_api::contract::RoomManageResult::Core { core },
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::RoomManageCore => {
+            let core: maka_agent_facts::room::RoomCore = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::contract::RoomManageResult::Core { core })
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::AgentRoleList => {
+            let view: maka_agent_api::role::RolesView = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::role::AgentRoleToolOutput::Listed {
+                roles: view.roles,
+                writable_locations: view.writable_locations,
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+        ReadOnlyTransform::AgentRoleRead => {
+            let detail: Option<maka_agent_api::role::RoleDetail> = serde_json::from_value(raw)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            serde_json::to_value(maka_agent_api::role::AgentRoleToolOutput::Read {
+                role: detail.map(Box::new),
+            })
+            .map_err(|error| ToolError::Failed(error.to_string()))?
+        }
+    };
+    Ok(ToolSuccess::from(value))
 }
 
 pub(crate) fn operation_uuid(
@@ -1695,6 +2088,394 @@ mod tests {
         assert_eq!(
             resolved_cell.projection,
             DurableToolProjection::Json { value: payload }
+        );
+    }
+
+    #[test]
+    fn rebind_for_unadmitted_refreshes_schemas_within_frozen_authority() {
+        use maka_agent_facts::tools::{
+            ProviderTool, ToolDefinition, ToolHandler, ToolNesting, ToolRegistration, ToolSemantics,
+        };
+        use maka_plugin_core::contract::ServiceTarget;
+        use serde_json::json;
+
+        let make_reg = |name: &str,
+                        output_schema: Option<Value>,
+                        provider: Option<ProviderTool>,
+                        nesting: ToolNesting| {
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider,
+                    name: name.into(),
+                    description: format!("{name} desc"),
+                    input_schema: json!({"type": "object"}),
+                    freeform: None,
+                    output_schema,
+                },
+                nesting,
+                semantics: ToolSemantics::Parallel,
+                handler: ToolHandler::Declaration(name.into()),
+            }
+        };
+        let make_service = |name: &str,
+                            method: &str,
+                            confirmation: ToolConfirmation,
+                            result: ToolResult,
+                            nestable: bool| {
+            SelectedTool {
+                baka_memory_tool: false,
+                requires_turn: false,
+                selection: ServiceTool {
+                    nestable,
+                    input: ToolInput::Json,
+                    presentation: None,
+                    title: None,
+                    result,
+                    confirmation,
+                    name: name.into(),
+                    description: name.into(),
+                    target: ServiceTarget::Import { name: "svc".into() },
+                    method: method.into(),
+                },
+                binding: "svc-binding".into(),
+                discovery_group: crate::contract::DiscoveryToolGroup::Other,
+            }
+        };
+
+        let orig_services = vec![
+            make_service(
+                "UpgradeSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateConfirm",
+                "opA",
+                ToolConfirmation::Required,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateResult",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "ChangeMethod",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "Desktop",
+                "desktop",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                false,
+            ),
+        ];
+        let orig_catalog = Declarations::from_catalog(
+            ToolCatalog::new([
+                make_reg(
+                    "UpgradeSvc",
+                    Some(json!({"type": "object", "properties": {"v": {"const": 1}}})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateConfirm",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateResult",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ChangeMethod",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("ProviderFlip", None, None, ToolNesting::Nestable),
+                make_reg("DirectRelax", None, None, ToolNesting::DirectOnly),
+                make_reg(
+                    "SamePlugin",
+                    Some(json!({"type": "object", "properties": {"v": {"const": 1}}})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("SwappedPlugin", None, None, ToolNesting::Nestable),
+                make_reg("McpOldGen", None, None, ToolNesting::Nestable),
+                make_reg("Desktop", None, None, ToolNesting::DirectOnly),
+            ])
+            .expect("orig catalog"),
+        );
+        let original = SelectionSnapshot {
+            definitions: orig_catalog.definitions().cloned().collect(),
+            direct_only: orig_catalog.direct_only_names().into_iter().collect(),
+            services: orig_services
+                .iter()
+                .map(SelectedTool::declaration)
+                .collect(),
+            internal_bindings: std::collections::BTreeMap::from([
+                (
+                    "SamePlugin".into(),
+                    Some("tool_provider:pkg:tools:local".into()),
+                ),
+                (
+                    "SwappedPlugin".into(),
+                    Some("tool_provider:pkg_a:tools:local".into()),
+                ),
+                ("McpOldGen".into(), Some("mcp:srv:gen-1".into())),
+            ]),
+        };
+
+        // An in-memory base catalog without project/client MCP still produces an identical
+        // snapshot when local tools are unchanged, keeping hot-path admission write-free.
+        let orig_local_only = orig_catalog.excluding(&["McpOldGen"]);
+        let orig_local_bindings = std::collections::BTreeMap::from([
+            (
+                "SamePlugin".into(),
+                Some("tool_provider:pkg:tools:local".into()),
+            ),
+            (
+                "SwappedPlugin".into(),
+                Some("tool_provider:pkg_a:tools:local".into()),
+            ),
+        ]);
+        let unchanged = original.rebind_for_unadmitted(
+            &orig_local_only,
+            &orig_services,
+            &orig_local_bindings,
+            true,
+            &[],
+        );
+        assert!(unchanged == original);
+
+        // Absent plugin tools (unloaded or slow discovery) are preserved verbatim while
+        // driver_assembly::run_catalog filters genuinely uninstalled tools at run start.
+        let absent_plugins_catalog = orig_local_only.excluding(&["SamePlugin", "SwappedPlugin"]);
+        let absent_plugins_bindings = std::collections::BTreeMap::new();
+        let preserved_absent_plugins = original.rebind_for_unadmitted(
+            &absent_plugins_catalog,
+            &orig_services,
+            &absent_plugins_bindings,
+            true,
+            &[],
+        );
+        assert!(preserved_absent_plugins == original);
+
+        // A plugin present in live_bindings with a swapped provider identity must be rejected,
+        // while still-absent providers stay preserved for driver_assembly.
+        let partial_catalog = orig_local_only.excluding(&["SamePlugin"]);
+        let partial_bindings = std::collections::BTreeMap::from([(
+            "SwappedPlugin".into(),
+            Some("tool_provider:pkg_b:tools:local".into()),
+        )]);
+        let partial_rebind = original.rebind_for_unadmitted(
+            &partial_catalog,
+            &orig_services,
+            &partial_bindings,
+            true,
+            &[],
+        );
+        assert!(
+            partial_rebind
+                .definitions
+                .iter()
+                .any(|d| d.name == "SamePlugin")
+        );
+        assert!(
+            !partial_rebind
+                .definitions
+                .iter()
+                .any(|d| d.name == "SwappedPlugin")
+        );
+        assert!(partial_rebind.internal_bindings.contains_key("SamePlugin"));
+        assert!(
+            !partial_rebind
+                .internal_bindings
+                .contains_key("SwappedPlugin")
+        );
+
+        // Upgraded live catalog: schema evolves for UpgradeSvc & SamePlugin, plus unauthorized escalations.
+        let v2_schema = json!({"type": "object", "properties": {"v": {"const": 2}, "extra": {"type": "string"}}});
+        let live_services = vec![
+            make_service(
+                "UpgradeSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateConfirm",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateResult",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Image,
+                true,
+            ),
+            make_service(
+                "ChangeMethod",
+                "opB",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "BrandNewSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "Desktop",
+                "desktop",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                false,
+            ),
+        ];
+        let live_catalog = Declarations::from_catalog(
+            ToolCatalog::new([
+                make_reg(
+                    "UpgradeSvc",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateConfirm",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateResult",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ChangeMethod",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "BrandNewSvc",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ProviderFlip",
+                    None,
+                    Some(ProviderTool {
+                        id: "test.web_search".into(),
+                        args: json!({}),
+                    }),
+                    ToolNesting::Nestable,
+                ),
+                make_reg("DirectRelax", None, None, ToolNesting::Nestable),
+                make_reg(
+                    "SamePlugin",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("SwappedPlugin", None, None, ToolNesting::Nestable),
+                make_reg("McpOldGen", None, None, ToolNesting::Nestable),
+                make_reg("Desktop", None, None, ToolNesting::DirectOnly),
+            ])
+            .expect("live catalog"),
+        );
+        let live_bindings = std::collections::BTreeMap::from([
+            (
+                "SamePlugin".into(),
+                Some("tool_provider:pkg:tools:local".into()),
+            ),
+            (
+                "SwappedPlugin".into(),
+                Some("tool_provider:pkg_b:tools:local".into()),
+            ),
+            ("McpOldGen".into(), Some("mcp:srv:gen-2".into())),
+        ]);
+
+        let live_without_desktop = live_catalog.excluding(&["Desktop"]);
+        let rebound = original.rebind_for_unadmitted(
+            &live_without_desktop,
+            &live_services,
+            &live_bindings,
+            true,
+            &["Desktop"],
+        );
+
+        let names: Vec<&str> = rebound
+            .definitions
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["McpOldGen", "SamePlugin", "UpgradeSvc"]);
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "UpgradeSvc")
+                .expect("UpgradeSvc")
+                .output_schema,
+            Some(v2_schema.clone())
+        );
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "SamePlugin")
+                .expect("SamePlugin")
+                .output_schema,
+            Some(v2_schema)
+        );
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "McpOldGen")
+                .expect("McpOldGen")
+                .output_schema,
+            None
+        );
+        let service_names: Vec<&str> = rebound
+            .services
+            .iter()
+            .map(ServiceSelection::name)
+            .collect();
+        assert_eq!(service_names, vec!["UpgradeSvc"]);
+        assert_eq!(
+            rebound.internal_bindings,
+            std::collections::BTreeMap::from([
+                ("McpOldGen".into(), Some("mcp:srv:gen-1".into())),
+                (
+                    "SamePlugin".into(),
+                    Some("tool_provider:pkg:tools:local".into()),
+                ),
+            ])
         );
     }
 }

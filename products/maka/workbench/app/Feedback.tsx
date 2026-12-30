@@ -51,6 +51,7 @@ import {
   controlDisabledStyle,
   controlStyle,
   dropdownMotionProps,
+  filledButtonAccentColor,
   floatingStyle,
   layered,
   lineWidth,
@@ -918,7 +919,9 @@ export function RegionEmptyError(props: {
                   style={{
                     ...captionTextStyle,
                     fontWeight: item().primary ? fontWeights.medium : fontWeights.regular,
-                    color: item().primary ? C.accentText : C.secondary,
+                    color: item().primary
+                      ? filledButtonAccentColor(props.surface === 'chrome' ? C.raised : C.card)
+                      : C.secondary,
                   }}
                 >
                   {item().label}

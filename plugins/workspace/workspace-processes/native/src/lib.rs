@@ -225,15 +225,16 @@ impl Handler for Service {
         let result = async move {
             if !matches!(
                 name.as_str(),
-                "execute" | "read" | "health" | "writeStdin" | "stop"
+                "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "stop"
             ) {
                 return Err("workspace_process_method_unavailable".into());
             }
-            if name != "read" && context.operation().is_none() {
+            let is_mutation = !matches!(name.as_str(), "read" | "healthStatus");
+            if is_mutation && context.operation().is_none() {
                 return Err("workspace_process_mutation_required".into());
             }
             let capsule = owner
-                .native_call(&context, name != "read")
+                .native_call(&context, is_mutation)
                 .await
                 .map_err(|error| error.to_string())?;
             let access = capsule.access();
@@ -245,6 +246,8 @@ impl Handler for Service {
             ticket.start();
             let result = if name == "health" {
                 owner.health(&context, input, access).await
+            } else if name == "healthStatus" {
+                owner.health_status(&context, input, access).await
             } else {
                 owner
                     .call(
@@ -256,14 +259,7 @@ impl Handler for Service {
                     )
                     .await
             };
-            let cleanup = match &result {
-                Err(ToolError::CleanupUnconfirmed(message)) => {
-                    owner.drain.cancel();
-                    Err(message.clone())
-                }
-                _ => Ok(()),
-            };
-            ticket.complete(cleanup);
+            ticket.complete(call_cleanup(&result));
             let result = match result {
                 Ok(value) => ProcessResult::Completed { value },
                 Err(ToolError::Failed(message) | ToolError::Io { message, .. }) => {
@@ -305,7 +301,7 @@ impl NativeOwner for Service {
         Box::pin(async move {
             owner.resources.shutdown().await;
             let configuration = owner.configuration.shutdown().await;
-            if owner.drain.is_cancelled() {
+            if owner.resources.cleanup_unconfirmed() {
                 return Err("workspace_process_cleanup_unconfirmed".into());
             }
             configuration.map_err(|_| "workspace_process_configuration_cleanup_unconfirmed".into())
@@ -385,6 +381,12 @@ impl Processes {
         } else {
             self.control(name, input, access, floor, cancellation).await
         }
+    }
+}
+fn call_cleanup(result: &Result<Value, ToolError>) -> Result<(), String> {
+    match result {
+        Err(ToolError::CleanupUnconfirmed(message)) => Err(message.clone()),
+        _ => Ok(()),
     }
 }
 fn cancelled(cancellation: &CancellationToken) -> Result<(), ToolError> {

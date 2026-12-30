@@ -48,37 +48,21 @@ import {
   effect,
   ErrorBoundary,
   signal,
-  Text,
   untracked,
   View,
   type JSX,
 } from 'nsh';
-import { tr } from '../locale';
 import { errorMessage } from '../text-value';
-import { SpecProblem } from './SpecProblem';
-import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
-import {
-  ActionButton,
-  Button,
-  actionActiveStyle,
-  actionFocusStyle,
-  actionHoverStyle,
-  C,
-  captionTextStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  lineWidth,
-  fontWeights,
-} from '../ui';
 import type { SpecSession } from './session.ts';
 
 export type SpecElementRenderContext = {
+  elementKey: string;
   element: () => UIElement;
   props: () => Record<string, unknown>;
   bindings: () => Record<string, string> | undefined;
   emit: (event: string) => void;
   children: () => JSX.Element;
+  renderChild: (key: () => string) => JSX.Element;
   renderSlot: (name: string) => JSX.Element;
   hasSlot: (name: string) => boolean;
 };
@@ -90,6 +74,7 @@ export type RepeatScopeValue = {
   item: unknown;
   index: number;
   basePath: string;
+  identity: readonly string[];
 };
 
 const MAX_WATCH_CASCADE = 16;
@@ -190,7 +175,17 @@ type PendingConfirm = {
   run: () => Promise<void>;
 };
 
+export type SpecPresentation = {
+  confirm: (
+    confirmation: () => NonNullable<ResolvedAction['confirm']>,
+    accept: () => void,
+    cancel: () => void,
+  ) => JSX.Element;
+  problem: (reason: string, retry: () => void) => JSX.Element;
+};
+
 export type SpecRuntime = {
+  problem: SpecPresentation['problem'];
   session: SpecSession;
   sessionId?: string;
   state: () => StateModel;
@@ -305,6 +300,7 @@ export function SpecRenderer(props: {
   spec: () => Spec;
   session: SpecSession;
   registry: SpecComponentRegistry;
+  presentation: SpecPresentation;
   sessionId?: string;
   openLink?: (target: string, restoreFocus: () => boolean) => Promise<void>;
 }) {
@@ -500,6 +496,7 @@ export function SpecRenderer(props: {
   };
 
   const runtime: SpecRuntime = {
+    problem: props.presentation.problem,
     session: props.session,
     sessionId: props.sessionId,
     state,
@@ -539,67 +536,15 @@ export function SpecRenderer(props: {
           ancestors={new Set()}
         />
         <If when={pendingConfirm()}>
-          <ModalDialog size="alert" onCancel={() => pendingConfirm.set(null)}>
-            <DialogHeader
-              title={pendingConfirm()!.resolved.confirm!.title}
-              detail={pendingConfirm()!.resolved.confirm!.message}
-            />
-            <DialogFooter>
-              <Button
-                accessibilityLabel={pendingConfirm()!.resolved.confirm!.cancelLabel ?? tr('Cancel')}
-                onPress={() => pendingConfirm.set(null)}
-                style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-                focusStyle={controlFocusStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {pendingConfirm()!.resolved.confirm!.cancelLabel ?? tr('Cancel')}
-                </Text>
-              </Button>
-              <Button
-                accessibilityLabel={
-                  pendingConfirm()!.resolved.confirm!.confirmLabel ?? tr('Confirm')
-                }
-                onPress={() => {
-                  const current = pendingConfirm();
-                  pendingConfirm.set(null);
-                  if (current) void current.run();
-                }}
-                style={{
-                  ...controlStyle(),
-                  backgroundColor:
-                    pendingConfirm()!.resolved.confirm!.variant === 'danger' ? C.danger : C.action,
-                }}
-                hoverStyle={
-                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
-                    ? { opacity: 0.9 }
-                    : actionHoverStyle()
-                }
-                activeStyle={
-                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
-                    ? { opacity: 0.8 }
-                    : actionActiveStyle()
-                }
-                focusStyle={
-                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
-                    ? controlFocusStyle()
-                    : actionFocusStyle()
-                }
-              >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color:
-                      pendingConfirm()!.resolved.confirm!.variant === 'danger'
-                        ? C.background
-                        : C.onAction,
-                    fontWeight: fontWeights.medium,
-                  }}
-                >
-                  {pendingConfirm()!.resolved.confirm!.confirmLabel ?? tr('Confirm')}
-                </Text>
-              </Button>
-            </DialogFooter>
-          </ModalDialog>
+          {props.presentation.confirm(
+            () => pendingConfirm()!.resolved.confirm!,
+            () => {
+              const current = pendingConfirm();
+              pendingConfirm.set(null);
+              if (current) void current.run();
+            },
+            () => pendingConfirm.set(null),
+          )}
         </If>
       </View>
     </SpecRuntimeCtx.Provider>
@@ -612,6 +557,7 @@ function ElementByKey(props: {
   registry: SpecComponentRegistry;
   ancestors: ReadonlySet<string>;
 }) {
+  const runtime = useSpecRuntime();
   const key = () => props.elementKey();
   const element = () => {
     const k = key();
@@ -625,14 +571,7 @@ function ElementByKey(props: {
     <If when={hasElement()}>
       <Each of={[elementType()]} key={(t) => `${key()}:${t}`}>
         {() => (
-          <ErrorBoundary
-            fallback={(error, reset) => (
-              <SpecProblem
-                reason={errorMessage(error)}
-                actions={<ActionButton label={tr('Retry')} onPress={reset} />}
-              />
-            )}
-          >
+          <ErrorBoundary fallback={(error, reset) => runtime.problem(errorMessage(error), reset)}>
             <ElementInstance
               elementKey={key()}
               element={() => props.spec().elements[key()]!}
@@ -731,16 +670,17 @@ function ElementInstance(props: {
     }
   };
 
+  const renderChild = (childKey: () => string) => (
+    <ElementByKey
+      elementKey={childKey}
+      spec={props.spec}
+      registry={props.registry}
+      ancestors={props.ancestors}
+    />
+  );
   const renderKeyList = (keys: () => readonly string[]) => (
     <Each of={keys()} key={(childKey) => childKey}>
-      {(childKey) => (
-        <ElementByKey
-          elementKey={childKey}
-          spec={props.spec}
-          registry={props.registry}
-          ancestors={props.ancestors}
-        />
-      )}
+      {renderChild}
     </Each>
   );
 
@@ -755,7 +695,7 @@ function ElementInstance(props: {
       if (!Array.isArray(rawItems)) return [];
       const { itemFilter } = splitRepeatVisibility(props.element()?.visible);
       const seenKeys = new Map<string, number>();
-      const out: Array<{ key: string; item: unknown; index: number; basePath: string }> = [];
+      const out: Array<RepeatScopeValue & { key: string }> = [];
       for (let idx = 0; idx < rawItems.length; idx++) {
         const item = rawItems[idx];
         const basePath = resolveRepeatItemStatePath(arrayPath, idx);
@@ -779,7 +719,13 @@ function ElementInstance(props: {
         const dupCount = seenKeys.get(itemKey) ?? 0;
         seenKeys.set(itemKey, dupCount + 1);
         const uniqueKey = dupCount === 0 ? itemKey : `${itemKey}#${dupCount}`;
-        out.push({ key: uniqueKey, item, index: idx, basePath });
+        out.push({
+          key: uniqueKey,
+          item,
+          index: idx,
+          basePath,
+          identity: [...(scope?.().identity ?? []), props.elementKey, uniqueKey],
+        });
       }
       return out;
     };
@@ -817,11 +763,13 @@ function ElementInstance(props: {
   return (
     <If when={isVisible()}>
       {Component({
+        elementKey: props.elementKey,
         element: props.element,
         props: resolvedProps,
         bindings,
         emit,
         children,
+        renderChild,
         renderSlot,
         hasSlot,
       })}

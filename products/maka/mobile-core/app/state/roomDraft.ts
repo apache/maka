@@ -108,6 +108,8 @@ export function roomDeliveryNotices(states: AgentRoomMessage['deliveryStates']) 
   for (const state of states ?? []) {
     if (state.kind === 'waiting' || state.kind === 'failed') {
       notices.push(state);
+    } else if (state.kind === 'stopped') {
+      notices.push({ kind: 'stopped', sessionId: state.sessionId } as const);
     } else if (state.kind === 'rejected') {
       const reason = roomDeliveryReasonKey(state.reason);
       if (reason !== 'Reason self mention')
@@ -119,4 +121,26 @@ export function roomDeliveryNotices(states: AgentRoomMessage['deliveryStates']) 
     }
   }
   return notices;
+}
+
+// Only the local member's own in-flight deliveries can be stopped by this device.
+export function roomStoppableDeliveries(states: AgentRoomMessage['deliveryStates']) {
+  const stoppable = [];
+  for (const state of states ?? []) {
+    if (
+      (state.kind === 'queued' || state.kind === 'working' || state.kind === 'waiting') &&
+      state.stoppable === true
+    )
+      stoppable.push(state);
+  }
+  return stoppable;
+}
+
+export function roomStoppingDeliveries(states: AgentRoomMessage['deliveryStates']) {
+  const stopping = [];
+  for (const state of states ?? []) {
+    if ((state.kind === 'working' || state.kind === 'waiting') && state.stopping === true)
+      stopping.push(state);
+  }
+  return stopping;
 }

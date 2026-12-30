@@ -1209,9 +1209,9 @@ impl DriverPorts for NativeDriver {
                 worker.access.live_configuration().await?;
                 use super::driver_model::PrepareStepFor;
                 let target = match mode {
-                    Preparation::Initial | Preparation::ToolContinuation { .. } => {
-                        PrepareStepFor::Dispatch
-                    }
+                    Preparation::Initial
+                    | Preparation::ToolContinuation { .. }
+                    | Preparation::RequiredToolFallback { .. } => PrepareStepFor::Dispatch,
                     _ => PrepareStepFor::Publication,
                 };
                 worker

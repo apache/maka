@@ -18,13 +18,15 @@
  */
 
 import type { JSX } from 'nsh';
-import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View } from 'nsh';
+import type { TextViewHeadingsEvent, TextViewRef, TextViewVisibleBlocksEvent } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { SpecView, markdownExtensions } from './SpecView';
 import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
@@ -234,6 +236,7 @@ export function MarkdownBody(props: {
   fillingPrefix?(): boolean;
   /** Disable parent-viewport virtualization so the body sizes to its content inside shrink-to-fit bubbles. */
   virtualized?: boolean;
+  galleryOwner?: string | (() => string | undefined);
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -326,10 +329,20 @@ export function MarkdownBody(props: {
     }
     return result;
   });
-  const ownerIdentity = () => {
+  const ownerIdentity = computed(() => {
     const r = props.row();
     return `${props.sourceId}\0${r.messageId}\0${r.field}`;
-  };
+  });
+  let lastOwnerIdentity = untracked(ownerIdentity);
+  effect(() => {
+    const nextOwner = ownerIdentity();
+    if (nextOwner === lastOwnerIdentity) return;
+    lastOwnerIdentity = nextOwner;
+    untracked(() => {
+      if (failure() !== null) failure.set(null);
+      if (segmentMatches.size > 0) segmentMatches.clear();
+    });
+  });
 
   // A look's letter spacing reaches a conversation's text, not its compact notes.
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
@@ -401,7 +414,8 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
-              let sawStreaming = isStreaming();
+              let streamingOwner = untracked(ownerIdentity);
+              let sawStreaming = untracked(isStreaming);
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
@@ -417,11 +431,39 @@ export function MarkdownBody(props: {
                   />
                 );
               }
-              const toc =
-                initialSeg.kind === 'markdown'
-                  ? props.bindToc?.(initialSeg.key, initialSeg.start)
-                  : undefined;
-              if (toc) cleanup(() => toc.dispose());
+              const textViewNode = signal<TextViewRef | null>(null);
+              const currentBindToc = computed(() => props.bindToc);
+              const segKind = computed(() => seg().kind);
+              const segStart = computed(() => {
+                const current = seg();
+                return current.kind === 'markdown' ? current.start : -1;
+              });
+              let lastHeadingsEvent: TextViewHeadingsEvent | null = null;
+              let lastVisibleBlocksEvent: TextViewVisibleBlocksEvent | null = null;
+              const toc = computed(() => {
+                if (segKind() !== 'markdown') return undefined;
+                const bind = currentBindToc();
+                if (!bind) return undefined;
+                const bound = bind(segKey, segStart());
+                cleanup(() => bound.dispose());
+                return bound;
+              });
+              effect(() => {
+                const bound = toc();
+                const node = textViewNode();
+                if (!bound || !node) return;
+                untracked(() => {
+                  bound.onRef(node);
+                  // NSH TextView suppresses HeadingsChange when a recycled cell parses the
+                  // exact same heading list for a new owner, so replay the last observed events.
+                  if (lastHeadingsEvent !== null) {
+                    bound.onHeadingsChange(lastHeadingsEvent);
+                  }
+                  if (lastVisibleBlocksEvent !== null) {
+                    bound.onVisibleBlocksChange(lastVisibleBlocksEvent);
+                  }
+                });
+              });
               const extensions = () => {
                 const base = props.interactiveBlocks === false ? [] : markdownExtensions;
                 const inline = atSegment();
@@ -434,10 +476,20 @@ export function MarkdownBody(props: {
                   when={seg().kind === 'spec'}
                   else={
                     <MessageTextView
-                      ref={toc ? (node) => toc.onRef(node) : undefined}
-                      onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
+                      ref={(node) => {
+                        textViewNode.set(node);
+                      }}
+                      onHeadingsChange={(event) => {
+                        lastHeadingsEvent = event;
+                        toc()?.onHeadingsChange(event);
+                      }}
                       onVisibleBlocksChange={
-                        toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
+                        toc()
+                          ? (event) => {
+                              lastVisibleBlocksEvent = event;
+                              toc()?.onVisibleBlocksChange(event);
+                            }
+                          : undefined
                       }
                       markdown={(() => {
                         const s = seg();
@@ -491,6 +543,11 @@ export function MarkdownBody(props: {
                       streamReveal={(() => {
                         if (props.text !== undefined || props.interactiveBlocks === false)
                           return undefined;
+                        const currentOwner = ownerIdentity();
+                        if (currentOwner !== streamingOwner) {
+                          streamingOwner = currentOwner;
+                          sawStreaming = false;
+                        }
                         const active = isStreaming();
                         if (active) sawStreaming = true;
                         if (!sawStreaming) return undefined;
@@ -516,15 +573,32 @@ export function MarkdownBody(props: {
                             return target.focus();
                           });
                       }}
-                      renderImage={(image, context) => (
-                        <MarkdownImageView
-                          image={() => image}
-                          sessionId={props.sessionId}
-                          linked={context.link != null}
-                          flow={context.flow}
-                          lineHeight={context.lineHeight}
-                        />
-                      )}
+                      renderImage={(image, context) => {
+                        const linked = context.link != null;
+                        const imageIndex = typeof context.index === 'number' ? context.index : -1;
+                        const galleryId =
+                          !linked && imageIndex >= 0
+                            ? () => {
+                                const owner =
+                                  typeof props.galleryOwner === 'function'
+                                    ? props.galleryOwner()
+                                    : props.galleryOwner;
+                                return owner
+                                  ? markdownImageId(owner, segKey, imageIndex, image.src)
+                                  : undefined;
+                              }
+                            : undefined;
+                        return (
+                          <MarkdownImageView
+                            image={() => image}
+                            sessionId={props.sessionId}
+                            linked={linked}
+                            flow={context.flow}
+                            lineHeight={context.lineHeight}
+                            galleryId={galleryId}
+                          />
+                        );
+                      }}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
                       codeBlockActions={codeBlockActions()}
                       styles={chatMarkdownStyles({

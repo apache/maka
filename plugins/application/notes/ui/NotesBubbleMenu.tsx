@@ -32,12 +32,39 @@ import {
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import type { SlashItem } from './editorExtensions';
+import type { ExternalLinkSpan, InlineNoteLinkSpan } from './noteLinks';
+import type { CollectionDocSummary } from './store';
 
 export interface WikiSuggestionItem {
+  readonly key: string;
   readonly title: string;
   readonly subtitle: string;
+  readonly scope?: 'personal' | 'workspace';
+  readonly personalId?: string;
+  readonly workspaceLabel?: string;
   readonly isNew?: boolean;
 }
+
+export type ActiveCaretLink =
+  | {
+      readonly kind: 'note-resolved';
+      readonly span: InlineNoteLinkSpan;
+      readonly item: CollectionDocSummary;
+    }
+  | {
+      readonly kind: 'note-ambiguous';
+      readonly span: InlineNoteLinkSpan;
+      readonly candidates: readonly CollectionDocSummary[];
+    }
+  | {
+      readonly kind: 'note-missing';
+      readonly span: InlineNoteLinkSpan;
+      readonly canCreate: boolean;
+    }
+  | {
+      readonly kind: 'external';
+      readonly span: ExternalLinkSpan;
+    };
 
 export interface NotesBubbleMenuProps {
   readonly editor: RichEditorSession;
@@ -49,6 +76,10 @@ export interface NotesBubbleMenuProps {
   readonly wikiQuery: () => string | null;
   readonly wikiIndex: () => number;
   readonly onRunWikiItem: (item: WikiSuggestionItem) => void;
+  readonly activeCaretLink?: () => ActiveCaretLink | null;
+  readonly onOpenCaretLink?: () => void;
+  readonly onCreateCaretLink?: () => void;
+  readonly onSelectAmbiguousCandidate?: (item: CollectionDocSummary) => void;
   readonly selectionNonEmpty: () => boolean;
   readonly selectionTick: () => number;
   readonly linkEditing: () => boolean;
@@ -140,7 +171,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         }}
       >
         <Scroll style={{ maxHeight: 228 }}>
-          <Each of={props.wikiItems()} key={(item) => `${item.title}:${item.isNew ? '1' : '0'}`}>
+          <Each of={props.wikiItems()} key={(item) => item.key}>
             {(item, idx) => (
               <Button
                 accessibilityLabel={tr('Link to {title}', { title: item().title })}
@@ -179,7 +210,211 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     );
   }
 
-  if (!props.selectionNonEmpty() && !props.askEditing()) return undefined;
+  const caretLink = props.activeCaretLink?.() ?? null;
+  if (!props.selectionNonEmpty() && !props.askEditing()) {
+    if (!caretLink) return undefined;
+    if (caretLink.kind === 'external') {
+      return (
+        <View
+          testID="notes-inline-link-bar"
+          style={{
+            ...sheetStyle(10),
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingHorizontal: 8,
+            paddingVertical: 5,
+            gap: 8,
+            maxWidth: 340,
+          }}
+        >
+          <Icon name="globe" size={13} color={C.accentText} />
+          <Text
+            style={[
+              { ...captionTextStyle, color: C.secondary, flexShrink: 1, minWidth: 0 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {caretLink.span.href}
+          </Text>
+          <Button
+            testID="notes-inline-link-open"
+            accessibilityLabel={tr('Open link')}
+            onPress={() => props.onOpenCaretLink?.()}
+            style={{
+              height: 24,
+              paddingHorizontal: 8,
+              borderRadius: radius(6),
+              backgroundColor: C.accent,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.onAccent,
+                fontWeight: fontWeights.semibold,
+              }}
+            >
+              {tr('Open')}
+            </Text>
+          </Button>
+        </View>
+      );
+    }
+    if (caretLink.kind === 'note-ambiguous') {
+      return (
+        <View
+          testID="notes-inline-link-ambiguous"
+          style={{
+            ...sheetStyle(10),
+            width: 300,
+            maxHeight: 220,
+            padding: 6,
+            gap: 4,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+            }}
+          >
+            <Icon name="info" size={13} color={C.warning} />
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium, flex: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {tr('Multiple pages match {target}', { target: caretLink.span.target })}
+            </Text>
+          </View>
+          <Scroll style={{ maxHeight: 168 }}>
+            <Each of={caretLink.candidates} key={(candidate) => candidate.key}>
+              {(candidate) => (
+                <Button
+                  accessibilityLabel={tr('Open linked page {title}', { title: candidate().title })}
+                  onPress={() => props.onSelectAmbiguousCandidate?.(candidate())}
+                  style={{
+                    minHeight: 32,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: radius(6),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <Icon name="note" size={12} color={C.accentText} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {candidate().title}
+                    </Text>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.muted },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {candidate().personalId ?? candidate().subtitle}
+                    </Text>
+                  </View>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+        </View>
+      );
+    }
+    const exists = caretLink.kind === 'note-resolved';
+    const canCreate = caretLink.kind === 'note-missing' ? caretLink.canCreate : false;
+    return (
+      <View
+        testID="notes-inline-link-bar"
+        style={{
+          ...sheetStyle(10),
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 8,
+          paddingVertical: 5,
+          gap: 8,
+          maxWidth: 340,
+        }}
+      >
+        <Icon
+          name={exists ? 'note' : canCreate ? 'plus' : 'info'}
+          size={13}
+          color={exists ? C.accentText : C.muted}
+        />
+        <View style={{ flexShrink: 1, minWidth: 0 }}>
+          <Text
+            style={[
+              {
+                ...captionTextStyle,
+                color: exists ? C.text : C.secondary,
+                fontWeight: fontWeights.medium,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {exists
+              ? caretLink.item.title
+              : tr('Page not found: {title}', { title: caretLink.span.target })}
+          </Text>
+          {exists ? (
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.muted },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {caretLink.item.personalId ?? caretLink.item.subtitle}
+            </Text>
+          ) : null}
+        </View>
+        {exists || canCreate ? (
+          <Button
+            testID={exists ? 'notes-inline-link-open' : 'notes-inline-link-create'}
+            accessibilityLabel={
+              exists
+                ? tr('Open linked page {title}', { title: caretLink.item.title })
+                : tr('Create note')
+            }
+            onPress={exists ? () => props.onOpenCaretLink?.() : () => props.onCreateCaretLink?.()}
+            style={{
+              height: 24,
+              paddingHorizontal: 8,
+              borderRadius: radius(6),
+              backgroundColor: exists ? C.accent : stateLayer('selected'),
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: exists ? C.onAccent : C.accentText,
+                fontWeight: fontWeights.semibold,
+              }}
+            >
+              {exists ? tr('Open') : tr('Create note')}
+            </Text>
+          </Button>
+        ) : null}
+      </View>
+    );
+  }
 
   const active = (name: string, attrs?: Record<string, unknown>) => {
     props.selectionTick();

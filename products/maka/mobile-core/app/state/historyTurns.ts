@@ -18,6 +18,7 @@
  */
 
 import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
+import type { BakaPublication } from '../screens/chats/bakaTranscript';
 import type { HistoryRow } from './chat';
 
 export interface DisplayTurn {
@@ -37,7 +38,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
-  bakaText?: string;
+  baka?: BakaPublication;
   goalObjective?: string;
 }
 
@@ -58,7 +59,7 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
 
 export function groupHistoryTurns(
   rows: readonly HistoryRow[],
-  replies?: ReadonlyMap<string, readonly { key: string; text: string }[]>,
+  replies?: ReadonlyMap<string, readonly BakaPublication[]>,
 ): DisplayTurn[] {
   const turns: DisplayTurn[] = [];
   let lastTurn: string | null = null;
@@ -138,13 +139,14 @@ export function groupHistoryTurns(
     append(row);
     const { turnId } = row.first;
     if (!turnId || anchors.get(turnId) !== row) continue;
-    for (const { key, text } of replies.get(turnId)!) {
+    for (const baka of replies.get(turnId)!) {
+      const { key } = baka;
       turns.push({
         kind: 'agent',
         role: 'assistant',
         key,
         first: row.first,
-        bakaText: text,
+        baka,
         activityKey: key,
         activity: [],
         groups: [],

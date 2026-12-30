@@ -32,7 +32,7 @@ import {
   View,
   type ScrollRef,
 } from 'nsh';
-import { AlertDialog, Input } from 'nsh/base';
+import { AlertDialog, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import type { AgentGoalDetail } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
@@ -246,6 +246,25 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
           count: current()!.consumed.known,
         });
   const done = () => current() !== null && terminalGoal(current()!);
+  const actions = computed((): MenuButtonItem[] => {
+    const record = current();
+    if (form() || !goal.view()?.enabled || !record || terminalGoal(record)) return [];
+    const items: MenuButtonItem[] = [{ id: 'edit', label: tr('Edit Goal'), icon: 'pencil' }];
+    if (!limited())
+      items.push({ id: 'budget', label: tr('Edit Budget'), icon: 'slider.horizontal.3' });
+    if (!record.pending)
+      items.push({ id: 'complete', label: tr('Mark Complete'), icon: 'checkmark' });
+    items.push({ id: 'cancel', label: tr('Cancel Goal'), icon: 'xmark.circle', destructive: true });
+    // A native menu selection can arrive after the watched goal was replaced.
+    return items.map((item) => ({ ...item, id: item.id + ':' + record.id }));
+  });
+  const selectAction = ({ id }: { id: string }) => {
+    const expected = current();
+    if (!expected || disabled() || !actions().some((item) => item.id === id)) return;
+    const action = id.split(':', 1)[0];
+    if (action === 'edit' || action === 'budget') begin({ kind: action, expected });
+    else if (action === 'complete' || action === 'cancel') void finishGoal(action);
+  };
   const retryTime = () => {
     const record = current();
     return record?.status === 'active' && record.retryAt && record.retryAt > Date.now()
@@ -274,6 +293,28 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         testID: 'goal-close',
         onPress: rejectEdit,
       }}
+      formTrailing={
+        <If when={actions().length > 0}>
+          <MenuButton
+            testID="goal-actions"
+            accessibilityLabel={tr('More') + ' · ' + tr('Goal Details')}
+            disabled={disabled()}
+            items={actions().map((item) =>
+              item.destructive ? { id: 'finish', label: '', inline: true, items: [item] } : item,
+            )}
+            onSelect={selectAction}
+            class="disabled:opacity-40"
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" size={18} color={token('glass-muted')} />
+          </MenuButton>
+        </If>
+      }
       confirm={
         creating()
           ? {
@@ -504,50 +545,15 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 value={tr('{count} s', { count: current()!.elapsedSeconds })}
               />
             </View>
-            <If when={goal.view()?.enabled}>
-              <View style={{ gap: 8 }}>
-                <If when={!done()}>
-                  <GoalAction
-                    id="edit-goal"
-                    title={tr('Edit Goal')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'edit', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !limited()}>
-                  <GoalAction
-                    id="edit-budget"
-                    title={tr('Edit Budget')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'budget', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !current()!.pending}>
-                  <GoalAction
-                    id="complete"
-                    title={tr('Mark Complete')}
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('complete')}
-                  />
-                </If>
-                <If when={!done()}>
-                  <GoalAction
-                    id="cancel"
-                    title={tr('Cancel Goal')}
-                    destructive
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('cancel')}
-                  />
-                </If>
-                <If when={done() && !current()!.pending && !current()!.dismissed}>
-                  <GoalAction
-                    id="dismiss"
-                    title={tr('Dismiss Goal Summary')}
-                    disabled={disabled()}
-                    onPress={() => applyToCurrent('dismiss')}
-                  />
-                </If>
-              </View>
+            <If
+              when={goal.view()?.enabled && done() && !current()!.pending && !current()!.dismissed}
+            >
+              <GoalAction
+                id="dismiss"
+                title={tr('Dismiss Goal Summary')}
+                disabled={disabled()}
+                onPress={() => applyToCurrent('dismiss')}
+              />
             </If>
           </View>
         </If>
@@ -561,16 +567,13 @@ function GoalAction(props: {
   title: string;
   disabled: boolean;
   primary?: boolean;
-  destructive?: boolean;
   onPress: () => void;
 }) {
   return (
     <ActionButton
       testID={'goal-' + props.id}
       title={props.title}
-      variant={
-        props.primary ? 'glassPrimary' : props.destructive ? 'glassDestructive' : 'glassQuiet'
-      }
+      variant={props.primary ? 'glassPrimary' : 'glassQuiet'}
       compact={!props.primary}
       minHeight={spacing.rowMinHeight}
       disabled={props.disabled}

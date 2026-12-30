@@ -92,6 +92,20 @@ function Fixture() {
           return { ok: true };
         }
         if (method === 'joinedRooms') return { rooms: [guest] };
+        if (method === 'sessionMetadata')
+          return {
+            sessions: [
+              {
+                id: room.id,
+                kind: room.kind,
+                title: room.title,
+                workspacePath: room.workspace.path,
+                parentSessionId: null,
+                ancestorIds: [],
+                archived: false,
+              },
+            ],
+          };
         if (method === 'observe') return { session: room };
         if (method === 'roomSpaces') {
           const packages = ['first', 'second', 'rebuild']
@@ -102,6 +116,15 @@ function Fixture() {
               spaces: [{ id: 'main', displayName: 'Poker' }],
             }));
           return { packages };
+        }
+        if (method === 'roomCore') {
+          reads.update((n) => n + 1);
+          const spaces = ['chat', 'poker', 'arena'].map((id) => ({
+            id,
+            package: `maka.room.${id}`,
+            entry: 'main',
+          }));
+          return { layout: { primary, spaces, bindings: [] }, actors: [] };
         }
         if (method === 'roomState') return { topic: '', members: [], pinned: [] };
         if (method === 'resolveFileLink') {
@@ -151,18 +174,6 @@ function Fixture() {
           return { kind: 'projects', revision: '1', projects: [], next: null };
         if (method === 'connections') return { connections: [{}], next: null };
         throw new Error(`Unexpected query ${method}`);
-      },
-      async control(method: string) {
-        if (method !== 'roomManage') throw new Error(`Unexpected control ${method}`);
-        reads.update((n) => n + 1);
-        const spaces = ['chat', 'poker', 'arena'].map((id) => ({
-          id,
-          package: `maka.room.${id}`,
-          entry: 'main',
-        }));
-        const value = { kind: 'core', core: { layout: { primary, spaces, bindings: [] } } };
-        const outcome = { kind: 'returned', result: { kind: 'success', value } };
-        return { operationId: 'read', reply: { receipt: { kind: 'recorded', outcome } } };
       },
       async subscribe(
         _endpoint: string,

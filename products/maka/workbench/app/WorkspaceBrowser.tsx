@@ -21,8 +21,8 @@ import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conve
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
+  animateDisclosure,
   Button,
-  DisclosureChevron,
   radius,
   textTooltip,
   fontSizes,
@@ -42,9 +42,7 @@ import {
   cleanup,
   computed,
   effect,
-  fontScale,
   inputAction,
-  lifecycle,
   signal,
   Text,
   untracked,
@@ -93,7 +91,16 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
 import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
-import { SidebarStatusDot } from './SidebarStatusDot';
+import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
+import {
+  assignIdentityColors,
+  identityColor,
+  type IdentityColors,
+  SIDEBAR_MARK_GAP,
+  SIDEBAR_MARK_SLOT,
+  SidebarStatusMark,
+  type SidebarStatusKind,
+} from './SidebarStatusMark';
 import { handoffLabel } from './BakaTaskHeader';
 import type { ObservedState } from './bakaTranscriptCore';
 import { Icon } from './Icon';
@@ -152,20 +159,19 @@ import {
   groupWorkspace,
   mergeGroupedSessions,
   mergeUnreadSessions,
-  projectSessionLimit,
   projectUnreadSessions,
-  withinLimit,
+  foldSessions,
+  holdOrder,
   type ConversationGroup,
 } from './conversationGroups';
 import { collectUnread, type UnreadSummary } from './notifications';
 import { sidebarPreferences, type SidebarSortMode } from './sidebarPreferences';
-import {
-  formatSidebarRelativeTime,
-  isValidRelativeTimestamp,
-  nextMinuteTickDelay,
-} from './sidebarRelativeTime';
+import { formatSidebarRelativeTime } from './sidebarRelativeTime';
 import { workspaceSessions } from './sessionNesting';
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentSession,
+  ComposerDropBounds,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasForkPrefix,
   performSessionAction,
@@ -196,7 +202,20 @@ import {
   sidebarActionGap,
 } from './Workbench';
 
+/** A conversation on screen that takes a reference to another one. */
+export type ChatDropTarget = {
+  readonly sessionId: string;
+  measure(): Promise<ComposerDropBounds | null>;
+  insert(
+    session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
+      rootId: string;
+      rootName?: string;
+    },
+  ): void;
+};
+
 export type WorkspaceBrowserProps = {
+  chats?: (() => readonly ChatDropTarget[]) | undefined;
   fleet?: WorkspaceBrowserFleet | undefined;
   /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
   pinSidebar?: (() => void) | undefined;
@@ -289,44 +308,14 @@ export type WorkspaceBrowserProps = {
 
 type WorkspaceGroup = ConversationGroup<BrowserProject> & { name: string };
 
-// Nested rows' guide line, a little inside the parent's title.
-const guideInset = 10;
-const nestInset = 16;
-// 16pt folderOpen icon + 8pt gap inside a project group row.
-const projectIndent = 24;
+// A row under another starts where that one's title does.
+const nestInset = SIDEBAR_MARK_SLOT + SIDEBAR_MARK_GAP;
+const sidebarSectionGap = 24;
+const sidebarGroupGap = 16;
+const bakaRowHeight = 36;
+/** Conversations untouched for this long step back. */
+const QUIET_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 const sidebarPadding = platform.idiom === 'terminal' ? 12 : PANEL_INSET;
-// The line runs on past a row, or bends into the last one of its family.
-function GuideLine(props: { last(): boolean; height(): number; offset?: () => number }) {
-  return (
-    <View
-      style={[
-        props.last()
-          ? {
-              position: 'absolute',
-              start: guideInset + (props.offset?.() ?? 0),
-              top: 0,
-              width: nestInset - guideInset,
-              height: props.height() / 2,
-              borderStartWidth: 1,
-              borderBottomWidth: 1,
-              borderBottomStartRadius: radius(6),
-              borderColor: C.muted,
-            }
-          : {
-              position: 'absolute',
-              start: guideInset + (props.offset?.() ?? 0),
-              top: 0,
-              bottom: 0,
-              width: 1,
-              backgroundColor: C.muted,
-            },
-        // The row separator's color is lost on the sidebar; quieter text is not.
-        { opacity: 0.45, pointerEvents: 'none' },
-      ]}
-    />
-  );
-}
-
 function groupDropStyle(hovered: boolean) {
   return hovered
     ? {
@@ -359,31 +348,20 @@ function ConversationSortSelect() {
       accessibilityLabel={tr('Conversation grouping')}
       value={sidebarPreferences.sortMode()}
       items={modes()}
-      style={{ maxWidth: 84, minWidth: 0, flexShrink: 1 }}
+      style={{ flexShrink: 0 }}
       align="end"
       offset={4}
       {...dropdownMotionProps('bottom', 'end')}
       popupStyle={{ ...floatingStyle(), minWidth: 148, padding: 4 }}
       trigger={
         <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            height: isTouchIdiom() ? sidebarRowHeight() : 26,
-            gap: 4,
-            paddingHorizontal: 6,
-            borderRadius: radius(CONTROL_RADIUS),
-          }}
+          tooltip={textTooltip(() => tr('Conversation grouping'))}
+          style={sidebarActionStyle()}
           hoverStyle={quietHoverStyle()}
           activeStyle={quietActiveStyle()}
           focusVisibleStyle={quietFocusStyle()}
         >
-          <Text
-            style={{ ...captionTextStyle, ...singleLineText, color: C.secondary, flexShrink: 1 }}
-          >
-            {modes().find((mode) => mode.value === sidebarPreferences.sortMode())!.title}
-          </Text>
-          <Icon name="down" size={12} color={C.muted} />
+          <Icon name="filter" size={14} color={C.muted} />
         </View>
       }
       itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
@@ -400,6 +378,19 @@ function ConversationSortSelect() {
         if (mode) sidebarPreferences.setSortMode(mode.value);
       }}
     />
+  );
+}
+
+function GroupFolder(props: { open: boolean; color: string | null }) {
+  return (
+    <View style={{ width: SIDEBAR_MARK_SLOT, alignItems: 'center', flexShrink: 0 }}>
+      <Icon
+        name={props.open ? 'folderOpen' : 'folder'}
+        size={sidebarIconSize()}
+        color={props.color ?? C.muted}
+        filled={props.color !== null}
+      />
+    </View>
   );
 }
 
@@ -751,28 +742,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
 
   const viewportHeight = signal(160);
-  const relativeTimeNow = signal(Date.now());
-  const clockVisible = computed(
-    () =>
-      platform.idiom !== 'terminal' && !conversationsCollapsed() && lifecycle() !== 'background',
-  );
-  effect(() => {
-    if (!clockVisible()) return;
-    const now = Date.now();
-    relativeTimeNow.set(now);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = (current: number) => {
-      timer = setTimeout(() => {
-        const next = Date.now();
-        relativeTimeNow.set(next);
-        schedule(next);
-      }, nextMinuteTickDelay(current));
-    };
-    schedule(now);
-    cleanup(() => {
-      if (timer !== undefined) clearTimeout(timer);
-    });
-  });
   let navigationTarget: ViewRef | undefined;
   let list: ListRef | undefined;
   const rootFocused = signal(false);
@@ -837,8 +806,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     | { kind: 'unpin' }
     | { kind: 'group'; groupKey: string }
     | { kind: 'ungroup' }
-    | { kind: 'row'; sessionId: string };
+    | { kind: 'row'; sessionId: string }
+    | { kind: 'chat'; chat: ChatDropTarget };
   type ResolvedDropTarget =
+    | { kind: 'chat'; chat: ChatDropTarget; label: string }
     | { kind: 'pin'; label: string }
     | { kind: 'unpin'; label: string }
     | { kind: 'group'; groupKey: string; logicalGroup: LogicalSessionGroup; label: string }
@@ -1081,16 +1052,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const pinnedRows = computed(
     () => new Set(groups().find((group) => group.pinned)?.sessions ?? []),
   );
-  // A nested row's guide line ends at the last of its family.
-  const lastNestedRows = computed(() => {
-    const nested = nestedRows();
-    const last = new Set<string>();
-    for (const group of groups())
-      group.sessions.forEach((id, index) => {
-        if (nested.has(id) && !nested.has(group.sessions[index + 1] ?? '')) last.add(id);
-      });
-    return last;
-  });
   const groupsById = computed(() => new Map(groups().map((group) => [group.key, group])));
   const sessionGroupById = computed(() => {
     const map = new Map<string, UnifiedSidebarGroup>();
@@ -1099,6 +1060,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return map;
   });
+  const groupColors = computed((known?: IdentityColors) =>
+    assignIdentityColors([...groupsById().keys()], known),
+  );
+  const groupColor = (key: string) => identityColor(groupColors(), key);
+  const sessionKind = (id: string): SidebarStatusKind | null => {
+    const entry = entriesByKey().get(id);
+    const session = entry?.session ?? sessionsById().get(id);
+    if (!session) return null;
+    const known =
+      entry && !entry.isLocal ? !entry.mirrored : !props.connectionLost() && !browser.error();
+    if (known && session.activity === 'waiting') return 'blocked';
+    if (known && (session.activity === 'working' || session.hasActiveChildren)) return 'working';
+    return session.hasUnread ? 'unread' : null;
+  };
+  /** The most pressing thing folded groups hold. */
+  const foldedKind = (...folded: UnifiedSidebarGroup[]): SidebarStatusKind | null => {
+    const kinds = new Set(folded.flatMap((group) => group.sessions.map(sessionKind)));
+    return (['blocked', 'unread', 'working'] as const).find((kind) => kinds.has(kind)) ?? null;
+  };
+  /** A folder takes its color only while something goes on inside. */
+  const liveColor = (group: UnifiedSidebarGroup): string | null =>
+    group.sessions.some((id) => sessionKind(id) !== null) ? groupColor(group.key) : null;
   const groupCreationCache = createSessionGroupCreationCache();
   cleanup(() => groupCreationCache.clear());
   const hostForRoot = async (targetRootId: string | null): Promise<Host> => {
@@ -1170,6 +1153,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     return !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
   };
   const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
+    if (data.kind === 'chat') return { kind: 'chat', chat: data.chat, label: '' };
     if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
     if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
     if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
@@ -1253,10 +1237,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     })();
   };
   const sessionDrop = createDropSession<UnifiedSessionEntry, SessionDropTarget>({
+    measureTargets: async () => {
+      const boxes = await Promise.all(
+        (props.chats?.() ?? []).map(async (chat) => {
+          const box = await chat.measure();
+          return box
+            ? {
+                id: `chat:${chat.sessionId}`,
+                data: { kind: 'chat' as const, chat },
+                rect: {
+                  left: box.x,
+                  top: box.y,
+                  width: box.width,
+                  height: box.height,
+                },
+              }
+            : null;
+        }),
+      );
+      return boxes.filter((box) => box !== null);
+    },
     canDrop: (entry, target) => {
       if (!canDragEntry(entry)) return false;
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return false;
+      if (resolved.kind === 'chat') return entry.session.id !== resolved.chat.sessionId;
       if (resolved.kind === 'pin') return !entry.session.pinned;
       if (resolved.kind === 'unpin') return entry.session.pinned;
       if (resolved.kind === 'group') {
@@ -1283,6 +1288,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     onDrop: (entry, target) => {
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return;
+      if (resolved.kind === 'chat') {
+        resolved.chat.insert({
+          id: entry.session.id,
+          title: entry.session.title,
+          kind: entry.session.kind,
+          rootId: entry.ref.rootId,
+          rootName: entry.root?.name,
+        });
+        return;
+      }
       if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
         void changeEntryPin(entry, resolved.kind).catch((reason) => {
           toast.show({
@@ -1313,6 +1328,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
   );
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
+  const bindDropTarget = (
+    spec: () => {
+      id: string;
+      data: SessionDropTarget;
+      meta?: { label?: string; priority?: number; clip?: string };
+    } | null,
+  ) => {
+    const node = signal<ViewRef | null>(null);
+    effect(() => {
+      const current = node();
+      const target = spec();
+      if (!current || !target) return;
+      sessionDrop.registerTarget(target.id, target.data, target.meta)(current);
+    });
+    return (el: ViewRef | null) => {
+      node.set(el);
+    };
+  };
   const activeResolvedDropTarget = computed(() => {
     const target = sessionDrop.state()?.target;
     return target ? resolveDropTarget(target.data) : null;
@@ -1350,6 +1383,35 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       props.fleet.localRootId === null ||
       props.fleet.computerFilter() !== null);
   const duplicateProjectNames = computed(() => duplicateProjectNameCounts(groups()));
+  // While the pointer is on the sidebar nothing under it may change places: the order holds, and
+  // reading a conversation does not fold it away.
+  const sessionOrder = computed((previous?: ReadonlyMap<string, readonly string[]>) => {
+    const hold = hovered() && !sessionDrop.state() ? previous : undefined;
+    return new Map<string, readonly string[]>(
+      groups().map((group) => {
+        const known = hold?.get(group.key);
+        const nestedChanged =
+          known && group.nested.size > 0 && known.length !== group.sessions.length;
+        return [
+          group.key,
+          known && !group.pinned && !nestedChanged
+            ? holdOrder(known, group.sessions)
+            : group.sessions,
+        ];
+      }),
+    );
+  });
+  const keptIds = computed((previous?: ReadonlySet<string>) =>
+    hovered() && previous ? previous : unreadIds(),
+  );
+  const foldedSessions = (group: UnifiedSidebarGroup) =>
+    foldSessions(
+      group,
+      sessionOrder().get(group.key) ?? group.sessions,
+      expanded().has(group.key),
+      keptIds(),
+      highlightedId(),
+    );
   const rowIds = computed(() => {
     if (platform.idiom === 'terminal') {
       return choosingWorkspace()
@@ -1359,7 +1421,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (conversationsCollapsed()) return [];
     const items: string[] = [];
     let needsGroupHeader = showGroupsSection();
+    // Space, not a line, sets an open group apart; folded ones stay together.
+    let previous: 'none' | 'folded' | 'open' = 'none';
     const appendGroupHeader = () => {
+      if (previous !== 'none') items.push('gap:groups');
+      previous = 'none';
       items.push('section:groups');
       if (
         !groups().some((group) => group.customGroup) &&
@@ -1374,17 +1440,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     for (const group of groups()) {
       if (needsGroupHeader && !group.pinned) appendGroupHeader();
       const heading = `group:${group.key}`;
+      const all = sessionOrder().get(group.key) ?? group.sessions;
+      const folded = collapsed().has(group.key) || all.length === 0;
+      if (previous === 'open' || (previous === 'folded' && !folded)) items.push(`gap:${group.key}`);
+      previous = folded ? 'folded' : 'open';
       if (collapsed().has(group.key)) {
         items.push(heading);
         continue;
       }
-      const all = group.sessions;
-      const limit = projectSessionLimit(group);
-      const keep = unreadIds();
-      const collapsedSessions = withinLimit(group, all, limit, keep);
-      const more = collapsedSessions.length < all.length;
-      const sessions = !more || expanded().has(group.key) ? all : collapsedSessions;
-      items.push(heading, ...sessions, ...(more ? [`show-more:${group.key}`] : []));
+      const { above, below, hidden } = foldedSessions(group);
+      items.push(heading, ...above);
+      if (hidden > 0 || below.length > 0) items.push(`show-more:${group.key}`, ...below);
     }
     if (items.length === 0 && browser.loading()) return items;
     if (needsGroupHeader) appendGroupHeader();
@@ -1400,12 +1466,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return items;
   });
+  /** The group being read keeps its name at the top. */
+  const stickyGroups = computed(() =>
+    platform.idiom === 'terminal'
+      ? []
+      : rowIds().flatMap((id, index) => (id.startsWith('group:') ? [index] : [])),
+  );
   const toggleGroup = (key: string) => {
+    animateDisclosure();
     const next = new Set(collapsed());
     if (!next.delete(key)) next.add(key);
     collapsed.set(next);
   };
   const toggleProjectSessions = (key: string) => {
+    animateDisclosure();
     const next = new Set(expanded());
     if (!next.delete(key)) next.add(key);
     expanded.set(next);
@@ -1638,12 +1712,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     appearance().displayName
       ? `${bakaName()} · ${tr('{count} waiting on you', { count: pendingCount() })}`
       : tr('Baka tasks needing attention', { count: pendingCount() });
-  const boardOpen = () =>
-    Boolean(work && work.active() && work.isBakaSelected() && work.panel.current() === 'tasks');
-  const pendingTooltip = () =>
-    work ? (boardOpen() ? tr('Close task board') : tr('Open task board')) : pendingLabel();
   const unpinHovered = () => isDropTargetHovered('drop:conversations');
-  const sidebarSectionGap = 8;
   const listContentStyle = () =>
     platform.idiom === 'terminal'
       ? undefined
@@ -1655,17 +1724,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listMarginEnd = platform.idiom === 'terminal' ? 0 : -sidebarPadding;
   const chatsContentHeight = () => {
     if (conversationsCollapsed()) return 0;
-    const count = rowIds().length;
-    return count > 0 ? count * rowHeight() : 120;
+    let height = 0;
+    for (const id of rowIds()) height += id.startsWith('gap:') ? sidebarGroupGap : rowHeight();
+    return height || 120;
   };
+  const bakaOffered = () => Boolean(work || props.openBaka || props.fleet?.openBakaOn);
   const sidebarSectionLayout = computed(() => {
     const roomWs = props.fleet?.roomWorkspace?.() ?? null;
     return {
       sectionGap: sidebarSectionGap,
+      unfolded: Boolean(sidebarWork?.unfolded() || roomWs?.navigationUnfolded?.()),
       tasks: {
-        visible: Boolean(sidebarWork?.visible()),
-        expanded: Boolean(sidebarWork?.expanded()),
-        headerHeight: sidebarWork?.headerHeight() ?? 0,
+        visible: bakaOffered(),
+        expanded: Boolean(sidebarWork),
+        headerHeight: bakaRowHeight,
         contentHeight: sidebarWork?.contentHeight() ?? 0,
       },
       rooms: {
@@ -1682,8 +1754,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       },
     };
   });
-  const sectionHeights = computed(() => {
-    const layout = sidebarSectionLayout();
+  type SectionLayout = ReturnType<typeof sidebarSectionLayout>;
+  type SectionHeights = { tasks: number; rooms: number; chats: number };
+  const fitSections = (layout: SectionLayout): SectionHeights => {
     const available = sectionsHeight();
     if (available === null) {
       return {
@@ -1692,11 +1765,67 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         chats: 0,
       };
     }
-    return allocateSidebarSectionHeights({
+    const heights = allocateSidebarSectionHeights({
       availableHeight: available,
       ...layout,
+      // The list below scrolls anyway; it only has to stay usable before the others are cut. A
+      // list someone just unfolded above needs the room, or its rows open out of sight.
+      chats: {
+        ...layout.chats,
+        contentHeight: Math.min(
+          layout.chats.contentHeight,
+          sidebarRowHeight() * (layout.unfolded ? 3 : 6),
+        ),
+      },
     });
-  });
+    if (!layout.chats.expanded) return heights;
+    // A cut list ends in the middle of a row, so the row edge never hides that it goes on.
+    const cut = (height: number, content: number) => {
+      const row = sidebarRowHeight();
+      const rows = Math.floor((height - row * 0.6) / row);
+      return height >= content || rows < 1 ? height : Math.round((rows + 0.6) * row);
+    };
+    return {
+      ...heights,
+      tasks: cut(heights.tasks, layout.tasks.contentHeight),
+      rooms: cut(heights.rooms, layout.rooms.contentHeight),
+    };
+  };
+  // Pressing a section's name must leave it where it is, so while the pointer is on the sidebar the
+  // sections above the one that changed keep their height; they settle once it leaves.
+  const sections = computed(
+    (previous?: { layout: SectionLayout; heights: SectionHeights; available: number | null }) => {
+      const layout = sidebarSectionLayout();
+      const available = sectionsHeight();
+      const heights = fitSections(layout);
+      const same = (key: 'tasks' | 'rooms') =>
+        previous!.layout[key].expanded === layout[key].expanded &&
+        previous!.layout[key].contentHeight === layout[key].contentHeight;
+      if (hovered() && previous?.available === available && available !== null && same('tasks')) {
+        heights.tasks = previous.heights.tasks;
+        const room =
+          available -
+          heights.tasks -
+          layout.tasks.headerHeight -
+          layout.rooms.headerHeight -
+          layout.chats.headerHeight -
+          sidebarSectionGap * 2;
+        heights.rooms = Math.max(
+          0,
+          Math.min(same('rooms') ? previous.heights.rooms : heights.rooms, room),
+        );
+      }
+      return { layout, heights, available };
+    },
+  );
+  const sectionHeights = () => sections().heights;
+  const leaveSidebar = () => {
+    const fresh = untracked(() => fitSections(sidebarSectionLayout()));
+    const held = untracked(sectionHeights);
+    if (fresh.tasks !== held.tasks || fresh.rooms !== held.rooms) animateDisclosure();
+    hovered.set(false);
+  };
+  const chatsHovered = signal(false);
   const chatsHeader = () => (
     <View style={{ flexShrink: 0 }}>
       <If when={platform.idiom !== 'terminal'}>
@@ -1749,7 +1878,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
             }}
           >
-            <View style={{ flex: 1, minWidth: 54 }}>
+            <View
+              onMouseEnter={() => chatsHovered.set(true)}
+              onMouseLeave={() => chatsHovered.set(false)}
+              style={{ flex: 1, minWidth: 54 }}
+            >
               <ContextMenu
                 offset={4}
                 margin={8}
@@ -1761,9 +1894,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       { name: tr('Conversations') },
                     )}
                     expanded={!conversationsCollapsed()}
-                    onPress={() =>
-                      sidebarPreferences.setConversationsCollapsed(!conversationsCollapsed())
-                    }
+                    onPress={() => {
+                      animateDisclosure();
+                      sidebarPreferences.setConversationsCollapsed(!conversationsCollapsed());
+                    }}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -1775,13 +1909,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     surface="subtle"
                     focusStyle={quietFocusStyle()}
                   >
-                    <DisclosureChevron open={!conversationsCollapsed()} size={12} color={C.muted} />
                     <Text
                       role="header"
                       style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
                     >
                       {tr('Chats')}
                     </Text>
+                    <SidebarSectionChevron
+                      open={!conversationsCollapsed()}
+                      shown={chatsHovered()}
+                    />
+                    <If when={conversationsCollapsed() ? foldedKind(...groups()) : null}>
+                      {(kind) => (
+                        <SidebarStatusMark kind={kind} visible={browserVisible} size={14} />
+                      )}
+                    </If>
                   </Button>
                 }
               >
@@ -1877,10 +2019,117 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       </If>
     </View>
   );
+  const bakaOffline = () => Boolean(work && !work.online(work.managerRootId()));
+  const bakaRow = () => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        borderRadius: radius(CONTROL_RADIUS),
+        ...(bakaSelected() ? sidebarSelectedRowStyle() : {}),
+      }}
+      hoverStyle={bakaSelected() ? undefined : { backgroundColor: stateLayer('quiet') }}
+    >
+      <Button
+        accessibilityLabel={
+          appearance().displayName
+            ? `${bakaName()} · ${bakaSubtitle()}`
+            : tr(bakaAvatarStatusKey(bakaAvatarState()))
+        }
+        accessibilityState={{ current: bakaSelected() ? 'page' : undefined }}
+        tooltip={platform.idiom === 'terminal' ? undefined : textTooltip(bakaSubtitle, 'right')}
+        disabled={props.switching()}
+        onPress={inputAction(openBakaNav, props.selected())}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          flexDirection: 'row',
+          gap: SIDEBAR_MARK_GAP,
+          alignItems: 'center',
+          paddingHorizontal: 8,
+          height: platform.idiom === 'terminal' ? navigationRowHeight() : bakaRowHeight,
+          borderRadius: radius(CONTROL_RADIUS),
+        }}
+        hoverStyle={undefined}
+        surface="subtle"
+        focusStyle={
+          platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+        }
+        disabledStyle={controlDisabledStyle}
+      >
+        <View style={platform.idiom === 'terminal' ? undefined : { marginHorizontal: -2 }}>
+          <BakaSidebarAvatar
+            appearance={appearance()}
+            state={bakaAvatarState}
+            selected={bakaSelected}
+            size={() => (platform.idiom === 'terminal' ? sidebarIconSize() : 24)}
+            cutoutColor={() => C.chrome}
+            visible={browserVisible}
+          />
+        </View>
+        <Text
+          style={{
+            ...sidebarLabelStyle,
+            ...singleLineText,
+            flexShrink: 1,
+            minWidth: 0,
+            color: C.text,
+            fontWeight: fontWeights.semibold,
+          }}
+        >
+          {bakaName()}
+        </Text>
+        <If when={platform.idiom !== 'terminal' && bakaOffline()}>
+          <Text style={{ ...menuDetailTextStyle, ...singleLineText, color: C.muted }}>
+            {tr('Offline')}
+          </Text>
+        </If>
+        <If
+          when={platform.idiom !== 'terminal' && bakaAvatarState() !== 'has-news' && bakaUnread()}
+        >
+          <SidebarStatusMark kind={() => 'unread'} size={14} />
+        </If>
+      </Button>
+      <If
+        when={platform.idiom !== 'terminal' && sidebarWork}
+        else={
+          <If when={pendingCount() > 0}>
+            <Button
+              accessibilityLabel={pendingLabel()}
+              tooltip={textTooltip(pendingLabel)}
+              disabled={props.switching()}
+              onPress={inputAction(openBakaNav, props.selected())}
+              style={{
+                height: navigationRowHeight(),
+                paddingHorizontal: 8,
+                justifyContent: 'center',
+                borderRadius: radius(CONTROL_RADIUS),
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+            >
+              <Text
+                style={{
+                  color: C.warning,
+                  fontSize: fontSizes.small,
+                  fontWeight: fontWeights.semibold,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {formatCount(pendingCount())}
+              </Text>
+            </Button>
+          </If>
+        }
+      >
+        {sidebarWork!.boardButton()}
+      </If>
+    </View>
+  );
   const conversations = () => (
     <>
-      <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
-        <If when={platform.idiom === 'terminal'}>
+      <If when={platform.idiom === 'terminal'}>
+        <View style={{ gap: 8 }}>
           <Button
             accessibilityLabel={tr('New conversation')}
             disabled={props.switching()}
@@ -1926,146 +2175,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
             <Icon name="down" color={C.secondary} />
           </Button>
-        </If>
-        <If when={Boolean(work || props.openBaka || props.fleet?.openBakaOn)}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              borderRadius: radius(CONTROL_RADIUS),
-              ...(bakaSelected() ? sidebarSelectedRowStyle() : {}),
-            }}
-            hoverStyle={bakaSelected() ? undefined : { backgroundColor: stateLayer('quiet') }}
-          >
-            <Button
-              accessibilityLabel={
-                appearance().displayName
-                  ? `${bakaName()} · ${bakaSubtitle()}`
-                  : tr(bakaAvatarStatusKey(bakaAvatarState()))
-              }
-              accessibilityState={{ current: bakaSelected() ? 'page' : undefined }}
-              disabled={props.switching()}
-              onPress={inputAction(openBakaNav, props.selected())}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                flexDirection: 'row',
-                gap: 8,
-                alignItems: 'center',
-                paddingHorizontal: 8,
-                height: platform.idiom === 'terminal' ? navigationRowHeight() : 48,
-                borderRadius: radius(CONTROL_RADIUS),
-              }}
-              hoverStyle={undefined}
-              surface="subtle"
-              focusStyle={
-                platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
-              }
-              disabledStyle={controlDisabledStyle}
-            >
-              <BakaSidebarAvatar
-                appearance={appearance()}
-                state={bakaAvatarState}
-                selected={bakaSelected}
-                size={() => (platform.idiom === 'terminal' ? sidebarIconSize() : 32)}
-                cutoutColor={() => C.chrome}
-                visible={() => props.visible?.() ?? true}
-              />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Text
-                    style={{
-                      ...sidebarLabelStyle,
-                      ...singleLineText,
-                      flexShrink: 1,
-                      minWidth: 0,
-                      color: C.text,
-                      fontWeight: fontWeights.semibold,
-                    }}
-                  >
-                    {bakaName()}
-                  </Text>
-                  <If
-                    when={
-                      platform.idiom !== 'terminal' &&
-                      bakaAvatarState() !== 'has-news' &&
-                      bakaUnread()
-                    }
-                  >
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 3,
-                        flexShrink: 0,
-                        backgroundColor: C.accent,
-                      }}
-                    />
-                  </If>
-                </View>
-                <If when={platform.idiom !== 'terminal'}>
-                  <Text
-                    style={{
-                      ...singleLineText,
-                      fontSize: fontSizes.small,
-                      lineHeight: 16,
-                      color: C.secondary,
-                    }}
-                  >
-                    {bakaSubtitle()}
-                  </Text>
-                </If>
-              </View>
-            </Button>
-            <If when={pendingCount() > 0}>
-              <Button
-                accessibilityLabel={pendingLabel()}
-                tooltip={textTooltip(pendingTooltip)}
-                selected={boardOpen()}
-                expanded={boardOpen()}
-                disabled={props.switching()}
-                onPress={work ? work.openBoard : inputAction(openBakaNav, props.selected())}
-                style={{
-                  height: navigationRowHeight(),
-                  paddingHorizontal: 8,
-                  justifyContent: 'center',
-                  borderRadius: radius(CONTROL_RADIUS),
-                  backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
-                }}
-                surface="subtle"
-                hoverStyle={{
-                  backgroundColor: boardOpen() ? stateLayer('selected') : stateLayer('quiet'),
-                }}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <View
-                  style={{
-                    height: 20,
-                    minWidth: 20,
-                    paddingHorizontal: 5,
-                    borderRadius: radius(6),
-                    backgroundColor: `${C.warning}1f`,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: C.warning,
-                      fontSize: fontSizes.small,
-                      fontWeight: fontWeights.semibold,
-                      fontVariant: ['tabular-nums'],
-                    }}
-                  >
-                    {formatCount(pendingCount())}
-                  </Text>
-                </View>
-              </Button>
-            </If>
-          </View>
-        </If>
-        <If when={platform.idiom === 'terminal'}>
+          <If when={bakaOffered()}>{bakaRow()}</If>
           <Button
             accessibilityLabel={tr('Search conversations')}
             onPress={inputAction(props.search, props.selected())}
@@ -2096,42 +2206,42 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               {tr('Search titles and messages…')}
             </Text>
           </Button>
-        </If>
-        <If when={platform.idiom === 'terminal' && browser.filter() !== 'archived'}>
-          <Button
-            accessibilityLabel={tr('Waiting for you')}
-            selected={browser.filter() === 'needs_you'}
-            onPress={inputAction(
-              chooseFilter,
-              browser.filter() === 'needs_you' ? 'all' : 'needs_you',
-            )}
-            style={{
-              ...controlStyle(),
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingHorizontal: 8,
-              paddingVertical: 0,
-              minHeight: navigationRowHeight(),
-              height: navigationRowHeight(),
-              borderRadius: radius(CONTROL_RADIUS),
-            }}
-            selectedStyle={{ backgroundColor: C.raised }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Icon
-              name="inbox"
-              size={sidebarIconSize()}
-              color={browser.filter() === 'needs_you' ? C.text : C.secondary}
-              filled={browser.filter() === 'needs_you'}
-            />
-            <Text style={{ ...sidebarLabelStyle, color: navText(), flex: 1 }}>
-              {tr('Waiting for you')}
-            </Text>
-            <Text style={{ color: C.secondary }}>{browser.needsYouCount()}</Text>
-          </Button>
-        </If>
-      </View>
+          <If when={browser.filter() !== 'archived'}>
+            <Button
+              accessibilityLabel={tr('Waiting for you')}
+              selected={browser.filter() === 'needs_you'}
+              onPress={inputAction(
+                chooseFilter,
+                browser.filter() === 'needs_you' ? 'all' : 'needs_you',
+              )}
+              style={{
+                ...controlStyle(),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+                paddingVertical: 0,
+                minHeight: navigationRowHeight(),
+                height: navigationRowHeight(),
+                borderRadius: radius(CONTROL_RADIUS),
+              }}
+              selectedStyle={{ backgroundColor: C.raised }}
+              focusStyle={controlFocusStyle()}
+            >
+              <Icon
+                name="inbox"
+                size={sidebarIconSize()}
+                color={browser.filter() === 'needs_you' ? C.text : C.secondary}
+                filled={browser.filter() === 'needs_you'}
+              />
+              <Text style={{ ...sidebarLabelStyle, color: navText(), flex: 1 }}>
+                {tr('Waiting for you')}
+              </Text>
+              <Text style={{ color: C.secondary }}>{browser.needsYouCount()}</Text>
+            </Button>
+          </If>
+        </View>
+      </If>
       <If when={platform.idiom === 'terminal'}>
         <View
           style={{
@@ -2178,7 +2288,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             label: s.label,
             point: s.point,
             icon: sessionDrop.icon(),
-            targetLabel: resolved?.label ?? s.target?.label,
+            ...(resolved?.kind === 'chat'
+              ? {
+                  zone: {
+                    rect: s.target!.rect,
+                    label: tr('Drop to reference {label}', { label: s.label }),
+                  },
+                }
+              : {
+                  targetLabel: resolved?.label ?? s.target?.label,
+                  lit: s.target?.rect,
+                }),
           };
         }}
       />
@@ -2247,13 +2367,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }}
           onLayout={({ bounds }) => sectionsHeight.set(bounds.size.height)}
         >
-          <If when={platform.idiom !== 'terminal' && Boolean(sidebarWork)}>
-            {sidebarWork!.render({
-              contentHeight: () => sectionHeights().tasks,
-              contentStyle: listContentStyle,
-              scrollbarInset: listScrollbarInset,
-              listMarginEnd,
-            })}
+          <If when={platform.idiom !== 'terminal' && bakaOffered()}>
+            <View
+              testID="sidebar-baka"
+              style={{
+                flexShrink: 0,
+                borderRadius: radius(CONTROL_RADIUS),
+                backgroundColor: stateLayer('quiet'),
+              }}
+            >
+              {bakaRow()}
+              {sidebarWork?.render(() => sectionHeights().tasks)}
+            </View>
           </If>
           <If when={platform.idiom !== 'terminal'}>
             {props.fleet?.roomWorkspace?.()?.navigation({
@@ -2286,6 +2411,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   sessionDrop.invalidate();
                 }}
                 each={rowIds()}
+                stickyHeaderIndices={stickyGroups()}
+                fadingEdgeLength={platform.idiom === 'terminal' ? undefined : { end: 24 }}
                 header={platform.idiom === 'terminal' ? chatsHeader : undefined}
                 footer={() => (
                   <If when={showLoadingMore()}>
@@ -2398,106 +2525,637 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')
                 }
               >
-                {(id) => (
-                  <Each of={[id()]} key={(key: string) => key}>
-                    {(key) => {
-                      if (choosingWorkspace()) {
-                        if (key() === 'action:add-project') {
-                          return (
-                            <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
-                              <Button
-                                accessibilityLabel={tr('Add project')}
-                                disabled={
-                                  !props.addProject ||
-                                  addingProject() ||
-                                  Boolean(props.projectActionBusy?.()) ||
-                                  props.connectionLost()
-                                }
-                                onPress={
-                                  props.addProject ? inputAction(props.addProject, null) : undefined
-                                }
+                {(key) => {
+                  type RowKind =
+                    | 'scope-add'
+                    | 'scope-item'
+                    | 'empty'
+                    | 'empty-projects'
+                    | 'section-groups'
+                    | 'empty-groups'
+                    | 'show-more'
+                    | 'gap'
+                    | 'group-time'
+                    | 'group-ungrouped'
+                    | 'group-custom'
+                    | 'group-pinned'
+                    | 'group-project'
+                    | 'session';
+                  const rowKind = computed<RowKind>(() => {
+                    const currentKey = key();
+                    if (choosingWorkspace()) {
+                      if (currentKey === 'action:add-project') return 'scope-add';
+                      return scopesById().has(currentKey) ? 'scope-item' : 'empty';
+                    }
+                    if (currentKey === 'empty:projects') return 'empty-projects';
+                    if (currentKey.startsWith('gap:')) return 'gap';
+                    if (currentKey === 'section:groups') return 'section-groups';
+                    if (currentKey === 'empty:groups') return 'empty-groups';
+                    if (currentKey.startsWith('show-more:')) return 'show-more';
+                    if (currentKey.startsWith('group:')) {
+                      const g = groupsById().get(currentKey.slice('group:'.length));
+                      if (!g) return 'empty';
+                      if (g.key.startsWith('time:')) return 'group-time';
+                      if (g.key === 'ungrouped') return 'group-ungrouped';
+                      if (g.customGroup) return 'group-custom';
+                      return g.pinned ? 'group-pinned' : 'group-project';
+                    }
+                    return 'session';
+                  });
+                  const currentGroupKey = () =>
+                    key().startsWith('group:') ? key().slice('group:'.length) : '';
+                  const currentGroup = () => groupsById().get(currentGroupKey());
+                  const RegularGroupRow = (rowProps: { pinned: boolean }) => {
+                    const pinned = rowProps.pinned;
+                    const initialGroup = untracked(currentGroup);
+                    if (!initialGroup) return <View />;
+                    const group = () => currentGroup() ?? initialGroup;
+                    const open = () => !collapsed().has(group().key);
+
+                    const workspace = () =>
+                      pinned || group().remoteOnly ? null : groupWorkspace(group());
+                    const connectedCheckouts = () => {
+                      const fleet = props.fleet;
+                      if (!fleet || pinned) return [];
+                      return group().checkouts.filter((checkout) =>
+                        fleet
+                          .roots()
+                          .some(
+                            (root) =>
+                              root.rootId === checkout.rootId &&
+                              root.connected &&
+                              root.endpoints.includes('agent'),
+                          ),
+                      );
+                    };
+                    const projectRow = () => !pinned && showProjectsSection();
+                    const computerPlacement = computed(() =>
+                      projectComputerPlacement(
+                        group().name,
+                        projectRow() ? group().headerComputer : null,
+                      ),
+                    );
+                    const groupHeight = () => {
+                      const subtitle = computerPlacement() === 'subtitle';
+                      if (platform.idiom === 'terminal') return subtitle ? 48 : 32;
+                      if (!subtitle) return navigationRowHeight();
+                      return sidebarRowHeight() > 36 ? 46 : 42;
+                    };
+                    const canCreate = () =>
+                      browser.filter() === 'all' &&
+                      (workspace() !== null || connectedCheckouts().length > 0);
+                    const canRename = () =>
+                      projectRow() &&
+                      !group().remoteOnly &&
+                      Boolean(props.renameProject) &&
+                      group().project !== null &&
+                      !group().project!.archived;
+                    const removeTarget = (): SidebarProjectRemoveTarget | null => {
+                      const current = group();
+                      if (current.remoteOnly) return null;
+                      if (current.project !== null) {
+                        return {
+                          kind: 'project',
+                          key: current.key,
+                          name: current.name,
+                          project: current.project,
+                          knownSessionCount: current.sessions.length,
+                          maybeMore: browser.hasMore(),
+                        };
+                      }
+                      const seed = current.sessions.find((id) => !isRemoteRowKey(id));
+                      if (current.key.startsWith('path:') && current.path !== null && seed) {
+                        return {
+                          kind: 'path',
+                          key: current.key,
+                          name: current.name,
+                          path: current.path,
+                          seedSessionId: seed,
+                          knownSessionCount: current.sessions.length,
+                          maybeMore: browser.hasMore(),
+                        };
+                      }
+                      return null;
+                    };
+                    const canRemove = () =>
+                      projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
+                    const groupUnread = () =>
+                      hasLocalSurface()
+                        ? projectUnreadSessions(group(), [
+                            ...unreadSummary().sessions,
+                            ...sessionsById().values(),
+                          ])
+                        : [];
+                    const groupRemoteUnread = () => {
+                      const fleet = props.fleet;
+                      if (!fleet) return [];
+                      return collectRemoteProjectUnreadTargets({
+                        group: group(),
+                        localRootId: fleet.localRootId,
+                        roots: fleet.roots(),
+                        remoteRows: [
+                          ...fleet.catalog.unreadSessions(),
+                          ...fleet.catalog.merged().rows,
+                        ],
+                        bakaStates: fleet.catalog.bakaStates(),
+                      });
+                    };
+                    const canMarkRead = () =>
+                      projectRow() &&
+                      browser.filter() === 'all' &&
+                      ((Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
+                        (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0));
+                    const hasMenu = () =>
+                      projectRow() &&
+                      (canCreate() ||
+                        Boolean(props.importConversation) ||
+                        canMarkRead() ||
+                        canRename() ||
+                        canRemove());
+                    const dropId = () => `drop:group:${group().key}`;
+                    const groupDropHovered = () =>
+                      isDropTargetHovered(dropId()) ||
+                      (pinned && activeResolvedDropTarget()?.kind === 'pin');
+                    const groupHovered = signal(false);
+                    const groupFocusedWithin = signal(false);
+                    const createMenuOpen = signal(false);
+                    effect(() => {
+                      key();
+                      groupHovered.set(false);
+                      groupFocusedWithin.set(false);
+                      createMenuOpen.set(false);
+                    });
+                    const showCreateAction = () =>
+                      isTouchIdiom() || groupHovered() || groupFocusedWithin() || createMenuOpen();
+                    const duplicateParent = () =>
+                      projectRow() &&
+                      computerPlacement() === 'none' &&
+                      (duplicateProjectNames().get(group().name.toLowerCase()) ?? 0) > 1
+                        ? projectParentFolder(group().path)
+                        : null;
+                    const row = (
+                      <View
+                        ref={bindDropTarget(() => ({
+                          id: dropId(),
+                          data: { kind: pinned ? 'pin' : 'unpin' },
+                          meta: {
+                            label: pinned ? tr('Pinned') : tr('Unpin'),
+                            priority: 10,
+                            clip: 'list',
+                          },
+                        }))}
+                        onMouseEnter={() => groupHovered.set(true)}
+                        onMouseLeave={() => groupHovered.set(false)}
+                        onFocusIn={() => groupFocusedWithin.set(true)}
+                        onFocusOut={() => groupFocusedWithin.set(false)}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          height: groupHeight(),
+                          borderRadius: radius(CONTROL_RADIUS),
+                          ...groupDropStyle(groupDropHovered()),
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                            name: group().name,
+                          })}
+                          tooltip={
+                            duplicateParent() && group().path
+                              ? textTooltip(() => group().path!)
+                              : undefined
+                          }
+                          expanded={open()}
+                          onPress={inputAction(toggleGroup, group().key)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            height: groupHeight(),
+                            flexDirection: 'column',
+                            alignItems: 'stretch',
+                            justifyContent: 'center',
+                            gap: 1,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(CONTROL_RADIUS),
+                          }}
+                          surface="subtle"
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: SIDEBAR_MARK_GAP,
+                            }}
+                          >
+                            <If when={projectRow()}>
+                              <GroupFolder open={open()} color={liveColor(group())} />
+                            </If>
+                            <Text
+                              role={pinned ? 'header' : undefined}
+                              style={[
+                                projectRow()
+                                  ? {
+                                      ...sidebarLabelStyle,
+                                      fontWeight: fontWeights.medium,
+                                      color: liveColor(group()) || open() ? C.text : C.secondary,
+                                    }
+                                  : sectionHeaderTextStyle(),
+                                { ...singleLineText, flexShrink: 1, minWidth: 0 },
+                              ]}
+                            >
+                              {duplicateParent()
+                                ? `${group().name} · ${duplicateParent()}`
+                                : group().name}
+                            </Text>
+                            <If when={computerPlacement() === 'inline'}>
+                              <Icon name="globe" size={11} color={C.muted} />
+                            </If>
+                            <If when={!projectRow() && !open()}>
+                              <Icon name="right" size={12} color={C.muted} />
+                            </If>
+                            <If when={!open() ? foldedKind(group()) : null}>
+                              {(kind) => (
+                                <SidebarStatusMark
+                                  kind={kind}
+                                  color={() => groupColor(group().key)}
+                                  visible={browserVisible}
+                                  size={14}
+                                />
+                              )}
+                            </If>
+                          </View>
+                          <If
+                            when={
+                              computerPlacement() === 'subtitle' ? group().headerComputer : null
+                            }
+                          >
+                            {(computer) => (
+                              <View
                                 style={{
-                                  flex: 1,
                                   flexDirection: 'row',
                                   alignItems: 'center',
-                                  gap: 8,
-                                  paddingHorizontal: 8,
-                                  borderRadius: 0,
+                                  gap: 4,
+                                  paddingStart: nestInset,
+                                }}
+                              >
+                                <Icon
+                                  name={computer().rootKind === 'wsl' ? 'terminal' : 'globe'}
+                                  size={11}
+                                  color={computer().offline ? C.warning : C.muted}
+                                />
+                                <Text
+                                  style={{
+                                    ...menuDetailTextStyle,
+                                    ...singleLineText,
+                                    color: computer().offline ? C.warning : C.muted,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  {computer().name}
+                                </Text>
+                              </View>
+                            )}
+                          </If>
+                        </Button>
+                        <If when={canCreate()}>
+                          <If
+                            when={connectedCheckouts().length > 1 && props.fleet !== undefined}
+                            else={
+                              <Button
+                                accessibilityLabel={tr('New conversation in {name}', {
+                                  name: group().name,
+                                })}
+                                tooltip={textTooltip(() =>
+                                  tr('New conversation in {name}', { name: group().name }),
+                                )}
+                                disabled={props.switching()}
+                                onPress={() => {
+                                  const localWs = workspace();
+                                  if (localWs) {
+                                    inputAction(createWorkspace, {
+                                      workspace: localWs,
+                                      origin: props.selected(),
+                                      label: group().project?.path ?? group().name,
+                                    })();
+                                    return;
+                                  }
+                                  const remoteCheckout = connectedCheckouts()[0];
+                                  if (remoteCheckout) {
+                                    props.fleet?.newConversationOn(
+                                      remoteCheckout.rootId,
+                                      remoteCheckout,
+                                    );
+                                  }
+                                }}
+                                style={{
+                                  ...sidebarActionStyle(),
+                                  opacity: showCreateAction() ? 1 : 0,
+                                  transitionProperty: 'opacity',
+                                  transitionDuration: reduceMotion() ? 0 : 120,
+                                  transitionTimingFunction: 'ease-out',
                                 }}
                                 surface="subtle"
                                 focusStyle={quietFocusStyle()}
                                 disabledStyle={controlDisabledStyle}
                               >
-                                <Icon name="plus" color={C.accent} />
-                                <Text style={{ color: C.accent }}>
-                                  {addingProject() ? tr('Adding project…') : tr('Add project…')}
-                                </Text>
+                                <Icon name="squarePen" size={14} color={C.muted} />
                               </Button>
-                            </View>
-                          );
-                        }
-                        const initial = scopesById().get(key());
-                        if (!initial) return <View />;
-                        const scope = () => scopesById().get(key()) ?? initial;
-                        const project = () =>
-                          browser.projects().find((project) => project.reference.id === key());
-                        return (
-                          <View
-                            style={{
-                              flexDirection: 'row',
-                              height: compact() ? 32 : 48,
-                              paddingVertical: compact() ? 0 : 2,
-                            }}
+                            }
                           >
+                            <Menu
+                              offset={4}
+                              margin={8}
+                              align="end"
+                              popupStyle={floatingStyle()}
+                              onOpenChange={({ open: menuOpen }) => createMenuOpen.set(menuOpen)}
+                              trigger={
+                                <Button
+                                  accessibilityLabel={tr('New conversation in {name}', {
+                                    name: group().name,
+                                  })}
+                                  tooltip={textTooltip(() =>
+                                    tr('New conversation in {name}', { name: group().name }),
+                                  )}
+                                  disabled={props.switching()}
+                                  style={{
+                                    ...sidebarActionStyle(),
+                                    opacity: showCreateAction() ? 1 : 0,
+                                    transitionProperty: 'opacity',
+                                    transitionDuration: reduceMotion() ? 0 : 120,
+                                    transitionTimingFunction: 'ease-out',
+                                  }}
+                                  surface="subtle"
+                                  focusStyle={quietFocusStyle()}
+                                  disabledStyle={controlDisabledStyle}
+                                >
+                                  <Icon name="squarePen" size={14} color={C.muted} />
+                                </Button>
+                              }
+                            >
+                              <Each
+                                of={connectedCheckouts()}
+                                key={(item) => `${item.rootId}:${item.path}`}
+                              >
+                                {(checkout) => {
+                                  const root = () =>
+                                    props.fleet
+                                      ?.roots()
+                                      .find((r) => r.rootId === checkout().rootId);
+                                  const label = () => {
+                                    const base =
+                                      root()?.kind === 'local'
+                                        ? tr('This computer')
+                                        : (root()?.name ?? checkout().rootId);
+                                    const sameRootCount = connectedCheckouts().filter(
+                                      (c) => c.rootId === checkout().rootId,
+                                    ).length;
+                                    if (sameRootCount <= 1) return base;
+                                    const segments = checkout().path.split(/[\\/]/).filter(Boolean);
+                                    const tail = segments.slice(-2).join('/') || checkout().path;
+                                    return `${base} · ${tail}`;
+                                  };
+                                  return (
+                                    <MenuItem
+                                      onSelect={() => {
+                                        if (
+                                          checkout().rootId === props.fleet?.localRootId &&
+                                          workspace()
+                                        ) {
+                                          inputAction(createWorkspace, {
+                                            workspace: workspace()!,
+                                            origin: props.selected(),
+                                            label: group().project?.path ?? group().name,
+                                          })();
+                                        } else {
+                                          props.fleet?.newConversationOn(
+                                            checkout().rootId,
+                                            checkout(),
+                                          );
+                                        }
+                                      }}
+                                      style={menuRowStyle()}
+                                      hoverStyle={menuRowHoverStyle()}
+                                    >
+                                      <Icon
+                                        name={
+                                          root()?.kind === 'wsl'
+                                            ? 'terminal'
+                                            : root()?.kind === 'remote'
+                                              ? 'globe'
+                                              : 'app'
+                                        }
+                                        size={14}
+                                        color={C.secondary}
+                                      />
+                                      <Text style={{ fontSize: fontSizes.body, color: C.text }}>
+                                        {label()}
+                                      </Text>
+                                    </MenuItem>
+                                  );
+                                }}
+                              </Each>
+                            </Menu>
+                          </If>
+                        </If>
+                      </View>
+                    );
+                    if (pinned) return row;
+                    return (
+                      <ContextMenu
+                        disabled={
+                          !hasMenu() ||
+                          props.switching() ||
+                          (!group().remoteOnly && props.connectionLost()) ||
+                          Boolean(props.projectActionBusy?.())
+                        }
+                        offset={4}
+                        margin={8}
+                        popupStyle={floatingStyle()}
+                        trigger={row}
+                      >
+                        <ProjectMenuItems
+                          name={group().name}
+                          canCreate={canCreate()}
+                          canMarkRead={canMarkRead()}
+                          markReadDisabled={
+                            isMarkingRead() || (groupUnread().length > 0 && props.connectionLost())
+                          }
+                          canRename={canRename()}
+                          canRemove={canRemove()}
+                          removeConfirms={
+                            group().sessions.length > 0 ||
+                            browser.hasMore() ||
+                            group().project === null
+                          }
+                          onCreate={() => {
+                            const target = workspace();
+                            if (target) {
+                              createWorkspace({
+                                workspace: target,
+                                origin: props.selected(),
+                                label: group().project?.path ?? group().name,
+                              });
+                              return;
+                            }
+                            const remoteCheckout = connectedCheckouts()[0];
+                            if (remoteCheckout) {
+                              props.fleet?.newConversationOn(remoteCheckout.rootId, remoteCheckout);
+                            }
+                          }}
+                          onImport={
+                            props.importConversation
+                              ? () => {
+                                  const targetWorkspace = workspace();
+                                  const projectPath =
+                                    group().project?.path ??
+                                    connectedCheckouts()[0]?.path ??
+                                    (targetWorkspace?.kind === 'directory'
+                                      ? targetWorkspace.path
+                                      : undefined);
+                                  const rootId = group().remoteOnly
+                                    ? connectedCheckouts()[0]?.rootId
+                                    : undefined;
+                                  props.importConversation?.({
+                                    cwd: projectPath,
+                                    workspacePath: projectPath,
+                                    rootId,
+                                  });
+                                }
+                              : undefined
+                          }
+                          onMarkRead={() => {
+                            const localTargets = groupUnread();
+                            const remoteTargets = groupRemoteUnread();
+                            if (localTargets.length > 0) props.markSessionsRead?.(localTargets);
+                            if (remoteTargets.length > 0) {
+                              void props.fleet?.markReadTargets?.(remoteTargets);
+                            }
+                          }}
+                          onRename={() => {
+                            const project = group().project;
+                            if (project && !project.archived) props.renameProject?.(project);
+                          }}
+                          onRemove={() => {
+                            const target = removeTarget();
+                            if (target) props.removeProject?.(target);
+                          }}
+                        />
+                      </ContextMenu>
+                    );
+                  };
+                  return (
+                    <View
+                      style={
+                        platform.idiom !== 'terminal' && key().startsWith('group:')
+                          ? { backgroundColor: C.chrome }
+                          : undefined
+                      }
+                    >
+                      <If when={rowKind() === 'gap'}>
+                        <View style={{ height: sidebarGroupGap, pointerEvents: 'none' }} />
+                      </If>
+                      <If when={rowKind() === 'scope-add'}>
+                        {(() => (
+                          <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
                             <Button
-                              disabled={!scopesById().has(key())}
-                              onPress={inputAction(chooseScope, scope().scope)}
+                              accessibilityLabel={tr('Add project')}
+                              disabled={
+                                !props.addProject ||
+                                addingProject() ||
+                                Boolean(props.projectActionBusy?.()) ||
+                                props.connectionLost()
+                              }
+                              onPress={
+                                props.addProject ? inputAction(props.addProject, null) : undefined
+                              }
                               style={{
                                 flex: 1,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 8,
                                 paddingHorizontal: 8,
-                                justifyContent: 'center',
-                                borderRadius: radius(CONTROL_RADIUS),
+                                borderRadius: 0,
                               }}
                               surface="subtle"
                               focusStyle={quietFocusStyle()}
+                              disabledStyle={controlDisabledStyle}
                             >
-                              <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>
-                                {scope()?.title}
-                              </Text>
-                              <Text style={[{ color: C.muted }, { numberOfLines: 1 }]}>
-                                {scope()?.detail}
+                              <Icon name="plus" color={C.accent} />
+                              <Text style={{ color: C.accent }}>
+                                {addingProject() ? tr('Adding project…') : tr('Add project…')}
                               </Text>
                             </Button>
-                            <If when={project()}>
-                              <Button
-                                accessibilityLabel={tr('New conversation in {name}', {
-                                  name: project()?.name ?? '',
-                                })}
-                                disabled={
-                                  props.switching() || !project()?.available || !project()?.path
-                                }
-                                onPress={
-                                  project()?.path
-                                    ? inputAction(createWorkspace, {
-                                        workspace: {
-                                          kind: 'project',
-                                          projectId: project()!.reference.id,
-                                          path: project()!.path!,
-                                        },
-                                        origin: props.selected(),
-                                        label: project()!.path ?? project()!.name,
-                                      })
-                                    : undefined
-                                }
-                              >
-                                <Text style={{ color: C.accentText }}> + </Text>
-                              </Button>
-                            </If>
                           </View>
-                        );
-                      }
-                      if (key() === 'empty:projects') {
-                        return (
+                        ))()}
+                      </If>
+                      <If when={rowKind() === 'scope-item'}>
+                        {(() => {
+                          const scope = () => scopesById().get(key());
+                          const project = () =>
+                            browser.projects().find((project) => project.reference.id === key());
+                          return (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                height: compact() ? 32 : 48,
+                                paddingVertical: compact() ? 0 : 2,
+                              }}
+                            >
+                              <Button
+                                disabled={!scope()}
+                                onPress={() => {
+                                  const current = scope();
+                                  if (current) chooseScope(current.scope);
+                                }}
+                                style={{
+                                  flex: 1,
+                                  paddingHorizontal: 8,
+                                  justifyContent: 'center',
+                                  borderRadius: radius(CONTROL_RADIUS),
+                                }}
+                                surface="subtle"
+                                focusStyle={quietFocusStyle()}
+                              >
+                                <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>
+                                  {scope()?.title}
+                                </Text>
+                                <Text style={[{ color: C.muted }, { numberOfLines: 1 }]}>
+                                  {scope()?.detail}
+                                </Text>
+                              </Button>
+                              <If when={project()}>
+                                <Button
+                                  accessibilityLabel={tr('New conversation in {name}', {
+                                    name: project()?.name ?? '',
+                                  })}
+                                  disabled={
+                                    props.switching() || !project()?.available || !project()?.path
+                                  }
+                                  onPress={
+                                    project()?.path
+                                      ? inputAction(createWorkspace, {
+                                          workspace: {
+                                            kind: 'project',
+                                            projectId: project()!.reference.id,
+                                            path: project()!.path!,
+                                          },
+                                          origin: props.selected(),
+                                          label: project()!.path ?? project()!.name,
+                                        })
+                                      : undefined
+                                  }
+                                >
+                                  <Text style={{ color: C.accentText }}> + </Text>
+                                </Button>
+                              </If>
+                            </View>
+                          );
+                        })()}
+                      </If>
+                      <If when={rowKind() === 'empty-projects'}>
+                        {(() => (
                           <View
                             style={{
                               height: navigationRowHeight(),
@@ -2514,57 +3172,58 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               {tr('No projects yet.')}
                             </Text>
                           </View>
-                        );
-                      }
-                      if (key() === 'section:groups') {
-                        const unpinHovered = () => isDropTargetHovered('drop:groups');
-                        return (
-                          <View
-                            ref={sessionDrop.registerTarget(
-                              'drop:groups',
-                              { kind: 'unpin' },
-                              { label: tr('Unpin'), priority: 10, clip: 'list' },
-                            )}
-                            style={{
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              height: navigationRowHeight(),
-                              marginTop: key() === rowIds()[0] ? 0 : 8,
-                              borderRadius: radius(CONTROL_RADIUS),
-                              ...groupDropStyle(unpinHovered()),
-                            }}
-                          >
-                            <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
-                              <Text
-                                role="header"
-                                style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
-                              >
-                                {tr('Groups')}
-                              </Text>
-                            </View>
-                            <Button
-                              accessibilityLabel={tr('New group')}
-                              tooltip={textTooltip(() => tr('New group'))}
-                              disabled={!canCreateGroup() || groupBusy()}
-                              onPress={() =>
-                                groupDialog.set({
-                                  kind: 'create',
-                                  targetRootId: createTargetRootId(),
-                                })
-                              }
-                              style={sidebarActionStyle()}
-                              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-                              activeStyle={{ backgroundColor: stateLayer('press') }}
-                              focusStyle={quietFocusStyle()}
-                              disabledStyle={controlDisabledStyle}
+                        ))()}
+                      </If>
+                      <If when={rowKind() === 'section-groups'}>
+                        {(() => {
+                          const unpinHovered = () => isDropTargetHovered('drop:groups');
+                          return (
+                            <View
+                              ref={sessionDrop.registerTarget(
+                                'drop:groups',
+                                { kind: 'unpin' },
+                                { label: tr('Unpin'), priority: 10, clip: 'list' },
+                              )}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                height: navigationRowHeight(),
+                                borderRadius: radius(CONTROL_RADIUS),
+                                ...groupDropStyle(unpinHovered()),
+                              }}
                             >
-                              <Icon name="plus" size={14} color={C.muted} />
-                            </Button>
-                          </View>
-                        );
-                      }
-                      if (key() === 'empty:groups') {
-                        return (
+                              <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
+                                <Text
+                                  role="header"
+                                  style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
+                                >
+                                  {tr('Groups')}
+                                </Text>
+                              </View>
+                              <Button
+                                accessibilityLabel={tr('New group')}
+                                tooltip={textTooltip(() => tr('New group'))}
+                                disabled={!canCreateGroup() || groupBusy()}
+                                onPress={() =>
+                                  groupDialog.set({
+                                    kind: 'create',
+                                    targetRootId: createTargetRootId(),
+                                  })
+                                }
+                                style={sidebarActionStyle()}
+                                hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                                activeStyle={{ backgroundColor: stateLayer('press') }}
+                                focusStyle={quietFocusStyle()}
+                                disabledStyle={controlDisabledStyle}
+                              >
+                                <Icon name="plus" size={14} color={C.muted} />
+                              </Button>
+                            </View>
+                          );
+                        })()}
+                      </If>
+                      <If when={rowKind() === 'empty-groups'}>
+                        {(() => (
                           <View
                             style={{
                               height: navigationRowHeight(),
@@ -2581,1559 +3240,1043 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               {tr('No groups yet.')}
                             </Text>
                           </View>
-                        );
-                      }
-                      if (key().startsWith('show-more:')) {
-                        const groupKey = key().slice('show-more:'.length);
-                        const open = () => expanded().has(groupKey);
-                        const hiddenCount = () => {
-                          const group = groupsById().get(groupKey);
-                          if (!group) return 0;
-                          const all = group.sessions;
-                          return Math.max(
-                            0,
-                            all.length -
-                              withinLimit(group, all, projectSessionLimit(group), unreadIds())
-                                .length,
-                          );
-                        };
-                        return (
-                          <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
-                            <Button
+                        ))()}
+                      </If>
+                      <If when={rowKind() === 'show-more'}>
+                        {(() => {
+                          const groupKey = () => key().slice('show-more:'.length);
+                          const open = () => expanded().has(groupKey());
+                          const hiddenCount = () => {
+                            const group = groupsById().get(groupKey());
+                            return group ? foldedSessions(group).hidden : 0;
+                          };
+                          return (
+                            <SidebarFoldRow
+                              open={open()}
+                              toggle={() => toggleProjectSessions(groupKey())}
                               accessibilityLabel={tr(
                                 open()
                                   ? 'Show fewer conversations in {name}'
                                   : 'Show more conversations in {name}',
-                                { name: groupsById().get(groupKey)?.name ?? '' },
+                                { name: groupsById().get(groupKey())?.name ?? '' },
                               )}
-                              onPress={inputAction(toggleProjectSessions, groupKey)}
-                              style={{
-                                flex: 1,
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: 8,
-                                paddingStart:
-                                  showProjectsSection() || groupKey.startsWith('custom:')
-                                    ? 8 + projectIndent
-                                    : 8,
-                                paddingEnd: 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                              }}
-                              surface="subtle"
-                              focusStyle={quietFocusStyle()}
-                            >
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                                {open()
-                                  ? tr('Show fewer project conversations')
-                                  : tr('Show {count} more conversations', { count: hiddenCount() })}
-                              </Text>
-                              <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
-                            </Button>
-                          </View>
-                        );
-                      }
-                      const groupKey = key().startsWith('group:')
-                        ? key().slice('group:'.length)
-                        : '';
-                      const initialGroup = groupsById().get(groupKey);
-                      if (initialGroup) {
-                        const group = () => groupsById().get(groupKey) ?? initialGroup;
-                        if (initialGroup.key.startsWith('time:')) {
-                          const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
-                          return (
-                            <View
-                              ref={sessionDrop.registerTarget(
-                                `drop:${group().key}`,
-                                { kind: 'unpin' },
-                                { label: tr('Unpin'), priority: 10, clip: 'list' },
-                              )}
-                              style={{
-                                height: navigationRowHeight(),
-                                justifyContent: 'center',
-                                paddingHorizontal: 8,
-                                marginTop: key() === rowIds()[0] ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(unpinHovered()),
-                              }}
-                            >
-                              <Text
-                                role="header"
-                                style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
-                              >
-                                {group().name}
-                              </Text>
-                            </View>
+                              label={
+                                open()
+                                  ? tr('Show less')
+                                  : tr('{count} more conversations', { count: hiddenCount() })
+                              }
+                            />
                           );
-                        }
-                        if (initialGroup.key === 'ungrouped') {
-                          const ungroupedDropHovered = () => hoveredUngrouped();
-                          const open = () => !collapsed().has(group().key);
-                          const groupHasUnread = () =>
-                            group().sessions.some((id) => unreadIds().has(id));
-                          return (
-                            <View
-                              ref={sessionDrop.registerTarget(
-                                'drop:ungrouped',
-                                { kind: 'ungroup' },
-                                { label: tr('Ungrouped'), priority: 20, clip: 'list' },
-                              )}
-                              onLayout={() => sessionDrop.invalidate()}
-                              style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                height: navigationRowHeight(),
-                                marginTop: key() === rowIds()[0] ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(ungroupedDropHovered()),
-                              }}
-                            >
-                              <Button
-                                accessibilityLabel={tr(
-                                  open() ? 'Collapse {name}' : 'Expand {name}',
-                                  {
-                                    name: group().name,
-                                  },
-                                )}
-                                expanded={open()}
-                                onPress={inputAction(toggleGroup, group().key)}
+                        })()}
+                      </If>
+                      <If when={rowKind() === 'group-time'}>
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
+                            return (
+                              <View
+                                ref={bindDropTarget(() => ({
+                                  id: `drop:${group().key}`,
+                                  data: { kind: 'unpin' },
+                                  meta: { label: tr('Unpin'), priority: 10, clip: 'list' },
+                                }))}
                                 style={{
-                                  flex: 1,
-                                  minWidth: 0,
                                   height: navigationRowHeight(),
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 6,
+                                  justifyContent: 'center',
                                   paddingHorizontal: 8,
                                   borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(unpinHovered()),
                                 }}
-                                surface="subtle"
-                                focusStyle={quietFocusStyle()}
                               >
-                                <DisclosureChevron open={open()} size={12} color={C.muted} />
                                 <Text
                                   role="header"
-                                  style={[
-                                    sectionHeaderTextStyle(),
-                                    { flex: 1, minWidth: 0 },
-                                    { numberOfLines: 1 },
-                                  ]}
+                                  style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
                                 >
                                   {group().name}
                                 </Text>
-                                <If when={!open() && groupHasUnread()}>
-                                  <Icon name="unread" color={C.accentText} />
-                                </If>
-                              </Button>
-                            </View>
-                          );
-                        }
-                        if (initialGroup.customGroup) {
-                          const customGroupKey = initialGroup.key;
-                          const open = () => !collapsed().has(group().key);
-                          const afterGroupsSection = () =>
-                            rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
-                          const logicalUnreadTargets = () => {
-                            const logical = group().logicalGroup;
-                            const localCandidates = [
-                              ...unreadSummary().sessions,
-                              ...sessionsById().values(),
-                            ];
-                            if (!logical) {
-                              return {
-                                localSessions: hasLocalSurface()
-                                  ? projectUnreadSessions(group(), localCandidates)
-                                  : [],
-                                remoteTargets: remoteUnreadInGroup(group()),
-                              };
-                            }
-                            const fleet = props.fleet;
-                            if (!fleet) {
+                              </View>
+                            );
+                          }}
+                        </If>
+                      </If>
+                      <If when={rowKind() === 'group-ungrouped'}>
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const ungroupedDropHovered = () => hoveredUngrouped();
+                            const open = () => !collapsed().has(group().key);
+                            return (
+                              <View
+                                ref={sessionDrop.registerTarget(
+                                  'drop:ungrouped',
+                                  { kind: 'ungroup' },
+                                  { label: tr('Ungrouped'), priority: 20, clip: 'list' },
+                                )}
+                                onLayout={() => sessionDrop.invalidate()}
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  height: navigationRowHeight(),
+                                  borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(ungroupedDropHovered()),
+                                }}
+                              >
+                                <Button
+                                  accessibilityLabel={tr(
+                                    open() ? 'Collapse {name}' : 'Expand {name}',
+                                    {
+                                      name: group().name,
+                                    },
+                                  )}
+                                  expanded={open()}
+                                  onPress={inputAction(toggleGroup, group().key)}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: navigationRowHeight(),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    paddingHorizontal: 8,
+                                    borderRadius: radius(CONTROL_RADIUS),
+                                  }}
+                                  surface="subtle"
+                                  focusStyle={quietFocusStyle()}
+                                >
+                                  <Text
+                                    role="header"
+                                    style={[
+                                      sectionHeaderTextStyle(),
+                                      { flexShrink: 1, minWidth: 0 },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {group().name}
+                                  </Text>
+                                  <If when={!open()}>
+                                    <Icon name="right" size={12} color={C.muted} />
+                                  </If>
+                                  <If when={!open() ? foldedKind(group()) : null}>
+                                    {(kind) => (
+                                      <SidebarStatusMark
+                                        kind={kind}
+                                        visible={browserVisible}
+                                        size={14}
+                                      />
+                                    )}
+                                  </If>
+                                </Button>
+                              </View>
+                            );
+                          }}
+                        </If>
+                      </If>
+                      <If when={rowKind() === 'group-custom'}>
+                        <If when={currentGroup()} else={<View />}>
+                          {(group) => {
+                            const customGroupKey = () => group().key;
+                            const open = () => !collapsed().has(group().key);
+                            const logicalUnreadTargets = () => {
+                              const logical = group().logicalGroup;
+                              const localCandidates = [
+                                ...unreadSummary().sessions,
+                                ...sessionsById().values(),
+                              ];
+                              if (!logical) {
+                                return {
+                                  localSessions: hasLocalSurface()
+                                    ? projectUnreadSessions(group(), localCandidates)
+                                    : [],
+                                  remoteTargets: remoteUnreadInGroup(group()),
+                                };
+                              }
+                              const fleet = props.fleet;
+                              if (!fleet) {
+                                return collectLogicalGroupUnreadTargets({
+                                  logicalGroup: logical,
+                                  localRootId: '',
+                                  localCandidates,
+                                  remoteCandidates: [],
+                                  isRootConnected: () => false,
+                                });
+                              }
+                              const activeRootId = fleet.activeRootId();
+                              const webActiveRows =
+                                fleet.localRootId === null && activeRootId
+                                  ? localCandidates.map((session) => ({
+                                      ref: {
+                                        rootId: activeRootId,
+                                        sessionId: session.id,
+                                        kind: 'agent' as const,
+                                      },
+                                      session,
+                                    }))
+                                  : [];
                               return collectLogicalGroupUnreadTargets({
                                 logicalGroup: logical,
-                                localRootId: '',
+                                localRootId: fleet.localRootId,
                                 localCandidates,
-                                remoteCandidates: [],
-                                isRootConnected: () => false,
+                                remoteCandidates: [
+                                  ...fleet.catalog.unreadSessions(),
+                                  ...fleet.catalog.merged().rows,
+                                  ...fleet.catalog.groupedRows(),
+                                  ...webActiveRows,
+                                ],
+                                isRootConnected: isFleetRootConnected,
                               });
-                            }
-                            const activeRootId = fleet.activeRootId();
-                            const webActiveRows =
-                              fleet.localRootId === null && activeRootId
-                                ? localCandidates.map((session) => ({
-                                    ref: {
-                                      rootId: activeRootId,
-                                      sessionId: session.id,
-                                      kind: 'agent' as const,
+                            };
+                            const groupUnread = () => logicalUnreadTargets().localSessions;
+                            const groupRemoteUnread = (): FleetMarkReadTarget[] =>
+                              logicalUnreadTargets().remoteTargets;
+                            const canMarkRead = () =>
+                              (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
+                              (Boolean(props.fleet?.markReadTargets) &&
+                                groupRemoteUnread().length > 0);
+                            const customDropHovered = () =>
+                              hoveredCustomGroupKey() === customGroupKey();
+                            const currentLogicalGroup = (): LogicalSessionGroup | null =>
+                              group().logicalGroup ?? null;
+                            const hasOnlineBacking = () => {
+                              const logical = currentLogicalGroup();
+                              if (!logical) return false;
+                              return logical.backing.some((entry) =>
+                                isGroupTargetRootOnline(entry.rootId),
+                              );
+                            };
+                            const row = (
+                              <View
+                                ref={bindDropTarget(() => ({
+                                  id: `drop:custom:${customGroupKey()}`,
+                                  data: { kind: 'group', groupKey: customGroupKey() },
+                                  meta: { label: group().name, priority: 20, clip: 'list' },
+                                }))}
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  height: navigationRowHeight(),
+                                  borderRadius: radius(CONTROL_RADIUS),
+                                  ...groupDropStyle(customDropHovered()),
+                                }}
+                              >
+                                <Button
+                                  accessibilityLabel={tr(
+                                    open() ? 'Collapse {name}' : 'Expand {name}',
+                                    {
+                                      name: group().name,
                                     },
-                                    session,
-                                  }))
-                                : [];
-                            return collectLogicalGroupUnreadTargets({
-                              logicalGroup: logical,
-                              localRootId: fleet.localRootId,
-                              localCandidates,
-                              remoteCandidates: [
-                                ...fleet.catalog.unreadSessions(),
-                                ...fleet.catalog.merged().rows,
-                                ...fleet.catalog.groupedRows(),
-                                ...webActiveRows,
-                              ],
-                              isRootConnected: isFleetRootConnected,
+                                  )}
+                                  expanded={open()}
+                                  onPress={inputAction(toggleGroup, group().key)}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: navigationRowHeight(),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    paddingHorizontal: 8,
+                                    borderRadius: radius(CONTROL_RADIUS),
+                                  }}
+                                  surface="subtle"
+                                  focusStyle={quietFocusStyle()}
+                                >
+                                  <GroupFolder open={open()} color={liveColor(group())} />
+                                  <Text
+                                    style={[
+                                      {
+                                        ...sidebarLabelStyle,
+                                        fontWeight: fontWeights.medium,
+                                        color: C.text,
+                                        flex: 1,
+                                        minWidth: 0,
+                                      },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {group().name}
+                                  </Text>
+                                  <If when={!open() ? foldedKind(group()) : null}>
+                                    {(kind) => (
+                                      <SidebarStatusMark
+                                        kind={kind}
+                                        color={() => groupColor(group().key)}
+                                        visible={browserVisible}
+                                        size={14}
+                                      />
+                                    )}
+                                  </If>
+                                </Button>
+                              </View>
+                            );
+                            return (
+                              <ContextMenu
+                                disabled={
+                                  props.switching() ||
+                                  groupBusy() ||
+                                  (!hasOnlineBacking() && !canMarkRead())
+                                }
+                                offset={4}
+                                margin={8}
+                                popupStyle={floatingStyle()}
+                                trigger={row}
+                              >
+                                <SessionGroupMenuItems
+                                  name={group().name}
+                                  canMarkRead={canMarkRead()}
+                                  markReadDisabled={
+                                    isMarkingRead() ||
+                                    (groupUnread().length > 0 && props.connectionLost())
+                                  }
+                                  renameDisabled={!hasOnlineBacking()}
+                                  deleteDisabled={!hasOnlineBacking()}
+                                  onMarkRead={() => {
+                                    const localTargets = groupUnread();
+                                    const remoteTargets = groupRemoteUnread();
+                                    if (localTargets.length > 0)
+                                      props.markSessionsRead?.(localTargets);
+                                    if (remoteTargets.length > 0) {
+                                      void props.fleet?.markReadTargets?.(remoteTargets);
+                                    }
+                                  }}
+                                  onRename={() => {
+                                    const target = currentLogicalGroup();
+                                    if (target) groupDialog.set({ kind: 'rename', group: target });
+                                  }}
+                                  onDelete={() => {
+                                    const target = currentLogicalGroup();
+                                    if (!target) return;
+                                    groupDialog.set({ kind: 'delete', group: target });
+                                  }}
+                                />
+                              </ContextMenu>
+                            );
+                          }}
+                        </If>
+                      </If>
+                      <If when={rowKind() === 'group-pinned'}>
+                        <RegularGroupRow pinned={true} />
+                      </If>
+                      <If when={rowKind() === 'group-project'}>
+                        <RegularGroupRow pinned={false} />
+                      </If>
+                      <If when={rowKind() === 'session'}>
+                        {(() => {
+                          const entry = () => entriesByKey().get(key());
+                          const localSession = () => sessionsById().get(key());
+                          const session = () => entry()?.session ?? localSession();
+                          const isRemote = () => Boolean(entry() && !entry()!.isLocal);
+                          const isMirrored = () => Boolean(entry()?.mirrored);
+                          const canActRemote = () =>
+                            isRemote() &&
+                            !isMirrored() &&
+                            isFleetRootConnected(entry()!.ref.rootId);
+                          const showActions = (target: {
+                            session: SessionActionTarget;
+                            origin: string | null;
+                            action: SessionMenuAction;
+                          }) => {
+                            if (target.session.id === key()) openActions(target);
+                          };
+                          // On the desktop the More button sits inside the row and shows on
+                          // the selected row, while the pointer is on the row, while keyboard
+                          // focus is inside the row, or while its menu is open.
+                          const hovered = signal(false);
+                          const focusedWithin = signal(false);
+                          const menuOpen = signal(false);
+                          effect(() => {
+                            key();
+                            hovered.set(false);
+                            focusedWithin.set(false);
+                            menuOpen.set(false);
+                          });
+                          const remoteGroupId = () => {
+                            const remoteEntry = entry();
+                            if (!remoteEntry || remoteEntry.isLocal) return null;
+                            return (
+                              remoteEntry.session.groupId ??
+                              (props.fleet?.localRootId === null &&
+                              remoteEntry.ref.rootId === props.fleet.activeRootId()
+                                ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
+                                : null)
+                            );
+                          };
+                          const canMarkRowRead = () => {
+                            if (isRemote()) {
+                              const remoteEntry = entry();
+                              return Boolean(
+                                remoteEntry &&
+                                  props.fleet?.markReadTargets &&
+                                  canActRemote() &&
+                                  remoteEntry.session.hasUnread &&
+                                  !remoteEntry.session.archived &&
+                                  remoteEntry.session.tailMessageId,
+                              );
+                            }
+                            const current = localSession();
+                            return Boolean(
+                              current &&
+                                props.markSessionsRead &&
+                                current.hasUnread &&
+                                !current.archived &&
+                                current.tailMessageId,
+                            );
+                          };
+                          const markRowRead = () => {
+                            if (isRemote()) {
+                              const remoteEntry = entry();
+                              if (!remoteEntry) return;
+                              void props.fleet?.markReadTargets?.([
+                                {
+                                  kind: 'session',
+                                  rootId: remoteEntry.ref.rootId,
+                                  sessionId: remoteEntry.ref.sessionId,
+                                },
+                              ]);
+                              return;
+                            }
+                            const current = localSession();
+                            if (current) props.markSessionsRead?.([current]);
+                          };
+                          const canMoveRowToGroup = () => {
+                            if (isRemote()) {
+                              const remoteEntry = entry();
+                              return Boolean(
+                                remoteEntry &&
+                                  platform.idiom !== 'terminal' &&
+                                  canActRemote() &&
+                                  remoteEntry.session.kind === 'agent' &&
+                                  !remoteEntry.session.archived &&
+                                  !nestedRows().has(key()),
+                              );
+                            }
+                            const current = localSession();
+                            return Boolean(
+                              current &&
+                                platform.idiom !== 'terminal' &&
+                                !current.archived &&
+                                !nestedRows().has(key()),
+                            );
+                          };
+                          const moveRowToGroup = () => {
+                            if (isRemote()) {
+                              const remoteEntry = entry();
+                              if (!remoteEntry) return;
+                              groupDialog.set({
+                                kind: 'move',
+                                targetRootId: remoteEntry.ref.rootId,
+                                sessionId: remoteEntry.ref.sessionId,
+                                currentGroupId: remoteGroupId(),
+                              });
+                              return;
+                            }
+                            const current = localSession();
+                            if (!current) return;
+                            groupDialog.set({
+                              kind: 'move',
+                              targetRootId: entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
+                              sessionId: current.id,
+                              currentGroupId: current.groupId ?? null,
                             });
                           };
-                          const groupUnread = () => logicalUnreadTargets().localSessions;
-                          const groupRemoteUnread = (): FleetMarkReadTarget[] =>
-                            logicalUnreadTargets().remoteTargets;
-                          const groupHasUnread = () =>
-                            group().sessions.some((id) => unreadIds().has(id));
-                          const canMarkRead = () =>
-                            (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
-                            (Boolean(props.fleet?.markReadTargets) &&
-                              groupRemoteUnread().length > 0);
-                          const customDropHovered = () =>
-                            hoveredCustomGroupKey() === customGroupKey;
-                          const currentLogicalGroup = (): LogicalSessionGroup | null =>
-                            group().logicalGroup ?? null;
-                          const hasOnlineBacking = () => {
-                            const logical = currentLogicalGroup();
-                            if (!logical) return false;
-                            return logical.backing.some((entry) =>
-                              isGroupTargetRootOnline(entry.rootId),
+                          const canRemoveRowFromGroup = () => {
+                            if (isRemote()) return canMoveRowToGroup() && Boolean(remoteGroupId());
+                            const current = localSession();
+                            return Boolean(current && canMoveRowToGroup() && current.groupId);
+                          };
+                          const removeRowFromGroup = () => {
+                            const currentEntry = entry();
+                            if (currentEntry)
+                              runEntryGroupAssignment(currentEntry, null, null, false);
+                          };
+                          const managed = () => {
+                            const ref = entry()?.ref;
+                            return ref && work?.managed(ref);
+                          };
+                          const handToBaka = () => {
+                            const row = entry();
+                            if (!row || row.session.kind !== 'agent' || row.session.archived)
+                              return undefined;
+                            const { sessionId, rootId } = row.ref;
+                            if (!work?.canManageTasks() || !work.online(rootId) || row.mirrored)
+                              return undefined;
+                            if (managed()) {
+                              const item = work.itemFor(row.ref);
+                              if (!item || !canHandOff(item, work.online)) return undefined;
+                              const direct = item.mode === 'direct';
+                              return {
+                                label: handoffLabel(work, item),
+                                select: () => work.setMode(item, direct ? 'delegated' : 'direct'),
+                              };
+                            }
+                            const bakaId = row.isLocal
+                              ? props.bakaSession?.()
+                              : props.fleet?.catalog.bakaStates().get(rootId)?.sessionId;
+                            if (sessionId === bakaId) return undefined;
+                            return {
+                              label: tr('Hand to {name}', { name: bakaName() }),
+                              select: () => work.adopt(row.ref),
+                            };
+                          };
+                          const selectMenuAction = (action: SessionMenuAction) => {
+                            if (isRemote()) {
+                              const remoteEntry = entry();
+                              if (remoteEntry) openRemoteSessionAction(remoteEntry, action);
+                              return;
+                            }
+                            const current = localSession();
+                            if (!current) return;
+                            showActions({
+                              session: sessionActionTarget(current),
+                              origin: props.selected(),
+                              action,
+                            });
+                          };
+                          // Keep <SessionMenuItems> mounted across catalog updates so open
+                          // Menu / ContextMenu items never lose their NodeIds mid-click.
+                          const menuItems = () => (
+                            <SessionMenuItems
+                              session={(() => {
+                                const current = session();
+                                return current ? sessionActionTarget(current) : undefined;
+                              })()}
+                              childrenAvailable={!isRemote()}
+                              besideAvailable={
+                                !isRemote() &&
+                                Boolean(
+                                  props.canOpenBeside?.() &&
+                                    key() !== props.selected() &&
+                                    !props.beside?.().includes(key()),
+                                )
+                              }
+                              handoff={handToBaka()}
+                              onMarkRead={canMarkRowRead() ? markRowRead : undefined}
+                              markReadDisabled={
+                                isRemote()
+                                  ? isMarkingRead()
+                                  : props.connectionLost() || isMarkingRead()
+                              }
+                              onMoveToGroup={canMoveRowToGroup() ? moveRowToGroup : undefined}
+                              onRemoveFromGroup={
+                                canRemoveRowFromGroup() ? removeRowFromGroup : undefined
+                              }
+                              groupActionDisabled={
+                                isRemote() ? groupBusy() : props.connectionLost() || groupBusy()
+                              }
+                              select={selectMenuAction}
+                            />
+                          );
+                          // Title of the conversation that created this one, including when the
+                          // immediate parent is an unpinned intermediate session outside the current page.
+                          const creatorTitle = () => {
+                            const current = localSession();
+                            if (!current?.parentSessionId || nestedRows().has(key())) return '';
+                            const listed = sessionsById().get(current.parentSessionId);
+                            if (listed) return listed.title || tr('Untitled conversation');
+                            if (current.parentTitle !== undefined) {
+                              return current.parentTitle || tr('Untitled conversation');
+                            }
+                            return '';
+                          };
+                          const isBubble = () =>
+                            platform.idiom !== 'terminal' && nestedRows().has(key());
+                          const nested = () =>
+                            platform.idiom !== 'terminal' && nestedRows().has(key());
+                          const enclosingGroup = () => sessionGroupById().get(key());
+                          const inProjectsGroup = () =>
+                            showProjectsSection() && !pinnedRows().has(key());
+                          const subtitleTokens = () => {
+                            const current = session();
+                            if (!current || isBubble() || platform.idiom === 'terminal') return [];
+                            const parentLabel =
+                              current.homeRoomTitle || (current.pinned ? creatorTitle() : '');
+                            const pinnedFrom = parentLabel
+                              ? tr('From {title}', { title: parentLabel })
+                              : '';
+                            return buildSessionSubtitle({
+                              root: entry()?.root ?? null,
+                              hasMultipleComputers: hasMultipleComputers(),
+                              hasLocalRoot: hasLocalRoot(),
+                              inProject: inProjectsGroup(),
+                              projectHeaderShowsComputer: Boolean(
+                                inProjectsGroup() && enclosingGroup()?.headerComputer,
+                              ),
+                              projectLabel:
+                                entry()?.projectLabel || localWorkspaceLabel(current.workspace),
+                              pinnedFromLabel: pinnedFrom || undefined,
+                              mirrored: isMirrored(),
+                            });
+                          };
+                          const isTwoLine = () =>
+                            platform.idiom !== 'terminal' &&
+                            !isBubble() &&
+                            subtitleTokens().length > 0;
+                          const itemHeight = () =>
+                            isTwoLine() ? (compact() ? 46 : 52) : rowHeight();
+                          const canOpenMenu = () =>
+                            isRemote() ? canActRemote() : Boolean(session());
+                          const actionsShown = () =>
+                            canOpenMenu() &&
+                            (platform.idiom === 'terminal' ||
+                              hovered() ||
+                              focusedWithin() ||
+                              menuOpen() ||
+                              highlightedId() === key() ||
+                              actions()?.session.id === key() ||
+                              (isRemote() &&
+                                remoteActions()?.ref.rootId === entry()?.ref.rootId &&
+                                remoteActions()?.session.id === entry()?.ref.sessionId));
+                          const current = () => highlightedId() === key();
+                          const kind = () => sessionKind(key());
+                          const needsReading = () => kind() === 'blocked' || kind() === 'unread';
+                          const quiet = () => {
+                            const updated = session()?.updatedAt;
+                            return (
+                              kind() === null &&
+                              updated !== undefined &&
+                              Date.now() - updated > QUIET_AFTER_MS
                             );
+                          };
+                          const branch = () => {
+                            const current = session();
+                            return current ? branchCaption(current) : '';
+                          };
+                          const details = () => {
+                            const current = session();
+                            if (!current) return undefined;
+                            const parentLabel = creatorTitle();
+                            const about = isMirrored()
+                              ? tr('Offline mirror · Read only')
+                              : managed()
+                                ? tr('Managed by {name}', { name: bakaName() })
+                                : parentLabel
+                                  ? tr('From {title}', { title: parentLabel })
+                                  : branch();
+                            const when = formatSidebarRelativeTime(
+                              current.updatedAt,
+                              Date.now(),
+                              tr('now'),
+                            );
+                            return [
+                              current.title || tr('Untitled conversation'),
+                              [about, when].filter(Boolean).join(' · '),
+                            ]
+                              .filter(Boolean)
+                              .join('\n');
                           };
                           const row = (
                             <View
-                              ref={sessionDrop.registerTarget(
-                                `drop:custom:${customGroupKey}`,
-                                { kind: 'group', groupKey: customGroupKey },
-                                { label: initialGroup.name, priority: 20, clip: 'list' },
+                              ref={bindDropTarget(() =>
+                                isRemote() && !canActRemote()
+                                  ? null
+                                  : {
+                                      id: `drop:row:${key()}`,
+                                      data: { kind: 'row', sessionId: key() },
+                                      meta: { priority: 15, clip: 'list' },
+                                    },
                               )}
                               style={{
                                 flexDirection: 'row',
-                                alignItems: 'center',
-                                height: navigationRowHeight(),
-                                marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                                ...groupDropStyle(customDropHovered()),
+                                height: itemHeight(),
+                                paddingVertical: isTwoLine() && !compact() ? 2 : 0,
+                                // Under the conversation that created it.
+                                paddingStart: nested() ? nestInset : 0,
                               }}
                             >
-                              <Button
-                                accessibilityLabel={tr(
-                                  open() ? 'Collapse {name}' : 'Expand {name}',
-                                  {
-                                    name: group().name,
-                                  },
-                                )}
-                                expanded={open()}
-                                onPress={inputAction(toggleGroup, group().key)}
+                              <View
+                                onMouseEnter={() => hovered.set(true)}
+                                onMouseLeave={() => hovered.set(false)}
+                                onFocusIn={() => focusedWithin.set(true)}
+                                onFocusOut={() => focusedWithin.set(false)}
                                 style={{
                                   flex: 1,
                                   minWidth: 0,
-                                  height: navigationRowHeight(),
                                   flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                  paddingHorizontal: 8,
                                   borderRadius: radius(CONTROL_RADIUS),
+                                  ...(platform.idiom === 'terminal'
+                                    ? {}
+                                    : current()
+                                      ? sidebarSelectedRowStyle()
+                                      : {
+                                          backgroundColor:
+                                            !roomActive() && props.beside?.().includes(key())
+                                              ? stateLayer('selected')
+                                              : hovered()
+                                                ? stateLayer('quiet')
+                                                : 'transparent',
+                                        }),
                                 }}
-                                surface="subtle"
-                                focusStyle={quietFocusStyle()}
                               >
-                                <DisclosureChevron open={open()} size={12} color={C.muted} />
-                                <Icon
-                                  name={open() ? 'folderOpen' : 'folder'}
-                                  size={sidebarIconSize()}
-                                  color={C.secondary}
-                                />
-                                <Text
-                                  style={[
-                                    {
-                                      ...sidebarLabelStyle,
-                                      fontWeight: fontWeights.medium,
-                                      color: C.text,
+                                <View
+                                  {...sessionDrop.draggableProps(
+                                    () => entry()!,
+                                    () => ({
+                                      label: session()?.title || tr('Untitled conversation'),
+                                      icon: 'conversation',
+                                      disabled:
+                                        !entry() ||
+                                        !canDragEntry(entry()!) ||
+                                        isBubble() ||
+                                        browser.filter() !== 'all',
+                                    }),
+                                  )}
+                                  style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
+                                >
+                                  <Button
+                                    accessibilityLabel={(() => {
+                                      const base =
+                                        isRemote() && entry()?.root
+                                          ? tr('{title} on {computer}', {
+                                              title:
+                                                session()?.title || tr('Untitled conversation'),
+                                              computer: entry()!.root!.name,
+                                            })
+                                          : tr('Open conversation {title}', {
+                                              title:
+                                                session()?.title || tr('Untitled conversation'),
+                                            });
+                                      if (kind() === 'blocked')
+                                        return `${base} · ${sessionStatusCaption.waiting}`;
+                                      if (kind() === 'working')
+                                        return `${base} · ${sessionStatusCaption.working}`;
+                                      return base;
+                                    })()}
+                                    disabled={!session()}
+                                    selected={highlightedId() === key()}
+                                    accessibilityState={{
+                                      current: highlightedId() === key() ? 'page' : undefined,
+                                    }}
+                                    tooltip={
+                                      platform.idiom === 'terminal'
+                                        ? undefined
+                                        : textTooltip(details, 'right')
+                                    }
+                                    onMouseEnter={() => {
+                                      if (!isRemote()) schedulePrefetch(key());
+                                    }}
+                                    onMouseLeave={cancelHoverPrefetch}
+                                    onPressDown={() => {
+                                      if (!isRemote()) prefetchNow(key());
+                                    }}
+                                    onPress={() => {
+                                      if (
+                                        isRemote() ||
+                                        (props.fleet && session()?.homeRoomSessionId)
+                                      ) {
+                                        selectSequence += 1;
+                                        invalidateRemoteActionIntent();
+                                        props.fleet?.openSession(
+                                          entry()!.ref,
+                                          session()?.homeRoomSessionId,
+                                        );
+                                        return;
+                                      }
+                                      inputAction(select, {
+                                        id: key(),
+                                        origin: props.selected(),
+                                      })();
+                                    }}
+                                    style={{
                                       flex: 1,
                                       minWidth: 0,
-                                    },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {group().name}
-                                </Text>
-                                <If when={!open() && groupHasUnread()}>
-                                  <Icon name="unread" color={C.accentText} />
+                                      paddingStart: 8,
+                                      paddingEnd:
+                                        platform.idiom !== 'terminal' && actionsShown() ? 32 : 8,
+                                      paddingVertical: isTwoLine() ? 4 : 0,
+                                      justifyContent: 'center',
+                                      gap: isTwoLine() ? 2 : 0,
+                                      borderRadius: radius(CONTROL_RADIUS),
+                                      opacity: sessionDrop.state()?.item.key === key() ? 0.35 : 1,
+                                      backgroundColor:
+                                        platform.idiom === 'terminal'
+                                          ? highlightedId() === key()
+                                            ? C.line
+                                            : C.surface
+                                          : 'transparent',
+                                    }}
+                                    hoverStyle={
+                                      platform.idiom === 'terminal'
+                                        ? { backgroundColor: C.line }
+                                        : current() && sidebarSelectedUsesSheet()
+                                          ? { backgroundColor: layered(C.sheet, 'hover') }
+                                          : undefined
+                                    }
+                                    activeStyle={{
+                                      backgroundColor:
+                                        current() && sidebarSelectedUsesSheet()
+                                          ? layered(C.sheet, 'press')
+                                          : stateLayer('press'),
+                                    }}
+                                    focusStyle={quietFocusStyle()}
+                                  >
+                                    <View
+                                      style={[
+                                        {
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          gap: SIDEBAR_MARK_GAP,
+                                        },
+                                        { pointerEvents: 'none' },
+                                      ]}
+                                    >
+                                      <If when={platform.idiom !== 'terminal'}>
+                                        <View
+                                          style={{
+                                            width: SIDEBAR_MARK_SLOT,
+                                            alignItems: 'center',
+                                            flexShrink: 0,
+                                          }}
+                                        >
+                                          <If when={kind()}>
+                                            {(shape) => (
+                                              <SidebarStatusMark
+                                                testID={`sidebar-session-status-${key()}`}
+                                                kind={shape}
+                                                color={() =>
+                                                  groupColor(enclosingGroup()?.key ?? '')
+                                                }
+                                                visible={browserVisible}
+                                              />
+                                            )}
+                                          </If>
+                                        </View>
+                                      </If>
+                                      <Text
+                                        style={[
+                                          platform.idiom === 'terminal'
+                                            ? {
+                                                color:
+                                                  current() || session()?.hasUnread
+                                                    ? C.accentText
+                                                    : C.text,
+                                                flex: 1,
+                                              }
+                                            : {
+                                                ...sidebarLabelStyle,
+                                                color:
+                                                  quiet() &&
+                                                  !current() &&
+                                                  !hovered() &&
+                                                  !focusedWithin()
+                                                    ? C.secondary
+                                                    : C.text,
+                                                fontWeight: needsReading()
+                                                  ? fontWeights.semibold
+                                                  : current()
+                                                    ? fontWeights.medium
+                                                    : fontWeights.regular,
+                                                flex: 1,
+                                                minWidth: 0,
+                                              },
+                                          { numberOfLines: 1 },
+                                        ]}
+                                      >
+                                        {session()?.title || tr('Untitled conversation')}
+                                      </Text>
+                                      <If when={platform.idiom !== 'terminal' && branch()}>
+                                        <Icon name="fork" size={12} color={C.muted} />
+                                      </If>
+                                      <If
+                                        when={platform.idiom === 'terminal' && session()?.hasUnread}
+                                      >
+                                        <Icon name="unread" color={C.accentText} />
+                                      </If>
+                                    </View>
+                                    <If when={isTwoLine()}>
+                                      <View
+                                        style={[
+                                          {
+                                            flexDirection: 'row',
+                                            alignItems: 'center',
+                                            gap: 4,
+                                            minWidth: 0,
+                                            paddingStart: nestInset,
+                                          },
+                                          { pointerEvents: 'none' },
+                                        ]}
+                                      >
+                                        <Each
+                                          of={subtitleTokens().map((token, idx) => ({
+                                            token,
+                                            idx,
+                                          }))}
+                                          key={(item) => `${item.idx}:${item.token.kind}`}
+                                        >
+                                          {(item) => {
+                                            const tok = () => item().token;
+                                            const computerTok = () => {
+                                              const t = tok();
+                                              return t.kind === 'computer' ? t : null;
+                                            };
+                                            const labelText = () => {
+                                              const t = tok();
+                                              return t.kind === 'computer' ? t.name : t.text;
+                                            };
+                                            return (
+                                              <View
+                                                style={{
+                                                  flexDirection: 'row',
+                                                  alignItems: 'center',
+                                                  gap: 4,
+                                                  flexShrink: tok().kind === 'text' ? 1 : 0,
+                                                  minWidth: 0,
+                                                }}
+                                              >
+                                                <If when={item().idx > 0}>
+                                                  <Text
+                                                    style={{
+                                                      ...menuDetailTextStyle,
+                                                      color: C.muted,
+                                                      flexShrink: 0,
+                                                    }}
+                                                  >
+                                                    ·
+                                                  </Text>
+                                                </If>
+                                                <If when={computerTok() !== null}>
+                                                  <Icon
+                                                    name={
+                                                      computerTok()!.rootKind === 'wsl'
+                                                        ? 'terminal'
+                                                        : 'globe'
+                                                    }
+                                                    size={11}
+                                                    color={C.muted}
+                                                  />
+                                                </If>
+                                                <Text
+                                                  style={[
+                                                    {
+                                                      ...menuDetailTextStyle,
+                                                      color: C.muted,
+                                                      flexShrink: tok().kind === 'text' ? 1 : 0,
+                                                      minWidth: 0,
+                                                    },
+                                                    { numberOfLines: 1 },
+                                                  ]}
+                                                >
+                                                  {labelText()}
+                                                </Text>
+                                              </View>
+                                            );
+                                          }}
+                                        </Each>
+                                      </View>
+                                    </If>
+                                    <If when={platform.idiom === 'terminal'}>
+                                      <Text
+                                        style={[
+                                          { color: C.muted, ...menuDetailTextStyle },
+                                          { numberOfLines: 1 },
+                                        ]}
+                                      >
+                                        {props.connectionLost() || browser.error()
+                                          ? ''
+                                          : session()?.activity === 'waiting'
+                                            ? `${sessionStatusCaption.waiting} · `
+                                            : session()?.activity === 'working' ||
+                                                session()?.hasActiveChildren
+                                              ? `${sessionStatusCaption.working} · `
+                                              : ''}
+                                        {session() && branchCaption(session()!)
+                                          ? `${branchCaption(session()!)} · `
+                                          : ''}
+                                        {session()?.homeRoomTitle
+                                          ? tr('From {title}', { title: session()!.homeRoomTitle! })
+                                          : session()?.workspace.path
+                                            ? pathBasename(session()!.workspace.path)
+                                            : undefined}
+                                      </Text>
+                                    </If>
+                                  </Button>
+                                </View>
+                                <If when={canOpenMenu()}>
+                                  <Menu
+                                    offset={4}
+                                    margin={8}
+                                    align="end"
+                                    popupStyle={floatingStyle()}
+                                    onOpenChange={({ open }) => menuOpen.set(open)}
+                                    trigger={
+                                      <Button
+                                        accessibilityLabel={tr('Actions for {title}', {
+                                          title: session()?.title || tr('Untitled conversation'),
+                                        })}
+                                        disabled={!session()}
+                                        style={[
+                                          {
+                                            ...(platform.idiom === 'terminal'
+                                              ? {
+                                                  width: 32,
+                                                  alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
+                                                  height: isTwoLine() ? 28 : undefined,
+                                                }
+                                              : {
+                                                  position: 'absolute',
+                                                  end: 0,
+                                                  top: 0,
+                                                  width: 32,
+                                                  ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                                }),
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderRadius: radius(CONTROL_RADIUS),
+                                            opacity: actionsShown() ? 1 : 0,
+                                          },
+                                          { pointerEvents: actionsShown() ? 'auto' : 'none' },
+                                        ]}
+                                        surface="subtle"
+                                        focusStyle={
+                                          platform.idiom === 'terminal'
+                                            ? controlFocusStyle()
+                                            : quietFocusStyle()
+                                        }
+                                      >
+                                        <Icon name="more" size={14} color={C.muted} />
+                                      </Button>
+                                    }
+                                  >
+                                    {menuItems()}
+                                  </Menu>
                                 </If>
-                              </Button>
+                              </View>
                             </View>
                           );
                           return (
-                            <ContextMenu
-                              disabled={
-                                props.switching() ||
-                                groupBusy() ||
-                                (!hasOnlineBacking() && !canMarkRead())
-                              }
-                              offset={4}
-                              margin={8}
-                              popupStyle={floatingStyle()}
-                              trigger={row}
-                            >
-                              <SessionGroupMenuItems
-                                name={group().name}
-                                canMarkRead={canMarkRead()}
-                                markReadDisabled={
-                                  isMarkingRead() ||
-                                  (groupUnread().length > 0 && props.connectionLost())
-                                }
-                                renameDisabled={!hasOnlineBacking()}
-                                deleteDisabled={!hasOnlineBacking()}
-                                onMarkRead={() => {
-                                  const localTargets = groupUnread();
-                                  const remoteTargets = groupRemoteUnread();
-                                  if (localTargets.length > 0)
-                                    props.markSessionsRead?.(localTargets);
-                                  if (remoteTargets.length > 0) {
-                                    void props.fleet?.markReadTargets?.(remoteTargets);
-                                  }
-                                }}
-                                onRename={() => {
-                                  const target = currentLogicalGroup();
-                                  if (target) groupDialog.set({ kind: 'rename', group: target });
-                                }}
-                                onDelete={() => {
-                                  const target = currentLogicalGroup();
-                                  if (!target) return;
-                                  groupDialog.set({ kind: 'delete', group: target });
-                                }}
-                              />
-                            </ContextMenu>
-                          );
-                        }
-                        const open = () => !collapsed().has(group().key);
-                        const pinned = initialGroup.pinned;
-                        const workspace = () =>
-                          pinned || group().remoteOnly ? null : groupWorkspace(group());
-                        const connectedCheckouts = () => {
-                          const fleet = props.fleet;
-                          if (!fleet || pinned) return [];
-                          return group().checkouts.filter((checkout) =>
-                            fleet
-                              .roots()
-                              .some(
-                                (root) =>
-                                  root.rootId === checkout.rootId &&
-                                  root.connected &&
-                                  root.endpoints.includes('agent'),
-                              ),
-                          );
-                        };
-                        const projectRow = () => !pinned && showProjectsSection();
-                        const computerPlacement = computed(() =>
-                          projectComputerPlacement(
-                            group().name,
-                            projectRow() ? group().headerComputer : null,
-                          ),
-                        );
-                        const groupHeight = () => {
-                          const subtitle = computerPlacement() === 'subtitle';
-                          if (platform.idiom === 'terminal') return subtitle ? 48 : 32;
-                          if (!subtitle) return navigationRowHeight();
-                          return sidebarRowHeight() > 36 ? 46 : 42;
-                        };
-                        const canCreate = () =>
-                          browser.filter() === 'all' &&
-                          (workspace() !== null || connectedCheckouts().length > 0);
-                        const canRename = () =>
-                          projectRow() &&
-                          !group().remoteOnly &&
-                          Boolean(props.renameProject) &&
-                          group().project !== null &&
-                          !group().project!.archived;
-                        const removeTarget = (): SidebarProjectRemoveTarget | null => {
-                          const current = group();
-                          if (current.remoteOnly) return null;
-                          if (current.project !== null) {
-                            return {
-                              kind: 'project',
-                              key: current.key,
-                              name: current.name,
-                              project: current.project,
-                              knownSessionCount: current.sessions.length,
-                              maybeMore: browser.hasMore(),
-                            };
-                          }
-                          const seed = current.sessions.find((id) => !isRemoteRowKey(id));
-                          if (current.key.startsWith('path:') && current.path !== null && seed) {
-                            return {
-                              kind: 'path',
-                              key: current.key,
-                              name: current.name,
-                              path: current.path,
-                              seedSessionId: seed,
-                              knownSessionCount: current.sessions.length,
-                              maybeMore: browser.hasMore(),
-                            };
-                          }
-                          return null;
-                        };
-                        const canRemove = () =>
-                          projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
-                        const groupUnread = () =>
-                          hasLocalSurface()
-                            ? projectUnreadSessions(group(), [
-                                ...unreadSummary().sessions,
-                                ...sessionsById().values(),
-                              ])
-                            : [];
-                        const groupRemoteUnread = () => {
-                          const fleet = props.fleet;
-                          if (!fleet) return [];
-                          return collectRemoteProjectUnreadTargets({
-                            group: group(),
-                            localRootId: fleet.localRootId,
-                            roots: fleet.roots(),
-                            remoteRows: [
-                              ...fleet.catalog.unreadSessions(),
-                              ...fleet.catalog.merged().rows,
-                            ],
-                            bakaStates: fleet.catalog.bakaStates(),
-                          });
-                        };
-                        const groupHasUnread = () =>
-                          group().sessions.some((id) => unreadIds().has(id));
-                        const canMarkRead = () =>
-                          projectRow() &&
-                          browser.filter() === 'all' &&
-                          ((Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
-                            (Boolean(props.fleet?.markReadTargets) &&
-                              groupRemoteUnread().length > 0));
-                        const hasMenu = () =>
-                          projectRow() &&
-                          (canCreate() ||
-                            Boolean(props.importConversation) ||
-                            canMarkRead() ||
-                            canRename() ||
-                            canRemove());
-                        const dropId = `drop:group:${group().key}`;
-                        const groupDropHovered = () =>
-                          isDropTargetHovered(dropId) ||
-                          (pinned && activeResolvedDropTarget()?.kind === 'pin');
-                        const groupHovered = signal(false);
-                        const groupFocusedWithin = signal(false);
-                        const createMenuOpen = signal(false);
-                        const showCreateAction = () =>
-                          isTouchIdiom() ||
-                          groupHovered() ||
-                          groupFocusedWithin() ||
-                          createMenuOpen();
-                        const duplicateParent = () =>
-                          projectRow() &&
-                          computerPlacement() === 'none' &&
-                          (duplicateProjectNames().get(group().name.toLowerCase()) ?? 0) > 1
-                            ? projectParentFolder(group().path)
-                            : null;
-                        const row = (
-                          <View
-                            ref={sessionDrop.registerTarget(
-                              dropId,
-                              { kind: pinned ? 'pin' : 'unpin' },
-                              {
-                                label: pinned ? tr('Pinned') : tr('Unpin'),
-                                priority: 10,
-                                clip: 'list',
-                              },
-                            )}
-                            onMouseEnter={() => groupHovered.set(true)}
-                            onMouseLeave={() => groupHovered.set(false)}
-                            onFocusIn={() => groupFocusedWithin.set(true)}
-                            onFocusOut={() => groupFocusedWithin.set(false)}
-                            style={{
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              height: groupHeight(),
-                              // Each workspace after the first starts its own block.
-                              marginTop: key() === rowIds()[0] ? 0 : 8,
-                              borderRadius: radius(CONTROL_RADIUS),
-                              ...groupDropStyle(groupDropHovered()),
-                            }}
-                          >
-                            <Button
-                              accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
-                                name: group().name,
-                              })}
-                              tooltip={
-                                duplicateParent() && group().path
-                                  ? textTooltip(() => group().path!)
-                                  : undefined
-                              }
-                              expanded={open()}
-                              onPress={inputAction(toggleGroup, group().key)}
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                height: groupHeight(),
-                                flexDirection: 'column',
-                                alignItems: 'stretch',
-                                justifyContent: 'center',
-                                gap: 1,
-                                paddingHorizontal: 8,
-                                borderRadius: radius(CONTROL_RADIUS),
-                              }}
-                              surface="subtle"
-                              focusStyle={quietFocusStyle()}
-                            >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                <DisclosureChevron open={open()} size={12} color={C.muted} />
-                                <If when={projectRow()}>
-                                  <Icon
-                                    name={open() ? 'folderOpen' : 'folder'}
-                                    size={sidebarIconSize()}
-                                    color={C.secondary}
-                                  />
-                                </If>
-                                <Text
-                                  role={pinned ? 'header' : undefined}
-                                  style={[
-                                    projectRow()
-                                      ? {
-                                          fontSize: fontSizes.small,
-                                          lineHeight: 16,
-                                          fontWeight: fontWeights.medium,
-                                          color: C.secondary,
-                                        }
-                                      : sectionHeaderTextStyle(),
-                                    { ...singleLineText, flexShrink: 1, minWidth: 0 },
-                                  ]}
-                                >
-                                  {duplicateParent()
-                                    ? `${group().name} · ${duplicateParent()}`
-                                    : group().name}
-                                </Text>
-                                <If when={computerPlacement() === 'inline'}>
-                                  <Icon name="globe" size={11} color={C.muted} />
-                                </If>
-                                <If when={!open() && groupHasUnread()}>
-                                  <Icon name="unread" color={C.accentText} />
-                                </If>
-                              </View>
+                            <View>
                               <If
                                 when={
-                                  computerPlacement() === 'subtitle' ? group().headerComputer : null
+                                  platform.idiom === 'terminal' &&
+                                  hasPinned() &&
+                                  (key() === visibleSessions()[0]?.id || key() === firstUnpinned())
                                 }
                               >
-                                {(computer) => (
-                                  <View
-                                    style={{
-                                      flexDirection: 'row',
-                                      alignItems: 'center',
-                                      gap: 4,
-                                      paddingStart: 12 + 6 + sidebarIconSize() + 6,
-                                    }}
-                                  >
-                                    <Icon
-                                      name={computer().rootKind === 'wsl' ? 'terminal' : 'globe'}
-                                      size={11}
-                                      color={computer().offline ? C.warning : C.muted}
-                                    />
-                                    <Text
-                                      style={{
-                                        ...menuDetailTextStyle,
-                                        ...singleLineText,
-                                        color: computer().offline ? C.warning : C.muted,
-                                        flex: 1,
-                                        minWidth: 0,
-                                      }}
-                                    >
-                                      {computer().name}
-                                    </Text>
-                                  </View>
-                                )}
-                              </If>
-                            </Button>
-                            <If when={canCreate()}>
-                              <If
-                                when={connectedCheckouts().length > 1 && props.fleet !== undefined}
-                                else={
-                                  <Button
-                                    accessibilityLabel={tr('New conversation in {name}', {
-                                      name: group().name,
-                                    })}
-                                    tooltip={textTooltip(() =>
-                                      tr('New conversation in {name}', { name: group().name }),
-                                    )}
-                                    disabled={props.switching()}
-                                    onPress={() => {
-                                      const localWs = workspace();
-                                      if (localWs) {
-                                        inputAction(createWorkspace, {
-                                          workspace: localWs,
-                                          origin: props.selected(),
-                                          label: group().project?.path ?? group().name,
-                                        })();
-                                        return;
-                                      }
-                                      const remoteCheckout = connectedCheckouts()[0];
-                                      if (remoteCheckout) {
-                                        props.fleet?.newConversationOn(
-                                          remoteCheckout.rootId,
-                                          remoteCheckout,
-                                        );
-                                      }
-                                    }}
-                                    style={{
-                                      ...sidebarActionStyle(),
-                                      opacity: showCreateAction() ? 1 : 0,
-                                      transitionProperty: 'opacity',
-                                      transitionDuration: reduceMotion() ? 0 : 120,
-                                      transitionTimingFunction: 'ease-out',
-                                    }}
-                                    surface="subtle"
-                                    focusStyle={quietFocusStyle()}
-                                    disabledStyle={controlDisabledStyle}
-                                  >
-                                    <Icon name="squarePen" size={14} color={C.muted} />
-                                  </Button>
-                                }
-                              >
-                                <Menu
-                                  offset={4}
-                                  margin={8}
-                                  align="end"
-                                  popupStyle={floatingStyle()}
-                                  onOpenChange={({ open: menuOpen }) =>
-                                    createMenuOpen.set(menuOpen)
-                                  }
-                                  trigger={
-                                    <Button
-                                      accessibilityLabel={tr('New conversation in {name}', {
-                                        name: group().name,
-                                      })}
-                                      tooltip={textTooltip(() =>
-                                        tr('New conversation in {name}', { name: group().name }),
-                                      )}
-                                      disabled={props.switching()}
-                                      style={{
-                                        ...sidebarActionStyle(),
-                                        opacity: showCreateAction() ? 1 : 0,
-                                        transitionProperty: 'opacity',
-                                        transitionDuration: reduceMotion() ? 0 : 120,
-                                        transitionTimingFunction: 'ease-out',
-                                      }}
-                                      surface="subtle"
-                                      focusStyle={quietFocusStyle()}
-                                      disabledStyle={controlDisabledStyle}
-                                    >
-                                      <Icon name="squarePen" size={14} color={C.muted} />
-                                    </Button>
-                                  }
+                                <Text
+                                  style={{
+                                    ...captionTextStyle,
+                                    color: C.muted,
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                  }}
                                 >
-                                  <Each
-                                    of={connectedCheckouts()}
-                                    key={(item) => `${item.rootId}:${item.path}`}
-                                  >
-                                    {(checkout) => {
-                                      const root = () =>
-                                        props.fleet
-                                          ?.roots()
-                                          .find((r) => r.rootId === checkout().rootId);
-                                      const label = () => {
-                                        const base =
-                                          root()?.kind === 'local'
-                                            ? tr('This computer')
-                                            : (root()?.name ?? checkout().rootId);
-                                        const sameRootCount = connectedCheckouts().filter(
-                                          (c) => c.rootId === checkout().rootId,
-                                        ).length;
-                                        if (sameRootCount <= 1) return base;
-                                        const segments = checkout()
-                                          .path.split(/[\\/]/)
-                                          .filter(Boolean);
-                                        const tail =
-                                          segments.slice(-2).join('/') || checkout().path;
-                                        return `${base} · ${tail}`;
-                                      };
-                                      return (
-                                        <MenuItem
-                                          onSelect={() => {
-                                            if (
-                                              checkout().rootId === props.fleet?.localRootId &&
-                                              workspace()
-                                            ) {
-                                              inputAction(createWorkspace, {
-                                                workspace: workspace()!,
-                                                origin: props.selected(),
-                                                label: group().project?.path ?? group().name,
-                                              })();
-                                            } else {
-                                              props.fleet?.newConversationOn(
-                                                checkout().rootId,
-                                                checkout(),
-                                              );
-                                            }
-                                          }}
-                                          style={menuRowStyle()}
-                                          hoverStyle={menuRowHoverStyle()}
-                                        >
-                                          <Icon
-                                            name={
-                                              root()?.kind === 'wsl'
-                                                ? 'terminal'
-                                                : root()?.kind === 'remote'
-                                                  ? 'globe'
-                                                  : 'app'
-                                            }
-                                            size={14}
-                                            color={C.secondary}
-                                          />
-                                          <Text style={{ fontSize: fontSizes.body, color: C.text }}>
-                                            {label()}
-                                          </Text>
-                                        </MenuItem>
-                                      );
-                                    }}
-                                  </Each>
-                                </Menu>
+                                  {session()?.pinned ? tr('Pinned') : tr('Conversations')}
+                                </Text>
                               </If>
-                            </If>
-                          </View>
-                        );
-                        if (pinned) return row;
-                        return (
-                          <ContextMenu
-                            disabled={
-                              !hasMenu() ||
-                              props.switching() ||
-                              (!group().remoteOnly && props.connectionLost()) ||
-                              Boolean(props.projectActionBusy?.())
-                            }
-                            offset={4}
-                            margin={8}
-                            popupStyle={floatingStyle()}
-                            trigger={row}
-                          >
-                            <ProjectMenuItems
-                              name={group().name}
-                              canCreate={canCreate()}
-                              canMarkRead={canMarkRead()}
-                              markReadDisabled={
-                                isMarkingRead() ||
-                                (groupUnread().length > 0 && props.connectionLost())
-                              }
-                              canRename={canRename()}
-                              canRemove={canRemove()}
-                              removeConfirms={
-                                group().sessions.length > 0 ||
-                                browser.hasMore() ||
-                                group().project === null
-                              }
-                              onCreate={() => {
-                                const target = workspace();
-                                if (target) {
-                                  createWorkspace({
-                                    workspace: target,
-                                    origin: props.selected(),
-                                    label: group().project?.path ?? group().name,
-                                  });
-                                  return;
-                                }
-                                const remoteCheckout = connectedCheckouts()[0];
-                                if (remoteCheckout) {
-                                  props.fleet?.newConversationOn(
-                                    remoteCheckout.rootId,
-                                    remoteCheckout,
-                                  );
-                                }
-                              }}
-                              onImport={
-                                props.importConversation
-                                  ? () => {
-                                      const targetWorkspace = workspace();
-                                      const projectPath =
-                                        group().project?.path ??
-                                        connectedCheckouts()[0]?.path ??
-                                        (targetWorkspace?.kind === 'directory'
-                                          ? targetWorkspace.path
-                                          : undefined);
-                                      const rootId = group().remoteOnly
-                                        ? connectedCheckouts()[0]?.rootId
-                                        : undefined;
-                                      props.importConversation?.({
-                                        cwd: projectPath,
-                                        workspacePath: projectPath,
-                                        rootId,
-                                      });
-                                    }
-                                  : undefined
-                              }
-                              onMarkRead={() => {
-                                const localTargets = groupUnread();
-                                const remoteTargets = groupRemoteUnread();
-                                if (localTargets.length > 0) props.markSessionsRead?.(localTargets);
-                                if (remoteTargets.length > 0) {
-                                  void props.fleet?.markReadTargets?.(remoteTargets);
-                                }
-                              }}
-                              onRename={() => {
-                                const project = group().project;
-                                if (project && !project.archived) props.renameProject?.(project);
-                              }}
-                              onRemove={() => {
-                                const target = removeTarget();
-                                if (target) props.removeProject?.(target);
-                              }}
-                            />
-                          </ContextMenu>
-                        );
-                      }
-                      const entry = () => entriesByKey().get(key());
-                      const localSession = () => sessionsById().get(key());
-                      const session = () => entry()?.session ?? localSession();
-                      const isRemote = () => Boolean(entry() && !entry()!.isLocal);
-                      const isMirrored = () => Boolean(entry()?.mirrored);
-                      const canActRemote = () =>
-                        isRemote() && !isMirrored() && isFleetRootConnected(entry()!.ref.rootId);
-                      const showActions = (target: {
-                        session: SessionActionTarget;
-                        origin: string | null;
-                        action: SessionMenuAction;
-                      }) => {
-                        if (target.session.id === key()) openActions(target);
-                      };
-                      // On the desktop the More button sits inside the row and shows on
-                      // the selected row, while the pointer is on the row, while keyboard
-                      // focus is inside the row, or while its menu is open.
-                      const hovered = signal(false);
-                      const focusedWithin = signal(false);
-                      const menuOpen = signal(false);
-                      const remoteGroupId = () => {
-                        const remoteEntry = entry();
-                        if (!remoteEntry || remoteEntry.isLocal) return null;
-                        return (
-                          remoteEntry.session.groupId ??
-                          (props.fleet?.localRootId === null &&
-                          remoteEntry.ref.rootId === props.fleet.activeRootId()
-                            ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
-                            : null)
-                        );
-                      };
-                      const canMarkRowRead = () => {
-                        if (isRemote()) {
-                          const remoteEntry = entry();
-                          return Boolean(
-                            remoteEntry &&
-                              props.fleet?.markReadTargets &&
-                              canActRemote() &&
-                              remoteEntry.session.hasUnread &&
-                              !remoteEntry.session.archived &&
-                              remoteEntry.session.tailMessageId,
-                          );
-                        }
-                        const current = localSession();
-                        return Boolean(
-                          current &&
-                            props.markSessionsRead &&
-                            current.hasUnread &&
-                            !current.archived &&
-                            current.tailMessageId,
-                        );
-                      };
-                      const markRowRead = () => {
-                        if (isRemote()) {
-                          const remoteEntry = entry();
-                          if (!remoteEntry) return;
-                          void props.fleet?.markReadTargets?.([
-                            {
-                              kind: 'session',
-                              rootId: remoteEntry.ref.rootId,
-                              sessionId: remoteEntry.ref.sessionId,
-                            },
-                          ]);
-                          return;
-                        }
-                        const current = localSession();
-                        if (current) props.markSessionsRead?.([current]);
-                      };
-                      const canMoveRowToGroup = () => {
-                        if (isRemote()) {
-                          const remoteEntry = entry();
-                          return Boolean(
-                            remoteEntry &&
-                              platform.idiom !== 'terminal' &&
-                              canActRemote() &&
-                              remoteEntry.session.kind === 'agent' &&
-                              !remoteEntry.session.archived &&
-                              !nestedRows().has(key()),
-                          );
-                        }
-                        const current = localSession();
-                        return Boolean(
-                          current &&
-                            platform.idiom !== 'terminal' &&
-                            !current.archived &&
-                            !nestedRows().has(key()),
-                        );
-                      };
-                      const moveRowToGroup = () => {
-                        if (isRemote()) {
-                          const remoteEntry = entry();
-                          if (!remoteEntry) return;
-                          groupDialog.set({
-                            kind: 'move',
-                            targetRootId: remoteEntry.ref.rootId,
-                            sessionId: remoteEntry.ref.sessionId,
-                            currentGroupId: remoteGroupId(),
-                          });
-                          return;
-                        }
-                        const current = localSession();
-                        if (!current) return;
-                        groupDialog.set({
-                          kind: 'move',
-                          targetRootId: entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
-                          sessionId: current.id,
-                          currentGroupId: current.groupId ?? null,
-                        });
-                      };
-                      const canRemoveRowFromGroup = () => {
-                        if (isRemote()) return canMoveRowToGroup() && Boolean(remoteGroupId());
-                        const current = localSession();
-                        return Boolean(current && canMoveRowToGroup() && current.groupId);
-                      };
-                      const removeRowFromGroup = () => {
-                        const currentEntry = entry();
-                        if (currentEntry) runEntryGroupAssignment(currentEntry, null, null, false);
-                      };
-                      const managed = () => {
-                        const ref = entry()?.ref;
-                        return ref && work?.managed(ref);
-                      };
-                      const handToBaka = () => {
-                        const row = entry();
-                        if (!row || row.session.kind !== 'agent' || row.session.archived)
-                          return undefined;
-                        const { sessionId, rootId } = row.ref;
-                        if (!work?.enabled() || !work.online(rootId) || row.mirrored)
-                          return undefined;
-                        if (managed()) {
-                          const item = work.itemFor(row.ref);
-                          if (!item || !canHandOff(item, work.online)) return undefined;
-                          const direct = item.mode === 'direct';
-                          return {
-                            label: handoffLabel(work, item),
-                            select: () => work.setMode(item, direct ? 'delegated' : 'direct'),
-                          };
-                        }
-                        const bakaId = row.isLocal
-                          ? props.bakaSession?.()
-                          : props.fleet?.catalog.bakaStates().get(rootId)?.sessionId;
-                        if (sessionId === bakaId) return undefined;
-                        return {
-                          label: tr('Hand to {name}', { name: bakaName() }),
-                          select: () => work.adopt(row.ref),
-                        };
-                      };
-                      const selectMenuAction = (action: SessionMenuAction) => {
-                        if (isRemote()) {
-                          const remoteEntry = entry();
-                          if (remoteEntry) openRemoteSessionAction(remoteEntry, action);
-                          return;
-                        }
-                        const current = localSession();
-                        if (!current) return;
-                        showActions({
-                          session: sessionActionTarget(current),
-                          origin: props.selected(),
-                          action,
-                        });
-                      };
-                      // Keep <SessionMenuItems> mounted across catalog updates so open
-                      // Menu / ContextMenu items never lose their NodeIds mid-click.
-                      const menuItems = () => (
-                        <SessionMenuItems
-                          session={(() => {
-                            const current = session();
-                            return current ? sessionActionTarget(current) : undefined;
-                          })()}
-                          childrenAvailable={!isRemote()}
-                          besideAvailable={
-                            !isRemote() &&
-                            Boolean(
-                              props.canOpenBeside?.() &&
-                                key() !== props.selected() &&
-                                !props.beside?.().includes(key()),
-                            )
-                          }
-                          handoff={handToBaka()}
-                          onMarkRead={canMarkRowRead() ? markRowRead : undefined}
-                          markReadDisabled={
-                            isRemote() ? isMarkingRead() : props.connectionLost() || isMarkingRead()
-                          }
-                          onMoveToGroup={canMoveRowToGroup() ? moveRowToGroup : undefined}
-                          onRemoveFromGroup={
-                            canRemoveRowFromGroup() ? removeRowFromGroup : undefined
-                          }
-                          groupActionDisabled={
-                            isRemote() ? groupBusy() : props.connectionLost() || groupBusy()
-                          }
-                          select={selectMenuAction}
-                        />
-                      );
-                      // Title of the conversation that created this one, including when the
-                      // immediate parent is an unpinned intermediate session outside the current page.
-                      const creatorTitle = () => {
-                        const current = localSession();
-                        if (!current?.parentSessionId || nestedRows().has(key())) return '';
-                        const listed = sessionsById().get(current.parentSessionId);
-                        if (listed) return listed.title || tr('Untitled conversation');
-                        if (current.parentTitle !== undefined) {
-                          return current.parentTitle || tr('Untitled conversation');
-                        }
-                        return '';
-                      };
-                      const activityKnown = () =>
-                        isRemote() ? !isMirrored() : !props.connectionLost() && !browser.error();
-                      const isBubble = () =>
-                        platform.idiom !== 'terminal' && nestedRows().has(key());
-                      const bubbleWaiting = () =>
-                        isBubble() && activityKnown() && session()?.activity === 'waiting';
-                      const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
-                      const enclosingGroup = () => sessionGroupById().get(key());
-                      const inProject = () =>
-                        (showProjectsSection() && !pinnedRows().has(key())) ||
-                        Boolean(enclosingGroup()?.customGroup);
-                      const inProjectsGroup = () =>
-                        showProjectsSection() && !pinnedRows().has(key());
-                      const subtitleTokens = () => {
-                        const current = session();
-                        if (!current || isBubble() || platform.idiom === 'terminal') return [];
-                        const parentLabel =
-                          current.homeRoomTitle || (current.pinned ? creatorTitle() : '');
-                        const pinnedFrom = parentLabel
-                          ? tr('From {title}', { title: parentLabel })
-                          : '';
-                        return buildSessionSubtitle({
-                          root: entry()?.root ?? null,
-                          hasMultipleComputers: hasMultipleComputers(),
-                          hasLocalRoot: hasLocalRoot(),
-                          inProject: inProjectsGroup(),
-                          projectHeaderShowsComputer: Boolean(
-                            inProjectsGroup() && enclosingGroup()?.headerComputer,
-                          ),
-                          waitingLabel:
-                            activityKnown() && current.activity === 'waiting'
-                              ? sessionStatusCaption.waiting
-                              : undefined,
-                          projectLabel:
-                            entry()?.projectLabel || localWorkspaceLabel(current.workspace),
-                          branchLabel: branchCaption(current) || undefined,
-                          pinnedFromLabel: pinnedFrom || undefined,
-                          mirrored: isMirrored(),
-                        });
-                      };
-                      const isTwoLine = () =>
-                        platform.idiom !== 'terminal' && !isBubble() && subtitleTokens().length > 0;
-                      const itemHeight = () => (isTwoLine() ? (compact() ? 46 : 52) : rowHeight());
-                      const canOpenMenu = () => (isRemote() ? canActRemote() : Boolean(session()));
-                      const actionsShown = () =>
-                        canOpenMenu() &&
-                        (platform.idiom === 'terminal' ||
-                          hovered() ||
-                          focusedWithin() ||
-                          menuOpen() ||
-                          highlightedId() === key() ||
-                          actions()?.session.id === key() ||
-                          (isRemote() &&
-                            remoteActions()?.ref.rootId === entry()?.ref.rootId &&
-                            remoteActions()?.session.id === entry()?.ref.sessionId));
-                      const current = () => highlightedId() === key();
-                      const updatedAt = () => session()?.updatedAt;
-                      const lane = () =>
-                        activityKnown() && session()?.activity === 'waiting'
-                          ? 'waiting'
-                          : activityKnown() &&
-                              (session()?.activity === 'working' || session()?.hasActiveChildren)
-                            ? 'working'
-                            : session()?.hasUnread
-                              ? 'unread'
-                              : !isBubble() && isValidRelativeTimestamp(updatedAt())
-                                ? 'time'
-                                : null;
-                      const nestedOffset = () => (inProject() ? projectIndent : 0);
-                      const row = (
-                        <View
-                          ref={
-                            isRemote() && !canActRemote()
-                              ? undefined
-                              : sessionDrop.registerTarget(
-                                  `drop:row:${key()}`,
-                                  { kind: 'row', sessionId: key() },
-                                  { priority: 15, clip: 'list' },
-                                )
-                          }
-                          style={{
-                            flexDirection: 'row',
-                            height: itemHeight(),
-                            paddingVertical: isTwoLine() && !compact() ? 2 : 0,
-                            // Under the conversation that created it.
-                            paddingStart: nested() ? nestInset + nestedOffset() : 0,
-                          }}
-                        >
-                          <If when={nested()}>
-                            <GuideLine
-                              last={() => lastNestedRows().has(key())}
-                              height={itemHeight}
-                              offset={nestedOffset}
-                            />
-                          </If>
-                          <View
-                            onMouseEnter={() => hovered.set(true)}
-                            onMouseLeave={() => hovered.set(false)}
-                            onFocusIn={() => focusedWithin.set(true)}
-                            onFocusOut={() => focusedWithin.set(false)}
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              flexDirection: 'row',
-                              borderRadius: radius(CONTROL_RADIUS),
-                              ...(platform.idiom === 'terminal'
-                                ? {}
-                                : current()
-                                  ? sidebarSelectedRowStyle()
-                                  : {
-                                      backgroundColor:
-                                        !roomActive() && props.beside?.().includes(key())
-                                          ? stateLayer('selected')
-                                          : hovered()
-                                            ? stateLayer('quiet')
-                                            : 'transparent',
-                                    }),
-                            }}
-                          >
-                            <View
-                              {...sessionDrop.draggableProps(
-                                () => entry()!,
-                                () => ({
-                                  label: session()?.title || tr('Untitled conversation'),
-                                  icon: 'conversation',
-                                  disabled:
-                                    !entry() ||
-                                    !canDragEntry(entry()!) ||
-                                    isBubble() ||
-                                    browser.filter() !== 'all',
-                                }),
-                              )}
-                              style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
-                            >
-                              <Button
-                                accessibilityLabel={(() => {
-                                  const base =
-                                    isRemote() && entry()?.root
-                                      ? tr('{title} on {computer}', {
-                                          title: session()?.title || tr('Untitled conversation'),
-                                          computer: entry()!.root!.name,
-                                        })
-                                      : tr('Open conversation {title}', {
-                                          title: session()?.title || tr('Untitled conversation'),
-                                        });
-                                  const activeLane = lane();
-                                  if (activeLane === 'waiting')
-                                    return `${base} · ${sessionStatusCaption.waiting}`;
-                                  if (activeLane === 'working')
-                                    return `${base} · ${sessionStatusCaption.working}`;
-                                  return base;
-                                })()}
-                                disabled={!session()}
-                                selected={highlightedId() === key()}
-                                accessibilityState={{
-                                  current: highlightedId() === key() ? 'page' : undefined,
-                                }}
-                                tooltip={
-                                  platform.idiom === 'terminal'
-                                    ? undefined
-                                    : textTooltip(() => {
-                                        if (isMirrored()) return tr('Offline mirror · Read only');
-                                        if (managed())
-                                          return tr('Managed by {name}', { name: bakaName() });
-                                        const parentLabel = creatorTitle();
-                                        return parentLabel
-                                          ? tr('From {title}', { title: parentLabel })
-                                          : undefined;
-                                      })
-                                }
-                                onMouseEnter={() => {
-                                  if (!isRemote()) schedulePrefetch(key());
-                                }}
-                                onMouseLeave={cancelHoverPrefetch}
-                                onPressDown={() => {
-                                  if (!isRemote()) prefetchNow(key());
-                                }}
-                                onPress={() => {
-                                  if (isRemote() || (props.fleet && session()?.homeRoomSessionId)) {
-                                    selectSequence += 1;
-                                    invalidateRemoteActionIntent();
-                                    props.fleet?.openSession(
-                                      entry()!.ref,
-                                      session()?.homeRoomSessionId,
-                                    );
-                                    return;
-                                  }
-                                  inputAction(select, { id: key(), origin: props.selected() })();
-                                }}
-                                style={{
-                                  flex: 1,
-                                  minWidth: 0,
-                                  paddingStart: inProject() && !nested() ? 8 + projectIndent : 8,
-                                  paddingEnd:
-                                    platform.idiom === 'terminal' || isBubble()
-                                      ? 8
-                                      : Math.max(48, Math.ceil(40 * fontScale()) + 8),
-                                  paddingVertical: isTwoLine() ? 4 : 0,
-                                  justifyContent: 'center',
-                                  gap: isTwoLine() ? 2 : 0,
-                                  borderRadius: radius(CONTROL_RADIUS),
-                                  opacity: sessionDrop.state()?.item.key === key() ? 0.35 : 1,
-                                  backgroundColor:
-                                    platform.idiom === 'terminal'
-                                      ? highlightedId() === key()
-                                        ? C.line
-                                        : C.surface
-                                      : 'transparent',
-                                }}
-                                hoverStyle={
-                                  platform.idiom === 'terminal'
-                                    ? { backgroundColor: C.line }
-                                    : current() && sidebarSelectedUsesSheet()
-                                      ? { backgroundColor: layered(C.sheet, 'hover') }
-                                      : undefined
-                                }
-                                activeStyle={{
-                                  backgroundColor:
-                                    current() && sidebarSelectedUsesSheet()
-                                      ? layered(C.sheet, 'press')
-                                      : stateLayer('press'),
-                                }}
-                                focusStyle={quietFocusStyle()}
-                              >
-                                <View
-                                  style={[
-                                    { flexDirection: 'row', alignItems: 'center', gap: 8 },
-                                    { pointerEvents: 'none' },
-                                  ]}
-                                >
-                                  <Text
-                                    style={[
-                                      platform.idiom === 'terminal'
-                                        ? {
-                                            color:
-                                              current() || session()?.hasUnread
-                                                ? C.accentText
-                                                : C.text,
-                                            flex: 1,
-                                          }
-                                        : {
-                                            ...sidebarLabelStyle,
-                                            color:
-                                              current() || hovered() || focusedWithin()
-                                                ? C.text
-                                                : C.secondary,
-                                            fontWeight: current()
-                                              ? fontWeights.medium
-                                              : fontWeights.regular,
-                                            flex: 1,
-                                            minWidth: 0,
-                                          },
-                                      { numberOfLines: 1 },
-                                    ]}
-                                  >
-                                    {session()?.title || tr('Untitled conversation')}
-                                  </Text>
-                                  <If when={bubbleWaiting()}>
-                                    <Text
-                                      style={[
-                                        {
-                                          ...captionTextStyle,
-                                          color: C.warning,
-                                          fontWeight: fontWeights.medium,
-                                          flexShrink: 0,
-                                        },
-                                        { numberOfLines: 1 },
-                                      ]}
-                                    >
-                                      {sessionStatusCaption.waiting}
-                                    </Text>
-                                  </If>
-                                  <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
-                                    <Icon name="unread" color={C.accentText} />
-                                  </If>
-                                </View>
-                                <If when={isTwoLine()}>
-                                  <View
-                                    style={[
-                                      {
-                                        flexDirection: 'row',
-                                        alignItems: 'center',
-                                        gap: 4,
-                                        minWidth: 0,
-                                      },
-                                      { pointerEvents: 'none' },
-                                    ]}
-                                  >
-                                    <Each
-                                      of={subtitleTokens().map((token, idx) => ({ token, idx }))}
-                                      key={(item) => `${item.idx}:${item.token.kind}`}
-                                    >
-                                      {(item) => {
-                                        const tok = () => item().token;
-                                        const computerTok = () => {
-                                          const t = tok();
-                                          return t.kind === 'computer' ? t : null;
-                                        };
-                                        const labelText = () => {
-                                          const t = tok();
-                                          return t.kind === 'computer' ? t.name : t.text;
-                                        };
-                                        return (
-                                          <View
-                                            style={{
-                                              flexDirection: 'row',
-                                              alignItems: 'center',
-                                              gap: 4,
-                                              flexShrink: tok().kind === 'text' ? 1 : 0,
-                                              minWidth: 0,
-                                            }}
-                                          >
-                                            <If when={item().idx > 0}>
-                                              <Text
-                                                style={{
-                                                  ...menuDetailTextStyle,
-                                                  color: C.muted,
-                                                  flexShrink: 0,
-                                                }}
-                                              >
-                                                ·
-                                              </Text>
-                                            </If>
-                                            <If when={computerTok() !== null}>
-                                              <Icon
-                                                name={
-                                                  computerTok()!.rootKind === 'wsl'
-                                                    ? 'terminal'
-                                                    : 'globe'
-                                                }
-                                                size={11}
-                                                color={computerTok()!.offline ? C.warning : C.muted}
-                                              />
-                                            </If>
-                                            <Text
-                                              style={[
-                                                {
-                                                  ...menuDetailTextStyle,
-                                                  color:
-                                                    tok().kind === 'waiting'
-                                                      ? C.warning
-                                                      : computerTok()?.offline
-                                                        ? C.warning
-                                                        : C.muted,
-                                                  fontWeight:
-                                                    tok().kind === 'waiting'
-                                                      ? fontWeights.medium
-                                                      : undefined,
-                                                  flexShrink: tok().kind === 'text' ? 1 : 0,
-                                                  minWidth: 0,
-                                                },
-                                                { numberOfLines: 1 },
-                                              ]}
-                                            >
-                                              {labelText()}
-                                            </Text>
-                                          </View>
-                                        );
-                                      }}
-                                    </Each>
-                                  </View>
-                                </If>
-                                <If when={platform.idiom === 'terminal'}>
-                                  <Text
-                                    style={[
-                                      { color: C.muted, ...menuDetailTextStyle },
-                                      { numberOfLines: 1 },
-                                    ]}
-                                  >
-                                    {props.connectionLost() || browser.error()
-                                      ? ''
-                                      : session()?.activity === 'waiting'
-                                        ? `${sessionStatusCaption.waiting} · `
-                                        : session()?.activity === 'working' ||
-                                            session()?.hasActiveChildren
-                                          ? `${sessionStatusCaption.working} · `
-                                          : ''}
-                                    {session() && branchCaption(session()!)
-                                      ? `${branchCaption(session()!)} · `
-                                      : ''}
-                                    {session()?.homeRoomTitle
-                                      ? tr('From {title}', { title: session()!.homeRoomTitle! })
-                                      : session()?.workspace.path
-                                        ? pathBasename(session()!.workspace.path)
-                                        : undefined}
-                                  </Text>
-                                </If>
-                              </Button>
-                            </View>
-                            <If
-                              when={
-                                platform.idiom !== 'terminal' && lane() !== null && !actionsShown()
-                              }
-                            >
-                              <If
-                                when={lane() === 'time'}
-                                else={
-                                  <View
-                                    style={[
-                                      {
-                                        position: 'absolute',
-                                        end: 8,
-                                        top: 0,
-                                        ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                        width: 16,
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                      },
-                                      { pointerEvents: 'none' },
-                                    ]}
-                                  >
-                                    <SidebarStatusDot
-                                      testID={`sidebar-session-status-${key()}`}
-                                      kind={() =>
-                                        lane() === 'waiting'
-                                          ? 'waiting'
-                                          : lane() === 'working'
-                                            ? 'working'
-                                            : 'unread'
-                                      }
-                                      visible={browserVisible}
-                                    />
-                                  </View>
-                                }
-                              >
-                                <View
-                                  accessibilityElementsHidden
-                                  style={[
-                                    {
-                                      position: 'absolute',
-                                      right: 8,
-                                      top: 0,
-                                      ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                      justifyContent: 'center',
-                                    },
-                                    { pointerEvents: 'none' },
-                                  ]}
-                                >
-                                  <Text
-                                    style={[
-                                      {
-                                        ...menuDetailTextStyle,
-                                        color: C.muted,
-                                        textAlign: 'right',
-                                        fontVariant: ['tabular-nums'],
-                                      },
-                                      { numberOfLines: 1 },
-                                    ]}
-                                  >
-                                    {formatSidebarRelativeTime(
-                                      updatedAt(),
-                                      relativeTimeNow(),
-                                      tr('now'),
-                                    )}
-                                  </Text>
-                                </View>
-                              </If>
-                            </If>
-                            <If when={canOpenMenu()}>
-                              <Menu
+                              <ContextMenu
+                                disabled={!canOpenMenu()}
                                 offset={4}
                                 margin={8}
-                                align="end"
                                 popupStyle={floatingStyle()}
                                 onOpenChange={({ open }) => menuOpen.set(open)}
-                                trigger={
-                                  <Button
-                                    accessibilityLabel={tr('Actions for {title}', {
-                                      title: session()?.title || tr('Untitled conversation'),
-                                    })}
-                                    disabled={!session()}
-                                    style={[
-                                      {
-                                        ...(platform.idiom === 'terminal'
-                                          ? {
-                                              width: 32,
-                                              alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
-                                              height: isTwoLine() ? 28 : undefined,
-                                            }
-                                          : {
-                                              position: 'absolute',
-                                              end: 0,
-                                              top: 0,
-                                              width: 32,
-                                              ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
-                                            }),
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        borderRadius: radius(CONTROL_RADIUS),
-                                        opacity: actionsShown() ? 1 : 0,
-                                      },
-                                      { pointerEvents: actionsShown() ? 'auto' : 'none' },
-                                    ]}
-                                    surface="subtle"
-                                    focusStyle={
-                                      platform.idiom === 'terminal'
-                                        ? controlFocusStyle()
-                                        : quietFocusStyle()
-                                    }
-                                  >
-                                    <Icon name="more" size={14} color={C.muted} />
-                                  </Button>
-                                }
+                                trigger={row}
                               >
                                 {menuItems()}
-                              </Menu>
-                            </If>
-                          </View>
-                        </View>
-                      );
-                      return (
-                        <View>
-                          <If
-                            when={
-                              platform.idiom === 'terminal' &&
-                              hasPinned() &&
-                              (key() === visibleSessions()[0]?.id || key() === firstUnpinned())
-                            }
-                          >
-                            <Text
-                              style={{
-                                ...captionTextStyle,
-                                color: C.muted,
-                                paddingHorizontal: 8,
-                                paddingVertical: 4,
-                              }}
-                            >
-                              {session()?.pinned ? tr('Pinned') : tr('Conversations')}
-                            </Text>
-                          </If>
-                          <ContextMenu
-                            disabled={!canOpenMenu()}
-                            offset={4}
-                            margin={8}
-                            popupStyle={floatingStyle()}
-                            onOpenChange={({ open }) => menuOpen.set(open)}
-                            trigger={row}
-                          >
-                            {menuItems()}
-                          </ContextMenu>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                )}
+                              </ContextMenu>
+                            </View>
+                          );
+                        })()}
+                      </If>
+                    </View>
+                  );
+                }}
               </List>
             </If>
           </View>
@@ -4346,7 +4489,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         props.attach(node);
       }}
       onMouseEnter={() => hovered.set(true)}
-      onMouseLeave={() => hovered.set(false)}
+      onMouseLeave={leaveSidebar}
       onFocusIn={() => {
         rootFocused.set(true);
         props.onFocusChange?.(true);

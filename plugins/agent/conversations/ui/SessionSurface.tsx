@@ -138,6 +138,7 @@ import {
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
 import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
@@ -274,6 +275,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
@@ -302,12 +304,19 @@ import {
 } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
+  type ChatDropTarget,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
 import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
+import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+  type BakaWorkerPillItem,
+} from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
+import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -460,6 +469,8 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
+  /** The conversations on screen that take a reference to another one. */
+  chatDropTargets(): readonly ChatDropTarget[];
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -784,7 +795,8 @@ export function createConversationUi(
       return tr('Return to Baka on {computer} to send this task.', {
         computer,
       });
-    if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
+    if (!work.canManageTasks() || !work.online(host.rootId))
+      return tr('The computer is unavailable.');
     return null;
   });
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
@@ -1054,7 +1066,6 @@ export function createConversationUi(
           !result.temporary &&
           pending()?.rememberedModel &&
           selected() === null &&
-          !pendingSending() &&
           sameBackend(pendingBackend(), backend)
         ) {
           updatePending({ backend: null, backendLabel: null, rememberedModel: false });
@@ -2302,13 +2313,15 @@ export function createConversationUi(
             if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
             requireUnchangedDraft();
             const initialBackend = pendingBackend();
-            if (!initialBackend) {
+            if (initialBackend) {
+              await pendingModel.refreshModel();
+              if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
+              requireUnchangedDraft();
+            }
+            if (!initialBackend || !pendingBackend()) {
               pendingModelInstance.set(++overlayInstance);
               return;
             }
-            await pendingModel.refreshModel();
-            if (!alive || selected() !== null || pendingWorkspace() !== workspace) return;
-            requireUnchangedDraft();
             const details = pendingModelDetails();
             const backend =
               details.kind === 'ready'
@@ -2439,11 +2452,19 @@ export function createConversationUi(
     const owner = handle();
     if (action.kind === 'remove' || action.kind === 'archive') {
       const surface = shell();
-      const flushed = surface?.flushSessionDraft
-        ? await surface.flushSessionDraft(action.session.id)
-        : owner?.sessionId === action.session.id
-          ? await owner.flushDraft()
-          : true;
+      let queueFlushed = true;
+      try {
+        await draftWriteQueue.drain(host, action.session.id);
+      } catch {
+        queueFlushed = false;
+      }
+      const flushed =
+        queueFlushed &&
+        (surface?.flushSessionDraft
+          ? await surface.flushSessionDraft(action.session.id)
+          : owner?.sessionId === action.session.id
+            ? await owner.flushDraft()
+            : true);
       if (!flushed)
         throw new UiError(
           'The draft is not ready to save. Return to the conversation to check its status.',
@@ -2455,6 +2476,7 @@ export function createConversationUi(
     const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
     if (result.kind === 'removed') {
+      draftWriteQueue.clear(host, result.sessionId);
       await removeSelected(result.sessionId);
       if (alive) await browsing.refresh();
       return false;
@@ -2691,21 +2713,14 @@ export function createConversationUi(
     });
   };
   const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
-  const draggedReferenceLabel = signal<string | null>(null);
-  effect(() => {
-    selected();
-    draggedReferenceLabel.set(null);
-  });
+  let pane: ViewRef | undefined;
+  // The whole conversation takes a reference: nobody has to aim at the message box.
+  const measureChat = async (): Promise<ComposerDropBounds | null> => {
+    const box = await pane?.measure().catch(() => null);
+    return box ? { ...box.pagePosition, ...box.bounds.size } : null;
+  };
   const referenceTarget: WorkspaceFileDropTarget = {
-    async measure() {
-      try {
-        return (await measureComposerCard()?.()) ?? null;
-      } catch (reason) {
-        report(reason);
-        return null;
-      }
-    },
-    highlight: (label) => draggedReferenceLabel.set(label),
+    measure: measureChat,
     insert(path) {
       if (holdingPrevious()) return;
       const name = decodeFilePath(path);
@@ -2727,6 +2742,20 @@ export function createConversationUi(
     measureComposerCard()
       ? referenceTarget
       : null;
+  const chatDropTarget = (): ChatDropTarget | null => {
+    const sessionId = selected();
+    if (sessionId === null || fileDropTarget() === null) return null;
+    return {
+      sessionId,
+      measure: measureChat,
+      insert(session) {
+        const { rootId, ...local } = session;
+        void composerEditor()
+          ?.insertReference?.(sessionInvocation(rootId === host.rootId ? local : session))
+          .catch(report);
+      },
+    };
+  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -3554,6 +3583,44 @@ export function createConversationUi(
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
+  const bakaWorkerPillsVisible = computed(() => {
+    if (side || !isBakaSession() || !paneVisible()) return false;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && host.rootId !== work.managerRootId()) return false;
+    return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
+  });
+  const bakaWorkerPillsDotVisible = () => paneVisible() && foreground();
+  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
+    if (!bakaWorkerPillsVisible()) return [];
+    const work = effectiveFleet()?.bakaWorkbench;
+    return deriveBakaWorkerPills({
+      workItems: work ? work.items() : undefined,
+      isOnline: work ? work.online : undefined,
+      resolveTarget: work ? work.openTarget : undefined,
+      managerEnabled: work ? work.enabled() : true,
+      localWorkers: allActiveBakaWorkers(),
+      localRootId: host.rootId,
+    });
+  });
+  const openBakaWorkerPill = (pill: BakaWorkerPillItem, modifiers: { alt: boolean }) => {
+    if (!pill.canOpen) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && pill.workItem) {
+      if (modifiers.alt) {
+        const beside = work.besideTarget(pill.workItem);
+        if (beside) work.openBeside(beside);
+        return;
+      }
+      work.openItem(pill.workItem);
+      return;
+    }
+    if (!pill.target) return;
+    if (modifiers.alt) {
+      shell()?.openBeside?.(pill.target.sessionId);
+      return;
+    }
+    void shell()?.openSession(pill.target.sessionId).catch(report);
+  };
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -3911,7 +3978,11 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(host, target);
+        const active = await listActiveGroupSessions(
+          host,
+          target,
+          effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId),
+        );
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -4013,6 +4084,7 @@ export function createConversationUi(
   const bakaOpenChoicesCount = () => bakaOpenChoices().length + localWaitingBakaWorkersCount();
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
+    chats: () => window.chatDropTargets(),
     docked: navigationDocked,
     browsing,
     selected,
@@ -4582,8 +4654,12 @@ export function createConversationUi(
       await pendingIntake();
       if (!canLeave()) return false;
       if (owner) {
-        await owner.captureScrollPosition();
-        if (!(await owner.flushDraft())) return false;
+        if (owner.needsLeaveFlush()) {
+          if (!(await owner.flushDraft())) return false;
+        } else {
+          void owner.captureScrollPosition();
+          owner.flushDraftBackground();
+        }
       }
       if (!canLeave()) return false;
       if (
@@ -4773,6 +4849,7 @@ export function createConversationUi(
     },
     viewing,
     fileDropTarget,
+    chatDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -5145,6 +5222,9 @@ export function createConversationUi(
                       />
                     )}
                   </Each>
+                  <If when={input.compact !== undefined}>
+                    <ProjectMcp owner={owner.projectMcp} />
+                  </If>
                 </View>
               );
             }}
@@ -5220,7 +5300,6 @@ export function createConversationUi(
           for (const unbind of cleanups) unbind();
         };
       });
-      let pane: ViewRef | undefined;
       let previousInset = untracked(() => capsule()?.inset);
       effect(() => {
         const inset = capsule()?.inset;
@@ -5771,14 +5850,6 @@ export function createConversationUi(
                   }}
                   fileDragging={fileDragging}
                   measureComposerCard={measureComposerCard.set}
-                  dropHighlight={() => {
-                    const label = draggedReferenceLabel();
-                    if (!label) return null;
-                    return {
-                      active: true,
-                      label: tr('Drop to reference {label}', { label }),
-                    };
-                  }}
                   aboveTray={
                     <BakaComposerActions
                       pinnedTemplates={pinnedBakaTemplates}
@@ -5786,6 +5857,11 @@ export function createConversationUi(
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      workerPillsVisible={bakaWorkerPillsVisible}
+                      workerPillsDotVisible={bakaWorkerPillsDotVisible}
+                      workerPills={bakaWorkerPills}
+                      workerPillsScopeKey={() => host.rootId}
+                      onOpenWorkerPill={openBakaWorkerPill}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,
                         visibility: () =>
@@ -6234,6 +6310,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
+                      nativeWorkers={effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId)}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
@@ -6406,6 +6483,7 @@ export function createConversationUi(
         throw new UiError(
           'Draft could not be saved or restored. Its existing contents are preserved.',
         );
+      await draftWriteQueue.drainAll(host);
       await whenSessionScrollIdle();
       if (!alive || handle() !== owner) throw new UiError('Conversation navigation was cancelled.');
       return null;
@@ -6611,6 +6689,8 @@ function projectComposerSession(
     projectMcp: {
       proposal: owner.projectMcp.proposal,
       pending: owner.projectMcp.pending,
+      pendingAction: owner.projectMcp.pendingAction,
+      resuming: owner.projectMcp.resuming,
       error: owner.projectMcp.error,
       notice: owner.projectMcp.notice,
       trust: owner.projectMcp.trust,

@@ -28,7 +28,7 @@ import { HostProvider } from '../../app/host';
 import { immutableAsset } from '../../app/immutableAsset';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { RoomComposer, type RoomComposerHandle } from '../../app/RoomComposer';
-import { RoomInspectorPane } from '../../app/RoomPanels';
+import { RoomInspectorPane, RoomMembersModal } from '../../app/RoomPanels';
 import { RoomTimeline } from '../../app/RoomWorkspace';
 import { CHAT_PACKAGE } from '../../app/roomSpacesCore';
 
@@ -76,13 +76,26 @@ const archivedMember: AgentRoomMember = {
 
 const restoredMember: AgentRoomMember = { ...archivedMember, archived: false };
 
+const GUEST_ACTIVE_HUMAN: AgentRoomMember = {
+  sessionId: 'human',
+  title: 'Owner',
+  workspacePath: '',
+  activity: 'idle',
+  archived: false,
+  unavailable: false,
+};
+
 type FixtureMode =
   | 'remote-working'
   | 'local-working'
   | 'remote-idle'
   | 'archived-member'
   | 'restored-member'
-  | 'guest-archived-author';
+  | 'guest-archived-author'
+  | 'empty-members'
+  | 'guest-collab-default'
+  | 'guest-chat-only-default'
+  | 'members-modal';
 
 const MEMBERS: Record<FixtureMode, readonly AgentRoomMember[]> = {
   'remote-working': [localIdle, remoteMember],
@@ -91,6 +104,10 @@ const MEMBERS: Record<FixtureMode, readonly AgentRoomMember[]> = {
   'archived-member': [localIdle, archivedMember],
   'restored-member': [localIdle, restoredMember],
   'guest-archived-author': [localIdle],
+  'empty-members': [GUEST_ACTIVE_HUMAN],
+  'guest-collab-default': [GUEST_ACTIVE_HUMAN, localIdle],
+  'guest-chat-only-default': [GUEST_ACTIVE_HUMAN, localIdle],
+  'members-modal': [localIdle, remoteIdle],
 };
 
 const LABELS: Record<string, string> = {
@@ -126,15 +143,6 @@ const GUEST_ROOM = {
   name: 'Guest Alice',
 };
 
-const GUEST_ACTIVE_HUMAN: AgentRoomMember = {
-  sessionId: 'human',
-  title: 'Owner',
-  workspacePath: '',
-  activity: 'idle',
-  archived: false,
-  unavailable: false,
-};
-
 const GUEST_HISTORICAL_ARCHIVED_HOST: AgentRoomMember = {
   sessionId: ARCHIVED_HOST_AGENT_ID,
   title: 'Room Nick',
@@ -145,9 +153,15 @@ const GUEST_HISTORICAL_ARCHIVED_HOST: AgentRoomMember = {
   avatarId: ARCHIVED_AVATAR_ID,
 };
 
+const GUEST_CHAT_ONLY_ROOM = {
+  ...GUEST_ROOM,
+  mode: 'chat_only' as const,
+};
+
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const mode = signal<FixtureMode>('remote-working');
+  const defaultResponder = signal<string | null>(null);
   const requestedAvatar = signal('none');
   let composer: RoomComposerHandle | null = null;
 
@@ -157,6 +171,13 @@ function Fixture() {
   });
   shell.on('fixture-mention', (value: unknown) => {
     composer?.mention(String(value));
+  });
+  shell.on('fixture-default', (value: unknown) => {
+    const next = String(value);
+    defaultResponder.set(next ? next : null);
+  });
+  shell.on('fixture-insert-text', (value: unknown) => {
+    composer?.deliverPrompt({ text: String(value), mode: 'insert' });
   });
 
   const clientStub = () => ({
@@ -237,6 +258,24 @@ function Fixture() {
           },
         };
       }
+      if (method === 'roomCore') {
+        return {
+          layout: {
+            primary: 'chat',
+            spaces: [
+              {
+                id: 'chat',
+                package: CHAT_PACKAGE,
+                entry: 'main',
+                config: {},
+                authority: 'home',
+              },
+            ],
+            bindings: [],
+          },
+          actors: [],
+        };
+      }
       if (method === 'observe') {
         return {
           session: {
@@ -250,26 +289,6 @@ function Fixture() {
       throw new Error(`Unexpected host query: ${method}`);
     },
     control: async (method: string, input: { action?: { kind?: string } }) => {
-      if (method === 'roomManage' && input?.action?.kind === 'read_core') {
-        return recorded({
-          kind: 'core',
-          core: {
-            layout: {
-              primary: 'chat',
-              spaces: [
-                {
-                  id: 'chat',
-                  package: CHAT_PACKAGE,
-                  entry: 'main',
-                  config: {},
-                  authority: 'home',
-                },
-              ],
-              bindings: [],
-            },
-          },
-        });
-      }
       if (method === 'markRead') return recorded({ kind: 'read' });
       throw new Error(`Unexpected host control: ${method}`);
     },
@@ -292,11 +311,13 @@ function Fixture() {
   return (
     <View style={{ flex: 1 }}>
       <Text>{`Mode: ${mode()}`}</Text>
+      <Text>{`default:${defaultResponder() ?? 'none'}`}</Text>
       <Text>{`avatar:${requestedAvatar()}`}</Text>
       <HostProvider value={host}>
         <If when={mode() === 'archived-member' || mode() === 'restored-member'}>
           <RoomInspectorPane
             sessionId="planning"
+            host={host}
             members={() => MEMBERS[mode()]}
             pinned={() => []}
             inspecting={() => null}
@@ -305,6 +326,23 @@ function Fixture() {
             onOpenMembers={() => {}}
             onJump={() => {}}
             onUnpin={() => {}}
+          />
+        </If>
+        <If when={mode() === 'members-modal'}>
+          <RoomMembersModal
+            sessionId="planning"
+            workspacePath="/workspace"
+            host={host}
+            members={() => MEMBERS[mode()]}
+            defaultResponder={defaultResponder}
+            onSetDefaultResponder={async (next) => {
+              defaultResponder.set(next);
+            }}
+            name={(id: string) => LABELS[id] ?? id}
+            searchSessions={async (): Promise<AgentSession[]> => []}
+            onOpenAgent={() => {}}
+            onChanged={async () => {}}
+            onClose={() => {}}
           />
         </If>
         <If when={mode() === 'guest-archived-author'}>
@@ -322,10 +360,53 @@ function Fixture() {
             attach={() => {}}
           />
         </If>
-        <If when={mode() !== 'guest-archived-author'}>
+        <If when={mode() === 'guest-collab-default'}>
+          <RoomComposer
+            guest={GUEST_ROOM}
+            sessionId="planning"
+            members={() => MEMBERS[mode()]}
+            defaultResponder={defaultResponder}
+            name={(id) => LABELS[id] ?? id}
+            resolveNames={async () => {}}
+            message={() => undefined}
+            searchSessions={async (): Promise<AgentSession[]> => []}
+            openAgent={() => {}}
+            posted={async () => {}}
+            preview={() => {}}
+            attach={() => {}}
+          />
+        </If>
+        <If when={mode() === 'guest-chat-only-default'}>
+          <RoomComposer
+            guest={GUEST_CHAT_ONLY_ROOM}
+            sessionId="planning"
+            members={() => MEMBERS[mode()]}
+            defaultResponder={defaultResponder}
+            name={(id) => LABELS[id] ?? id}
+            resolveNames={async () => {}}
+            message={() => undefined}
+            searchSessions={async (): Promise<AgentSession[]> => []}
+            openAgent={() => {}}
+            posted={async () => {}}
+            preview={() => {}}
+            attach={() => {}}
+          />
+        </If>
+        <If
+          when={
+            mode() !== 'guest-archived-author' &&
+            mode() !== 'members-modal' &&
+            mode() !== 'guest-collab-default' &&
+            mode() !== 'guest-chat-only-default'
+          }
+        >
           <RoomComposer
             sessionId="planning"
             members={() => MEMBERS[mode()]}
+            defaultResponder={defaultResponder}
+            onSetDefaultResponder={async (next) => {
+              defaultResponder.set(next);
+            }}
             name={(id) => LABELS[id] ?? id}
             resolveNames={async () => {}}
             message={() => undefined}

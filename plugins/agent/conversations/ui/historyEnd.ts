@@ -21,6 +21,50 @@ import type { ScrollEvent, Size } from 'nsh';
 import { historyEndZone } from '../../../../products/maka/workbench/app/turnNavigationCore.ts';
 
 export const historyEndTolerance = 1;
+const reboundTolerance = 0.5;
+
+export function historyScrollMovement(offset: number, delta: number, maxOffset: number) {
+  // UIKit and Safari report elastic offsets. A pull from the edge can be the
+  // only direction signal, but its rebound isn't a new gesture.
+  const previous = offset - delta;
+  if (previous < 0) return offset <= reboundTolerance ? 0 : offset;
+  if (previous > maxOffset) return offset >= maxOffset - reboundTolerance ? 0 : offset - maxOffset;
+  return delta;
+}
+
+export function historyJumpDirection(
+  beforeOffset: number,
+  afterOffset: number,
+): 'before' | 'after' | null {
+  const delta = afterOffset - beforeOffset;
+  if (Math.abs(delta) <= reboundTolerance) return null;
+  return delta > 0 ? 'after' : 'before';
+}
+
+export function createHistoryPagingJump() {
+  let originOffset: number | null = null;
+  let token = 0;
+  return {
+    begin(offset: number): number {
+      token += 1;
+      originOffset = offset;
+      return token;
+    },
+    clear(expectedToken?: number) {
+      if (expectedToken !== undefined && expectedToken !== token) return;
+      originOffset = null;
+    },
+    resolve(offset: number): 'before' | 'after' | null {
+      if (originOffset === null) return null;
+      const direction = historyJumpDirection(originOffset, offset);
+      if (direction !== null) originOffset = null;
+      return direction;
+    },
+    active() {
+      return originOffset !== null;
+    },
+  };
+}
 
 export function createHistoryEnd({
   signal,
@@ -53,6 +97,12 @@ export function createHistoryEnd({
     historyBelow,
     historyZone,
     historyAwayFromEnd: () => historyZone() !== 'near',
+    fillEdge(hasNewer: boolean) {
+      if (!untracked(readingSizeMeasured) || historyContentHeight === null) return null;
+      const height = untracked(readingSize).height;
+      if (height <= 0 || historyContentHeight > height) return null;
+      return hasNewer ? 'after' : 'before';
+    },
     offset: 0,
     maxOffset: 0,
     onLayout(size: Size) {

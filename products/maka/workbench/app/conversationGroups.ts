@@ -56,7 +56,7 @@ export type ConversationGroup<Project> = {
   nested: ReadonlySet<string>;
 };
 
-const PROJECT_SESSION_LIMIT = 6;
+const PROJECT_SESSION_LIMIT = 5;
 
 /** Pinned conversations, registered projects in catalog order, then other workspaces. */
 export function groupConversations<Project extends Listable>(
@@ -364,6 +364,33 @@ export function mergeGroupedSessions<T extends { id: string; pinned: boolean; up
   return merged;
 }
 
+/** The rows of an open group: a fold opens downward from its own row, below what is always shown. */
+export function foldSessions(
+  group: ConversationGroup<unknown>,
+  sessions: readonly string[],
+  open: boolean,
+  keep: ReadonlySet<string>,
+  current: string | null,
+): { above: string[]; below: string[]; hidden: number } {
+  const above = withinLimit(group, sessions, projectSessionLimit(group), keep);
+  if (above.length === sessions.length) return { above, below: [], hidden: 0 };
+  const shown = new Set(above);
+  const rest = sessions.filter((id) => !shown.has(id));
+  const below = open ? rest : current ? withinLimit(group, rest, 0, new Set([current])) : [];
+  return { above, below, hidden: rest.length - below.length };
+}
+
+/** `current` in the order of `previous`, so that no row moves under the pointer. */
+export function holdOrder(previous: readonly string[], current: readonly string[]): string[] {
+  const present = new Set(current);
+  const known = new Set(previous);
+  const held = previous.filter((id) => present.has(id));
+  current.forEach((id, index) => {
+    if (!known.has(id)) held.splice(index, 0, id);
+  });
+  return held;
+}
+
 /**
  * The first `limit` top-level conversations plus any top-level conversation (or parent
  * of a nested child) in `keep`, each with those nested under it.
@@ -443,15 +470,10 @@ export function browserOrder(
 ): string[] {
   return groups.flatMap((group) => {
     const sessions = group.sessions;
-    const limit = collapsed.has(group.key)
-      ? 0
-      : expandedProjects && !expandedProjects.has(group.key)
-        ? projectSessionLimit(group)
-        : sessions.length;
-    const shown = new Set(
-      withinLimit(group, sessions, limit, collapsed.has(group.key) ? undefined : keep),
-    );
-    return sessions.filter((id) => shown.has(id) || id === current);
+    if (collapsed.has(group.key)) return sessions.filter((id) => id === current);
+    const open = !expandedProjects || expandedProjects.has(group.key);
+    const { above, below } = foldSessions(group, sessions, open, keep ?? new Set(), current);
+    return [...above, ...below];
   });
 }
 

@@ -60,7 +60,9 @@ import {
   type MenuButtonItem,
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
+import { trimHostWhitespace } from '../../hostText';
 import { codeBlockOpen } from '../../CodeBlockModal';
+import { citationRowKind, groupCitationItems, mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -155,12 +157,7 @@ import {
   workMemberMenuId,
   workMemberStatusKey,
 } from '../../state/bakaWorkItems';
-import {
-  createSideDraft,
-  sideDraftAnchor,
-  type SideDraftSource,
-  type SideDraftRequest,
-} from '../../state/sideQuestions';
+import { createSideDraft, watchSideQuotes, type SideDraftRequest } from '../../state/sideQuestions';
 import { increaseContrast, largePhoneText, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
@@ -197,11 +194,13 @@ import {
 import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
+  isHumanRoomMember,
   roomMemberId,
   roomMentionAt,
   formatGuestAgentName,
   resolveGuestAgentOwner,
 } from '../../../../workbench/app/roomMessage';
+import type { AutomationScope } from '../AutomationsScreen';
 import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
@@ -252,6 +251,8 @@ import {
 } from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
+  quoteTurnIndex,
+  passageSources,
   exceedsQuoteLimit,
   foldedReplySegment,
   lastAnchoredRow,
@@ -259,16 +260,23 @@ import {
   replyQuoteRows,
   rowAnchor,
   sentQuoteSource,
+  sideDraftAnchor,
+  type SideDraftSource,
   type SentQuote,
 } from './quoteSelection';
+import { createSpecSessions } from '../../spec/SpecView';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
   draftQuoteHeight,
   HistoryQuotes,
   QuoteReturnButton,
+  QuoteSelectionArea,
+  type Passage,
+  type PassageFocus,
   MessageBody,
   ReplyMarkdown,
+  replyExtensions,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -283,16 +291,25 @@ import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../stat
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
+  pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
   watchBakaTail,
   type BakaOutbox,
+  type BakaPublication,
   type BakaWindow,
 } from './bakaTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
-import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
+import {
+  createReadingDrag,
+  firstVisibleReplyKey,
+  outlineBodyKey,
+  outlineTurnIndex,
+} from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
@@ -306,6 +323,7 @@ import {
   bakaWorkActionMenuItems,
   performBakaWorkAction,
 } from './BakaWorkSheet';
+import { NewChatSheet } from './NewChatSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
@@ -320,6 +338,11 @@ import {
   bakaLiveSteps,
   actionLabel,
   currentThinkingSummary,
+  currentRunningAction,
+  isPriorityWorkStatus,
+  liveActivitySegment,
+  liveHistoryTurn,
+  liveStartedAt,
 } from './bakaActivity';
 
 type ActivityEntry =
@@ -549,6 +572,27 @@ type ActivityRead = {
   value?: HistoryRow[];
 };
 
+function CitationGroups<T extends { key: string }>(props: {
+  items: readonly T[];
+  classify: (item: T) => 'source' | 'hidden' | 'other';
+  render: (item: Accessor<T>) => JSX.Element;
+}) {
+  const groups = computed(() => groupCitationItems(props.items, props.classify));
+  return (
+    <Each of={groups()} key={(group) => group.key}>
+      {(group) => (
+        <If when={group().source} else={props.render(() => group().items[0]!)}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 6, rowGap: 0 }}>
+            <Each of={group().items} key={(item) => item.key}>
+              {(item) => props.render(item)}
+            </Each>
+          </View>
+        </If>
+      )}
+    </Each>
+  );
+}
+
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: {
@@ -556,7 +600,13 @@ function CollapsibleActivity(props: {
     detail: string;
     waiting: boolean;
     runningTools: number;
-    workStatus: ReturnType<typeof currentWorkStatus>;
+    workStatus: ReturnType<typeof currentWorkStatus> | 'Stopping reply…';
+    lightweight?: boolean;
+    startedAt?: number;
+    active?: boolean;
+    action?: string;
+    actionIcon?: 'terminal' | 'puzzle';
+    extraActivity?: readonly ActivityEntry[];
   };
   history?: {
     summary?: ActivitySummary;
@@ -566,15 +616,25 @@ function CollapsibleActivity(props: {
     onToggle: () => void;
     onRetry: () => void;
   };
+  expanded?: boolean;
+  onToggle?: () => void;
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
+  classifyBody?: (row: HistoryRow) => 'source' | 'hidden' | 'other';
 }) {
-  const localExpanded = signal(false);
+  const clock = signal<number | undefined>(undefined);
+  const ticking = computed(() => props.live?.active && props.live.startedAt != null);
+  effect(() => {
+    if (!ticking()) return;
+    clock.set(Date.now());
+    const timer = setInterval(() => clock.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
-  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const expanded = () => props.history?.expanded ?? (canExpand() && !!props.expanded);
   const toggle = () => {
     hapticSelection();
     if (props.history) props.history.onToggle();
-    else localExpanded.update((value) => !value);
+    else props.onToggle?.();
   };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
@@ -591,7 +651,14 @@ function CollapsibleActivity(props: {
   };
   const steps = computed<readonly ActivityEntry[]>(() => {
     const turn = props.history?.bakaTurn;
-    if (!turn) return props.activity;
+    if (!turn) {
+      if (!props.live?.extraActivity) return props.activity;
+      const entries = new Map(props.activity.map((entry) => [entry.key, entry]));
+      for (const entry of props.live.extraActivity) {
+        if (!entries.has(entry.key)) entries.set(entry.key, entry);
+      }
+      return [...entries.values()];
+    }
     if (!expanded()) return [];
     return bakaHistorySteps(
       coalesceHistoryRows([...turn.activity, ...(props.history?.detail?.value ?? [])]),
@@ -607,34 +674,56 @@ function CollapsibleActivity(props: {
       : [],
   );
   const summaryText = () => {
-    if (props.live) return tr(props.live.workStatus);
+    if (props.live) {
+      const status = props.live.workStatus;
+      if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
+      return tr(status);
+    }
     if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
-    if (!counts?.tools) return tr('Thought process');
-    return counts.thoughts
+    if (!counts?.tools) return platform.os === 'ios' ? tr('Activity') : tr('Thought process');
+    return platform.os !== 'ios' && counts.thoughts
       ? tr('Thought process · {count, plural, one {# tool} other {# tools}}', {
           count: counts.tools,
         })
       : tr('Used {count, plural, one {# tool} other {# tools}}', { count: counts.tools });
   };
 
+  const lightweight = () =>
+    platform.os === 'ios' &&
+    !props.history?.bakaTurn &&
+    (props.live?.lightweight || (!props.live && !!props.history));
+  const elapsedText = () => {
+    const start = props.live?.startedAt;
+    const now = clock();
+    const elapsed = start != null && now != null ? now - start : 0;
+    return props.live?.lightweight && elapsed >= 1000 ? formatDuration(elapsed) : '';
+  };
+  const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
+
   return (
     <If when={visible()}>
       <View style={{ marginBottom: 8 }}>
         <View
           role={canExpand() ? 'button' : undefined}
-          accessibilityLabel={summaryText()}
+          accessibilityLabel={label()}
           accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
           onPress={canExpand() ? toggle : undefined}
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
-            paddingHorizontal: 10,
+            marginBottom:
+              lightweight() && !expanded() && (props.live?.action || props.live?.detail)
+                ? canExpand()
+                  ? -8
+                  : -2
+                : 0,
+            paddingHorizontal: lightweight() ? 0 : 10,
             paddingVertical: 5,
             borderRadius: 8,
             borderCurve: 'continuous',
-            backgroundColor: token('inline-card'),
+            backgroundColor: lightweight() ? 'transparent' : token('inline-card'),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
@@ -650,7 +739,7 @@ function CollapsibleActivity(props: {
           >
             <ThinkingMark
               size={20}
-              surface="inline-card"
+              surface={lightweight() ? 'canvas' : 'inline-card'}
               state={() =>
                 props.live?.waiting
                   ? 'waiting'
@@ -667,7 +756,22 @@ function CollapsibleActivity(props: {
                 </Text>
               }
             >
-              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+              <ShimmerText
+                text={summaryText()}
+                style={type.footnote}
+                surface={lightweight() ? 'canvas' : 'inline-card'}
+              />
+            </If>
+            <If when={elapsedText()}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                · {elapsedText()}
+              </Text>
             </If>
           </If>
           <If when={canExpand()}>
@@ -675,14 +779,30 @@ function CollapsibleActivity(props: {
           </If>
         </View>
 
+        <If when={!expanded() && props.live?.lightweight && props.live.action}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 26 }}>
+            <Icon
+              name={props.live?.actionIcon ?? 'puzzle'}
+              size={14}
+              color={token('muted-foreground')}
+            />
+            <Text style={{ ...type.footnote, color: token('muted-foreground'), flex: 1 }}>
+              {props.live?.action}
+            </Text>
+          </View>
+        </If>
         <If when={!expanded() && props.live?.detail}>
           <Text
             style={{
               ...type.footnote,
               color: token('muted-foreground'),
-              numberOfLines: 2,
+              numberOfLines:
+                props.live?.lightweight && platform.idiom === 'pad' && windowSize().width >= 600
+                  ? 3
+                  : 2,
               textOverflow: 'ellipsis',
               marginTop: 4,
+              paddingLeft: props.live?.lightweight ? 26 : 0,
             }}
           >
             {props.live?.detail}
@@ -718,8 +838,12 @@ function CollapsibleActivity(props: {
                 onPress={() => props.history?.onRetry()}
               />
             </If>
-            <Each of={steps()} key={(entry) => entry.key}>
-              {(entry) => {
+            <CitationGroups
+              items={steps()}
+              classify={(entry) =>
+                entry.kind === 'body' ? (props.classifyBody?.(entry.row) ?? 'other') : 'other'
+              }
+              render={(entry) => {
                 const thought = () => {
                   const item = entry();
                   return item.kind === 'thinking' ? item : undefined;
@@ -787,12 +911,14 @@ function CollapsibleActivity(props: {
                   </>
                 );
               }}
-            </Each>
+            />
           </View>
         </If>
-        <Each of={prose()} key={(entry) => entry.key}>
-          {(entry) => props.renderBody?.(entry)}
-        </Each>
+        <CitationGroups
+          items={prose()}
+          classify={(entry) => props.classifyBody?.(entry.row) ?? 'other'}
+          render={(entry) => props.renderBody?.(entry)}
+        />
       </View>
     </If>
   );
@@ -847,6 +973,7 @@ export function ChatScreen(
     active: Accessor<boolean>;
     covered?: boolean;
     onBack: () => void;
+    onOpenAutomations?: (scope: AutomationScope) => void;
   } & (
     | {
         mainChat?: ScopedSession;
@@ -888,6 +1015,7 @@ export function ChatScreen(
 ) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
+  const specSessions = createSpecSessions();
   const pageKey = 'chat-' + ++nextChatPage;
   const familySource = pageKey + ':family';
   const sidesSource = pageKey + ':sides';
@@ -912,8 +1040,14 @@ export function ChatScreen(
     ctrl.interactionError() !== null;
 
   const goalOpen = signal(false);
+  const workSheetOpen = signal(false);
+  const newDirectTaskOpen = signal(false);
   effect(() => {
-    if (!props.active()) goalOpen.set(false);
+    if (!props.active()) {
+      goalOpen.set(false);
+      workSheetOpen.set(false);
+      newDirectTaskOpen.set(false);
+    }
   });
   // Capture the durable tail once per excursion. Preview deltas are not messages.
   const awaySince = signal<number | null>(null);
@@ -951,6 +1085,7 @@ export function ChatScreen(
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
+  const hostOnline = () => isHostConnected(rootId);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
     () =>
@@ -977,7 +1112,6 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
-  const workSheetOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -1155,6 +1289,44 @@ export function ChatScreen(
       ),
     );
   });
+  const missingWorker = computed(() => {
+    const page = baka();
+    if (page && page.generation === bakaConnection()) return missingWorkerSequence(page.outbox);
+  });
+  effect(() => {
+    const sequence = missingWorker();
+    const connection = bakaConnection();
+    if (sequence == null || connection == null) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void untracked(() =>
+      hostQuery<BakaOutbox>(
+        'agent',
+        'bakaOutbox',
+        { sessionId, after: sequence - 1, limit: 1 },
+        rootId,
+        connection,
+      ),
+    )
+      .then((single) => {
+        const page = baka();
+        const answer = single.messages[0];
+        if (
+          !current ||
+          page?.generation !== connection ||
+          single.sessionId !== sessionId ||
+          !answer
+        )
+          return;
+        const outbox = insertWorkerReply(page.outbox, answer);
+        if (outbox !== page.outbox) bakaPage.set({ generation: connection, outbox });
+      })
+      .catch((cause) => {
+        if (current) console.warn('Could not load unread worker reply', cause);
+      });
+  });
   const bakaCursor = computed(() => {
     const page = baka();
     if (
@@ -1169,6 +1341,7 @@ export function ChatScreen(
     const failed = bakaFailure();
     return failed && failed.generation === bakaConnection() && failed.before === bakaCursor();
   };
+  let bakaLoad: Promise<void> | undefined;
   const loadingEarlier = () =>
     ctrl.loadingEarlier() || (bakaCursor() != null && !bakaEarlierFailed());
   effect(() => {
@@ -1178,8 +1351,9 @@ export function ChatScreen(
     let current = true;
     cleanup(() => {
       current = false;
+      bakaLoad = undefined;
     });
-    void untracked(() =>
+    bakaLoad = untracked(() =>
       hostQuery<BakaOutbox>('agent', 'bakaOutbox', { sessionId, before }, rootId, connection),
     )
       .then((older) => {
@@ -1212,7 +1386,6 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  const hostOnline = () => isHostConnected(rootId);
   let reconnecting = false;
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
@@ -1314,6 +1487,7 @@ export function ChatScreen(
   const composerAvailable = () =>
     props.active() &&
     !pendingSheet() &&
+    !newDirectTaskOpen() &&
     !selection.active() &&
     picker() === null &&
     !attachments?.picking() &&
@@ -1749,6 +1923,12 @@ export function ChatScreen(
       (session) => props.onFamily?.({ kind: 'session', session }),
     );
   };
+  const quoteOrigin = () => ({
+    sessionId,
+    sessionName: resolvedTitle() || assistantName(),
+    capturedAt: Date.now(),
+    truncated: false,
+  });
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
     const reference = historyQuote(row, text, assistantName());
     const anchor = combined
@@ -1756,14 +1936,15 @@ export function ChatScreen(
         ? replyAnchor(combined)
         : undefined
       : rowAnchor(row);
+    if (platform.os === 'ios') reference.source = quoteOrigin();
     if (combined) reference.sourceMessageId = undefined;
     return { sourceKey: row.key, reference, anchor };
   };
-  const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
-    !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
-  const commentMessage = (row: HistoryRow, text: string) => {
+  const appendQuote = (...args: Parameters<typeof messageQuote>) =>
+    addQuote(messageQuote(...args), false);
+  const commentMessage = (row: HistoryRow, text: string) => commentQuote(messageQuote(row, text));
+  const commentQuote = (quote: Omit<DraftQuote, 'id'>) => {
     if (!canComment()) return;
-    const quote = messageQuote(row, text);
     const existing = findDraftQuote(quotes(), quote);
     if (!existing && quoteLimitReached()) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
@@ -1772,9 +1953,11 @@ export function ChatScreen(
     inputRef?.blur();
     quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
   };
-  const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
-    if (!appendQuote(...args)) return false;
-    hapticSelection();
+  const quoteMessage = (...args: Parameters<typeof messageQuote>) =>
+    addQuote(messageQuote(...args));
+  const addQuote = (quote: Omit<DraftQuote, 'id'>, feedback = true) => {
+    if (ctrl.isRoom() || !appendDraftQuotes(rootId, sessionId, [quote])) return false;
+    if (feedback) hapticSelection();
     return true;
   };
   const sideCatalog =
@@ -1820,9 +2003,7 @@ export function ChatScreen(
           anchor,
           preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
         },
-        selection
-          ? draftQuote(row.key, historyQuote(row, selection, assistantName()), anchor)
-          : undefined,
+        selection ? draftQuote(row.key, messageQuote(row, selection).reference, anchor) : undefined,
       )
     );
   };
@@ -1863,6 +2044,16 @@ export function ChatScreen(
       list?.kind === 'anchor' ? sideSource(list.key) : zoomSource,
     );
   };
+  const activeSide = signal<string>();
+  effect(() => {
+    if (props.active()) activeSide.set(undefined);
+  });
+  const focusPassage = signal<PassageFocus>();
+  const sideQuotes =
+    platform.os === 'ios' && !pending
+      ? watchSideQuotes(rootId, sideCatalog.sessions, () => canBranch() && props.active())
+      : undefined;
+  const resolvePassage = computed(() => passageSources(turns(), hasMoreBefore()));
   let checkingMain = false;
   const bringBack = async () => {
     const main = props.mainChat;
@@ -1910,11 +2101,19 @@ export function ChatScreen(
     const preview = ctrl.livePreview();
     if (preview.runId !== ctrl.runTarget()?.runId) return [];
     if (isBaka()) return bakaLiveSteps(preview, tr);
-    return preview.activity.map((entry) =>
+    const entries: ActivityEntry[] = preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
-        : { kind: 'tool', key: entry.key, label: tr(actionLabel(entry.tool.name)), isError: false },
+        : {
+            kind: 'tool',
+            key: platform.os === 'ios' ? 'tool:' + entry.tool.toolUseId : entry.key,
+            label: tr(actionLabel(entry.tool.name)),
+            isError: false,
+          },
     );
+    return platform.os === 'ios'
+      ? [...new Map(entries.map((entry) => [entry.key, entry])).values()]
+      : entries;
   });
   const workStatus = computed(() => {
     const run = ctrl.observation()?.run;
@@ -1924,6 +2123,49 @@ export function ChatScreen(
       .some(({ execution }) => execution.runId === run.runId);
     if (ctrl.stoppingTarget()?.phase === 'pending') return 'Stopping reply…' as const;
     return currentWorkStatus(run, ctrl.livePreview(), waiting);
+  });
+
+  const liveTurn = computed(() =>
+    platform.os === 'ios' &&
+    !isBaka() &&
+    workStatus() &&
+    ctrl.runTarget()?.runId === ctrl.observation()?.run?.runId
+      ? liveHistoryTurn(turns(), ctrl.observation()?.run)
+      : undefined,
+  );
+  const liveStart = computed(() => liveStartedAt(historyRows(), ctrl.observation()?.run));
+  const liveProps = computed(() => {
+    const status = workStatus();
+    if (!status) return undefined;
+    const preview = ctrl.livePreview();
+    const run = ctrl.observation()?.run;
+    const ordinaryIos = platform.os === 'ios' && !isBaka();
+    const sameRun = run && run.runId === ctrl.runTarget()?.runId;
+    const action =
+      ordinaryIos && sameRun && preview.runId === run.runId
+        ? currentRunningAction(status, preview)
+        : undefined;
+    const activeTool = action ? preview.tools.findLast((tool) => tool.running) : undefined;
+    return {
+      compact: isBaka(),
+      workStatus: status,
+      detail: isBaka()
+        ? ''
+        : currentThinkingSummary(status, preview, ctrl.runTarget()?.runId, historyRows()),
+      waiting: status === 'Waiting for your response',
+      runningTools:
+        !ordinaryIos || preview.runId === run?.runId
+          ? preview.tools.filter((tool) => tool.running).length
+          : 0,
+      lightweight: ordinaryIos,
+      startedAt: ordinaryIos && sameRun ? liveStart() : undefined,
+      active: ordinaryIos && props.active() && lifecycle() === 'active',
+      action: action ? tr(action) : undefined,
+      actionIcon:
+        activeTool?.name === 'Shell' || activeTool?.name === 'exec'
+          ? ('terminal' as const)
+          : ('puzzle' as const),
+    };
   });
 
   const availableHeight = signal(windowSize().height);
@@ -2089,6 +2331,7 @@ export function ChatScreen(
     generation,
     active: props.active,
     enabled: ctrl.isRoom,
+    roomState: ctrl.roomState,
     guest: false,
   });
   const tocOpen = signal(false);
@@ -2167,6 +2410,7 @@ export function ChatScreen(
   });
 
   const visibleRows = signal<readonly { key: string; index: number }[]>([]);
+  const visibleRowKeys = computed(() => new Set(visibleRows().map(({ key }) => key)));
   const visibleRange = (): readonly [number, number] | undefined => {
     const rows = visibleRows();
     if (rows.length) return [rows[0].index, rows.at(-1)!.index];
@@ -2174,7 +2418,7 @@ export function ChatScreen(
   const topReplyKey = computed(() =>
     props.active() && !ctrl.isRoom() ? firstVisibleReplyKey(turns(), visibleRange()) : undefined,
   );
-  const outline = signal<ReplyOutline & { row: ViewRef }>();
+  const outline = signal<ReplyOutline & { key: string; row: ViewRef }>();
   const sectionOrigin = signal<{ key: string; viewOffset: number }>();
   const readingWidth = signal(0);
   let sectionRequest = 0;
@@ -2192,7 +2436,7 @@ export function ChatScreen(
 
   type SentTarget = { quote: SentQuote; from: AgentHistoryChunk };
   type QuoteJump =
-    | { kind: 'seeking'; anchor?: SideAnchor; generation: number | undefined }
+    | { kind: 'seeking'; draftId?: number; generation: number | undefined }
     | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
@@ -2249,6 +2493,25 @@ export function ChatScreen(
       return next;
     });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
+  const footerExpanded = signal<string | undefined>(undefined);
+  const liveSegment = () => {
+    const run = ctrl.observation()?.run;
+    if (!run || !workStatus()) return undefined;
+    return liveActivitySegment(turns(), run);
+  };
+  effect(() => {
+    const expanded = footerExpanded();
+    if (!expanded) return;
+    const segment = liveSegment();
+    if (expanded !== segment) {
+      footerExpanded.set(undefined);
+      return;
+    }
+    const turn = liveTurn();
+    if (!turn) return;
+    expandedTurns.update((previous) => new Set([...previous, turn.activityKey]));
+    footerExpanded.set(undefined);
+  });
   const activityReads = signal<Record<string, ActivityRead | undefined>>({});
   effect(() => {
     expandedTurns();
@@ -2683,6 +2946,7 @@ export function ChatScreen(
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
+    citations?: ReturnType<typeof mountedCitations>;
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
@@ -2695,9 +2959,9 @@ export function ChatScreen(
       style={{ gap: 2 }}
     >
       <MessageBody
+        sessions={specSessions}
         publishOutline={
           props.publishOutline &&
-          topReplyKey() === props.row.key &&
           isCompleteHistoryRow(props.row) &&
           !(
             props.row.last.position.kind === 'live' &&
@@ -2710,6 +2974,8 @@ export function ChatScreen(
         onLink={onLink}
         onShareFile={shareWorkspaceFile}
         row={props.row}
+        citations={props.citations?.markers.get(props.row.key)}
+        passages={passages().get(props.row.key)}
         media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
@@ -2836,17 +3102,150 @@ export function ChatScreen(
     });
     if (starting && selection.active()) return selection.cancel;
   };
+  const passages = computed(() => {
+    const result = new Map<string, Passage[]>();
+    if (platform.os !== 'ios' || editingLayout()) return result;
+    const add = (key: string, mark: Passage) => {
+      const items = result.get(key);
+      if (items) items.push(mark);
+      else result.set(key, [mark]);
+    };
+    const focus = focusPassage();
+    if (focus?.kind === 'history') {
+      add(focus.sourceKey, {
+        id: 'history',
+        title: tr('Quote'),
+        text: focus.text,
+        active: true,
+        reveal: focus,
+      });
+    }
+    const editing = quoteNote();
+    for (const quote of quotes()) {
+      const { id, sourceKey, reference } = quote;
+      if (
+        reference.isReply ||
+        reference.source?.truncated ||
+        (reference.source && reference.source.sessionId !== sessionId)
+      )
+        continue;
+      const reveal = focus?.kind === 'draft' && focus.id === id ? focus : undefined;
+      add(sourceKey, {
+        id: 'draft/' + id,
+        text: reference.text,
+        title: reference.note ? tr('Edit comment') : tr('Add comment'),
+        active:
+          !!reference.note ||
+          !!reveal ||
+          !!sideDraft ||
+          (editing?.kind === 'edit' && editing.quote.id === id),
+        reveal,
+        press: () => {
+          if (!props.active() || sideDraft?.busy() || ctrl.sending()) return;
+          inputRef?.blur();
+          quoteNote.set({ kind: 'edit', quote });
+        },
+      });
+    }
+    if (canBranch() && sideQuotes) {
+      const loaded = sideQuotes();
+      for (const item of sideCatalog.sessions() ?? []) {
+        for (const [i, quote] of (loaded.get(item.id) ?? []).entries()) {
+          const key = resolvePassage()(quote, sessionId);
+          if (key)
+            add(key, {
+              id: 'side/' + item.id + '/' + i,
+              title: item.title || tr('Side Question'),
+              text: quote.text,
+              active: activeSide() === item.id,
+              press: () => {
+                activeSide.set(item.id);
+                openSide(item);
+              },
+            });
+        }
+      }
+    }
+    return result;
+  });
+  const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
+    const content = () => (
+      <ReplyMarkdown
+        sessions={specSessions}
+        part={props.publication.part}
+        body={props.publication.text}
+        selectable={platform.os === 'ios' ? undefined : true}
+        passages={passages().get(props.publication.part)}
+        options={{ preserveLineBreaks: true }}
+        styles={{
+          paragraph: { ...type.body, color: token('foreground') },
+        }}
+        onShareFile={shareWorkspaceFile}
+        media={imagesFor(props.turn.first)}
+        onLink={onLink}
+      />
+    );
+    if (platform.os !== 'ios') return content();
+    const anchor = () => {
+      const { position, order, turnId } = props.turn.first;
+      if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
+    };
+    const quote = (text: string) => ({
+      sourceKey: props.publication.part,
+      anchor: anchor(),
+      reference: {
+        text: trimHostWhitespace(text),
+        label: assistantName(),
+        sourceMessageId: props.publication.part,
+        sourceTurnId: props.turn.first.turnId,
+        source: quoteOrigin(),
+      },
+    });
+    return (
+      <QuoteSelectionArea
+        row={props.publication}
+        quotable
+        selecting={editingLayout()}
+        canQuote={canQuote()}
+        onQuote={(text) => addQuote(quote(text))}
+        onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
+        onAskSide={
+          canBranch() && anchor()
+            ? (text) => {
+                const selected = quote(text);
+                if (!selected.anchor) return false;
+                return askSide(
+                  { kind: 'row', anchor: selected.anchor, preview: text.slice(0, 80) },
+                  draftQuote(selected.sourceKey, selected.reference, selected.anchor),
+                );
+              }
+            : undefined
+        }
+      >
+        {content()}
+      </QuoteSelectionArea>
+    );
+  };
+
   const AgentTranscriptItem = (props: {
     turn: DisplayTurn;
     onLocate: (target: SentTarget) => void;
   }) => {
-    const key = props.turn.key;
+    const key = () => props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
-    let row: ViewRef;
+    const rowNode = signal<ViewRef | null>(null);
     let mounted = true;
     cleanup(() => {
       mounted = false;
-      if (messageRows.get(key) === row) messageRows.delete(key);
+    });
+    effect(() => {
+      const node = rowNode();
+      const rowKey = key();
+      if (!node) return;
+      messageRows.set(rowKey, node);
+      cleanup(() => {
+        if (messageRows.get(rowKey) === node) messageRows.delete(rowKey);
+      });
     });
     const share = computed(() => {
       if (ctrl.isRoom() || editingLayout() || props.turn.role !== 'assistant') return;
@@ -2882,17 +3281,16 @@ export function ChatScreen(
     return (
       <View
         ref={(view) => {
-          row = view;
-          messageRows.set(key, view);
+          rowNode.set(view);
         }}
         style={{ flexDirection: 'row' }}
       >
-        <If when={selection.active() ? candidate() : undefined}>
+        <If when={editingLayout() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : assistantName()}
-              position={selection.index(key)! + 1}
-              overlay={!editingLayout()}
+              position={selection.index(key())! + 1}
+              overlay={false}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -2920,6 +3318,18 @@ export function ChatScreen(
             />
           </SwipeReply>
         </View>
+        <If when={selection.active() && !editingLayout() ? candidate() : undefined}>
+          {(message) => (
+            <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : assistantName()}
+              position={selection.index(key())! + 1}
+              overlay
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
       </View>
     );
   };
@@ -2933,8 +3343,9 @@ export function ChatScreen(
     onSelectMessages?: () => void;
   }) => {
     let row: ViewRef;
+    const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
     const publishOutline = (value: ReplyOutline) => {
-      const target = { ...value, row };
+      const target = { ...value, key: props.turn.key, row };
       outline.set(target);
       return () => outline.update((active) => (active === target ? undefined : active));
     };
@@ -2942,6 +3353,7 @@ export function ChatScreen(
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
 
+    const outlineRowKey = computed(() => outlineBodyKey(props.turn, topReplyKey()));
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -2952,6 +3364,30 @@ export function ChatScreen(
     const activity = computed(() =>
       orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail),
     );
+    const citations = computed(() =>
+      platform.os === 'ios'
+        ? mountedCitations(
+            [
+              ...(expanded()
+                ? activity().flatMap((entry) =>
+                    entry.kind === 'body' &&
+                    !workerReceipt(entry.row) &&
+                    (!isBaka() || entry.row.first.role === 'assistant')
+                      ? [entry.row]
+                      : [],
+                  )
+                : []),
+              ...bodies().tail,
+            ],
+            (text, extensions) => TextView.parse(text, undefined, replyExtensions(extensions)),
+          )
+        : undefined,
+    );
+    const classifyBody = (body: HistoryRow) => {
+      if (platform.os !== 'ios') return 'other' as const;
+      const kind = citationRowKind(body, citations()!.hidden, () => TextView.parse(body.text));
+      return kind === 'source' && workerReceipt(body) ? ('other' as const) : kind;
+    };
     return (
       <If
         when={props.turn.role === 'user'}
@@ -2959,10 +3395,15 @@ export function ChatScreen(
           <View
             ref={(node) => (row = node)}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
-            style={{ width: '100%', gap: 4 }}
+            style={{
+              width: '100%',
+              gap: 4,
+            }}
           >
             <ReplyActions
               sender={assistantName()}
+              bottomMenu={compactReply()}
+              preserveMenuSpace={strokeMode() === 'starting' && props.hasReply}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
@@ -2987,6 +3428,12 @@ export function ChatScreen(
             >
               <CollapsibleActivity
                 activity={activity()}
+                classifyBody={classifyBody}
+                live={
+                  liveTurn()?.activityKey === props.turn.activityKey
+                    ? { ...liveProps()!, extraActivity: liveActivity() }
+                    : undefined
+                }
                 history={{
                   summary: historyActivitySummary(props.turn),
                   bakaTurn: isBaka() ? props.turn : undefined,
@@ -3002,6 +3449,7 @@ export function ChatScreen(
                       <AssistantBody
                         turn={props.turn}
                         row={entry().row}
+                        citations={citations()}
                         projected={entry().projected}
                       />
                     }
@@ -3056,15 +3504,18 @@ export function ChatScreen(
                   </If>
                 )}
               />
-              <Each of={bodies().tail} key={(row) => row.key}>
-                {(row) => (
+              <CitationGroups
+                items={bodies().tail}
+                classify={classifyBody}
+                render={(row) => (
                   <AssistantBody
                     turn={props.turn}
                     row={row()}
+                    citations={citations()}
                     projected
                     share={props.share}
                     publishOutline={
-                      props.turn.bodies.length === 1 &&
+                      outlineRowKey() === row().key &&
                       !expanded() &&
                       (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
                         ? publishOutline
@@ -3074,7 +3525,7 @@ export function ChatScreen(
                     onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
                   />
                 )}
-              </Each>
+              />
             </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}
@@ -3112,6 +3563,7 @@ export function ChatScreen(
                 }}
               >
                 <MessageBody
+                  sessions={specSessions}
                   onLink={onLink}
                   onShareFile={shareWorkspaceFile}
                   row={row()}
@@ -3141,6 +3593,14 @@ export function ChatScreen(
                   }
                 }}
                 onPreview={openRemotePreview}
+                thumbnails={
+                  platform.os === 'ios'
+                    ? {
+                        visible: visibleRowKeys().has(props.turn.key),
+                        inlineAttachment: attachmentPreview.inlineAttachment,
+                      }
+                    : undefined
+                }
               />
             )}
           </If>
@@ -3225,10 +3685,24 @@ export function ChatScreen(
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
+        ...(!pending &&
+        platform.os === 'ios' &&
+        props.onOpenAutomations &&
+        hasAgentEndpoint(activeHostInfo(rootId)) &&
+        (!ctrl.isRoom() || ctrl.roomState())
+          ? [
+              {
+                id: 'automations',
+                label: ctrl.isRoom() ? tr('Scheduled messages') : tr('Automations'),
+                icon: 'clock',
+              },
+            ]
+          : []),
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
-        ...(isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId))
+        ...(isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
           ? [
               {
                 id: 'baka-work',
@@ -3377,10 +3851,45 @@ export function ChatScreen(
       });
       return;
     }
+    if (id === 'automations') {
+      if (!props.active() || platform.os !== 'ios' || !hasAgentEndpoint(activeHostInfo(rootId)))
+        return;
+      const state = ctrl.roomState();
+      if (ctrl.isRoom()) {
+        if (!state) return;
+        props.onOpenAutomations?.({
+          rootId,
+          sessionId,
+          room: {
+            id: sessionId,
+            title: session().title,
+            members: state.members
+              .filter(
+                (member) =>
+                  !member.unavailable &&
+                  !member.archived &&
+                  !isHumanRoomMember(member) &&
+                  roomMemberId(member) !== sessionId,
+              )
+              .map((member) => ({
+                id: roomMemberId(member),
+                name: memberName(member, members(), { includeGuestFallback: true }),
+              })),
+          },
+        });
+      } else
+        props.onOpenAutomations?.(
+          isBaka() ? { rootId } : { rootId, sessionId, sessionTitle: sessionTitle() },
+        );
+      return;
+    }
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-baka:')) return void restartBaka(id);
     if (id === 'baka-work') {
-      if (isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId)))
+      if (
+        isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
+      )
         workSheetOpen.set(true);
       return;
     }
@@ -3696,6 +4205,7 @@ export function ChatScreen(
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
             settings={props.bakaHome.settings}
+            onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
         ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
@@ -3737,6 +4247,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
+      headerTransparent={useLiquidGlass() && !props.bakaHome}
+      headerBackgroundOnScroll={useLiquidGlass() && !props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -3764,10 +4276,32 @@ export function ChatScreen(
       const items: ContextPin[] = [];
       let working = 0;
       if (pending || ctrl.forking()) return { items, working };
+      const groups = workGroups();
+      const workPin: ContextPin | undefined =
+        platform.os === 'ios' && isBaka() && groups.activeCount && groups.leadItem
+          ? {
+              id: 'baka-work',
+              title:
+                tr('Tasks') +
+                ' · ' +
+                (groups.needsYou
+                  ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
+                  : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
+              detail: groups.leadItem.title,
+              subtitle: hostName(),
+            }
+          : undefined;
+      if (workPin && groups.needsYou) items.push(workPin);
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
-        items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
+        items.push({
+          id: 'goal',
+          subtitle: subtitleLine(),
+          title: goalStatus(goal.status),
+          detail: goal.objective,
+        });
       }
+      if (workPin && !groups.needsYou) items.push(workPin);
       // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
       const children =
         !props.bakaHome &&
@@ -3785,6 +4319,7 @@ export function ChatScreen(
         if (waiting || working)
           items.push({
             id: 'family',
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Subagents'),
             detail: [
@@ -3797,6 +4332,7 @@ export function ChatScreen(
         for (const [index, child] of running.entries()) {
           items.push({
             id: `child:${child.id}`,
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Running') + ' · ' + formatCount(index + 1) + '/' + formatCount(working),
             detail: child.title,
@@ -3807,6 +4343,7 @@ export function ChatScreen(
       if (sides && sides.length) {
         items.push({
           id: 'sides',
+          subtitle: subtitleLine(),
           zoomSource: sidesSource,
           title: tr('Side questions ({count})', { count: sides.length }),
           detail: sides[0].title,
@@ -3816,8 +4353,10 @@ export function ChatScreen(
     });
     const resolvedPin = computed(() => {
       const id = selectedPin();
-      if (!id?.startsWith('child:')) return id;
+      if (!id) return undefined;
       const { items } = contextPins();
+      if (!id.startsWith('child:'))
+        return id === 'baka-work' && !items.some((pin) => pin.id === id) ? undefined : id;
       if (items.some((pin) => pin.id === id)) return id;
       return items.some((pin) => pin.id === 'family') ? 'family' : undefined;
     });
@@ -3852,6 +4391,8 @@ export function ChatScreen(
       folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
+    const pinnedHome = () =>
+      platform.os === 'ios' && !!props.bakaHome && contextPins().items.length > 0;
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
@@ -3862,7 +4403,15 @@ export function ChatScreen(
     const queueCount = () => ctrl.queuedMessages().length;
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
+    const unreadWorker = computed(() => {
+      const page = baka();
+      if (!page || !isBaka() || !ctrl.historyLoaded()) return;
+      const target = pendingWorkerReply(page.generation, page.outbox);
+      if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
+    });
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const workerJump = () =>
+      !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
       const through = awaySince();
       if (through === null) return 0;
@@ -3889,7 +4438,11 @@ export function ChatScreen(
     const showJumps = () =>
       !searching() &&
       !selection.active() &&
-      (quoteJump() || sectionOrigin() || sections() || latestControl() !== 'absent') &&
+      (quoteJump() ||
+        sectionOrigin() ||
+        sections() ||
+        workerJump() ||
+        latestControl() !== 'absent') &&
       !suggestions.visible();
     const latestLabel = () =>
       newMessages()
@@ -4060,6 +4613,7 @@ export function ChatScreen(
     const clearHighlight = () => {
       clearTimeout(highlightTimer);
       highlighted.set(undefined);
+      focusPassage.set(undefined);
     };
     cleanup(() => {
       cancelJump();
@@ -4072,30 +4626,73 @@ export function ChatScreen(
         !props.active() ||
         (jump.kind === 'seeking' &&
           (generation() !== jump.generation ||
-            (jump.anchor && !quotes().some(({ anchor }) => anchor === jump.anchor))))
+            (jump.draftId != null && !quotes().some(({ id }) => id === jump.draftId))))
       )
         cancelJump();
     });
-    const locateQuote = async (target: SideAnchor | SentTarget) => {
+    const locateQuote = async (
+      target:
+        | DraftQuote
+        | SentTarget
+        | { turnId: string; workerKey: string }
+        | { requestId: string },
+    ) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
-      const anchor = 'position' in target ? target : undefined;
+      const draft = 'reference' in target ? target : undefined;
+      const anchor = draft?.anchor;
       let matches: (row: AgentHistoryChunk) => boolean;
-      if ('quote' in target) {
-        const source = sentQuoteSource(target.quote, sessionId);
-        if (!source) return unavailable();
-        matches = (row) => source(row) && compareHistoryRows(row, target.from) < 0;
-      } else {
-        const address = historyAddressKey(target.position);
+      let findSource: () => number;
+      let publication: string | undefined;
+      if ('workerKey' in target) {
+        matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
+        findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
+      } else if ('requestId' in target) {
         matches = (row) =>
-          row.offset === 0 &&
-          compareHistoryRows(row, target) === 0 &&
-          historyAddressKey(row.position) === address;
+          row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
+        findSource = () =>
+          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
+      } else {
+        const quote: SentQuote =
+          'quote' in target
+            ? target.quote
+            : {
+                text: target.reference.text,
+                sourceMessageId: target.reference.sourceMessageId,
+                sourceTurnId: target.reference.sourceTurnId,
+                sourceSessionId: target.reference.source?.sessionId,
+                truncated: !!target.reference.source?.truncated,
+              };
+        publication =
+          platform.os === 'ios' && quote.sourceMessageId?.startsWith('baka/')
+            ? quote.sourceMessageId
+            : undefined;
+        if (quote.sourceSessionId != null && quote.sourceSessionId !== sessionId)
+          return unavailable();
+        const before = (row: AgentHistoryChunk) =>
+          !('from' in target) || compareHistoryRows(row, target.from) < 0;
+        if (publication) {
+          matches = (row) =>
+            row.position.kind === 'live' &&
+            (!quote.sourceTurnId || row.turnId === quote.sourceTurnId) &&
+            before(row);
+        } else if (anchor) {
+          const address = historyAddressKey(anchor.position);
+          matches = (row) =>
+            row.offset === 0 &&
+            compareHistoryRows(row, anchor) === 0 &&
+            historyAddressKey(row.position) === address;
+        } else {
+          const source = sentQuoteSource(quote, sessionId);
+          if (!source) return unavailable();
+          matches = (row) => source(row) && before(row);
+        }
+        findSource = () => quoteTurnIndex(turns(), matches, publication);
       }
       closeSearch();
       clearHighlight();
-      const pending = { kind: 'seeking', anchor, generation: generation() } as const;
+      const pending = { kind: 'seeking', draftId: draft?.id, generation: generation() } as const;
       const current = () =>
         quoteJump() === pending &&
         generation() === pending.generation &&
@@ -4125,10 +4722,9 @@ export function ChatScreen(
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
-        const findSource = () =>
-          turns().findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
         let index = findSource();
-        if (index < 0 && head && hasMoreBefore() && !reached(head)) {
+        const turnLoaded = index < 0 && publication && turns().some(({ first }) => matches(first));
+        if (index < 0 && !turnLoaded && head && hasMoreBefore() && !reached(head)) {
           if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();
           const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), {
             seek: { reached, current },
@@ -4139,9 +4735,27 @@ export function ChatScreen(
           if (!ready) return unavailable();
           index = findSource();
         }
+        while (index < 0 && publication && bakaLoad && !bakaEarlierFailed()) {
+          const page = bakaLoad;
+          await page;
+          if (!current()) return;
+          const ready = await list.measureScrollPosition();
+          if (!current()) return;
+          if (!ready) return unavailable();
+          index = findSource();
+          if (page === bakaLoad) break;
+        }
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
         highlighted.set(turns()[index].key);
+        if (platform.os === 'ios') {
+          if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
+          else if ('quote' in target) {
+            const { quote } = target;
+            const sourceKey = resolvePassage()(quote, sessionId);
+            if (sourceKey) focusPassage.set({ kind: 'history', sourceKey, text: quote.text });
+          }
+        }
         highlightTimer = setTimeout(clearHighlight, 1800);
         // Let onScroll detach when the jump actually moves away from the tail.
         if (!origin || !position) return;
@@ -4195,7 +4809,7 @@ export function ChatScreen(
           target.view.headingOffset(heading.blockIndex),
         ]);
         if (!current() || sections() !== target) return;
-        const index = turns().findIndex((turn) => turn.key === target.key);
+        const index = outlineTurnIndex(turns(), target.key);
         if (index < 0 || !viewport || !row || !body || y === null) return unavailable();
         pagingDrag = undefined;
         followLatest.set(true);
@@ -4219,7 +4833,7 @@ export function ChatScreen(
       const list = transcriptRef();
       clearSections();
       if (!origin || !list) return;
-      const index = turns().findIndex((turn) => turn.key === origin.key);
+      const index = outlineTurnIndex(turns(), origin.key);
       if (index < 0) return showToast(tr('Source unavailable'));
       followLatest.set(!ctrl.loadingEarlier());
       list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
@@ -4709,7 +5323,7 @@ export function ChatScreen(
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
-      !workGroups().activeCount &&
+      (platform.os === 'ios' || !workGroups().activeCount) &&
       !hasContent() &&
       !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
@@ -4730,7 +5344,11 @@ export function ChatScreen(
       if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
     });
     const showPending = () => !!pendingDirection();
-    const showTasks = () => canShowBakaTasksBar() && !showPending() && workGroups().activeCount > 0;
+    const showTasks = () =>
+      platform.os !== 'ios' &&
+      canShowBakaTasksBar() &&
+      !showPending() &&
+      workGroups().activeCount > 0;
     const pendingLabel = () =>
       tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
     const jumpToPending = () => {
@@ -5094,31 +5712,23 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={workStatus()}>
-                    {(status) => (
-                      <CollapsibleActivity
-                        activity={liveActivity()}
-                        live={{
-                          compact: isBaka(),
-                          workStatus: status(),
-                          detail: isBaka()
-                            ? ''
-                            : currentThinkingSummary(
-                                status(),
-                                ctrl.livePreview(),
-                                ctrl.runTarget()?.runId,
-                                historyRows(),
-                              ),
-                          waiting: status() === 'Waiting for your response',
-                          runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
-                            .length,
-                        }}
-                      />
-                    )}
+                  <If when={workStatus() && !liveTurn()}>
+                    <CollapsibleActivity
+                      activity={liveActivity()}
+                      live={liveProps()}
+                      expanded={footerExpanded() === liveSegment() && !!liveSegment()}
+                      onToggle={() =>
+                        footerExpanded.set(
+                          footerExpanded() === liveSegment() ? undefined : liveSegment(),
+                        )
+                      }
+                    />
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
+                        part={ctrl.livePreview().bodyParts}
+                        sessions={specSessions}
                         body={ctrl.livePreview().body}
                         options={{
                           streaming: isRunning(),
@@ -5209,68 +5819,117 @@ export function ChatScreen(
             </View>
           }
         >
-          {(item, index) => (
-            <Each of={[item()]} key={(row) => row.key}>
-              {(row) => (
-                <View testID={'chat-row:' + index() + ':' + row().key}>
-                  <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
-                    <View
-                      accessible
-                      accessibilityLabel={
-                        searchHit()?.rowKey === row().key
-                          ? matchLabel(searchHit(), hasMoreBefore())
-                          : tr('Original message')
-                      }
-                      accessibilityState={{ selected: true }}
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        top: -5,
-                        bottom: -5,
-                        left: -6,
-                        right: -6,
-                        borderColor: token('glass-accent'),
-                        borderRadius: spacing.groupRadius,
-                        borderWidth: 2,
-                        borderLeftWidth: 4,
-                      }}
-                    />
-                  </If>
-                  <If
-                    when={row().kind === 'room'}
-                    else={
-                      <If
-                        when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={
-                          <If
-                            when={(row() as DisplayTurn).bakaText}
-                            else={
-                              <AgentTranscriptItem
-                                turn={row() as DisplayTurn}
-                                onLocate={locateQuote}
-                              />
-                            }
-                          >
-                            {(text) => (
-                              <ReplyMarkdown
-                                body={text()}
-                                selectable
-                                options={{ preserveLineBreaks: true }}
-                                styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onShareFile={shareWorkspaceFile}
-                                media={imagesFor((row() as DisplayTurn).first)}
-                                onLink={onLink}
-                              />
-                            )}
-                          </If>
-                        }
-                      >
-                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                      </If>
+          {(row, index) => {
+            const roomRow = () => {
+              const current = row();
+              return current.kind === 'room' ? current : null;
+            };
+            const turnRow = () => {
+              const current = row();
+              return current.kind === 'room' ? null : current;
+            };
+            return (
+              <View testID={'chat-row:' + index() + ':' + row().key}>
+                <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
+                  <View
+                    accessible
+                    accessibilityLabel={
+                      searchHit()?.rowKey === row().key
+                        ? matchLabel(searchHit(), hasMoreBefore())
+                        : tr('Original message')
                     }
-                  >
+                    accessibilityState={{ selected: true }}
+                    style={{
+                      pointerEvents: 'none',
+                      position: 'absolute',
+                      top: -5,
+                      bottom: -5,
+                      left: -6,
+                      right: -6,
+                      borderColor: token('glass-accent'),
+                      borderRadius: spacing.groupRadius,
+                      borderWidth: 2,
+                      borderLeftWidth: 4,
+                    }}
+                  />
+                </If>
+                <If
+                  when={roomRow()}
+                  else={
+                    <If when={turnRow()}>
+                      {(turn) => (
+                        <If
+                          when={turn().goalObjective !== undefined}
+                          else={
+                            <If
+                              when={turn().baka}
+                              else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
+                            >
+                              {(publication) => (
+                                <>
+                                  <If when={publication().workerTitle}>
+                                    {(title) => (
+                                      <If
+                                        when={publication().replyToMessageId}
+                                        else={
+                                          <Text
+                                            style={{
+                                              ...type.footnote,
+                                              color: token('muted-foreground'),
+                                              marginBottom: 4,
+                                            }}
+                                          >
+                                            {tr('Agent')} · {title()}
+                                          </Text>
+                                        }
+                                      >
+                                        {(requestId) => (
+                                          <Button
+                                            style={{
+                                              alignSelf: 'flex-start',
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              gap: 4,
+                                              marginBottom: 4,
+                                            }}
+                                            onPress={() =>
+                                              void locateQuote({ requestId: requestId() })
+                                            }
+                                          >
+                                            <Text
+                                              style={{
+                                                ...type.footnote,
+                                                color: token('muted-foreground'),
+                                                flexShrink: 1,
+                                              }}
+                                            >
+                                              {tr('Agent')} · {title()}
+                                            </Text>
+                                            <Icon
+                                              name="reply"
+                                              size={14}
+                                              color={token('muted-foreground')}
+                                            />
+                                          </Button>
+                                        )}
+                                      </If>
+                                    )}
+                                  </If>
+                                  <PublicationBody turn={turn()} publication={publication()} />
+                                </>
+                              )}
+                            </If>
+                          }
+                        >
+                          <GoalContinuation objective={turn().goalObjective!} />
+                        </If>
+                      )}
+                    </If>
+                  }
+                >
+                  {(room) => (
                     <View>
-                      <If when={firstUnread() === row().key}>
+                      <If when={firstUnread() === room().key}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -5298,11 +5957,9 @@ export function ChatScreen(
                         </View>
                       </If>
                       <SwipeReply
-                        at={(row() as RoomTranscriptRow).message.at}
-                        canReply={
-                          !roomDisabled() && (row() as RoomTranscriptRow).message.deletedAt == null
-                        }
-                        onReply={() => startReply((row() as RoomTranscriptRow).message)}
+                        at={room().message.at}
+                        canReply={!roomDisabled() && room().message.deletedAt == null}
+                        onReply={() => startReply(room().message)}
                       >
                         <RoomTranscriptItem
                           rootId={rootId}
@@ -5310,33 +5967,31 @@ export function ChatScreen(
                           ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                           onLink={onLink}
                           onShareFile={shareWorkspaceFile}
-                          motionKey={sendMotionKey(rootId, sessionId, row().key)}
-                          details={detailsAction(row().key)}
-                          message={(row() as RoomTranscriptRow).message}
+                          motionKey={sendMotionKey(rootId, sessionId, room().key)}
+                          details={detailsAction(room().key)}
+                          message={room().message}
                           members={transcriptMembers()}
                           pinned={
-                            ctrl.roomState()
-                              ? pinIds().has(row().key)
-                              : !!(row() as RoomTranscriptRow).message.pinned
+                            ctrl.roomState() ? pinIds().has(room().key) : !!room().message.pinned
                           }
                           disabled={roomDisabled()}
-                          reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                          reply={replyFor(room().message.replyTo)}
                           replyName={replyName}
                           onJump={(id) => void jumpTo(id)}
                           onReply={startReply}
                           change={(action) => void ctrl.changeRoom(action)}
                           onPreview={openRemotePreview}
-                          expanded={expandedUserMessages().has(row().key)}
-                          onToggle={() => toggleUserMessage(row().key)}
+                          expanded={expandedUserMessages().has(room().key)}
+                          onToggle={() => toggleUserMessage(room().key)}
                         />
                       </SwipeReply>
                     </View>
-                  </If>
-                  <MessageCaption row={row()} />
-                </View>
-              )}
-            </Each>
-          )}
+                  )}
+                </If>
+                <MessageCaption row={row()} />
+              </View>
+            );
+          }}
         </List>
 
         <If when={searching()}>
@@ -5378,9 +6033,13 @@ export function ChatScreen(
           <View
             style={{
               position: 'absolute',
-              top: transcriptLayout().overlayTop,
-              left: left(),
-              right: right(),
+              top: 0,
+              left: 0,
+              right: 0,
+              paddingTop: transcriptLayout().overlayTop,
+              paddingLeft: left(),
+              paddingRight: right(),
+              backgroundColor: pinnedHome() ? token('canvas') : undefined,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
@@ -5450,12 +6109,14 @@ export function ChatScreen(
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
-                  subtitle={subtitleLine()}
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
                   onSelect={(id) => selectedPin.set(id)}
-                  onOpen={(id) => selectNavigationAction(id, contextSource(id))}
+                  onOpen={(id) => {
+                    selectedPin.set(id);
+                    selectNavigationAction(id, contextSource(id));
+                  }}
                 />
               </If>
             </View>
@@ -5566,6 +6227,31 @@ export function ChatScreen(
                         <Icon name="sections" color={token('glass-foreground')} size={20} />
                       </View>
                     </MenuButton>
+                  )}
+                </If>
+                <If when={workerJump()}>
+                  {(target) => (
+                    <Button
+                      testID="chat-unread-worker"
+                      accessibilityLabel={
+                        tr('Agent') + ' · ' + tr('New messages: {count}', { count: target().count })
+                      }
+                      onPress={() => void locateQuote(target())}
+                      style={{
+                        ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                        minHeight: spacing.rowMinHeight,
+                        paddingHorizontal: 10,
+                        flexDirection: 'row',
+                        gap: 6,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
+                        {formatCount(target().count)}
+                      </Text>
+                      <Icon name="chat" color={token('glass-foreground')} size={20} />
+                    </Button>
                   )}
                 </If>
                 <If when={!!quoteJump() || !!sectionOrigin()}>
@@ -6204,7 +6890,28 @@ export function ChatScreen(
             onReference={(member, title) =>
               referenceTask({ id: member.sessionId, rootId: member.rootId, title })
             }
+            onNewTask={
+              platform.os === 'ios'
+                ? (mode) => {
+                    if (!props.active() || !isBaka() || !hostOnline()) return;
+                    if (mode === 'delegate') {
+                      if (composerAvailable() && !dictation.active() && !composing())
+                        inputRef?.focus();
+                    } else newDirectTaskOpen.set(true);
+                  }
+                : undefined
+            }
             onClose={() => workSheetOpen.set(false)}
+          />
+        </If>
+        <If when={newDirectTaskOpen()}>
+          <NewChatSheet
+            open={newDirectTaskOpen()}
+            directTask={{ rootId, sessionId }}
+            onClose={() => newDirectTaskOpen.set(false)}
+            onCreated={(item) =>
+              props.onFamily?.({ kind: 'member', rootId: item.rootId, id: item.session.id })
+            }
           />
         </If>
         <If when={familyOpen() && familyEnabled()}>

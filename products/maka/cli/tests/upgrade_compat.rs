@@ -1194,6 +1194,26 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert!(avatar_att.attachment.is_some());
+        data.write(rooms.post_statement(Post {
+            session: room.into(),
+            id: "compat-room-scheduled".into(),
+            at: UnixMillis(1002),
+            author: RoomAuthor::Scheduled,
+            content: "Compat scheduled message".into(),
+            reply_to: None,
+            mentions: vec![],
+            deliveries: vec![],
+            published_evidence: vec![],
+        }))
+        .await
+        .unwrap();
+        let scheduled = rooms
+            .get(room, "compat-room-scheduled")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scheduled.author, RoomAuthor::Scheduled);
+        assert_eq!(scheduled.content.text, "Compat scheduled message");
         rooms.revoke_member(&member, None).await.unwrap();
         assert_eq!(
             membership.pending(&data).await.unwrap().unwrap().1,
@@ -1239,6 +1259,8 @@ struct CapsuleManifest {
     room_id: String,
     #[serde(default)]
     room_agent_id: Option<String>,
+    #[serde(default)]
+    room_default_responder: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -4648,6 +4670,12 @@ async fn produce_capsule(
             "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
         }), Attachments::new()).await;
         assert_eq!(added["kind"], "members_added", "{added}");
+        let set_default = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"set_default_responder","memberSessionId":room_agent_id}
+        }), Attachments::new()).await;
+        assert_eq!(set_default["kind"], "default_responder_updated", "{set_default}");
+        assert_eq!(set_default["defaultResponder"], room_agent_id);
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4748,7 +4776,8 @@ async fn produce_capsule(
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
-            room_agent_id: Some(room_agent_id),
+            room_agent_id: Some(room_agent_id.clone()),
+            room_default_responder: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5542,6 +5571,45 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
             assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
             assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let room_state = call(
+                &client,
+                "agent",
+                "roomState",
+                json!({"sessionId": manifest.room_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(
+                room_state.get("defaultResponder").and_then(Value::as_str),
+                manifest.room_default_responder.as_deref(),
+                "roomState defaultResponder mismatch after upgrade: {room_state}"
+            );
+            let cleared = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": null}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cleared["kind"], "default_responder_updated", "{cleared}");
+            assert!(cleared.get("defaultResponder").is_none(), "{cleared}");
+            let restored = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": id}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(restored["kind"], "default_responder_updated", "{restored}");
+            assert_eq!(restored["defaultResponder"], *id);
             let page = call(&client, "agent", "list", json!({
                 "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
             }), Attachments::new()).await;
@@ -8336,10 +8404,15 @@ async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
         let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
         maka_event_log::content::register_sql_functions(&db).unwrap();
         revert_room_agent_migration(&db);
+        db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
+            .unwrap();
         assert_eq!(
-            db.execute("DELETE FROM _sqlx_migrations WHERE version=120", [])
-                .unwrap(),
-            1
+            db.execute(
+                "DELETE FROM _sqlx_migrations WHERE version IN (120,121,122)",
+                []
+            )
+            .unwrap(),
+            3
         );
         db.execute(
             "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json)
@@ -8652,8 +8725,10 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
             revert_room_agent_migration(&db);
+            db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
+                .unwrap();
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120)",
+                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120,121,122)",
                 [],
             )
             .unwrap();
@@ -9341,9 +9416,11 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         .unwrap();
 
         revert_room_agent_migration(&conn);
+        conn.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
+            .unwrap();
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120, 121, 122)",
             [],
         )
         .unwrap();
@@ -9469,7 +9546,15 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         let msgs = outbox["messages"].as_array().expect("messages");
         assert_eq!(msgs.len(), 2, "{outbox}");
         assert_eq!(msgs[0]["text"], "Legacy open choice");
+        assert!(
+            outbox.get("firstUnreadWorkerSequence").is_none(),
+            "{outbox}"
+        );
         assert!(msgs[0].get("workerSessionId").is_none(), "{outbox}");
+        assert!(
+            msgs.iter().all(|m| m.get("workerResult").is_none()),
+            "{outbox}"
+        );
         assert_eq!(
             msgs[1]["choices"]["resolution"]["dismissedBy"],
             json!("baka"),

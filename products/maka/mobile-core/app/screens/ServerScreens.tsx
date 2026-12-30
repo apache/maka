@@ -63,6 +63,7 @@ import {
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 import { LinkPaste } from '../ui/LinkPaste';
+import { duplicateHostIds } from './settings/hostDisplay';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -105,6 +106,7 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
 export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
   const insets = safeAreaInsets();
   const computers = computed(() => savedHosts().filter((host) => host.mirrored));
+  const duplicateIds = computed(() => duplicateHostIds(computers()));
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -146,7 +148,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
           </InsetGroup>
         </If>
         <If when={computers().length}>
-          <InsetGroup header={tr('Paired Computers')}>
+          <InsetGroup header={tr('Computers')}>
             <Each of={computers()} key={(host) => host.rootId}>
               {(host, index) => {
                 const rootId = host().rootId;
@@ -156,7 +158,10 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     first={index() === 0}
                     divider={index() < computers().length - 1}
                     title={host().hostName}
-                    subtitle={hostStatusText(rootId)}
+                    subtitle={[duplicateIds().get(host().rootId), hostStatusText(rootId)]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    multiline={duplicateIds().has(host().rootId)}
                     value={canRetry() ? tr('Retry') : undefined}
                     onPress={
                       canRetry()
@@ -516,38 +521,37 @@ function MirrorTranscriptList(props: { rootId: string; ctx: MirrorTranscriptCont
         </View>
       }
     >
-      {(item) => (
-        <Each of={[item()]} key={(entry) => entry.key}>
-          {(entry) => (
-            <If
-              when={entry().kind === 'activity'}
-              else={
-                <MirrorMessageView
-                  rootId={props.rootId}
-                  message={() =>
-                    (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
-                  }
-                />
-              }
+      {(item) => {
+        const message = () => {
+          const current = item();
+          return current.kind === 'message' ? current.message : null;
+        };
+        return (
+          <If
+            when={item().kind === 'activity'}
+            else={
+              <If when={message()}>
+                {(current) => <MirrorMessageView rootId={props.rootId} message={current} />}
+              </If>
+            }
+          >
+            <View
+              style={{
+                alignSelf: 'flex-start',
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 10,
+                borderCurve: 'continuous',
+                backgroundColor: token('inline-card'),
+              }}
             >
-              <View
-                style={{
-                  alignSelf: 'flex-start',
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 10,
-                  borderCurve: 'continuous',
-                  backgroundColor: token('inline-card'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {activityLabel(entry())}
-                </Text>
-              </View>
-            </If>
-          )}
-        </Each>
-      )}
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {item().kind === 'activity' ? activityLabel(item()) : ''}
+              </Text>
+            </View>
+          </If>
+        );
+      }}
     </List>
   );
 }

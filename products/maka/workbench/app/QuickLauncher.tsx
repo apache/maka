@@ -49,7 +49,7 @@ import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand
 import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
-import { attachDictation } from './InlineDictation';
+import { attachDictation, DictationLivePreview } from './InlineDictation';
 import { holdDictation, HoldDictationOverlay, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
@@ -1397,6 +1397,11 @@ export function Launcher(props: {
               </Each>
             </If>
           </View>
+          <If when={voice.hasLivePreview()}>
+            <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+              <DictationLivePreview state={voice} compact />
+            </View>
+          </If>
           <View
             testID="quick-launcher-split"
             style={{
@@ -1702,6 +1707,7 @@ function QuickToolPanel(props: {
   close(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  openStageUri?(uri: string): Promise<boolean>;
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
@@ -1716,6 +1722,7 @@ function QuickToolPanel(props: {
           close: props.close,
           enter: props.enter,
           openSession: props.openSession,
+          openStageUri: props.openStageUri,
         },
       )}
     </View>
@@ -2200,6 +2207,11 @@ export function QuickLauncher(
             enterToolEntry(current.tool, id, text);
           })
         }
+        openStageUri={async (uri) => {
+          const opened = await openToolStageUri(current.tool, uri);
+          if (opened && untracked(panel)?.id === current.id) back();
+          return opened;
+        }}
         openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
       />
     );

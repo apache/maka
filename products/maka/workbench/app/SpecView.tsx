@@ -25,7 +25,25 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
-import { SpecRenderer } from './spec/runtime.tsx';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import {
+  ActionButton,
+  Button,
+  C,
+  captionTextStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+  actionActiveStyle,
+  actionFocusStyle,
+  actionHoverStyle,
+  controlFocusStyle,
+  controlHoverStyle,
+  controlStyle,
+  lineWidth,
+  fontWeights,
+} from './ui';
+import { SpecRenderer, type SpecPresentation } from './spec/runtime.tsx';
 import {
   createSpecRetryState,
   SpecSession,
@@ -33,7 +51,52 @@ import {
   type SpecRetryTarget,
 } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
-import { ActionButton, Button, C, captionTextStyle, PILL, quietFocusStyle, radius } from './ui';
+
+export const specPresentation: SpecPresentation = {
+  problem: (reason, retry) => (
+    <SpecProblem reason={reason} actions={<ActionButton label={tr('Retry')} onPress={retry} />} />
+  ),
+  confirm: (confirmation, accept, cancel) => (
+    <ModalDialog size="alert" onCancel={cancel}>
+      <DialogHeader title={confirmation().title} detail={confirmation().message} />
+      <DialogFooter>
+        <Button
+          accessibilityLabel={confirmation().cancelLabel ?? tr('Cancel')}
+          onPress={cancel}
+          style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
+          focusStyle={controlFocusStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>
+            {confirmation().cancelLabel ?? tr('Cancel')}
+          </Text>
+        </Button>
+        <Button
+          accessibilityLabel={confirmation().confirmLabel ?? tr('Confirm')}
+          onPress={accept}
+          style={{
+            ...controlStyle(),
+            backgroundColor: confirmation().variant === 'danger' ? C.danger : C.action,
+          }}
+          hoverStyle={confirmation().variant === 'danger' ? { opacity: 0.9 } : actionHoverStyle()}
+          activeStyle={confirmation().variant === 'danger' ? { opacity: 0.8 } : actionActiveStyle()}
+          focusStyle={
+            confirmation().variant === 'danger' ? controlFocusStyle() : actionFocusStyle()
+          }
+        >
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: confirmation().variant === 'danger' ? C.background : C.onAction,
+              fontWeight: fontWeights.medium,
+            }}
+          >
+            {confirmation().confirmLabel ?? tr('Confirm')}
+          </Text>
+        </Button>
+      </DialogFooter>
+    </ModalDialog>
+  ),
+};
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -154,6 +217,7 @@ export function SpecView(props: {
     <View style={{ width: '100%', minWidth: 0, gap: 8 }}>
       <If when={readySpec() !== null}>
         <SpecRenderer
+          presentation={specPresentation}
           spec={() => readySpec()!}
           session={session}
           registry={specComponentRegistry}

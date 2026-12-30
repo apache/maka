@@ -86,6 +86,8 @@ pub enum RoomRequest {
 pub struct RoomProjection {
     pub title: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
     pub members: Vec<ProjectedMember>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub historical_members: Vec<ProjectedMember>,
@@ -96,6 +98,8 @@ pub struct RoomProjection {
     pub pinned: Vec<ProjectedMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_agent: Option<SelfAgentBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
     #[serde(skip)]
     pub attachment: Option<(String, AttachmentRef)>,
 }
@@ -266,6 +270,7 @@ impl Query for Project {
             member.agent,
         )?;
         let active_roster = roster(db, &owner, room)?;
+        let include_layout = matches!(self.request, RoomRequest::State);
         let mut view = match self.request {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
@@ -278,6 +283,7 @@ impl Query for Project {
                 None,
                 None,
                 None,
+                member.chat_only,
             )?,
             RoomRequest::Page {
                 position,
@@ -303,6 +309,7 @@ impl Query for Project {
                     Some(page.through),
                     page.before,
                     page.after,
+                    member.chat_only,
                 )?
             }
             RoomRequest::Search { query, limit } => {
@@ -327,10 +334,16 @@ impl Query for Project {
                     None,
                     None,
                     None,
+                    member.chat_only,
                 )?
             }
             _ => unreachable!(),
         };
+        if include_layout {
+            let mut layout = super::core::layout(db, &owner, room)?;
+            super::core::strip_guest_layout(&mut layout);
+            view.layout = Some(layout);
+        }
         view.self_agent = self_agent;
         Ok(view)
     }
@@ -372,7 +385,8 @@ impl Statement for Project {
                 updated.agent,
             )?;
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -412,7 +426,8 @@ impl Statement for Project {
                     != Some(*old)
             });
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -516,6 +531,7 @@ impl Statement for Project {
             None,
             None,
             None,
+            member.chat_only,
         )?;
         view.self_agent = self_agent;
         Ok(Prepared {
@@ -773,6 +789,7 @@ fn project_message(
             Some(display_name),
             owner_name,
         ),
+        RoomAuthor::Scheduled => ("scheduled".into(), None, None),
     };
     let mut item = ProjectedMessage {
         id: message.id,
@@ -903,6 +920,7 @@ impl RoomProjection {
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         if !super::core::has_chat(db, owner, room)? {
             return Ok(Self {
@@ -922,6 +940,7 @@ impl RoomProjection {
             None,
             None,
             None,
+            chat_only,
         )
     }
 
@@ -937,6 +956,7 @@ impl RoomProjection {
         through_override: Option<u64>,
         before: Option<String>,
         after: Option<String>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         let members = project_members(room, members);
         const MAX_PINNED_MESSAGES: u32 = 32;
@@ -977,6 +997,14 @@ impl RoomProjection {
                 item
             })
             .collect();
+        let default_responder = if chat_only {
+            None
+        } else {
+            super::active_default_responder_tx(db, owner, room)?
+                .filter(|address| !address.starts_with("maka://root/"))
+                .map(|address| member_id(room, &address))
+                .filter(|projected_id| members.iter().any(|m| m.id == *projected_id))
+        };
         Ok(Self {
             title,
             topic: db.query_row(
@@ -984,6 +1012,7 @@ impl RoomProjection {
                 params![owner, room],
                 |r| r.get(0),
             )?,
+            default_responder,
             members,
             historical_members,
             through,
@@ -992,6 +1021,7 @@ impl RoomProjection {
             items: projected_items,
             pinned: projected_pinned,
             self_agent: None,
+            layout: None,
             attachment: None,
         })
     }

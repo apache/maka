@@ -26,6 +26,7 @@ import {
   historyAddressKey,
   sameHistoryField,
   chunkEnd,
+  isCompleteHistoryRow,
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
@@ -110,6 +111,7 @@ import {
   refreshRoomWindow,
   roomAddress,
   roomReply,
+  roomStoppingDeliveries,
   type RoomReply,
 } from './roomDraft';
 import {
@@ -160,7 +162,7 @@ import { isActiveBakaOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { compareHistoryRows, conversationKey, historyAddressKey };
+export { compareHistoryRows, conversationKey, historyAddressKey, isCompleteHistoryRow };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -240,11 +242,6 @@ export function historyQuote(row: HistoryRow, text: string, assistant: string): 
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
-}
-
-export function isCompleteHistoryRow(row: HistoryRow): boolean {
-  const { last } = row;
-  return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -745,6 +742,8 @@ function sendRejection(
       );
     case 'model_unavailable':
       return tr('The selected model is unavailable. Try again or choose another model.');
+    case 'mcp_trust_required':
+      return tr('Approve workspace connections, then retry this message.');
     case 'original_operation_unsettled':
       return tr(
         'Message was not sent because the previous run is unsettled. Your message is kept.',
@@ -1313,6 +1312,56 @@ export function createConversationController(
     }
   };
 
+  const applyStoppedRoomMessage = (stopped: AgentRoomMessage) => {
+    if (!roomWindow()) {
+      roomMessages.update(
+        (messages) =>
+          messages?.map((message) => (message.id === stopped.id ? stopped : message)) ?? null,
+      );
+    } else {
+      const window = roomWindow();
+      if (window?.page.items.some((item) => item.id === stopped.id))
+        roomWindow.set({
+          ...window,
+          page: {
+            ...window.page,
+            items: window.page.items.map((item) => (item.id === stopped.id ? stopped : item)),
+          },
+        });
+    }
+  };
+
+  const refreshOffTailStoppingMessages = async (generation: number, tailFirstSequence: number) => {
+    const offTailIds = (roomMessages() ?? [])
+      .filter(
+        (item) =>
+          item.sequence < tailFirstSequence &&
+          roomStoppingDeliveries(item.deliveryStates).length > 0,
+      )
+      .map((item) => item.id);
+    if (!offTailIds.length) return;
+    const fetched = await Promise.all(
+      offTailIds.map(async (id) => {
+        try {
+          const page = await around(id);
+          return page.items.find((item) => item.id === id) ?? null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (!isCurrent(generation)) return;
+    const updates = new Map(
+      fetched
+        .filter((item): item is AgentRoomMessage => item !== null)
+        .map((item) => [item.id, item]),
+    );
+    if (!updates.size) return;
+    roomMessages.update(
+      (messages) => messages?.map((message) => updates.get(message.id) ?? message) ?? null,
+    );
+  };
+
   const changeRoom = async (action: RoomAction) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (generation === undefined || roomBusy() || disposed) return false;
@@ -1321,6 +1370,7 @@ export function createConversationController(
     try {
       const result = await manageRoom(rootId, generation, sessionId, action);
       if (!isCurrent(generation)) return false;
+      if (result.kind === 'message_stopped') applyStoppedRoomMessage(result.message);
       await loadHistory();
       if (result.kind === 'reaction_updated' && isCurrent(generation) && !roomWindow()) {
         const target = roomMessages()?.find((message) => message.id === result.messageId);
@@ -1397,6 +1447,8 @@ export function createConversationController(
           lastThrough = Math.max(lastThrough ?? 0, through);
           if (before != null) retireDelivered(confirmedPosts);
         });
+        if (generation !== undefined && page.page.items.length > 0 && !roomWindow())
+          await refreshOffTailStoppingMessages(generation, page.page.items[0].sequence);
       } else {
         const existing = chunks() ?? [];
         let { chunks: tail, before, through } = page;
@@ -1496,10 +1548,12 @@ export function createConversationController(
     return historyFlight;
   };
 
+  let modelRead = 0;
   const loadModels = async () => {
     const connection = activeHostInfo(rootId);
     if (!connection || isRoom()) return;
-    const current = () => !disposed && connection.generation === activeHostInfo(rootId)?.generation;
+    const read = ++modelRead;
+    const current = () => read === modelRead && isCurrent(connection.generation);
     const metadata = connection.endpoints.includes('settings')
       ? loadModelCatalog(settingsRpc(rootId))
       : null;
@@ -1941,15 +1995,13 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
-    void checkBakaIdentity();
-    void refreshQueue();
     try {
-      const [snapshot] = await Promise.all([
-        loadObserve(),
-        loadHistory(),
-        loadInteractions(),
-        loadModels(),
-      ]);
+      const transcript = Promise.all([loadObserve(), loadHistory()]);
+      void checkBakaIdentity();
+      void refreshQueue();
+      void loadInteractions();
+      void loadModels();
+      const [snapshot] = await transcript;
       if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
       return snapshot;
     } finally {

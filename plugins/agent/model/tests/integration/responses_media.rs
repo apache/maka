@@ -837,3 +837,179 @@ connection: close
     assert_eq!(bodies[2]["input"][0]["content"][0]["file_id"], "file-3");
     assert_eq!(bodies[2]["input"][1]["content"][0]["file_id"], "file-2");
 }
+
+#[tokio::test]
+async fn responses_http_400_downgrades_required_tool_choice_with_real_request_source_and_caches() {
+    use maka_agent_ports::model::{FrozenPrompt, MaterializedPrompt, RequestSource};
+    use maka_capabilities::http::UploadCleanup;
+
+    struct CountingCleanup(Arc<AtomicUsize>);
+    impl UploadCleanup for CountingCleanup {
+        fn close(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), maka_capabilities::http::Error>>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ReopenFrozen {
+        reopened: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+    impl FrozenPrompt for ReopenFrozen {
+        fn authorize(
+            &self,
+            _cancellation: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), maka_agent_ports::model::Error>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn authorization_failure(&self) -> Option<maka_agent_ports::model::Error> {
+            None
+        }
+        fn open(
+            &self,
+            _cancellation: CancellationToken,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<MaterializedPrompt, maka_agent_ports::model::Error>,
+        > {
+            let count = self.reopened.fetch_add(1, Ordering::SeqCst) + 1;
+            let closed = self.closed.clone();
+            Box::pin(async move {
+                Ok(MaterializedPrompt {
+                    prompt: vec![Message::User {
+                        content: vec![ContentPart::text(format!("reopened-prompt-{count}"))],
+                        provider_options: None,
+                    }]
+                    .into(),
+                    cleanup: Arc::new(CountingCleanup(closed)),
+                })
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let srv_bodies = captured_bodies.clone();
+    let server = tokio::spawn(async move {
+        for idx in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_head, _, captured) =
+                read_request_head_and_count_body(&mut socket, 256 * 1024).await;
+            srv_bodies
+                .lock()
+                .await
+                .push(serde_json::from_slice(&captured).unwrap());
+            if idx == 0 {
+                let body = r#"{"error":{"message":"tool_choice required is not supported","type":"invalid_request_error"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            } else {
+                socket
+                    .write_all(sse_ok_response().as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let executor = ModelExecutor::new(Duration::from_secs(30)).expect("executor");
+    let reopened = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(maka_agent_facts::tools::ToolDefinition {
+        name: "SendUser".into(),
+        description: "Send a message".into(),
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        freeform: None,
+        provider: None,
+    });
+
+    let make_req = |text: &str| {
+        let mut req = responses_request(
+            &base_url,
+            MediaTransportCapabilities::default(),
+            vec![Message::User {
+                content: vec![ContentPart::text(text)],
+                provider_options: None,
+            }],
+        );
+        req.tools = vec![tool.clone()];
+        req.tool_choice = maka_model::ToolChoiceMode::Required;
+        req
+    };
+
+    // Turn 1: hits HTTP 400 on tool_choice: "required", reopens real RequestSource, retries with "auto" + reopened prompt.
+    let source1 = RequestSource {
+        cleanup: Arc::new(CountingCleanup(closed.clone())),
+        frozen: Arc::new(ReopenFrozen {
+            reopened: reopened.clone(),
+            closed: closed.clone(),
+        }),
+    };
+    let req1 = make_req("initial-prompt-1");
+    let binding1 = executor.binding(&req1.provider).unwrap();
+    let mut stream1 = executor
+        .stream_with_source(
+            req1,
+            CancellationToken::new(),
+            None,
+            binding1,
+            Some(source1),
+        )
+        .await
+        .expect("stream1 opened");
+    while let Some(item) = stream1.next().await {
+        item.expect("stream1 event ok");
+    }
+
+    // Turn 2: uses cached (transport, url, model, thinking_active) downgrade directly without hitting 400.
+    let req2 = make_req("initial-prompt-2");
+    let binding2 = executor.binding(&req2.provider).unwrap();
+    let mut stream2 = executor
+        .stream_with_source(req2, CancellationToken::new(), None, binding2, None)
+        .await
+        .expect("stream2 opened");
+    while let Some(item) = stream2.next().await {
+        item.expect("stream2 event ok");
+    }
+
+    server.await.unwrap();
+    assert_eq!(
+        reopened.load(Ordering::SeqCst),
+        1,
+        "HTTP 400 retry must reopen frozen RequestSource exactly once"
+    );
+    assert!(
+        closed.load(Ordering::SeqCst) >= 2,
+        "both initial and reopened upload leases must be closed"
+    );
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["tool_choice"], json!("required"));
+    assert_eq!(
+        bodies[0]["input"][0]["content"][0]["text"],
+        json!("initial-prompt-1")
+    );
+    assert_eq!(bodies[1]["tool_choice"], json!("auto"));
+    assert_eq!(
+        bodies[1]["input"][0]["content"][0]["text"],
+        json!("reopened-prompt-1"),
+        "retry must stream the reopened prompt rather than the closed arena"
+    );
+    assert_eq!(bodies[2]["tool_choice"], json!("auto"));
+    assert_eq!(
+        bodies[2]["input"][0]["content"][0]["text"],
+        json!("initial-prompt-2")
+    );
+}

@@ -181,7 +181,12 @@ fn anthropic(
 
 fn claude_family(model: &str) -> Cow<'_, str> {
     let family = model.rsplit('/').next().unwrap_or(model);
-    for prefix in ["claude-haiku-", "claude-opus-", "claude-sonnet-"] {
+    for prefix in [
+        "claude-fable-",
+        "claude-haiku-",
+        "claude-opus-",
+        "claude-sonnet-",
+    ] {
         let Some((major, rest)) = family
             .strip_prefix(prefix)
             .and_then(|tail| tail.split_once('.'))

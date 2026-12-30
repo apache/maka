@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentRoomDeliveryState,
   AgentRoomHistoryPage,
   AgentRoomMember,
   AgentRoomMessage,
@@ -72,6 +73,8 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
       return author.execution.sessionId;
     case 'remote':
       return roomSessionId(author.sessionId, author.rootId);
+    case 'scheduled':
+      return null;
   }
 }
 
@@ -103,6 +106,31 @@ export function guestMember(id: string) {
 
 export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
   return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomDefaultResponderCandidates(
+  members: readonly AgentRoomMember[],
+  roomId: string,
+): AgentRoomMember[] {
+  return members.filter(
+    (member) =>
+      !member.unavailable &&
+      !member.archived &&
+      !isHumanRoomMember(member) &&
+      roomMemberId(member) !== roomId,
+  );
+}
+
+export function effectiveRoomDeliveryTargets(input: {
+  mentions: readonly string[];
+  inlineRoles?: readonly string[];
+  replyTo: string | null;
+  defaultResponder: string | null | undefined;
+}): string[] {
+  if (input.mentions.length > 0) return [...input.mentions];
+  if ((input.inlineRoles?.length ?? 0) > 0) return [];
+  if (input.replyTo !== null) return [];
+  return input.defaultResponder ? [input.defaultResponder] : [];
 }
 
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
@@ -177,6 +205,8 @@ function roomAuthorKey(message: AgentRoomMessage): string {
       return `session:${author.execution.sessionId}`;
     case 'remote':
       return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+    case 'scheduled':
+      return 'scheduled';
   }
 }
 
@@ -512,6 +542,20 @@ export function extractInlineMentionIds(text: string): string[] {
   return ids;
 }
 
+/** Extract inline mention IDs exactly as Host Room delivery scans them, including blockquote lines. */
+export function extractRoomMentionIdsForDelivery(text: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(INLINE_MENTION_RE)) {
+    const id = match[1] ?? match[2];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 /** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens outside blockquotes. */
 export function extractInlineRoleMentions(text: string): string[] {
   const slugs: string[] = [];
@@ -671,6 +715,25 @@ export function roomDeliveryReasonKey(reason: string): RoomDeliveryReasonKey | n
     default:
       return null;
   }
+}
+
+/** Deliveries a per-message stop can still act on: local queued / working / waiting flagged stoppable. */
+export function roomStoppableDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) =>
+      (s.kind === 'queued' || s.kind === 'working' || s.kind === 'waiting') && s.stoppable === true,
+  );
+}
+
+/** Deliveries a stopped Run is still winding down: working / waiting flagged stopping. */
+export function roomStoppingDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) => (s.kind === 'working' || s.kind === 'waiting') && s.stopping === true,
+  );
 }
 
 export interface RoomWatchState {

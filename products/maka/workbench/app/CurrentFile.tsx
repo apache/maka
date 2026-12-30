@@ -67,6 +67,7 @@ import { diskFileActions, isMacOsAppBundlePath, type FileActions } from './fileA
 import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
+import { readingPlace } from './readingPlace';
 import { formatCount } from './numberFormat';
 import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
 import {
@@ -1518,6 +1519,8 @@ function SourceEditorView(props: {
     if (ask) ask.leave(next);
     else next();
   };
+  const previewPlace = readingPlace(model, 'preview');
+  const sourcePlace = readingPlace(model, 'source');
   const softWrap = signal(false);
   const finding = signal(false);
   const findQuery = signal('');
@@ -1588,7 +1591,12 @@ function SourceEditorView(props: {
     if (!store || !isWorkspacePath(targetPath)) return [];
     return store
       .notes(model.target.sessionId)
-      .filter((n) => n.path.bytesBase64 === targetPath.bytesBase64 && n.area === undefined);
+      .filter(
+        (n) =>
+          n.path.bytesBase64 === targetPath.bytesBase64 &&
+          n.area === undefined &&
+          !n.diffTarget?.worktreePath,
+      );
   });
 
   const decorations = computed<EditorDecoration[]>(() => {
@@ -1757,7 +1765,10 @@ function SourceEditorView(props: {
   const calloutMessage = () =>
     model.saveError() ||
     readError() ||
-    (model.stale() ? tr('The workspace may have changed. Refresh for current contents.') : '');
+    // Coming back to a file reads it again by itself.
+    (model.stale() && model.state().kind !== 'loading'
+      ? tr('The workspace may have changed. Refresh for current contents.')
+      : '');
 
   const fileAsk = () => (
     <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
@@ -2104,7 +2115,11 @@ function SourceEditorView(props: {
           <If
             when={!model.readOnly}
             else={
-              <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <Scroll
+                contentOffset={previewPlace.start()}
+                onScroll={({ offset }) => previewPlace.keep(offset)}
+                style={{ flex: 1, minHeight: 0 }}
+              >
                 <View style={{ padding: 12 }}>
                   <TextView
                     markdown={fullText()}
@@ -2123,6 +2138,8 @@ function SourceEditorView(props: {
             <MarkdownFileEditor
               renderDiagram={(source) => <MermaidView editable source={() => source} />}
               initialValue={fullText()}
+              initialScrollY={previewPlace.start()?.y ?? 0}
+              onScroll={({ y }) => previewPlace.keep({ x: 0, y })}
               linkColor={C.accentText}
               accessibilityLabel={tr('Markdown document')}
               styles={{
@@ -2181,7 +2198,9 @@ function SourceEditorView(props: {
               <Editor
                 ref={(node) => {
                   editorRef = node;
-                  if (node) consumePendingAnchor();
+                  const start = sourcePlace.start();
+                  if (pendingAnchor) consumePendingAnchor();
+                  else if (start) node?.setScrollOffset(start);
                   cleanup(() => {
                     if (editorRef === node) editorRef = undefined;
                   });
@@ -2213,6 +2232,7 @@ function SourceEditorView(props: {
                   wholeWord: wholeWord(),
                 }}
                 accessibilityLabel={tr('Captured file text')}
+                onScroll={({ offset }) => sourcePlace.keep(offset)}
                 onSelectionChange={({ selections: next }) => selections.set(next)}
                 onSearchChange={({ result }) => searchResult.set(result)}
                 onFindWithSelection={({ query }) => {

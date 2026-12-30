@@ -75,7 +75,14 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
-import { agentLookupInput, type RemovalChoice } from './sessionCatalogCore';
+import {
+  agentLookupInput,
+  catalogWatchGate,
+  mergeUnreadRows,
+  unreadCatalogReady,
+  readConfirmation,
+  type RemovalChoice,
+} from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
 import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
@@ -346,14 +353,16 @@ async function requestHostBaka(
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
   rememberHostBakaSession(rootId, result.sessionId);
-  const observed = await hostQuery<{ session: AgentSession }>(
-    'agent',
-    'observe',
-    { sessionId: result.sessionId },
-    rootId,
-    generation,
-  );
-  await refreshHostSessions(rootId, hostName, 'mutation');
+  const [observed] = await Promise.all([
+    hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId: result.sessionId },
+      rootId,
+      generation,
+    ),
+    refreshHostSessions(rootId, hostName, 'mutation'),
+  ]);
   // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
   const heads = untracked(bakasByHost);
   if (
@@ -540,6 +549,206 @@ export const catalogSessions = computed(() => {
   );
 });
 
+type UnreadPage = { generation: number } & (
+  | { kind: 'syncing'; items?: ScopedSession[] }
+  | { kind: 'failed'; error: string; items?: ScopedSession[] }
+  | { kind: 'idle'; items: ScopedSession[] }
+);
+
+export function watchUnreadChats(enabled: () => boolean, active: () => boolean) {
+  const pages = signal(new Map<string, UnreadPage>());
+  const watches = new Map<
+    string,
+    {
+      generation: number;
+      hostName: string;
+      stop: () => void;
+      setAvailable: (value: boolean) => void;
+      pause: () => void;
+      resume: () => void;
+    }
+  >();
+  let batchActive = false;
+  let available = false;
+  const roots = computed(
+    () =>
+      scopedHosts().flatMap(({ rootId, hostName }) => {
+        const host = activeHostInfo(rootId);
+        return host && hasAgentEndpoint(host)
+          ? [{ rootId, hostName, generation: host.generation }]
+          : [];
+      }),
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+  const start = ({
+    rootId,
+    hostName,
+    generation,
+  }: {
+    rootId: string;
+    hostName: string;
+    generation: number;
+  }) => {
+    let request = 0;
+    let stopped = false;
+    const publish = (page: UnreadPage) => pages.update((prev) => new Map(prev).set(rootId, page));
+    const retained = () => pages().get(rootId)?.items;
+    publish({ generation, kind: 'syncing', items: retained() });
+    const fail = (cause: unknown) => {
+      if (stopped) return;
+      request++;
+      gate.reset();
+      publish({ generation, kind: 'failed', error: errorMessage(cause), items: retained() });
+    };
+    const gate = catalogWatchGate((page: AgentSessionPage) => {
+      if (stopped || activeHostInfo(rootId)?.generation !== generation) return;
+      const id = ++request;
+      if (page.after != null) publish({ generation, kind: 'syncing', items: retained() });
+      const current = () =>
+        !stopped && id === request && activeHostInfo(rootId)?.generation === generation;
+      void readCatalog(rootId, 'active_or_unread', current, { kind: 'head', page }).then(
+        (catalog) => {
+          if (!catalog || !current()) return;
+          gate.complete(catalog.revision);
+          const { items } = sessionSnapshot(rootId, hostName, generation, catalog);
+          publish({ generation, kind: 'idle', items });
+        },
+        (cause) => {
+          if (current()) fail(cause);
+        },
+      );
+    });
+    if (batchActive) gate.pause();
+    const watch = watchHost<AgentSessionPage>(
+      rootId,
+      generation,
+      'unread:' + ++subSeq,
+      'catalog',
+      catalogInput('active_or_unread'),
+      (page) => {
+        if (!stopped && activeHostInfo(rootId)?.generation === generation) gate.receive(page);
+      },
+      fail,
+    );
+    watch.setAvailable(available);
+    watches.set(rootId, {
+      generation,
+      hostName,
+      setAvailable: watch.setAvailable,
+      pause: gate.pause,
+      resume: gate.resume,
+      stop: () => {
+        stopped = true;
+        request++;
+        watch();
+      },
+    });
+  };
+  onWatchAvailability((value) => {
+    available = value;
+    for (const watch of watches.values()) watch.setAvailable(value);
+  });
+  effect(() => {
+    const targets = roots();
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
+    const inUnread = enabled();
+    const watching = inUnread && active();
+    const agentless = new Set(
+      scopedHosts()
+        .filter(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host && !hasAgentEndpoint(host);
+        })
+        .map(({ rootId }) => rootId),
+    );
+    untracked(() => {
+      pages.update((prev) =>
+        inUnread
+          ? new Map([...prev].filter(([rootId]) => scoped.has(rootId) && !agentless.has(rootId)))
+          : new Map(),
+      );
+      for (const [rootId, watch] of watches) {
+        const target = targets.find((item) => item.rootId === rootId);
+        if (
+          !watching ||
+          !target ||
+          target.generation !== watch.generation ||
+          target.hostName !== watch.hostName
+        ) {
+          watch.stop();
+          watches.delete(rootId);
+        }
+      }
+      if (watching) for (const target of targets) if (!watches.has(target.rootId)) start(target);
+    });
+  });
+  cleanup(() => {
+    for (const watch of watches.values()) watch.stop();
+  });
+  const rows = computed(() => {
+    const base = catalogSessions();
+    if (!enabled()) return base;
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
+    const loaded = new Map<string, ScopedSession[]>();
+    for (const { rootId } of scopedHosts()) {
+      if (activeHostInfo(rootId)) loaded.set(rootId, []);
+    }
+    for (const [rootId, page] of pages()) {
+      const host = activeHostInfo(rootId);
+      if (scoped.has(rootId) && page.items && (!host || hasAgentEndpoint(host)))
+        loaded.set(
+          rootId,
+          page.items.filter(
+            ({ rootId, session }) =>
+              session.hasUnread && !isKnownHostBakaSession(rootId, session.id),
+          ),
+        );
+    }
+    return mergeUnreadRows(base, loaded)
+      .filter(({ rootId, session }) => !isKnownHostBakaSession(rootId, session.id))
+      .sort(compareSessionHeads);
+  });
+  return {
+    rows,
+    sync: (rootId: string) => {
+      const host = activeHostInfo(rootId);
+      const page = pages().get(rootId);
+      return host && hasAgentEndpoint(host) && page?.generation === host.generation
+        ? page
+        : { kind: 'idle' as const };
+    },
+    ready: () =>
+      unreadCatalogReady(
+        scopedHosts().map(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host
+            ? {
+                generation: host.generation,
+                hasAgent: hasAgentEndpoint(host),
+                page: pages().get(rootId),
+              }
+            : null;
+        }),
+      ),
+    retry: (rootId?: string) => {
+      for (const target of roots()) {
+        if (rootId && target.rootId !== rootId) continue;
+        watches.get(target.rootId)?.stop();
+        watches.delete(target.rootId);
+        if (enabled() && active()) start(target);
+      }
+    },
+    pause: () => {
+      batchActive = true;
+      for (const watch of watches.values()) watch.pause();
+    },
+    resume: () => {
+      batchActive = false;
+      for (const watch of watches.values()) watch.resume();
+    },
+  };
+}
+
 export const runningChats = computed(() => {
   if (showArchived()) return [];
   return connectedHosts()
@@ -616,10 +825,13 @@ export function roomInviteCandidates(rootId: () => string | undefined) {
   return { query, agents, error: page.error };
 }
 
-export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
+export function filteredSessions(
+  rows: ScopedSession[],
+  projectName: (item: ScopedSession) => string | undefined,
+) {
   const q = searchQuery().trim().toLowerCase();
-  if (!q) return catalogSessions();
-  return catalogSessions().filter((item) => {
+  if (!q) return rows;
+  return rows.filter((item) => {
     const hay = [
       item.session.title,
       item.session.workspace?.path ?? '',
@@ -655,7 +867,7 @@ export function findScopedSession(rootId: string, sessionId: string): ScopedSess
   return hostSessions(rootId).find((s) => s.session.id === sessionId);
 }
 
-export async function markSessionRead(
+async function submitRead(
   rootId: string,
   generation: number,
   sessionId: string,
@@ -667,28 +879,74 @@ export async function markSessionRead(
     { sessionId, messageId },
     { rootId, generation },
   );
-  if (result.kind === 'rejected')
-    throw new Error('Host rejected markRead', { cause: result.reason });
-  if (activeHostInfo(rootId)?.generation !== generation) return;
-  const { session } = result;
-  if (session.id !== sessionId || session.hasUnread || session.lastReadMessageId !== messageId)
-    return;
-  // A scrolled catalog defers new heads. Update only the acknowledged tail,
-  // keeping the cursor, row order and any newer pending head intact.
+  return readConfirmation(result, sessionId, messageId);
+}
+
+function applyReadConfirmations(
+  rootId: string,
+  generation: number,
+  confirmed: ReadonlyMap<string, string>,
+) {
+  if (!confirmed.size || activeHostInfo(rootId)?.generation !== generation) return;
   const window = sessionsByHost()[rootId];
   const snapshot = window?.snapshot;
   if (!snapshot || snapshot.generation !== generation || window.kind === 'extending') return;
-  const index = snapshot.catalog.sessions.findIndex((row) => row.id === sessionId);
-  const row = snapshot.catalog.sessions[index];
-  if (!row?.hasUnread || row.tailMessageId !== messageId) return;
-  const sessions = snapshot.catalog.sessions.slice();
-  sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
-  const items = snapshot.items.slice();
-  items[index] = { ...items[index], session: sessions[index] };
-  setWindow(rootId, {
-    ...window,
-    snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
-  });
+  let sessions: typeof snapshot.catalog.sessions | undefined;
+  let items: typeof snapshot.items | undefined;
+  for (let index = 0; index < snapshot.catalog.sessions.length; index++) {
+    const row = snapshot.catalog.sessions[index];
+    const messageId = confirmed.get(row.id);
+    if (!messageId || !row.hasUnread || row.tailMessageId !== messageId) continue;
+    sessions ??= snapshot.catalog.sessions.slice();
+    items ??= snapshot.items.slice();
+    sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
+    items[index] = { ...items[index], session: sessions[index] };
+  }
+  if (sessions && items)
+    setWindow(rootId, {
+      ...window,
+      snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
+    });
+}
+
+export async function markSessionRead(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  messageId: string,
+) {
+  if (await submitRead(rootId, generation, sessionId, messageId))
+    applyReadConfirmations(rootId, generation, new Map([[sessionId, messageId]]));
+}
+
+export async function markSessionsRead(
+  rootId: string,
+  generation: number,
+  messages: readonly { sessionId: string; messageId: string }[],
+) {
+  const confirmed = new Map<string, string>();
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(4, messages.length) }, async () => {
+      while (next < messages.length) {
+        if (activeHostInfo(rootId)?.generation !== generation) {
+          failed = true;
+          return;
+        }
+        const { sessionId, messageId } = messages[next++];
+        try {
+          if (await submitRead(rootId, generation, sessionId, messageId))
+            confirmed.set(sessionId, messageId);
+        } catch (cause) {
+          failed = true;
+          console.warn('Could not mark chat as read', cause);
+        }
+      }
+    }),
+  );
+  applyReadConfirmations(rootId, generation, confirmed);
+  return !failed && activeHostInfo(rootId)?.generation === generation;
 }
 
 const sessionFilter = () => (showArchived() ? 'archived' : 'all');
@@ -1612,6 +1870,7 @@ export async function createHostSession(params: {
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
+  bakaWorkMode?: ServiceMethods['agent']['create']['input']['bakaWorkMode'];
   role?: string | null;
   homeRoom?: ServiceMethods['agent']['create']['input']['homeRoom'];
   guestAgent?: boolean;
@@ -1630,6 +1889,7 @@ export async function createHostSession(params: {
       roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
       automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
+      ...(params.bakaWorkMode && { bakaWorkMode: params.bakaWorkMode }),
       tools: null,
       title: params.title,
       labels: [],

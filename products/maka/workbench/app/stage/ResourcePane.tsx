@@ -47,6 +47,7 @@ import {
   createReorderSession,
   DragGhostOverlay,
   dragSupported,
+  type RectBox,
 } from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
 import { useHost } from '../host';
@@ -82,6 +83,7 @@ import {
   singleLineText,
   stateLayer,
   textTooltip,
+  floatingStyle,
   fontWeights,
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
@@ -113,6 +115,7 @@ export function bindStageShortcuts(
         keymap.bind(
           'ctrl+`',
           () => {
+            if (hasOpenModalSurface()) return;
             if (options?.active && !options.active()) return;
             const sid = options?.sessionId ? options.sessionId() : null;
             run(() => resources.toggleTerminal(sid));
@@ -126,6 +129,7 @@ export function bindStageShortcuts(
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
           bindings.push(
             keymap.bind(item.declaration.shortcut, () => {
+              if (hasOpenModalSurface()) return;
               if (options?.active && !options.active()) return;
               const sid = options?.sessionId ? options.sessionId() : undefined;
               if (options?.sessionId && !sid) return;
@@ -345,6 +349,7 @@ export function ResourcePane(props: {
 
   const sectionReorder = createReorderSession<StageSectionTab>({
     axis: 'horizontal',
+    carries: true,
     getOrder: () => resources.openSections(),
     onCommit: (section, targetIndex) =>
       resources.reorderSection({ sessionId, section, targetIndex }),
@@ -355,7 +360,9 @@ export function ResourcePane(props: {
       ? (props.fileDropTarget?.(sessionId) ?? null)
       : null,
   );
-  const measureComposer = async (target: WorkspaceFileDropTarget) => {
+  const reference = (label: string, rect: RectBox | null | undefined) =>
+    rect ? { rect, label: tr('Drop to reference {label}', { label }) } : null;
+  const measureChat = async (target: WorkspaceFileDropTarget) => {
     const box = await target.measure();
     return box ? { left: box.x, top: box.y, width: box.width, height: box.height } : null;
   };
@@ -363,8 +370,8 @@ export function ResourcePane(props: {
     async measureTargets() {
       const target = fileDropTarget();
       if (!target) return [];
-      const rect = await measureComposer(target);
-      return rect ? [{ id: 'composer', data: target, rect }] : [];
+      const rect = await measureChat(target);
+      return rect ? [{ id: 'chat', data: target, rect }] : [];
     },
     canDrop: (_, target) => target.data === fileDropTarget(),
     onDrop(id, target) {
@@ -398,32 +405,19 @@ export function ResourcePane(props: {
   const draggedFile = (id: string) => fileDrop(tabs().find((tab) => tab.instance === Number(id)));
   const tabReorder = createReorderSession<string>({
     axis: 'horizontal',
+    carries: true,
     getOrder: () => tabs().map((t) => String(t.instance)),
     onCommit(id, targetIndex) {
       if (tabs().length > 1) resources.reorderTab({ sessionId, instance: Number(id), targetIndex });
     },
     async measureDropTarget(id) {
       const file = draggedFile(id);
-      return file ? measureComposer(file.target) : null;
+      return file ? measureChat(file.target) : null;
     },
     onDrop(id) {
       const file = draggedFile(id);
       if (file) file.target.insert(file.path);
     },
-  });
-  const hoveredLabel = computed(() => {
-    const tree = treeDrag.state();
-    if (tree?.target) return tree.label;
-    const tab = tabReorder.state();
-    return tab?.overDropTarget ? tab.label : null;
-  });
-  effect(() => {
-    const label = hoveredLabel();
-    if (!label) return;
-    const target = fileDropTarget();
-    if (!target) return;
-    target.highlight(label);
-    cleanup(() => target.highlight(null));
   });
 
   function BrowserHeader() {
@@ -448,46 +442,44 @@ export function ResourcePane(props: {
           gap: 4,
         }}
       >
-        <If when={resources.canGoBack() || resources.canGoForward()}>
-          <Button
-            accessibilityLabel={tr('Go back')}
-            tooltip={textTooltip(() => tr('Go back'), 'bottom')}
-            disabled={!resources.canGoBack()}
-            onPress={resources.goBack}
-            style={{
-              ...controlStyle(),
-              width: 28,
-              minHeight: 28,
-              height: 28,
-              paddingHorizontal: 0,
-              paddingVertical: 0,
-              alignItems: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="back" size={14} color={C.secondary} />
-          </Button>
-          <Button
-            accessibilityLabel={tr('Go forward')}
-            tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
-            disabled={!resources.canGoForward()}
-            onPress={resources.goForward}
-            style={{
-              ...controlStyle(),
-              width: 28,
-              minHeight: 28,
-              height: 28,
-              paddingHorizontal: 0,
-              paddingVertical: 0,
-              alignItems: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="right" size={14} color={C.secondary} />
-          </Button>
-        </If>
+        <Button
+          accessibilityLabel={tr('Go back')}
+          tooltip={textTooltip(() => tr('Go back'), 'bottom')}
+          disabled={!resources.canGoBack()}
+          onPress={resources.goBack}
+          style={{
+            ...controlStyle(),
+            width: 28,
+            minHeight: 28,
+            height: 28,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            alignItems: 'center',
+          }}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="back" size={14} color={C.secondary} />
+        </Button>
+        <Button
+          accessibilityLabel={tr('Go forward')}
+          tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
+          disabled={!resources.canGoForward()}
+          onPress={resources.goForward}
+          style={{
+            ...controlStyle(),
+            width: 28,
+            minHeight: 28,
+            height: 28,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            alignItems: 'center',
+          }}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="right" size={14} color={C.secondary} />
+        </Button>
 
         <Scroll
           horizontal
@@ -525,6 +517,8 @@ export function ResourcePane(props: {
                     const selected = () => resources.active() === sec();
                     const meta = () => sectionMeta(sec());
                     const dragging = () => sectionReorder.state()?.id === sec();
+                    const lifted = () => sectionReorder.lifted(sec());
+                    const shift = sectionReorder.slotMotion(sec());
                     const dragHandlers = sectionReorder.draggableProps(
                       () => sec(),
                       () => ({
@@ -541,10 +535,12 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? C.card : 'transparent',
+                          backgroundColor: selected() || lifted() ? C.card : 'transparent',
                           borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                          borderColor: selected() ? C.lineSoft : 'transparent',
-                          opacity: dragging() ? 0.35 : 1,
+                          borderColor: selected() || lifted() ? C.lineSoft : 'transparent',
+                          boxShadow: lifted() ? floatingStyle().boxShadow : undefined,
+                          zIndex: lifted() ? 1 : 0,
+                          transform: [{ translateX: shift }],
                         }}
                         hoverStyle={
                           selected() ? undefined : { backgroundColor: stateLayer('hover') }
@@ -652,22 +648,6 @@ export function ResourcePane(props: {
                     );
                   }}
                 </Each>
-                <If when={sectionReorder.state()?.insideTrack}>
-                  <View
-                    style={[
-                      {
-                        position: 'absolute',
-                        top: 2,
-                        bottom: 2,
-                        left: sectionReorder.state()?.indicatorOffset ?? 0,
-                        width: 2,
-                        borderRadius: 1,
-                        backgroundColor: C.accent,
-                      },
-                      { pointerEvents: 'none' },
-                    ]}
-                  />
-                </If>
               </View>
             </If>
 
@@ -689,6 +669,8 @@ export function ResourcePane(props: {
                     const tabLabel = () => (tab().kind === 'image' ? parts().full : tab().title);
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
+                    const lifted = () => tabReorder.lifted(tabId());
+                    const shift = tabReorder.slotMotion(tabId());
                     const draggable = () => tabs().length > 1 || fileDrop(tab()) !== null;
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
                       label: parts().full,
@@ -703,10 +685,14 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? C.card : 'transparent',
+                          backgroundColor: selected() || lifted() ? C.card : 'transparent',
                           borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                          borderColor: selected() ? C.lineSoft : 'transparent',
-                          opacity: dragging() ? 0.35 : 1,
+                          borderColor: selected() || lifted() ? C.lineSoft : 'transparent',
+                          boxShadow: lifted() ? floatingStyle().boxShadow : undefined,
+                          zIndex: lifted() ? 1 : 0,
+                          transform: [{ translateX: shift }],
+                          opacity:
+                            tabReorder.state()?.dropRect && dragging() && !lifted() ? 0.35 : 1,
                         }}
                         hoverStyle={
                           selected() ? undefined : { backgroundColor: stateLayer('hover') }
@@ -813,22 +799,6 @@ export function ResourcePane(props: {
                     );
                   }}
                 </Each>
-                <If when={tabs().length > 1 && tabReorder.state()?.insideTrack}>
-                  <View
-                    style={[
-                      {
-                        position: 'absolute',
-                        top: 2,
-                        bottom: 2,
-                        left: tabReorder.state()?.indicatorOffset ?? 0,
-                        width: 2,
-                        borderRadius: 1,
-                        backgroundColor: C.accent,
-                      },
-                      { pointerEvents: 'none' },
-                    ]}
-                  />
-                </If>
               </View>
             </If>
 
@@ -977,6 +947,8 @@ export function ResourcePane(props: {
               label: sec.label,
               point: sec.point,
               icon: sectionReorder.icon(),
+              lit: sec.track,
+              unlabelled: true,
             };
           }
           const tab = tabReorder.state();
@@ -985,6 +957,10 @@ export function ResourcePane(props: {
               label: tab.label,
               point: tab.point,
               icon: tabReorder.icon(),
+              unlabelled: !tab.dropRect || (tabs().length > 1 && !tabReorder.away()),
+              ...(tab.overDropTarget
+                ? { zone: reference(tab.label, tab.dropRect) }
+                : { lit: tab.track }),
             };
           }
           const file = treeDrag.state();
@@ -993,6 +969,7 @@ export function ResourcePane(props: {
               label: file.label,
               point: file.point,
               icon: treeDrag.icon(),
+              zone: reference(file.label, file.target?.rect),
             };
           return null;
         }}
@@ -1057,8 +1034,24 @@ export function ResourcePane(props: {
       </If>
 
       {/* Workspace Files Browser */}
-      <If when={resources.active() === 'files'}>
-        <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
+      <If when={resources.openSections().includes('files')}>
+        <View
+          // Without a size the list would lose its place, so another tab covers it instead.
+          style={{
+            padding: 8,
+            ...(resources.active() === 'files'
+              ? { flex: 1, minHeight: 0 }
+              : {
+                  position: 'absolute',
+                  top: PANEL_HEADER_HEIGHT,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  visibility: 'hidden',
+                  pointerEvents: 'none',
+                }),
+          }}
+        >
           <WorkspaceFiles model={resources.files} dragFile={dragFile} />
         </View>
       </If>
@@ -1232,6 +1225,7 @@ export function ResourcePane(props: {
                 sessionId: current.sessionId,
                 instance: current.instance,
                 image,
+                ...(current.kind === 'image' ? { sourceUri: current.image.uri } : {}),
               },
               restoreFocus,
             );
@@ -1241,6 +1235,7 @@ export function ResourcePane(props: {
                 sessionId={current.sessionId}
                 repo={current.repo}
                 number={current.number}
+                shown={current.shown}
                 reviewStore={resources.reviewStore}
                 canPrompt={resources.canPrompt}
                 deliverPrompt={(text, mode) =>

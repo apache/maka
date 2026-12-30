@@ -364,7 +364,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       modelShares.refresh();
     },
   };
-  const configurationWorkspace = createConfigurationWorkspace(operations);
+  const configurationWorkspace = createConfigurationWorkspace(host, operations);
   const roles = createRoleSettings(host, operations, configurationWorkspace, restored?.roles);
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
@@ -434,8 +434,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method)
     )
       mcp.recovered();
-    else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
-      configurationWorkspace.recovered(value);
     else if (original.endpoint === 'management') {
       if (original.method === 'configureBatch') refreshRecoveredDeployment();
       else {

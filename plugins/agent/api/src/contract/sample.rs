@@ -110,3 +110,19 @@ pub struct SampleOutput {
     pub usage: ModelUsage,
     pub duration_ms: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDictationPolishInput")]
+pub struct DictationPolishInput {
+    pub raw_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDictationPolishResult")]
+pub struct DictationPolishResult {
+    pub text: String,
+    pub raw_text: String,
+    pub polished: bool,
+}

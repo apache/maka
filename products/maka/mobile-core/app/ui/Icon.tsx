@@ -214,6 +214,14 @@ const glyphs = {
     { tag: 'path', d: 'M9.5 9.5a2.6 2.6 0 0 1 5 1c0 1.6-2.5 2-2.5 3.5' },
     { tag: 'circle', cx: 12, cy: 17, r: 0.7 },
   ],
+  chatPlus: [
+    { tag: 'path', d: 'M21 12a9 9 0 0 1-9 9H3l2-3.34A9 9 0 1 1 21 12z' },
+    { tag: 'path', d: 'M8 12h8M12 8v8' },
+  ],
+  markup: [
+    { tag: 'path', d: 'M5 17 6 12.5 14.75 3.75a2.5 2.5 0 0 1 3.5 3.5L9.5 16zM12.75 5.75l3.5 3.5' },
+    { tag: 'path', d: 'M3 21h18' },
+  ],
   compose: [
     { tag: 'path', d: 'M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6' },
     { tag: 'path', d: 'M18.5 3.5a2.1 2.1 0 0 1 3 3L12 16l-4 1 1-4z' },
