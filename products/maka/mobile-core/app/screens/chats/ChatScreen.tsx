@@ -4004,8 +4004,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
-      headerTransparent={useLiquidGlass()}
-      headerBackgroundOnScroll={useLiquidGlass()}
+      headerTransparent={useLiquidGlass() && !props.bakaHome}
+      headerBackgroundOnScroll={useLiquidGlass() && !props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -4139,6 +4139,8 @@ export function ChatScreen(
       folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
+    const pinnedHome = () =>
+      platform.os === 'ios' && !!props.bakaHome && contextPins().items.length > 0;
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
@@ -5668,9 +5670,13 @@ export function ChatScreen(
           <View
             style={{
               position: 'absolute',
-              top: transcriptLayout().overlayTop,
-              left: left(),
-              right: right(),
+              top: 0,
+              left: 0,
+              right: 0,
+              paddingTop: transcriptLayout().overlayTop,
+              paddingLeft: left(),
+              paddingRight: right(),
+              backgroundColor: pinnedHome() ? token('canvas') : undefined,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
