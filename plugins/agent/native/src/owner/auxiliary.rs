@@ -468,38 +468,17 @@ async fn receive(
     journal.terminal_usage = Some(stream.terminal_usage());
     let result =
         async {
-            let mut parts: Vec<(String, String)> = Vec::new();
+            let mut text_parts = TextPartAccumulator::new(final_answer_only);
             let mut finished = None;
-            let is_commentary = |options: Option<&serde_json::Value>| {
-                final_answer_only
-                    && options.and_then(maka_agent_facts::model::responses_message_phase)
-                        == Some("commentary")
-            };
             while let Some(event) = stream.next().await {
                 let maka_model::Emission {
                     event,
                     reservation: _reservation,
                 } = event.map_err(Error::Model)?;
+                if text_parts.observe(&event, &mut |chunk| delta(chunk)) {
+                    continue;
+                }
                 match event {
-                    ModelEvent::PartStarted {
-                        id,
-                        text_kind: TextKind::Text,
-                        provider_options,
-                    } if !is_commentary(provider_options.as_ref()) => {
-                        parts.push((id, String::new()));
-                    }
-                    ModelEvent::PartDelta { id, text, .. } => {
-                        if let Some((_, output)) = parts.iter_mut().find(|(part, _)| *part == id) {
-                            output.push_str(&text);
-                            delta(&text);
-                        }
-                    }
-                    ModelEvent::PartFinished {
-                        id,
-                        provider_options,
-                    } if is_commentary(provider_options.as_ref()) => {
-                        parts.retain(|(part, _)| part != &id);
-                    }
                     ModelEvent::Finished { reason, usage, .. } => {
                         journal.observe(usage.clone(), timestamp()?).await.map_err(|error| {
                         tracing::error!(stage = "auxiliary_model_observation_failed", %error,
@@ -521,7 +500,7 @@ async fn receive(
                 ))
             })?;
             Ok(ModelGeneration {
-                text: parts.into_iter().map(|(_, text)| text).collect(),
+                text: text_parts.into_text(),
                 model_id,
                 finish_reason,
                 usage,
@@ -538,6 +517,64 @@ async fn receive(
     custody.phase = ProviderPhase::Drained;
     result
 }
+/// Accumulates streamed text parts for auxiliary generations, optionally
+/// dropping Responses `commentary` parts when `final_answer_only` is set.
+pub(crate) struct TextPartAccumulator {
+    final_answer_only: bool,
+    parts: Vec<(String, String)>,
+}
+
+impl TextPartAccumulator {
+    pub(crate) fn new(final_answer_only: bool) -> Self {
+        Self {
+            final_answer_only,
+            parts: Vec::new(),
+        }
+    }
+
+    fn is_commentary(&self, options: Option<&serde_json::Value>) -> bool {
+        self.final_answer_only
+            && options.and_then(maka_agent_facts::model::responses_message_phase)
+                == Some("commentary")
+    }
+
+    pub(crate) fn observe(&mut self, event: &ModelEvent, delta: &mut impl FnMut(&str)) -> bool {
+        match event {
+            ModelEvent::PartStarted {
+                id,
+                text_kind: TextKind::Text,
+                provider_options,
+            } => {
+                if !self.is_commentary(provider_options.as_ref()) {
+                    self.parts.push((id.clone(), String::new()));
+                }
+                true
+            }
+            ModelEvent::PartDelta { id, text, .. } => {
+                if let Some((_, output)) = self.parts.iter_mut().find(|(part, _)| part == id) {
+                    output.push_str(text);
+                    delta(text);
+                }
+                true
+            }
+            ModelEvent::PartFinished {
+                id,
+                provider_options,
+            } => {
+                if self.is_commentary(provider_options.as_ref()) {
+                    self.parts.retain(|(part, _)| part != id);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        self.parts.into_iter().map(|(_, text)| text).collect()
+    }
+}
+
 pub(super) fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
 }

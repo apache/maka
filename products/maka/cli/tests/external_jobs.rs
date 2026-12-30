@@ -3776,6 +3776,91 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_sleep_cancels_prompt_after_host_tool_ack() {
+    configured_case(
+        "antigravity",
+        "sleep tool ack",
+        async |rig, anchor, sdk, _| {
+            let label = "ACP-baka-ack-cancel";
+            let (session, run) = launch_baka(rig, &sdk, label).await?;
+            let slept = rig.controller.event(label, "slept").await?;
+            assert!(
+                slept["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Sent 1 message(s) to the user. Turn ended."),
+                "{slept}"
+            );
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    rig.controller.event(label, "cancel"),
+                )
+                .await
+                .is_err(),
+                "must not send session/cancel before terminal tool_call_update ACK"
+            );
+            let acked_at = std::time::Instant::now();
+            rig.controller.send(
+                slept["pid"].as_u64().unwrap(),
+                json!({"action":"ack_sleep"}),
+            )?;
+            let cancel = tokio::time::timeout(
+                Duration::from_secs(5),
+                rig.controller.event(label, "cancel"),
+            )
+            .await
+            .expect("expected immediate session/cancel after terminal host tool ACK")?;
+            assert!(
+                acked_at.elapsed() < Duration::from_secs(5),
+                "expected fast cancel after ACK, got {:?}",
+                acked_at.elapsed()
+            );
+            let terminal = terminal_state(&sdk, &session, &run, "completed").await;
+            let wire = rig.transcript(cancel["pid"].as_u64().unwrap()).await?;
+            assert!(
+                wire.input
+                    .iter()
+                    .any(|row| row["method"] == "session/cancel")
+            );
+            assert!(
+                wire.output
+                    .iter()
+                    .any(|row| row["id"] == wire.task_prompt()["id"]
+                        && row["result"]["stopReason"] == "cancelled")
+            );
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            assert_eq!(outbox["through"], 1, "{outbox}");
+            assert_eq!(outbox["messages"][0]["text"], "All done.");
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].quit(anchor).await?;
+            let facts = rig.inspect(&session, &run).await?;
+            let closed = facts
+                .iter()
+                .find(|f| f["kind"] == "external_task_closed")
+                .unwrap();
+            terminal.map_err(|error| format!("{error}, closure: {closed}"))?;
+            assert_eq!(closed["outcome"], "completed");
+            assert_eq!(closed.get("final_message"), Some(&Value::Null));
+            let outputs: Vec<_> = facts
+                .iter()
+                .filter(|f| f["kind"] == "external_task_observed")
+                .map(|f| &f["output"])
+                .collect();
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|o| matches!(o["type"].as_str(), Some("thinking_delta" | "text_delta"))),
+                "unexpected post-sleep output: {outputs:?}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_baka_sleep_timeout_closes_thinking_without_a_final_answer() {
     configured_case(
         "antigravity",

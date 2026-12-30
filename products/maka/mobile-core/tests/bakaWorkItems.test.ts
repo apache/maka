@@ -70,20 +70,20 @@ function workItem(id: string, overrides: Partial<AgentWorkItem> = {}): AgentWork
   };
 }
 
-test('groupBakaWorkItems projects the three authoritative buckets in order and hides empty buckets', () => {
+test('groupBakaWorkItems projects the three authoritative buckets in backend order and hides empty buckets', () => {
   const items: AgentWorkItem[] = [
-    workItem('done-old', { bucket: 'done', updatedAt: 10 }),
-    workItem('run-older', { bucket: 'in_progress', updatedAt: 20 }),
-    workItem('run-newer', { bucket: 'in_progress', updatedAt: 50 }),
-    workItem('done-new', { bucket: 'done', updatedAt: 90 }),
+    workItem('done-first', { bucket: 'done', updatedAt: 90 }),
+    workItem('run-stable-first', { bucket: 'in_progress', updatedAt: 20 }),
+    workItem('run-streaming-second', { bucket: 'in_progress', updatedAt: 500 }),
+    workItem('done-second', { bucket: 'done', updatedAt: 10 }),
   ];
 
   const grouped = groupBakaWorkItems(items);
   assert.deepEqual(
     grouped.buckets.map((group) => [group.bucket, group.items.map((item) => item.id)]),
     [
-      ['in_progress', ['run-newer', 'run-older']],
-      ['done', ['done-new', 'done-old']],
+      ['in_progress', ['run-stable-first', 'run-streaming-second']],
+      ['done', ['done-first', 'done-second']],
     ],
   );
   assert.equal(grouped.needsYou, 0);
@@ -91,7 +91,7 @@ test('groupBakaWorkItems projects the three authoritative buckets in order and h
   assert.equal(grouped.done, 2);
   assert.equal(grouped.activeCount, 2);
   assert.equal(grouped.total, 4);
-  assert.equal(grouped.leadItem?.id, 'run-newer');
+  assert.equal(grouped.leadItem?.id, 'run-stable-first');
 
   const onlyDone = groupBakaWorkItems([workItem('done', { bucket: 'done' })]);
   assert.deepEqual(

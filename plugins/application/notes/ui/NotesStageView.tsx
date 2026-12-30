@@ -600,30 +600,27 @@ export function NotesStageView(props: {
     }
   };
 
-  const runFind = (query: string, jumpToIndex?: number) => {
-    findQuery.set(query);
-    if (!query.trim()) {
-      findMatches.set([]);
-      findIndex.set(0);
-      paintFindDecorations([], 0);
-      return;
-    }
-    const matches = findTextRangesInDoc(editor.getJSON() as RichDocNode, query);
-    findMatches.set(matches);
+  const jumpToMatch = (index: number) => {
+    const matches = findMatches();
     if (matches.length === 0) {
       findIndex.set(0);
       paintFindDecorations([], 0);
       return;
     }
-    const nextIdx =
-      jumpToIndex !== undefined
-        ? ((jumpToIndex % matches.length) + matches.length) % matches.length
-        : Math.min(findIndex(), matches.length - 1);
+    const nextIdx = ((index % matches.length) + matches.length) % matches.length;
     findIndex.set(nextIdx);
     paintFindDecorations(matches, nextIdx);
     const hit = matches[nextIdx]!;
     editor.run(command('setTextSelection', { position: hit }));
     editor.run(command('scrollIntoView'));
+  };
+
+  const runFind = (query: string) => {
+    findQuery.set(query);
+    findMatches.set(
+      query.trim() ? findTextRangesInDoc(editor.getJSON() as RichDocNode, query) : [],
+    );
+    jumpToMatch(0);
   };
 
   const closeFind = () => {
@@ -1934,19 +1931,24 @@ export function NotesStageView(props: {
   });
 
   const stopUpdate = editor.on('update', () => {
-    if (suppressChange || docSession.loading || !docSession.current) return;
+    if (suppressChange || !docSession.current) return;
+    const query = untracked(findOpen) ? untracked(findQuery) : '';
+    const searching = query.trim().length > 0;
+    if (docSession.loading && !searching) return;
     const currentDoc = editor.getJSON() as RichDocNode;
-    outline.set(extractOutline(currentDoc));
-    docStats.set(countDocumentStats(currentDoc));
-    editorTick.set(editorTick() + 1);
-    if (untracked(findOpen) && untracked(findQuery).trim()) {
-      const refreshed = findTextRangesInDoc(currentDoc, untracked(findQuery));
+    if (searching) {
+      const refreshed = findTextRangesInDoc(currentDoc, query);
       findMatches.set(refreshed);
       const clamped =
         refreshed.length > 0 ? Math.min(untracked(findIndex), refreshed.length - 1) : 0;
       findIndex.set(clamped);
       paintFindDecorations(refreshed, clamped);
     }
+    // A pending load can leave the current note visible. Keep its matches fresh, but don't save it.
+    if (docSession.loading) return;
+    outline.set(extractOutline(currentDoc));
+    docStats.set(countDocumentStats(currentDoc));
+    editorTick.set(editorTick() + 1);
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
 
@@ -3301,8 +3303,8 @@ export function NotesStageView(props: {
               <Icon name="search" size={13} color={C.muted} />
               <Input
                 value={findQuery()}
-                onChange={({ value }) => runFind(value, 0)}
-                onSubmit={() => runFind(findQuery(), findIndex() + 1)}
+                onChange={({ value }) => runFind(value)}
+                onSubmit={() => jumpToMatch(findIndex() + 1)}
                 placeholder={tr('Find in note…')}
                 autoFocus
                 style={{
@@ -3326,7 +3328,7 @@ export function NotesStageView(props: {
               <Button
                 accessibilityLabel={tr('Previous match')}
                 disabled={findMatches().length === 0}
-                onPress={() => runFind(findQuery(), findIndex() - 1)}
+                onPress={() => jumpToMatch(findIndex() - 1)}
                 style={{
                   width: 22,
                   height: 22,
@@ -3340,7 +3342,7 @@ export function NotesStageView(props: {
               <Button
                 accessibilityLabel={tr('Next match')}
                 disabled={findMatches().length === 0}
-                onPress={() => runFind(findQuery(), findIndex() + 1)}
+                onPress={() => jumpToMatch(findIndex() + 1)}
                 style={{
                   width: 22,
                   height: 22,

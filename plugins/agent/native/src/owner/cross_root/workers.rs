@@ -91,7 +91,7 @@ impl Owner {
         )?)
     }
 
-    pub(in crate::owner) fn archive_remote_worker(
+    pub(in crate::owner) fn mark_remote_worker_read(
         &self,
         member: &WorkMemberRef,
         manager: &str,
@@ -101,8 +101,8 @@ impl Owner {
         outgoing(self.work_operation(
             member,
             manager,
-            Uuid::new_v4(),
-            WorkBinding::Archive { binding_id, run },
+            mark_read_id(binding_id, run),
+            WorkBinding::MarkRead { binding_id, run },
         )?)
     }
 
@@ -124,7 +124,7 @@ impl Owner {
             root: inbox.source_root.clone(),
             binding_id: match binding {
                 WorkBinding::Bind => inbox.op_id,
-                WorkBinding::Archive { binding_id, .. } | WorkBinding::Unbind { binding_id } => {
+                WorkBinding::Unbind { binding_id } | WorkBinding::MarkRead { binding_id, .. } => {
                     binding_id
                 }
             },
@@ -156,51 +156,14 @@ impl Owner {
                 }
                 None
             }
-            WorkBinding::Archive { run, .. } => {
-                let target = writer.query(target).await.map_err(|e| e.to_string())?;
-                let check = Operation {
-                    op_id: Uuid::new_v4(),
-                    source_root: self.data_source.state_domain.clone(),
-                    target_root: inbox.source_root.clone(),
-                    hop_count: 0,
-                    action: Action::CheckWorkArchive {
-                        worker_session_id: target.session.clone(),
-                        archive_id: inbox.op_id,
-                    },
-                };
-                if !self
-                    .call_root::<bool>(Uuid::new_v4(), check)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(NativeMutation::Returned(Value::Null));
+            WorkBinding::MarkRead { binding_id, run } => {
+                if inbox.op_id != mark_read_id(binding_id, run) {
+                    return Err("cross_root_invalid_work_binding".into());
                 }
-                let record = self
-                    .canonical_catalog()?
-                    .record(&target.session)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or("agent_session_unavailable")?;
-                let input = ChangeSession {
-                    confirmed_member_ids: Vec::new(),
-                    session_id: target.session.clone(),
-                    expected_revision: record.metadata.revision,
-                    action: SessionAction::Archive,
-                };
-                let archive = WorkArchive { run, target, inbox };
-                return match self.prepare_work_archive(input, archive).await? {
-                    NativeMutation::Commit {
-                        value: SessionChanged::Changed { session },
-                        change,
-                    } if session.archived => Ok(NativeMutation::Commit {
-                        value: archive_receipt(),
-                        change,
-                    }),
-                    NativeMutation::Returned(rejection) => {
-                        Err(serde_json::to_string(&rejection).map_err(|e| e.to_string())?)
-                    }
-                    _ => Err("cross_root_worker_archive_failed".into()),
-                };
+                let change = writer
+                    .prepare_result(|_| Ok(MarkRemoteWorkerRead { inbox, target, run }))
+                    .map_err(|e| e.to_string())?;
+                return Ok(NativeMutation::Computed { change });
             }
         };
         let change = writer
@@ -215,23 +178,6 @@ impl Owner {
             })
             .map_err(|e| e.to_string())?;
         Ok(NativeMutation::Computed { change })
-    }
-}
-
-fn archive_receipt() -> Value {
-    serde_json::json!(Ok::<(), String>(()))
-}
-
-pub(in crate::owner) struct WorkArchive {
-    pub(in crate::owner) run: RunId,
-    target: WorkTarget,
-    inbox: Inbox,
-}
-
-impl WorkArchive {
-    pub(in crate::owner) fn record(&self, db: &rusqlite::Connection) -> Result<(), StoreError> {
-        self.target.verify(db)?;
-        self.inbox.record(db, &archive_receipt(), None)
     }
 }
 
@@ -301,8 +247,58 @@ fn baseline(
     })
 }
 
+struct MarkRemoteWorkerRead {
+    inbox: Inbox,
+    target: WorkTarget,
+    run: RunId,
+}
+
+impl Statement for MarkRemoteWorkerRead {
+    type Value = Value;
+    type Output = Value;
+
+    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
+        if let Some(receipt) = self.inbox.read(db)? {
+            return Ok(unchanged(receipt));
+        }
+        let native = self.target.verify_native(db)?;
+        let marked = if native {
+            maka_agent_state::session_catalog::mark_worker_run_read_in_tx(
+                db,
+                &self.target.session,
+                self.run,
+            )?
+        } else {
+            false
+        };
+        self.inbox.record(db, &Value::Null, None)?;
+        let notification = if marked {
+            Notification::METADATA.with_sessions([self.target.session.clone()])
+        } else {
+            Notification::NONE
+        };
+        Ok(Prepared {
+            value: Value::Null,
+            changed: true,
+            notification,
+        })
+    }
+
+    fn committed(value: Value) -> Value {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        Inbox::is_conflict(error) || WorkTarget::is_rejection(error)
+    }
+}
+
 fn unbind_id(binding: Uuid) -> Uuid {
     related_id(binding, &["unbind"])
+}
+
+fn mark_read_id(binding: Uuid, run: RunId) -> Uuid {
+    related_id(binding, &["mark_read", &run.to_string()])
 }
 
 pub(super) fn update_id(binding: Uuid, root: &str, version: u64) -> Uuid {

@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  gitFilePatches,
   parseGitDiffHeaderPaths,
   unquoteGitName,
   unquoteGitPath,
@@ -74,4 +75,24 @@ test('parseGitDiffHeaderPaths resolves header-only, spaced, quoted, and CRLF dif
     newPath: 'a/new.txt',
   });
   assert.equal(parseGitDiffHeaderPaths('--- a/empty.txt'), null);
+});
+
+test('a type replacement keeps both Git sections under the same file', () => {
+  const header = 'diff --git a/link b/link\n';
+  const remove =
+    header + 'deleted file mode 100644\n--- a/link\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n';
+  const add = header + 'new file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+other\n';
+  const next = 'diff --git a/next b/next\nnew file mode 100644\n';
+  assert.deepEqual([...gitFilePatches(remove + add + next)], [remove + add, next]);
+  assert.deepEqual([...gitFilePatches(remove + next)], [remove, next]);
+});
+
+test('a quoted path with a mode-only deletion retains its CRLF creation section', () => {
+  const header = 'diff --git "a/a b" "b/a b"\r\n';
+  const patch =
+    header +
+    'deleted file mode 100644\r\n' +
+    header +
+    'new file mode 120000\r\n--- /dev/null\r\n+++ "b/a b"\r\n@@ -0,0 +1 @@\r\n+dest\r\n';
+  assert.deepEqual([...gitFilePatches(patch)], [patch]);
 });

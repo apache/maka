@@ -34,6 +34,7 @@ pub mod memory;
 mod migrate_v101;
 mod migrate_v115;
 mod migrate_v118;
+mod migrate_v121;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -735,6 +736,18 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0120_remove_work_acceptance.sql"),
     )
     .with_data(migrate_worker_reports),
+    maka_event_log::migration::Migration::sql(
+        121,
+        "restore scheduled Baka workers and clear retired archive reports",
+        include_str!("../migrations/0121_restore_scheduled_baka_workers.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v121::migrate),
+    maka_event_log::migration::Migration::sql(
+        122,
+        "index agent_queue_items interrupted_run handoffs",
+        include_str!("../migrations/0122_agent_queue_items_interrupted_run.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

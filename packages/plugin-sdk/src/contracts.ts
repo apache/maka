@@ -12657,24 +12657,6 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'check_work_archive',
-                      },
-                      workerSessionId: {
-                        type: 'string',
-                      },
-                      archiveId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'workerSessionId', 'archiveId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -13222,7 +13204,7 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'archive',
+                        const: 'mark_read',
                       },
                       bindingId: {
                         type: 'string',
@@ -13631,6 +13613,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -21482,6 +21475,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -21714,6 +21718,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -21730,6 +21737,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -21752,6 +21765,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -25236,6 +25255,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -34378,6 +34408,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -34610,6 +34651,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -34626,6 +34670,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -34648,6 +34698,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -37135,6 +37191,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -43021,6 +43088,40 @@ export const contracts: {
           },
           resources: {},
         },
+        polishDictation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishInput',
+            type: 'object',
+            properties: {
+              rawText: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['rawText'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentDictationPolishResult',
+            type: 'object',
+            properties: {
+              text: {
+                type: 'string',
+              },
+              rawText: {
+                type: 'string',
+              },
+              polished: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['text', 'rawText', 'polished'],
+          },
+          resources: {},
+        },
         predictNextMessage: {
           mode: 'mutation',
           input: {
@@ -45100,6 +45201,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -53052,6 +53164,24 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stop_message',
+                      },
+                      messageId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      memberSessionId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'messageId'],
+                  },
                 ],
               },
               RoomLayout: {
@@ -53462,6 +53592,38 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['kind', 'membershipId'],
               },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'message_stopped',
+                  },
+                  message: {
+                    $ref: '#/$defs/AgentRoomMessage',
+                  },
+                  retracted: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  stopped: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skippedShared: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'message', 'retracted', 'stopped', 'skippedShared'],
+              },
             ],
             $defs: {
               RoomCore: {
@@ -53764,6 +53926,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -53996,6 +54169,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -54012,6 +54188,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -54034,6 +54216,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -54842,6 +55030,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -55074,6 +55273,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -55090,6 +55292,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -55112,6 +55320,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -55917,6 +56131,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -56149,6 +56374,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -56165,6 +56393,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -56187,6 +56421,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -58048,6 +58288,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -58578,6 +58842,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -59087,6 +59375,9 @@ export const contracts: {
                   },
                   sessionId: {
                     type: 'string',
+                  },
+                  room: {
+                    type: 'boolean',
                   },
                   sessionTitle: {
                     type: ['string', 'null'],
@@ -59695,6 +59986,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -66626,6 +66941,38 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'message_stopped',
+                      },
+                      message: {
+                        $ref: '#/$defs/AgentRoomMessage',
+                      },
+                      retracted: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      stopped: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      skippedShared: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message', 'retracted', 'stopped', 'skippedShared'],
+                  },
                 ],
               },
               RoomCore: {
@@ -66928,6 +67275,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -67156,6 +67514,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -67172,6 +67533,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -67194,6 +67561,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -69940,6 +70313,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               AgentRoomAttachmentEntry: {
@@ -70064,6 +70448,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -70080,6 +70467,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -70102,6 +70495,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -74087,6 +74486,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               HistoryRowAddress: {
@@ -76688,6 +77098,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               AgentQueueKind: {
@@ -79012,6 +79433,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -79521,6 +79966,9 @@ export const contracts: {
                   },
                   sessionId: {
                     type: 'string',
+                  },
+                  room: {
+                    type: 'boolean',
                   },
                   sessionTitle: {
                     type: ['string', 'null'],
@@ -80129,6 +80577,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -92273,6 +92745,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -92323,6 +92798,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',
@@ -95536,6 +96032,16 @@ export const contracts: {
                   },
                 ],
               },
+              polishTarget: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationPolishTargetSummary',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['revision', 'policy', 'choices', 'resolved'],
@@ -95561,6 +96067,9 @@ export const contracts: {
                   },
                   prompt: {
                     type: ['string', 'null'],
+                  },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
                   },
                 },
                 additionalProperties: false,
@@ -95612,6 +96121,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               SettingsDictationChoice: {
                 type: 'object',
@@ -95783,6 +96313,37 @@ export const contracts: {
                   'ortReady',
                   'blockedReason',
                   'detail',
+                ],
+              },
+              SettingsDictationPolishTargetSummary: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  connectionName: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'connectionId',
+                  'connectionName',
+                  'providerName',
+                  'modelId',
+                  'isLoopback',
                 ],
               },
             },
@@ -101202,6 +101763,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -101252,6 +101816,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',
@@ -105047,6 +105632,9 @@ export const contracts: {
                   prompt: {
                     type: ['string', 'null'],
                   },
+                  polish: {
+                    $ref: '#/$defs/DictationPolishPolicy',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -105097,6 +105685,27 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              DictationPolishPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  connectionId: {
+                    type: ['string', 'null'],
+                  },
+                  modelId: {
+                    type: ['string', 'null'],
+                  },
+                  dictionaryTerms: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
               },
               BakaChoiceAutoExpire: {
                 type: 'string',

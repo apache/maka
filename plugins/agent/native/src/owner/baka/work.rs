@@ -88,6 +88,8 @@ struct WorkItemRecord {
     members: BTreeSet<WorkMemberRef>,
     choice_ids: BTreeMap<String, ChoiceRef>,
     muted_needs_you: bool,
+    #[serde(default)]
+    created_at: u64,
     updated_at: u64,
 }
 
@@ -156,11 +158,17 @@ impl Baka {
                 .get()
                 .and_then(Weak::upgrade)
                 .ok_or(StoreError::Retired)?;
-            item.members.remove(
-                &owner
-                    .work_member(None, worker)
-                    .map_err(StoreError::Unavailable)?,
-            );
+            let target = owner
+                .work_member(None, worker)
+                .map_err(StoreError::Unavailable)?;
+            if item.created_at == 0 && item.members.len() > 1 && item.members.contains(&target) {
+                item.created_at = owner
+                    .earliest_member_created_at(&item.members, None)
+                    .await
+                    .map_err(StoreError::Unavailable)?
+                    .unwrap_or_else(now);
+            }
+            item.members.remove(&target);
             item.updated_at = now();
             changes.push(if item.members.is_empty() {
                 Mutation {
@@ -241,57 +249,32 @@ impl Owner {
     }
 
     pub(super) async fn settle_worker(
-        self: &Arc<Self>,
+        &self,
         manager: &str,
         worker: &str,
         revision: Option<u64>,
         mut watch: Watch,
-        run: RunId,
-        archive: bool,
+        mark_read: Option<(String, RunId)>,
     ) -> Result<(), String> {
         let mut write = self.work_write()?;
-        if !archive || watch.adopted {
-            watch.report = Report::Idle;
-        } else if let Some(remote) = &watch.remote {
-            let operation = self.archive_remote_worker(
-                &self.work_member(None, worker)?,
-                manager,
-                remote.binding_id,
-                run,
-            )?;
-            watch.report = Report::Archiving(operation.op_id);
-            write.outgoing.push(operation);
-        } else {
-            let progress = self.work_session(worker).await?;
-            if progress.queued || progress.held || progress.record.status.working {
-                return Ok(());
+        watch.report = Report::Idle;
+        if let Some((session, run)) = mark_read {
+            if let Some(remote) = &watch.remote {
+                let operation = self.mark_remote_worker_read(
+                    &self.work_member(None, worker)?,
+                    manager,
+                    remote.binding_id,
+                    run,
+                )?;
+                write.outgoing.push(operation);
+            } else {
+                write.mark_read = Some((session, run));
             }
-            watch.report = Report::Archived;
-            write.put(watch_key(worker), revision, &watch)?;
-            let input = ChangeSession {
-                confirmed_member_ids: Vec::new(),
-                session_id: worker.to_owned(),
-                expected_revision: progress.record.metadata.revision,
-                action: SessionAction::Archive,
-            };
-            return match self.archive_reported_worker(input, run, write).await? {
-                NativeMutation::Returned(
-                    SessionChanged::Changed { .. }
-                    | SessionChanged::RevisionConflict { .. }
-                    | SessionChanged::Rejected {
-                        reason: Rejection::Busy,
-                    },
-                ) => Ok(()),
-                NativeMutation::Returned(rejection) => {
-                    Err(serde_json::to_string(&rejection).map_err(|e| e.to_string())?)
-                }
-                _ => unreachable!(),
-            };
         }
         write.put(watch_key(worker), revision, &watch)?;
         match write.writer.clone().write(write).await {
             Ok(()) => Ok(()),
-            Err(error) if crate::owner::lifecycle::worker_archive_conflict(&error) => Ok(()),
+            Err(error) if is_watch_revision_conflict(&error) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -317,6 +300,13 @@ impl Owner {
     }
 
     pub(crate) async fn baka_work_items(&self) -> Result<BakaWorkItems, String> {
+        self.baka_work_items_with_open_choices(None).await
+    }
+
+    pub(in crate::owner) async fn baka_work_items_with_open_choices(
+        &self,
+        preloaded_open_choices: Option<&[BakaOpenChoice]>,
+    ) -> Result<BakaWorkItems, String> {
         self.baka.load().await.map_err(|e| e.to_string())?;
         let session_id = self
             .active_baka_session(self.baka.session().as_deref())
@@ -342,11 +332,12 @@ impl Owner {
             .into_iter()
             .map(|p| (p.record.metadata.id.clone(), p))
             .collect();
-        let mut members = BTreeMap::<String, (bool, Vec<WorkMember>)>::new();
+        let mut members = BTreeMap::<String, (bool, Option<u64>, Vec<WorkMember>)>::new();
         for (reference, (_, watch)) in &watches {
-            let (finished, member) = if let Some(remote) = &watch.remote {
+            let (finished, member_created_at, member) = if let Some(remote) = &watch.remote {
                 (
                     remote.snapshot.terminal.as_ref().and(remote.snapshot.run),
+                    (watch.created_at != 0).then_some(watch.created_at),
                     remote.snapshot.member.clone(),
                 )
             } else {
@@ -365,6 +356,7 @@ impl Owner {
                 let session = crate::service::summary(self, record)?;
                 (
                     finished,
+                    (session.created_at != 0).then_some(session.created_at),
                     WorkMember {
                         root_id: reference.root_id.clone(),
                         session_id: session.id,
@@ -396,16 +388,16 @@ impl Owner {
                     ),
                 );
             }
-            let (pending, group) = members.entry(id).or_default();
+            let (pending, created_at, group) = members.entry(id).or_default();
             *pending |= watch.mode == WorkMode::Delegated
                 && !member.archived
                 && match finished {
-                    Some(run) => {
-                        watch.notified != Some(run)
-                            || matches!(watch.report, Report::Pending | Report::Archiving(_))
-                    }
+                    Some(run) => watch.notified != Some(run) || watch.report == Report::Pending,
                     None => !watch.adopted,
                 };
+            if let Some(ts) = member_created_at {
+                *created_at = Some(created_at.map_or(ts, |current| current.min(ts)));
+            }
             group.push(member);
         }
 
@@ -421,12 +413,19 @@ impl Owner {
             }
         }
         if !linked.is_empty() {
-            for card in self
-                .baka
-                .read_open_choices(baka)
-                .await
-                .map_err(|e| e.to_string())?
-            {
+            let loaded;
+            let cards: &[BakaOpenChoice] = match preloaded_open_choices {
+                Some(cards) => cards,
+                None => {
+                    loaded = self
+                        .baka
+                        .read_open_choices(baka)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    &loaded
+                }
+            };
+            for card in cards {
                 let Some(targets) = linked.get(&(card.sequence, card.choices.id.as_str())) else {
                     continue;
                 };
@@ -437,14 +436,41 @@ impl Owner {
         }
         let mut items = Vec::new();
         for (id, (_, record)) in records {
-            let (pending, group) = members.remove(&id).unwrap_or_default();
+            let (pending, member_created_at, group) = members.remove(&id).unwrap_or_default();
             if group.is_empty() && !record.members.is_empty() {
                 continue;
             }
-            items.push(record.project(group, pending, choices.remove(&id).unwrap_or_default()));
+            let stable_created_at = if record.created_at != 0 {
+                record.created_at
+            } else {
+                member_created_at.unwrap_or(0)
+            };
+            let item = record.project(group, pending, choices.remove(&id).unwrap_or_default());
+            items.push((stable_created_at, item));
         }
-        items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        fn sort_key(created_at: u64, item: &WorkItem) -> (u8, std::cmp::Reverse<u64>, &str) {
+            let (bucket_rank, primary) = match item.bucket {
+                WorkBucket::NeedsYou => (0, item.updated_at),
+                WorkBucket::InProgress => (1, created_at),
+                WorkBucket::Done => (2, item.updated_at),
+            };
+            (bucket_rank, std::cmp::Reverse(primary), item.id.as_str())
+        }
+        items.sort_by(|(a_created, a), (b_created, b)| {
+            sort_key(*a_created, a).cmp(&sort_key(*b_created, b))
+        });
+        let items = items.into_iter().map(|(_, item)| item).collect();
         Ok(BakaWorkItems { session_id, items })
+    }
+}
+
+fn is_watch_revision_conflict(error: &RootError) -> bool {
+    match error {
+        RootError::Shared(cause) | RootError::StatementRejected { cause, .. } => {
+            is_watch_revision_conflict(cause)
+        }
+        RootError::RevisionConflict { .. } => true,
+        _ => false,
     }
 }
 
@@ -457,6 +483,7 @@ pub(in crate::owner) struct WorkWrite {
     choices_index: Option<(String, u64)>,
     manager: Option<String>,
     adopt_local: Option<String>,
+    mark_read: Option<(String, RunId)>,
     owner: maka_agent_facts::durable::RunOwner,
 }
 
@@ -522,15 +549,28 @@ impl Statement for WorkWrite {
             .storage
             .prepare_statement(self.mutations.clone(), &self.writer)?
             .execute(db)?;
+        let mut changed = result.changed || self.inbox.is_some();
+        let mut notification = result.notification.with_topic(CommitTopic::BakaWatches);
+        if let Some((worker, run)) = &self.mark_read
+            && maka_agent_state::session_catalog::mark_worker_run_read_in_tx(db, worker, *run)?
+        {
+            changed = true;
+            notification =
+                notification.combine(Notification::METADATA.with_sessions([worker.clone()]));
+        }
         Ok(Prepared {
             value: (),
-            changed: result.changed || self.inbox.is_some(),
-            notification: result.notification.with_topic(CommitTopic::BakaWatches),
+            changed,
+            notification,
         })
     }
     fn committed(_: ()) {}
     fn isolated_rejection(error: &RootError) -> bool {
-        WorkTarget::is_rejection(error) || matches!(error.underlying(), RootError::SessionNotFound)
+        WorkTarget::is_rejection(error)
+            || matches!(
+                error.underlying(),
+                RootError::SessionNotFound | RootError::RevisionConflict { .. }
+            )
     }
 }
 
@@ -571,6 +611,7 @@ impl Owner {
             choices_index: None,
             manager: None,
             adopt_local: None,
+            mark_read: None,
             owner: self.run_owner(),
         }
     }
@@ -646,6 +687,52 @@ impl Owner {
             .ok_or_else(|| "agent_session_unavailable".into())
     }
 
+    async fn earliest_member_created_at(
+        &self,
+        members: &BTreeSet<WorkMemberRef>,
+        watches: Option<&[(&WorkMemberRef, Option<u64>, Watch)]>,
+    ) -> Result<Option<u64>, String> {
+        let mut earliest: Option<u64> = None;
+        let mut local = Vec::new();
+        for member in members {
+            if member.root_id == self.data_source.state_domain {
+                local.push(member.session_id.clone());
+                continue;
+            }
+            let created_at = match watches {
+                Some(loaded) => loaded
+                    .iter()
+                    .find(|(w, ..)| *w == member)
+                    .map(|(.., watch)| watch.created_at)
+                    .unwrap_or(0),
+                None => self
+                    .baka
+                    .read::<Watch>(&watch_key(&self.member_key(member)))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .1
+                    .map_or(0, |watch| watch.created_at),
+            };
+            if created_at != 0 {
+                earliest = Some(earliest.map_or(created_at, |cur| cur.min(created_at)));
+            }
+        }
+        if !local.is_empty() {
+            for progress in self
+                .canonical_catalog()?
+                .progress(local)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                let created_at = progress.record.metadata.created_at;
+                if created_at != 0 {
+                    earliest = Some(earliest.map_or(created_at, |cur| cur.min(created_at)));
+                }
+            }
+        }
+        Ok(earliest)
+    }
+
     async fn work_watch(&self, member: &WorkMemberRef) -> Result<(Option<u64>, Watch), String> {
         let (rev, watch) = self
             .baka
@@ -679,6 +766,7 @@ impl Owner {
                 id: id.into(),
                 mode: watch.mode,
                 members: BTreeSet::from([member]),
+                created_at: watch.created_at,
                 ..Default::default()
             },
             virtual_watch: Some((watch_rev, watch)),
@@ -776,6 +864,13 @@ impl Owner {
             return Err("baka_work_title_required".into());
         }
         item.title = Some(title.to_owned());
+        if item.created_at == 0 {
+            let source_members = if members.is_empty() { &ids } else { &members };
+            item.created_at = self
+                .earliest_member_created_at(source_members, Some(&watches))
+                .await?
+                .unwrap_or_else(now);
+        }
         if !item.id.starts_with("work_") {
             if revision.is_some() {
                 write.delete(format!("{ITEMS}{}", item.id), revision.take());
@@ -870,7 +965,7 @@ impl Owner {
                         &mut write,
                         &member,
                         rev,
-                        Watch::adopted(mode, cursor.finished),
+                        Watch::adopted(mode, cursor.finished, progress.record.metadata.created_at),
                         cursor,
                     )
                     .await?;
@@ -1129,11 +1224,12 @@ pub(super) struct RemoteWork {
 }
 
 impl Watch {
-    pub(super) fn adopted(mode: WorkMode, notified: Option<RunId>) -> Self {
+    pub(super) fn adopted(mode: WorkMode, notified: Option<RunId>, created_at: u64) -> Self {
         Self {
             mode,
             adopted: true,
             notified,
+            created_at,
             ..Default::default()
         }
     }

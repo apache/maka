@@ -117,6 +117,22 @@ impl Site {
         serde_json::from_value(result["items"].take()).unwrap()
     }
 
+    async fn restart(&mut self, mutate_db: impl FnOnce(&std::path::Path)) {
+        self.host.quit(&mut self.client).await.unwrap();
+        mutate_db(&self.sandbox.root.join("runtime-rust.sqlite"));
+        let command = command_for_in(
+            &crate::maka_executable(),
+            &self.sandbox.home,
+            &self.sandbox.workspace,
+            self.sandbox.directory.path(),
+        );
+        let mut host = Host::spawn_command(command, &self.sandbox.root).unwrap();
+        let (client, socket) = host.ready().await.unwrap();
+        self.host = host;
+        self.client = client;
+        self.socket = socket;
+    }
+
     async fn stop(mut self) {
         self.host.quit(&mut self.client).await.unwrap();
         self.sandbox.directory.close().unwrap();
@@ -131,10 +147,6 @@ enum Link {
     Normal,
     LoseReceiptAfter(&'static [u8]),
     UnbindAndCompletion,
-    HoldArchive(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    ),
 }
 
 enum Exchange {
@@ -192,15 +204,10 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
     )
     .unwrap();
     tokio::spawn(async move {
-        let mut hold = None;
         let (request, mut reverse) = match link {
             Link::Normal => {
                 tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
                 return;
-            }
-            Link::HoldArchive(arrived, release) => {
-                hold = Some((arrived, release));
-                (br#""kind":"archive""#.as_slice(), Exchange::Done)
             }
             Link::LoseReceiptAfter(request) => (request, Exchange::Done),
             Link::UnbindAndCompletion => (
@@ -219,15 +226,6 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
             assert!(!bytes.is_empty(), "link closed before receipt");
             forward.observe(bytes, from_caller);
             reverse.observe(bytes, !from_caller);
-            if matches!(forward, Exchange::Receipt(_))
-                && let Some((arrived, release)) = hold.take()
-            {
-                arrived.send(()).unwrap();
-                release.await.unwrap();
-                writer.write_all(bytes).await.unwrap();
-                tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
-                return;
-            }
             if matches!((&forward, &reverse), (Exchange::Done, Exchange::Done)) {
                 return;
             }
@@ -706,35 +704,141 @@ async fn archiving_baka_offline_unbinds_remote_work_on_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_handoff_invalidates_an_archive_already_in_flight() {
-    with_sites(async |a, b, manager| {
-        let (arrived, pending) = tokio::sync::oneshot::channel();
-        let (release, resume) = tokio::sync::oneshot::channel();
-        let link = connect(a, b, Link::HoldArchive(arrived, resume)).await;
-        let worker = manager.create(b, "delegated").await;
-        let next = manager.create(b, "delegated").await;
-        b.run(&worker, "first stage").await;
-        pending.await.unwrap();
-        assert_eq!(
-            item(&a.items().await, b.root(), &worker)["bucket"],
-            "in_progress"
-        );
-        a.call(
-            CHANGE,
-            json!({"kind":"set_mode","id":b.uri(&worker),"mode":"direct"}),
-        )
-        .await;
-        release.send(()).unwrap();
+async fn offline_upgraded_archiving_outbox_marks_remote_worker_read_on_reconnect() {
+    let step = Arc::new(Mutex::new(None::<Step>));
+    let mock = start_mock(step.clone()).await;
+    let base_url = mock.base_url();
+    let (mut a, b) = tokio::join!(Site::start(&base_url), Site::start(&base_url));
+    let link = connect(&a, &b, Link::Normal).await;
+    let (manager_id, worker) = {
+        let manager = Manager::open(&a, step).await;
+        let worker = manager.create(&b, "delegated").await;
+        (manager.session, worker)
+    };
 
-        // The per-root outbox delivers this archive after the delayed request.
-        b.run(&next, "second stage").await;
-        wait_member(a, b, &next, |m| m["archived"] == true).await;
-        assert!(!b.archived(&worker).await);
-        assert_eq!(item(&a.items().await, b.root(), &worker)["mode"], "direct");
-        b.run(&worker, "continue by hand").await;
-        disconnect(link, a, b).await;
+    // Disconnect before running the worker so b keeps hasUnread == true and receives no MarkRead yet.
+    disconnect(link, &a, &b).await;
+    b.run(&worker, "run while manager offline").await;
+    let run_id = b.call("sessionRead", json!({"sessionId": worker})).await["run"]["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        b.call("observe", json!({"sessionId": worker})).await["session"]["hasUnread"],
+        true
+    );
+
+    // Simulate pre-v121 #8984 manager state: watch is Archiving(old_op_id) with pending WorkBinding::Archive in outbox.
+    let b_root = b.root().to_owned();
+    let a_root = a.root().to_owned();
+    let worker_uri = b.uri(&worker);
+    a.restart(|db_path| {
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        let watch_row: (String, String) = db
+            .query_row(
+                "SELECT key, value_json FROM plugin_data
+                 WHERE package_id = 'maka.baka' AND scope_id = 'profile'
+                   AND (key = ?1 OR key GLOB '*_' || ?1)",
+                [format!("watch/{worker_uri}")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut watch_val: Value = serde_json::from_str(&watch_row.1).unwrap();
+        let binding_id = watch_val["remote"]["bindingId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old_op_id = uuid::Uuid::new_v4().to_string();
+        watch_val["notified"] = json!(run_id);
+        watch_val["report"] = json!({"archiving": old_op_id});
+        db.execute(
+            "UPDATE plugin_data SET value_json = ?1, revision = revision + 1
+             WHERE package_id = 'maka.baka' AND scope_id = 'profile' AND key = ?2",
+            rusqlite::params![watch_val.to_string(), watch_row.0],
+        )
+        .unwrap();
+        let owner: String = db
+            .query_row("SELECT owner FROM agent_runs LIMIT 1", [], |r| r.get(0))
+            .unwrap_or_else(|_| {
+                let (dep, ns): (String, String) = db
+                    .query_row(
+                        "SELECT deployment, namespace FROM application_operations LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                json!({
+                    "deployment": dep,
+                    "namespace": serde_json::from_str::<Value>(&ns).unwrap()
+                })
+                .to_string()
+            });
+        let legacy_archive_req = json!({
+            "requestDigest": "legacy",
+            "operation": {
+                "opId": old_op_id,
+                "sourceRoot": a_root,
+                "targetRoot": b_root,
+                "hopCount": 0,
+                "action": {
+                    "kind": "work_binding",
+                    "managerSessionId": manager_id,
+                    "workerSessionId": worker,
+                    "binding": {
+                        "kind": "archive",
+                        "bindingId": binding_id,
+                        "run": run_id
+                    }
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO agent_cross_root_outbox(owner, op_id, target_root, request_json, next_attempt)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            rusqlite::params![owner, old_op_id, b_root, legacy_archive_req.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM _sqlx_migrations WHERE version = 121", [])
+                .unwrap(),
+            1
+        );
     })
     .await;
+
+    // Reconnect: rewritten MarkRead outbox entry must deliver to b, clear hasUnread, and keep worker unarchived.
+    let link = connect(&a, &b, Link::Normal).await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let obs = b.call("observe", json!({"sessionId": worker})).await;
+            if obs["session"]["hasUnread"] == false {
+                assert_eq!(obs["session"]["archived"], false, "{obs}");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("rewritten MarkRead delivered on reconnect");
+    let active_or_unread = b
+        .call(
+            "list",
+            json!({"filter": "active_or_unread", "position": {"kind": "start"}}),
+        )
+        .await;
+    assert!(
+        active_or_unread["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != worker),
+        "{active_or_unread}"
+    );
+    assert!(!b.archived(&worker).await);
+    disconnect(link, &a, &b).await;
+    a.stop().await;
+    b.stop().await;
+    mock.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -837,8 +941,34 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
 
     lose_completion_receipt(b, a).await;
     let link = connect(a, b, Link::Normal).await;
-    wait_member(a, b, &direct, |member| member["archived"] == true).await;
-    assert!(b.archived(&direct).await);
+    loop {
+        if item(&a.items().await, b.root(), &direct)["bucket"] == "done" {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!b.archived(&direct).await);
+    loop {
+        let obs = b.call("observe", json!({"sessionId": direct})).await;
+        if obs["session"]["hasUnread"] == false {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let active_or_unread = b
+        .call(
+            "list",
+            json!({"filter": "active_or_unread", "position": {"kind": "start"}}),
+        )
+        .await;
+    assert!(
+        active_or_unread["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != direct),
+        "settled remote worker must exit active_or_unread on target root: {active_or_unread}"
+    );
     assert_eq!(a.items().await.len(), 3);
     a.call(
         CHANGE,
@@ -889,7 +1019,7 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
     assert_eq!(completed[0]["members"].as_array().unwrap().len(), 4);
     assert_eq!(completed[0]["bucket"], "done", "{completed:?}");
     assert!(!a.archived(&local).await);
-    assert!(b.archived(&direct).await);
+    assert!(!b.archived(&direct).await);
     assert!(!b.archived(&delegated).await);
     assert!(!b.archived(adopted).await);
     assert_eq!(manager.wakes().await, wakes);

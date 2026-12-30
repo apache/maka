@@ -65,10 +65,14 @@ impl Observation {
     ) {
         let mut classified = false;
         // Returning the HTTP response from the handler does not mean the ACP
-        // peer has recorded the tool result. Let it close the prompt itself.
+        // peer has recorded the tool result. Cancel early only after the peer
+        // acknowledges terminal tool completion; otherwise fall back to timeout.
         let finish_timeout = async {
             bridge.finish.cancelled().await;
-            tokio::time::sleep(FINISH_TURN_TIMEOUT).await;
+            tokio::select! {
+                () = bridge.finish_acked.cancelled() => {},
+                () = tokio::time::sleep(FINISH_TURN_TIMEOUT) => {},
+            }
         };
         tokio::pin!(finish_timeout);
         loop {
@@ -1181,6 +1185,9 @@ impl Pipe {
             watch_failed: CancellationToken::new(),
             exit_deadline: None,
         }
+    }
+    pub fn has_observation(&self) -> bool {
+        self.observation.is_some()
     }
     pub fn turn_started(&self) {
         if let Some(observation) = &self.observation {

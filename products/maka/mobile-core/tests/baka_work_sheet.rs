@@ -200,6 +200,7 @@ fn baka_work_sheet_explicit_retry_resubscribes_watch_and_recovers_items() {
                 "rootId": "host-a",
                 "hostName": "MacBook Pro",
                 "peerId": "peer-a",
+                "paired": true,
                 "endpoints": []
             }],
             "connections": {

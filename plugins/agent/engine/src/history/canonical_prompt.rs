@@ -48,6 +48,7 @@ use project::*;
 
 const MESSAGE_FLAGS: usize = 10;
 const PINNED_MEMORY: u64 = 1 << 2;
+const DEGRADABLE_MEDIA: u64 = 1 << 3;
 const WORDS: usize = 20;
 const RECORD_BYTES: usize = WORDS * 8;
 type Record = [u64; WORDS];
@@ -800,10 +801,22 @@ impl Builder {
         std::mem::size_of::<Self>() + std::mem::size_of::<Directory>() + 4096
     }
     pub async fn append(&mut self, message: Message, is_pinned_memory: bool) -> io::Result<()> {
+        self.append_with_flags(message, is_pinned_memory, false)
+            .await
+    }
+    pub async fn append_degradable_media(&mut self, message: Message) -> io::Result<()> {
+        self.append_with_flags(message, false, true).await
+    }
+    async fn append_with_flags(
+        &mut self,
+        message: Message,
+        is_pinned_memory: bool,
+        degradable_media: bool,
+    ) -> io::Result<()> {
         if matches!(self.store.media, MediaBacking::Capture(_)) && message_has_media(&message) {
             let recipe = generated::message(&message);
             return self
-                .append_recipe_inner(&recipe, None, is_pinned_memory, None)
+                .append_recipe_inner(&recipe, None, is_pinned_memory, degradable_media, None)
                 .await;
         }
         self.check()?;
@@ -830,21 +843,29 @@ impl Builder {
             })
             .await?;
         drop(budget);
-        self.capture(range, None, is_pinned_memory, None).await
+        self.capture(range, None, is_pinned_memory, degradable_media, None)
+            .await
     }
     pub async fn append_recipe(
         &mut self,
         message: &MessageRecipe,
         source: Option<&dyn MessageSource>,
     ) -> io::Result<()> {
-        self.append_recipe_inner(message, Some(message), message.is_pinned_memory(), source)
-            .await
+        self.append_recipe_inner(
+            message,
+            Some(message),
+            message.is_pinned_memory(),
+            message.degradable_media(),
+            source,
+        )
+        .await
     }
     async fn append_recipe_inner(
         &mut self,
         message: &MessageRecipe,
         original: Option<&MessageRecipe>,
         is_pinned_memory: bool,
+        degradable_media: bool,
         source: Option<&dyn MessageSource>,
     ) -> io::Result<()> {
         self.check()?;
@@ -881,8 +902,14 @@ impl Builder {
         let end = emit.position();
         emit.finish().await?;
         drop(budget);
-        self.capture(start..end, original, is_pinned_memory, source)
-            .await
+        self.capture(
+            start..end,
+            original,
+            is_pinned_memory,
+            degradable_media,
+            source,
+        )
+        .await
     }
     async fn acquire_budget(&self) -> io::Result<Arc<dyn SourceBudget>> {
         tokio::select! {
@@ -903,6 +930,7 @@ impl Builder {
         range: Range<u64>,
         original: Option<&MessageRecipe>,
         is_pinned_memory: bool,
+        degradable_media: bool,
         source: Option<&dyn MessageSource>,
     ) -> io::Result<()> {
         let budget = self.acquire_budget().await?;
@@ -932,6 +960,7 @@ impl Builder {
             );
         }
         record[MESSAGE_FLAGS] = (u64::from(is_pinned_memory) * PINNED_MEMORY)
+            | (u64::from(degradable_media) * DEGRADABLE_MEDIA)
             | u64::from(description.last_is_tool_result)
             | (u64::from(description.is_native_checkpoint) << 1);
         let mut logical_identity = description.commitment;

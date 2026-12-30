@@ -45,11 +45,55 @@ import {
   resolveRoomTimelineInitialSurface,
   roomInlineSegments,
   roomOwnerLabel,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
   visibleRoomExtraMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
 const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('roomStoppableDeliveries keeps only stoppable queued, working, and waiting deliveries', () => {
+  const stoppable = [
+    { kind: 'queued', sessionId: 'agent_1', messageId: 'm1', stoppable: true },
+    { kind: 'working', sessionId: 'agent_2', messageId: 'm1', stoppable: true },
+    { kind: 'waiting', sessionId: 'agent_3', messageId: 'm1', pendingCount: 2, stoppable: true },
+  ];
+  const excluded = [
+    { kind: 'queued', sessionId: 'agent_4', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_5', messageId: 'm1', stoppable: false },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stoppable: false },
+    { kind: 'stopped', sessionId: 'agent_7', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_8', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_9', messageId: 'm1', reason: 'agent_model_unavailable' },
+    { kind: 'reacted', sessionId: 'agent_10', messageId: 'm1', emoji: '👍' },
+    { kind: 'silent', sessionId: 'agent_11', messageId: 'm1' },
+    { kind: 'rejected', sessionId: 'agent_12', reason: 'agent_room_hop_limit_reached' },
+  ];
+  assert.deepEqual(roomStoppableDeliveries([...stoppable, ...excluded]), stoppable);
+  assert.deepEqual(roomStoppableDeliveries(undefined), []);
+  assert.deepEqual(roomStoppableDeliveries([]), []);
+});
+
+test('roomStoppingDeliveries keeps only working and waiting deliveries flagged stopping', () => {
+  const stopping = [
+    { kind: 'working', sessionId: 'agent_1', messageId: 'm1', stopping: true },
+    { kind: 'waiting', sessionId: 'agent_2', messageId: 'm1', pendingCount: 1, stopping: true },
+  ];
+  const excluded = [
+    { kind: 'working', sessionId: 'agent_3', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_4', messageId: 'm1', stopping: false },
+    { kind: 'waiting', sessionId: 'agent_5', messageId: 'm1', pendingCount: 1 },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stopping: false },
+    { kind: 'queued', sessionId: 'agent_7', messageId: 'm1', stopping: true },
+    { kind: 'stopped', sessionId: 'agent_8', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_9', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_10', messageId: 'm1', reason: 'agent_model_unavailable' },
+  ];
+  assert.deepEqual(roomStoppingDeliveries([...stopping, ...excluded]), stopping);
+  assert.deepEqual(roomStoppingDeliveries(undefined), []);
+  assert.deepEqual(roomStoppingDeliveries([]), []);
+});
 
 test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
   const text =

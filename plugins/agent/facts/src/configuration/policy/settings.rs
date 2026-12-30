@@ -270,6 +270,31 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+pub const MAX_DICTATION_POLISH_DICTIONARY_TERMS: usize = 200;
+pub const MAX_DICTATION_POLISH_TERM_CHARS: usize = 64;
+pub const MAX_DICTATION_POLISH_CONNECTION_ID_CHARS: usize = 256;
+pub const MAX_DICTATION_POLISH_MODEL_ID_CHARS: usize = 256;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DictationPolishPolicy")]
+pub struct DictationPolishPolicy {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dictionary_terms: Vec<String>,
+}
+
+impl DictationPolishPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "DictationPolicy")]
@@ -282,6 +307,8 @@ pub struct DictationPolicy {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "DictationPolishPolicy::is_default")]
+    pub polish: DictationPolishPolicy,
 }
 
 impl DictationPolicy {

@@ -3082,7 +3082,7 @@ impl DriverModel {
             &self.cancellation,
         )
         .await?;
-        messages.append(message).await?;
+        messages.append_cell_message(message).await?;
         if let Some(knowledge) = knowledge {
             let (message, extra) = preparation::project_cell_knowledge(
                 reader.notification_source(),
@@ -3101,7 +3101,7 @@ impl DriverModel {
                 &self.cancellation,
             )
             .await?;
-            messages.append(message).await?;
+            messages.append_cell_message(message).await?;
             for reference in extra {
                 if !dependencies.contains(&reference) {
                     dependencies.push(reference);
