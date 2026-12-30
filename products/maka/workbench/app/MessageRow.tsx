@@ -128,6 +128,16 @@ export function originLabel(origin: MessageOrigin | null | undefined): string | 
     : null;
 }
 
+/** True when a user body row renders its own body content rather than a note/activity divider. */
+export function isStandardBodyUserRow(row: Pick<Row, 'role' | 'field' | 'origin'>): boolean {
+  return (
+    row.role === 'user' &&
+    row.field === 'body' &&
+    originLabel(row.origin) === null &&
+    !activityMessage(row.origin)
+  );
+}
+
 function sessionTitle(sessionId: string, senders?: MessageSenders): string {
   const title = senders?.session(sessionId)?.title.trim();
   return title && title !== sessionId ? title : tr('Agent conversation');
@@ -312,6 +322,7 @@ export function MessageRow(props: {
   multiSelectId?: () => string;
   /** True only when a message genuinely arrives live after session hydration. */
   isLive?: () => boolean;
+  galleryOwner?: string | (() => string | undefined);
   testID?: string;
 }) {
   const host = useHost();
@@ -529,6 +540,7 @@ export function MessageRow(props: {
         sessionId={props.sessionId}
         row={row}
         sourceId={sourceId()}
+        galleryOwner={props.galleryOwner}
         compact
         fullColor
         text={text}
@@ -638,6 +650,7 @@ export function MessageRow(props: {
                 sessionId={props.sessionId}
                 through={row().metadataThrough ?? through()}
                 position={row().position}
+                galleryOwner={props.galleryOwner}
                 attachments={row().attachments!}
                 preview={previewImage}
                 openAttachment={openAttachment}
@@ -934,6 +947,7 @@ export function MessageRow(props: {
                           sessionId={props.sessionId}
                           row={row}
                           sourceId={sourceId()}
+                          galleryOwner={props.galleryOwner}
                           fillingPrefix={fillingPrefix}
                           openLink={openLink}
                           userScroll={userScroll}
@@ -1296,6 +1310,7 @@ export function MessageRow(props: {
                         sessionId={props.sessionId}
                         through={row().metadataThrough ?? through()}
                         position={row().position}
+                        galleryOwner={props.galleryOwner}
                         attachments={row().attachments!}
                         preview={previewImage}
                         openAttachment={openAttachment}
@@ -1395,6 +1410,7 @@ export function MessageRow(props: {
                           presentation={userPresentation}
                           sourceId={sourceId()}
                           sessionId={props.sessionId}
+                          galleryOwner={props.galleryOwner}
                           virtualized={userMarkdownVirtualized() ? undefined : false}
                           openSession={props.openSession}
                           openLink={openLink}

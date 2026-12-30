@@ -26,6 +26,8 @@ mod table_pointer;
 mod baka_root_quick_terminal;
 #[path = "workbench_ui/baka_workbench.rs"]
 mod baka_workbench;
+#[path = "workbench_ui/body_image_gallery.rs"]
+mod body_image_gallery;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
 #[path = "workbench_ui/compact_stage_image_preview.rs"]

@@ -115,6 +115,7 @@ export function bindStageShortcuts(
         keymap.bind(
           'ctrl+`',
           () => {
+            if (hasOpenModalSurface()) return;
             if (options?.active && !options.active()) return;
             const sid = options?.sessionId ? options.sessionId() : null;
             run(() => resources.toggleTerminal(sid));
@@ -128,6 +129,7 @@ export function bindStageShortcuts(
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
           bindings.push(
             keymap.bind(item.declaration.shortcut, () => {
+              if (hasOpenModalSurface()) return;
               if (options?.active && !options.active()) return;
               const sid = options?.sessionId ? options.sessionId() : undefined;
               if (options?.sessionId && !sid) return;
@@ -1223,6 +1225,7 @@ export function ResourcePane(props: {
                 sessionId: current.sessionId,
                 instance: current.instance,
                 image,
+                ...(current.kind === 'image' ? { sourceUri: current.image.uri } : {}),
               },
               restoreFocus,
             );
