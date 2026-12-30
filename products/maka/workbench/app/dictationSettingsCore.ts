@@ -504,7 +504,6 @@ export type DictationBlockedMessageKey =
   | 'Download the local voice model below to use on-device dictation.'
   | 'Local voice model failed verification. Reinstall it below.'
   | 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.'
-  | 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.'
   | 'The selected local voice model is not supported.';
 
 export function blockedReasonMessageKey(
@@ -532,8 +531,6 @@ export function blockedReasonMessageKey(
       return 'Local voice model failed verification. Reinstall it below.';
     case 'local_runtime_missing':
       return 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.';
-    case 'local_metal_unsupported':
-      return 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.';
     case 'local_model_unknown':
       return 'The selected local voice model is not supported.';
     case null:

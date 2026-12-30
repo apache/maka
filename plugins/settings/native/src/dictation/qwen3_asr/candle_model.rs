@@ -1000,9 +1000,13 @@ impl AudioEncoder {
 }
 
 enum EmbeddingTable {
-    /// On-demand Q8_0 row lookup via `pread` from the GGUF file (0 MB GPU VRAM overhead).
+    /// On-demand Q8_0 row lookup from the GGUF file (0 MB GPU VRAM overhead).
+    ///
+    /// Deliberately stores only the path and byte offsets rather than a persistent `File`
+    /// handle so idle cached engines (across Host and Workbench processes) never hold an
+    /// OS file lock on `qwen3-asr-0.6b-q8_0.gguf` when Windows removes or replaces the asset.
     GgufQ8 {
-        file: File,
+        gguf_path: PathBuf,
         data_offset: u64,
         vocab_size: usize,
         hidden_size: usize,
@@ -1029,14 +1033,16 @@ impl EmbeddingTable {
             let hidden_size = info.shape.dims()[1];
             if hidden_size > 0 && hidden_size % Q8_0_BLOCK_ELEMS == 0 {
                 let row_bytes = (hidden_size / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
-                let file = open_shared_read(gguf_path).map_err(|err| {
+                // Validate that the GGUF is readable once at load time, then drop the handle
+                // immediately so no persistent cross-process file lock is retained while idle.
+                let _probe = open_shared_read(gguf_path).map_err(|err| {
                     VoiceError::Backend(format!(
                         "Failed opening Q8_0 GGUF for embedding lookup '{}': {err}",
                         gguf_path.display()
                     ))
                 })?;
                 return Ok(Self::GgufQ8 {
-                    file,
+                    gguf_path: gguf_path.to_path_buf(),
                     data_offset: ct.tensor_data_offset.saturating_add(info.offset),
                     vocab_size,
                     hidden_size,
@@ -1059,16 +1065,44 @@ impl EmbeddingTable {
         }
     }
 
-    fn embed_ids(&self, ids: &[u32]) -> Result<Tensor, VoiceError> {
+    /// Open a short-lived shared-read handle scoped to a single decode call.
+    fn open_file(&self) -> Result<Option<File>, VoiceError> {
+        match self {
+            Self::GgufQ8 { gguf_path, .. } => {
+                open_shared_read(gguf_path).map(Some).map_err(|err| {
+                    VoiceError::Backend(format!(
+                        "Failed opening Q8_0 GGUF for embedding lookup '{}': {err}",
+                        gguf_path.display()
+                    ))
+                })
+            }
+            Self::Dense(_) => Ok(None),
+        }
+    }
+
+    fn embed_ids_with_file(&self, ids: &[u32], file: Option<&File>) -> Result<Tensor, VoiceError> {
         match self {
             Self::GgufQ8 {
-                file,
+                gguf_path,
                 data_offset,
                 vocab_size,
                 hidden_size,
                 row_bytes,
                 device,
             } => {
+                let owned_file;
+                let handle = match file {
+                    Some(f) => f,
+                    None => {
+                        owned_file = open_shared_read(gguf_path).map_err(|err| {
+                            VoiceError::Backend(format!(
+                                "Failed opening Q8_0 GGUF for embedding lookup '{}': {err}",
+                                gguf_path.display()
+                            ))
+                        })?;
+                        &owned_file
+                    }
+                };
                 let mut out = vec![0.0f32; ids.len() * (*hidden_size)];
                 let mut raw_row = vec![0u8; *row_bytes];
                 for (row_idx, &id) in ids.iter().enumerate() {
@@ -1080,7 +1114,7 @@ impl EmbeddingTable {
                     }
                     let offset =
                         data_offset.saturating_add((token_idx as u64) * (*row_bytes as u64));
-                    read_exact_at(file, &mut raw_row, offset).map_err(|err| {
+                    read_exact_at(handle, &mut raw_row, offset).map_err(|err| {
                         VoiceError::Backend(format!(
                             "Failed reading Q8_0 embedding row {id}: {err}"
                         ))
@@ -1528,8 +1562,12 @@ impl TextDecoder {
         self.embed_tokens.compute_dtype()
     }
 
-    fn embed_ids(&self, ids: &[u32]) -> Result<Tensor, VoiceError> {
-        self.embed_tokens.embed_ids(ids)
+    fn open_embedding_file(&self) -> Result<Option<File>, VoiceError> {
+        self.embed_tokens.open_file()
+    }
+
+    fn embed_ids_with_file(&self, ids: &[u32], file: Option<&File>) -> Result<Tensor, VoiceError> {
+        self.embed_tokens.embed_ids_with_file(ids, file)
     }
 
     fn forward_last(
@@ -1626,6 +1664,7 @@ pub(crate) struct Qwen3StreamingState {
     raw_token_ids: Vec<u32>,
     encoder_cache: EncoderCache,
     latest_text: String,
+    last_step_hit_token_cap: bool,
 }
 
 impl Qwen3StreamingState {
@@ -1639,6 +1678,7 @@ impl Qwen3StreamingState {
             raw_token_ids: Vec::new(),
             encoder_cache: EncoderCache::new(),
             latest_text: String::new(),
+            last_step_hit_token_cap: false,
         }
     }
 
@@ -1648,6 +1688,7 @@ impl Qwen3StreamingState {
         self.raw_token_ids.clear();
         self.encoder_cache = EncoderCache::new();
         self.latest_text.clear();
+        self.last_step_hit_token_cap = false;
     }
 
     fn commit_active_window_text(&mut self, text: &str) {
@@ -1762,9 +1803,10 @@ where
         } else {
             chunk_size.min(remaining_window)
         };
+        let merged_chunks = (drain_len / chunk_size).max(1);
         let chunk: Vec<f32> = state.buffer.drain(..drain_len).collect();
         state.audio_accum.extend_from_slice(&chunk);
-        state.chunk_id += (drain_len / chunk_size).max(1);
+        state.chunk_id += merged_chunks;
 
         if state.audio_accum.len() >= max_window {
             let final_max = state.options.max_new_tokens_final;
@@ -1772,7 +1814,9 @@ where
             state.commit_active_window_text(&committed);
             latest_active.clear();
         } else {
-            let max_new = state.options.max_new_tokens_streaming;
+            let max_new = merged_chunks
+                .saturating_mul(state.options.max_new_tokens_streaming)
+                .min(state.options.max_new_tokens_final);
             latest_active = run_step(state, max_new, false)?;
         }
     }
@@ -1806,9 +1850,10 @@ where
         } else {
             state.buffer.len().min(chunk_size).min(remaining_window)
         };
+        let merged_chunks = (take / chunk_size).max(1);
         let rem: Vec<f32> = state.buffer.drain(..take).collect();
         state.audio_accum.extend_from_slice(&rem);
-        state.chunk_id += (take / chunk_size).max(1);
+        state.chunk_id += merged_chunks;
         appended_tail = true;
         if state.audio_accum.len() >= max_window {
             let final_max = state.options.max_new_tokens_final;
@@ -1816,7 +1861,9 @@ where
             state.commit_active_window_text(&committed);
             appended_tail = false;
         } else if !state.buffer.is_empty() {
-            let max_new = state.options.max_new_tokens_streaming;
+            let max_new = merged_chunks
+                .saturating_mul(state.options.max_new_tokens_streaming)
+                .min(state.options.max_new_tokens_final);
             let _ = run_step(state, max_new, false)?;
             appended_tail = false;
         }
@@ -1824,18 +1871,21 @@ where
     if state.audio_accum.is_empty() {
         return Ok(state.composed_text(""));
     }
-    let active_text =
-        if !state.options.enable_second_pass && !appended_tail && !state.latest_text.is_empty() {
-            state.latest_text.clone()
+    let active_text = if !state.options.enable_second_pass
+        && !appended_tail
+        && !state.latest_text.is_empty()
+        && !state.last_step_hit_token_cap
+    {
+        state.latest_text.clone()
+    } else {
+        let needs_final_budget = state.options.enable_second_pass || state.last_step_hit_token_cap;
+        let max_new = if needs_final_budget {
+            state.options.max_new_tokens_final
         } else {
-            let is_refinement = state.options.enable_second_pass;
-            let max_new = if is_refinement {
-                state.options.max_new_tokens_final
-            } else {
-                state.options.max_new_tokens_streaming
-            };
-            run_step(state, max_new, is_refinement)?
+            state.options.max_new_tokens_streaming
         };
+        run_step(state, max_new, needs_final_budget)?
+    };
     Ok(state.composed_text(&active_text))
 }
 
@@ -2010,8 +2060,15 @@ impl Qwen3CandleModel {
         let seq_len = before_ids.len() + num_audio_tokens + after_ids.len();
         self.ensure_rope_capacity(seq_len + max_new_tokens + 2)?;
 
-        let before_emb = self.text_decoder.embed_ids(&before_ids)?;
-        let after_emb = self.text_decoder.embed_ids(&after_ids)?;
+        // Open the GGUF embedding handle strictly for the duration of this decode call
+        // and drop it immediately on return so idle cached engines never lock the file.
+        let gguf_file = self.text_decoder.open_embedding_file()?;
+        let before_emb = self
+            .text_decoder
+            .embed_ids_with_file(&before_ids, gguf_file.as_ref())?;
+        let after_emb = self
+            .text_decoder
+            .embed_ids_with_file(&after_ids, gguf_file.as_ref())?;
         let compute_dtype = before_emb.dtype();
         let audio_emb = audio_embeds
             .to_dtype(compute_dtype)
@@ -2056,7 +2113,7 @@ impl Qwen3CandleModel {
                 }
                 let next_emb = self
                     .text_decoder
-                    .embed_ids(&[prev_tok])?
+                    .embed_ids_with_file(&[prev_tok], gguf_file.as_ref())?
                     .unsqueeze(0)
                     .map_err(|err| map_candle_err("unsqueeze decode embedding", err))?;
                 let new_cos = self
@@ -2121,6 +2178,7 @@ impl Qwen3CandleModel {
         full_ids.extend_from_slice(&gen_ids);
 
         let (_lang, text) = self.tokenizer.parse_transcript(&full_ids, forced_lang);
+        state.last_step_hit_token_cap = max_new_tokens > 0 && gen_ids.len() >= max_new_tokens;
         state.raw_token_ids = full_ids;
         state.latest_text = text.clone();
         Ok(text)
@@ -2760,5 +2818,112 @@ languag e
 
         let (_auto_dev, auto_mode) = acquire_device(None).unwrap();
         assert_eq!(auto_mode, probe_device());
+    }
+
+    #[test]
+    fn feed_streaming_scales_token_cap_for_coalesced_cpu_backlog() {
+        let mut opts = Qwen3StreamingOptions::for_device(Qwen3DeviceMode::Cpu);
+        opts.max_window_samples = CPU_STREAMING_CHUNK_SAMPLES * 6;
+        opts.max_new_tokens_streaming = 48;
+        opts.max_new_tokens_final = 128;
+        let mut state = Qwen3StreamingState::new(opts);
+
+        let mut observed_caps = Vec::new();
+        let mut step_fn = |st: &mut Qwen3StreamingState, max_new: usize, _is_final: bool| {
+            observed_caps.push(max_new);
+            st.latest_text = format!("cap={max_new}");
+            Ok(st.latest_text.clone())
+        };
+
+        // 2 coalesced chunks => min(2 * 48, 128) = 96
+        let two_chunks = vec![0.02f32; CPU_STREAMING_CHUNK_SAMPLES * 2];
+        let _ = feed_streaming_with(&mut state, &two_chunks, &mut step_fn).unwrap();
+        // 3 coalesced chunks => min(3 * 48, 128) = 128
+        let three_chunks = vec![0.02f32; CPU_STREAMING_CHUNK_SAMPLES * 3];
+        let _ = feed_streaming_with(&mut state, &three_chunks, &mut step_fn).unwrap();
+
+        assert_eq!(observed_caps, vec![96, 128]);
+    }
+
+    #[test]
+    fn finish_streaming_forces_completion_pass_when_streaming_step_hit_token_cap() {
+        let mut opts = Qwen3StreamingOptions::for_device(Qwen3DeviceMode::Cpu);
+        opts.enable_second_pass = false;
+        opts.max_new_tokens_streaming = 48;
+        opts.max_new_tokens_final = 128;
+        let mut state = Qwen3StreamingState::new(opts);
+
+        let mut calls: Vec<(usize, bool)> = Vec::new();
+        let mut step_fn = |st: &mut Qwen3StreamingState, max_new: usize, is_final: bool| {
+            calls.push((max_new, is_final));
+            if !is_final {
+                st.last_step_hit_token_cap = true;
+                st.latest_text = "truncated-partial".into();
+            } else {
+                st.last_step_hit_token_cap = false;
+                st.latest_text = "complete-final-transcript".into();
+            }
+            Ok(st.latest_text.clone())
+        };
+
+        // Feed exactly 1 full chunk (leaves buffer empty, so appended_tail == false at finish).
+        let one_chunk = vec![0.02f32; CPU_STREAMING_CHUNK_SAMPLES];
+        let partial = feed_streaming_with(&mut state, &one_chunk, &mut step_fn).unwrap();
+        assert_eq!(partial.as_deref(), Some("truncated-partial"));
+        assert!(state.last_step_hit_token_cap);
+
+        // Even with enable_second_pass=false and no trailing audio, hitting the token cap must
+        // force a final completion pass at max_new_tokens_final.
+        let final_text = finish_streaming_with(&mut state, &mut step_fn).unwrap();
+        assert_eq!(final_text, "complete-final-transcript");
+        assert_eq!(calls, vec![(48, false), (128, true)]);
+    }
+
+    #[test]
+    fn embedding_table_gguf_q8_short_opens_without_holding_persistent_file_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_path = dir.path().join("embed-test.gguf");
+        let hidden = 64usize;
+        let vocab = 3usize;
+        let data: Vec<f32> = (0..(vocab * hidden)).map(|i| (i as f32) * 0.05).collect();
+        let tensor = Tensor::from_vec(data.clone(), (vocab, hidden), &Device::Cpu).unwrap();
+        let qtensor = QTensor::quantize(&tensor, GgmlDType::Q8_0).unwrap();
+        {
+            let mut file = File::create(&gguf_path).unwrap();
+            let refs = vec![("embed_tokens.weight", &qtensor)];
+            gguf_file::write(&mut file, &[], &refs).unwrap();
+            file.sync_all().unwrap();
+        }
+        let ct = {
+            let mut reader = BufReader::new(File::open(&gguf_path).unwrap());
+            gguf_file::Content::read(&mut reader).unwrap()
+        };
+
+        let table = EmbeddingTable::from_gguf(
+            &gguf_path,
+            &ct,
+            "embed_tokens.weight",
+            &qtensor,
+            &Device::Cpu,
+        )
+        .unwrap();
+        assert!(matches!(table, EmbeddingTable::GgufQ8 { .. }));
+
+        // Short-open handle scoped to a single lookup.
+        let handle = table.open_file().unwrap();
+        assert!(handle.is_some());
+        let emb = table.embed_ids_with_file(&[0, 2], handle.as_ref()).unwrap();
+        drop(handle);
+        assert_eq!(emb.dims(), &[2, hidden]);
+        let vals = emb.to_vec2::<f32>().unwrap();
+        for col in 0..hidden {
+            assert!((vals[0][col] - data[col]).abs() < 0.05);
+            assert!((vals[1][col] - data[2 * hidden + col]).abs() < 0.05);
+        }
+
+        // Because EmbeddingTable retains no persistent File handle while idle, deleting the file
+        // succeeds even while `table` is still alive (and subsequent lookup fails cleanly).
+        fs::remove_file(&gguf_path).unwrap();
+        assert!(table.open_file().is_err());
     }
 }

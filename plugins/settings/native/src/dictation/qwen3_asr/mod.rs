@@ -687,21 +687,27 @@ pub fn validate_qwen3_q8_gguf_header(
     Ok(())
 }
 
-/// Resolve all verified Qwen3-ASR asset paths from `VoiceAssetManager`.
+/// Resolve all Qwen3-ASR asset paths from `VoiceAssetManager`.
 ///
-/// The derived Q8_0 GGUF is the single Installed source of truth for Qwen3 weights;
-/// raw `model.safetensors` is quantized and removed during install and never hashed
-/// or quantized on the inference path.
-pub fn resolve_qwen3_asset_paths(
+/// When `verify_hashes` is `false`, performs a fast stat/header check (0 SHA-256 reads) suitable
+/// for hot-path `FileStamp` cache checks. When `verify_hashes` is `true`, validates full
+/// SHA-256 digests for all 4 Qwen3 assets (including the derived Q8_0 GGUF sidecar digest).
+pub fn resolve_qwen3_asset_paths_checked(
     assets: &VoiceAssetManager,
+    verify_hashes: bool,
 ) -> Result<Qwen3AsrAssetPaths, VoiceError> {
     let resolve_one = |asset_id: &str| -> Result<PathBuf, VoiceError> {
-        match assets.status(asset_id, true) {
+        match assets.status(asset_id, verify_hashes) {
             Ok(AssetInstallStatus::Installed {
                 path,
                 verified: true,
                 ..
             }) => Ok(path),
+            Ok(AssetInstallStatus::Installed {
+                path,
+                verified: false,
+                ..
+            }) if !verify_hashes => Ok(path),
             Ok(AssetInstallStatus::Installed {
                 verified: false, ..
             })
@@ -729,6 +735,17 @@ pub fn resolve_qwen3_asset_paths(
         q8_gguf_path,
         source_weights_sha256: Some(QWEN3_ASR_0_6B_WEIGHTS_SHA256.to_owned()),
     })
+}
+
+/// Resolve all verified Qwen3-ASR asset paths from `VoiceAssetManager`.
+///
+/// The derived Q8_0 GGUF is the single Installed source of truth for Qwen3 weights;
+/// raw `model.safetensors` is quantized and removed during install and never hashed
+/// or quantized on the inference path.
+pub fn resolve_qwen3_asset_paths(
+    assets: &VoiceAssetManager,
+) -> Result<Qwen3AsrAssetPaths, VoiceError> {
+    resolve_qwen3_asset_paths_checked(assets, true)
 }
 
 /// Low-level synchronous backend executed strictly inside `Qwen3AsrWorker`'s blocking thread.
@@ -905,6 +922,9 @@ enum WorkerCommand {
     Unload {
         reply: Option<oneshot::Sender<()>>,
     },
+    Shutdown {
+        reply: Option<oneshot::Sender<()>>,
+    },
     TranscribeBatch {
         samples: Vec<i16>,
         language_hint: Option<String>,
@@ -919,6 +939,7 @@ pub struct Qwen3AsrWorker {
     tx: mpsc::Sender<WorkerCommand>,
     pending_closes: Arc<Mutex<Vec<u64>>>,
     pending_unload: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     next_session_id: Arc<AtomicU64>,
 }
 
@@ -961,21 +982,31 @@ impl Qwen3AsrWorker {
         let worker_closes = pending_closes.clone();
         let pending_unload = Arc::new(AtomicBool::new(false));
         let worker_pending_unload = pending_unload.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = closed.clone();
         let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let mut cached: Option<B> = None;
             let mut active_sessions: HashSet<u64> = HashSet::new();
             let mut unload_waiters: Vec<oneshot::Sender<()>> = Vec::new();
+            let mut shutdown_waiters: Vec<oneshot::Sender<()>> = Vec::new();
+            let mut shutting_down = false;
 
             fn ensure_loaded<'a, B, F>(
                 cached: &'a mut Option<B>,
                 loader: &mut F,
                 cancel: &CancellationToken,
+                closed: &AtomicBool,
             ) -> Result<&'a mut B, VoiceError>
             where
                 F: FnMut(&CancellationToken) -> Result<B, VoiceError>,
             {
                 if cached.is_none() {
+                    if closed.load(Ordering::Acquire) {
+                        return Err(VoiceError::Backend(
+                            "Qwen3-ASR worker has been shut down".into(),
+                        ));
+                    }
                     let loaded = loader(cancel)?;
                     *cached = Some(loaded);
                 }
@@ -1049,16 +1080,21 @@ impl Qwen3AsrWorker {
                     } => {
                         if cancel.is_cancelled() || reply.is_closed() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
+                        } else if worker_closed.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(VoiceError::Backend(
+                                "Qwen3-ASR worker has been shut down".into(),
+                            )));
                         } else {
                             let res =
-                                ensure_loaded(&mut cached, &mut loader, &cancel).map(|backend| {
-                                    backend.open_session(
-                                        session_id,
-                                        language_hint,
-                                        enable_second_pass,
-                                    );
-                                    active_sessions.insert(session_id);
-                                });
+                                ensure_loaded(&mut cached, &mut loader, &cancel, &worker_closed)
+                                    .map(|backend| {
+                                        backend.open_session(
+                                            session_id,
+                                            language_hint,
+                                            enable_second_pass,
+                                        );
+                                        active_sessions.insert(session_id);
+                                    });
                             if reply.send(res).is_err() {
                                 // Caller dropped `start_session()` while OpenSession was running;
                                 // remove the session immediately so idle unload never stalls.
@@ -1078,9 +1114,11 @@ impl Qwen3AsrWorker {
                         if cancel.is_cancelled() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
-                            let res = ensure_loaded(&mut cached, &mut loader, &cancel).and_then(
-                                |backend| backend.feed_session(session_id, &samples, &cancel),
-                            );
+                            let res =
+                                ensure_loaded(&mut cached, &mut loader, &cancel, &worker_closed)
+                                    .and_then(|backend| {
+                                        backend.feed_session(session_id, &samples, &cancel)
+                                    });
                             let _ = reply.send(res);
                         }
                     }
@@ -1092,9 +1130,11 @@ impl Qwen3AsrWorker {
                         if cancel.is_cancelled() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
-                            let res = ensure_loaded(&mut cached, &mut loader, &cancel).and_then(
-                                |backend| backend.flush_session_endpoint(session_id, &cancel),
-                            );
+                            let res =
+                                ensure_loaded(&mut cached, &mut loader, &cancel, &worker_closed)
+                                    .and_then(|backend| {
+                                        backend.flush_session_endpoint(session_id, &cancel)
+                                    });
                             let _ = reply.send(res);
                         }
                     }
@@ -1111,8 +1151,11 @@ impl Qwen3AsrWorker {
                             }
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
                         } else {
-                            let res = ensure_loaded(&mut cached, &mut loader, &cancel)
-                                .and_then(|backend| backend.finish_session(session_id, &cancel));
+                            let res =
+                                ensure_loaded(&mut cached, &mut loader, &cancel, &worker_closed)
+                                    .and_then(|backend| {
+                                        backend.finish_session(session_id, &cancel)
+                                    });
                             let was_active = active_sessions.remove(&session_id);
                             if res.is_err()
                                 && was_active
@@ -1130,6 +1173,14 @@ impl Qwen3AsrWorker {
                             unload_waiters.push(tx);
                         }
                     }
+                    WorkerCommand::Shutdown { reply } => {
+                        worker_closed.store(true, Ordering::Release);
+                        worker_pending_unload.store(true, Ordering::Release);
+                        shutting_down = true;
+                        if let Some(tx) = reply {
+                            shutdown_waiters.push(tx);
+                        }
+                    }
                     WorkerCommand::TranscribeBatch {
                         samples,
                         language_hint,
@@ -1138,21 +1189,38 @@ impl Qwen3AsrWorker {
                     } => {
                         if cancel.is_cancelled() {
                             let _ = reply.send(Err(VoiceError::SessionCancelled));
+                        } else if worker_closed.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(VoiceError::Backend(
+                                "Qwen3-ASR worker has been shut down".into(),
+                            )));
                         } else {
-                            let res = ensure_loaded(&mut cached, &mut loader, &cancel).and_then(
-                                |backend| {
-                                    backend.transcribe_pcm16(
-                                        &samples,
-                                        language_hint.as_deref(),
-                                        &cancel,
-                                    )
-                                },
-                            );
+                            let res =
+                                ensure_loaded(&mut cached, &mut loader, &cancel, &worker_closed)
+                                    .and_then(|backend| {
+                                        backend.transcribe_pcm16(
+                                            &samples,
+                                            language_hint.as_deref(),
+                                            &cancel,
+                                        )
+                                    });
                             let _ = reply.send(res);
                         }
                     }
                 }
                 drain_pending_closes(&worker_closes, &mut cached, &mut active_sessions);
+                if active_sessions.is_empty()
+                    && (shutting_down || worker_closed.load(Ordering::Acquire))
+                {
+                    drop(cached.take());
+                    worker_pending_unload.store(false, Ordering::Release);
+                    for waiter in unload_waiters.drain(..) {
+                        let _ = waiter.send(());
+                    }
+                    for waiter in shutdown_waiters.drain(..) {
+                        let _ = waiter.send(());
+                    }
+                    break;
+                }
                 if active_sessions.is_empty() && worker_pending_unload.swap(false, Ordering::AcqRel)
                 {
                     cached = None;
@@ -1166,12 +1234,13 @@ impl Qwen3AsrWorker {
             tx,
             pending_closes,
             pending_unload,
+            closed,
             next_session_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub fn is_worker_alive(&self) -> bool {
-        !self.tx.is_closed()
+        !self.closed.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 
     /// Ask the worker to drop its resident model weights once no sessions are active.
@@ -1183,18 +1252,41 @@ impl Qwen3AsrWorker {
         let _ = self.tx.try_send(WorkerCommand::Unload { reply: None });
     }
 
-    /// Ask the worker to drop its resident model weights (closing any open GGUF file
-    /// handles) and await confirmation once all in-flight operations and active sessions
-    /// have completed.
-    ///
-    /// Required before removing or atomically replacing `qwen3-asr-0.6b-q8_0.gguf` on
-    /// Windows so open `EmbeddingTable::GgufQ8` handles never trigger `ERROR_SHARING_VIOLATION`.
+    /// Ask the worker to drop its resident model weights and await confirmation once all
+    /// in-flight operations and active sessions have completed.
     pub async fn unload_and_wait(&self) {
         self.pending_unload.store(true, Ordering::Release);
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
             .send(WorkerCommand::Unload {
+                reply: Some(reply_tx),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+
+    /// Permanently mark this worker closed so it drops resident model weights once idle
+    /// and never reloads weights for stale `Arc` / cloned handles.
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.pending_unload.store(true, Ordering::Release);
+        let _ = self.tx.try_send(WorkerCommand::Shutdown { reply: None });
+    }
+
+    /// Permanently close this worker, wait until all in-flight operations drain and the
+    /// resident backend is dropped, and reject any future `ensure_loaded` attempts from
+    /// stale handles that raced with cache eviction.
+    pub async fn shutdown_and_wait(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.pending_unload.store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerCommand::Shutdown {
                 reply: Some(reply_tx),
             })
             .await
@@ -1229,6 +1321,11 @@ impl Qwen3AsrWorker {
     ) -> Result<T, VoiceError> {
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(VoiceError::Backend(
+                "Qwen3-ASR worker has been shut down".into(),
+            ));
         }
         tokio::select! {
             biased;
@@ -1311,6 +1408,14 @@ impl Qwen3AsrEngine {
         }
     }
 
+    pub fn with_worker_and_device(worker: Qwen3AsrWorker, device_mode: Qwen3DeviceMode) -> Self {
+        Self {
+            model_id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
+            device_mode,
+            worker,
+        }
+    }
+
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -1319,7 +1424,7 @@ impl Qwen3AsrEngine {
         self.device_mode
     }
 
-    /// Returns `false` if the underlying blocking inference worker thread has exited.
+    /// Returns `false` if the underlying blocking inference worker thread has exited or shut down.
     pub fn is_healthy(&self) -> bool {
         self.worker.is_worker_alive()
     }
@@ -1335,6 +1440,29 @@ impl Qwen3AsrEngine {
         self.worker.unload_and_wait().await;
     }
 
+    /// Permanently retire this engine's worker so resident weights drop once idle and stale
+    /// handles can never reopen model files.
+    pub fn shutdown(&self) {
+        self.worker.shutdown();
+    }
+
+    /// Permanently retire this engine's worker, awaiting backend drop so stale handles that
+    /// raced with cache eviction cannot trigger `ensure_loaded()` during asset removal/reinstall.
+    pub async fn shutdown_and_wait(&self) {
+        self.worker.shutdown_and_wait().await;
+    }
+
+    pub async fn transcribe_pcm16(
+        &self,
+        samples: Vec<i16>,
+        language_hint: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, VoiceError> {
+        self.worker
+            .transcribe_pcm16(samples, language_hint, cancel)
+            .await
+    }
+
     pub async fn transcribe_wav(
         &self,
         wav: Vec<u8>,
@@ -1347,9 +1475,7 @@ impl Qwen3AsrEngine {
         let samples = tokio::task::spawn_blocking(move || decode_wav_to_16khz_mono_pcm16(&wav))
             .await
             .map_err(|_| VoiceError::Backend("WAV decode worker panicked".into()))??;
-        self.worker
-            .transcribe_pcm16(samples, language_hint, cancel)
-            .await
+        self.transcribe_pcm16(samples, language_hint, cancel).await
     }
 }
 
@@ -2417,6 +2543,106 @@ languag e
         assert!(
             drops.load(Ordering::SeqCst) >= 1,
             "unload() must not be lost when bounded channel is full"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_wait_permanently_prevents_stale_handle_from_reopening_backend() {
+        use std::sync::atomic::AtomicUsize;
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        struct CountingBackend {
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for CountingBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for CountingBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("hello".into())
+            }
+        }
+
+        let l = loads.clone();
+        let d = drops.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader_and_idle_timeout(
+            move |_cancel| {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(CountingBackend { drops: d.clone() })
+            },
+            None,
+        );
+        let engine = Qwen3AsrEngine::with_worker(worker);
+        // Clone a stale handle before shutdown (simulating a concurrent transcribe_local_wav).
+        let stale_handle = engine.clone();
+
+        // Warm the backend once.
+        let text = engine
+            .transcribe_pcm16(vec![1i16; 160], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Permanently shut down and wait for backend drop.
+        engine.shutdown_and_wait().await;
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!engine.is_healthy());
+        assert!(!stale_handle.is_healthy());
+
+        // Subsequent batch or streaming calls through the stale handle must fail without
+        // ever calling the loader again.
+        let err = stale_handle
+            .transcribe_pcm16(vec![1i16; 160], None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VoiceError::Backend(msg) if msg.contains("shut down")));
+        let session_err = match stale_handle
+            .start_session(VoiceSessionConfig::default())
+            .await
+        {
+            Ok(_) => panic!("stale handle start_session must fail after shutdown_and_wait"),
+            Err(err) => err,
+        };
+        assert!(matches!(session_err, VoiceError::Backend(msg) if msg.contains("shut down")));
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "stale handle must never re-trigger loader / reopen GGUF after shutdown_and_wait"
         );
     }
 

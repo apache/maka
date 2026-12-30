@@ -30,8 +30,9 @@ use super::assets::{
     new_shared_in_flight,
 };
 use super::local_asr::{
-    LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
-    is_onnx_whisper_model_id, whisper_model_display_label,
+    LocalAsrBackendKind, LocalAsrRegistry, LocalWhisperEngine, decode_wav_to_16khz_mono_pcm16,
+    inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
+    whisper_model_display_label,
 };
 use super::qwen3_asr::{
     Qwen3AsrEngine, Qwen3DeviceMode, cleanup_stale_qwen3_gguf_temps, probe_qwen3_device,
@@ -263,13 +264,14 @@ impl VoiceAssetsCoordinator {
             qwen3.take()
         };
         if let Some(engine) = existing {
-            engine.unload();
+            engine.shutdown();
         }
     }
 
-    /// Take any cached Qwen3-ASR engine and await worker-side unload so open GGUF
-    /// file handles are guaranteed closed before removing or replacing model files
-    /// (prevents Windows `ERROR_SHARING_VIOLATION`).
+    /// Take any cached Qwen3-ASR engine and permanently shut down its worker, awaiting
+    /// backend drop so open GGUF file handles are guaranteed closed and no stale `Arc`
+    /// clone can re-trigger `ensure_loaded()` before removing or replacing model files
+    /// (prevents Windows `ERROR_SHARING_VIOLATION` / concurrent reopen races).
     pub async fn unload_qwen3_engine_and_wait(&self) {
         let existing = {
             let mut qwen3 = self
@@ -279,31 +281,43 @@ impl VoiceAssetsCoordinator {
             qwen3.take()
         };
         if let Some(engine) = existing {
-            engine.unload_and_wait().await;
+            engine.shutdown_and_wait().await;
         }
     }
 
     fn touches_qwen3_assets(target_id: &str, asset_ids: &[String]) -> bool {
-        target_id.trim() == QWEN3_ASR_0_6B_Q8_MODEL_ID
-            || asset_ids
-                .iter()
-                .any(|id| QWEN3_ASR_0_6B_ASSET_IDS.contains(&id.as_str()))
+        let registry = LocalAsrRegistry::builtin();
+        if registry
+            .get(target_id.trim())
+            .is_some_and(|desc| desc.backend == LocalAsrBackendKind::CandleQwen3)
+        {
+            return true;
+        }
+        registry.list().iter().any(|desc| {
+            desc.backend == LocalAsrBackendKind::CandleQwen3
+                && asset_ids
+                    .iter()
+                    .any(|id| desc.required_asset_ids.iter().any(|req| req == id))
+        })
     }
 
     fn has_active_op_for_model_locked(
         active_ops: &HashMap<String, ActiveAssetOp>,
         model_id: &str,
     ) -> bool {
-        if model_id == QWEN3_ASR_0_6B_Q8_MODEL_ID {
-            QWEN3_ASR_0_6B_ASSET_IDS
-                .iter()
-                .any(|id| active_ops.contains_key(*id))
-        } else {
-            WHISPER_BASE_INT8_ASSET_IDS
-                .iter()
-                .any(|id| active_ops.contains_key(*id))
-                || active_ops.contains_key(ONNX_RUNTIME_ASSET_ID)
+        let registry = LocalAsrRegistry::builtin();
+        let Some(descriptor) = registry.get(model_id) else {
+            return false;
+        };
+        if descriptor
+            .required_asset_ids
+            .iter()
+            .any(|id| active_ops.contains_key(id))
+        {
+            return true;
         }
+        descriptor.backend == LocalAsrBackendKind::OnnxWhisper
+            && active_ops.contains_key(ONNX_RUNTIME_ASSET_ID)
     }
 
     pub fn unload_whisper_engine(&self) {
@@ -331,10 +345,15 @@ impl VoiceAssetsCoordinator {
             ),
             _ => None,
         };
-        if active_local_model != Some(QWEN3_ASR_0_6B_Q8_MODEL_ID) {
+        let registry = LocalAsrRegistry::builtin();
+        let active_backend = active_local_model
+            .and_then(|id| registry.get(id))
+            .map(|desc| desc.backend);
+        if active_backend != Some(LocalAsrBackendKind::CandleQwen3) {
             self.unload_qwen3_engine();
         }
-        let keep_whisper = active_local_model.filter(|id| is_onnx_whisper_model_id(id));
+        let keep_whisper =
+            active_local_model.filter(|_| active_backend == Some(LocalAsrBackendKind::OnnxWhisper));
         let mut whisper = self
             .cached_whisper_engine
             .lock()
@@ -1036,13 +1055,17 @@ impl VoiceAssetsCoordinator {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or(WHISPER_BASE_INT8_MODEL_ID);
-        if !is_onnx_whisper_model_id(effective_model)
-            && effective_model != QWEN3_ASR_0_6B_Q8_MODEL_ID
-        {
+        let registry = LocalAsrRegistry::builtin();
+        let Some(descriptor) = registry.get(effective_model) else {
             return Err(TranscriptionError::InvalidInput(format!(
                 "Unsupported local voice model '{effective_model}'"
             )));
-        }
+        };
+        let backend_kind = descriptor.backend;
+        let model_label = match backend_kind {
+            LocalAsrBackendKind::CandleQwen3 => "Qwen3-ASR 0.6B",
+            LocalAsrBackendKind::OnnxWhisper => whisper_model_display_label(effective_model),
+        };
 
         let manager = self
             .build_manager(maka_network::Policy::default())
@@ -1053,11 +1076,6 @@ impl VoiceAssetsCoordinator {
             .local_asr_readiness(Some(effective_model.to_owned()), false)
             .await;
         if !readiness.ready {
-            let model_label = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
-                "Qwen3-ASR 0.6B"
-            } else {
-                whisper_model_display_label(effective_model)
-            };
             let message = match readiness.blocked_reason.as_deref() {
                 Some("local_assets_not_installed") => format!(
                     "Local voice model is not installed. Download {model_label} in Dictation settings."
@@ -1079,86 +1097,134 @@ impl VoiceAssetsCoordinator {
             });
         }
 
-        let result = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
-            self.unload_whisper_engine();
-            let engine = {
-                let mut guard = self
-                    .cached_qwen3_engine
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Check active_ops while holding the engine cache lock so install/remove
-                // cannot race with a new engine reopening GGUF files on Windows.
-                let active = self
-                    .active_ops
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if Self::has_active_op_for_model_locked(&active, effective_model) {
-                    return Err(TranscriptionError::Transport {
-                        code: "dictation_local_asr_unavailable",
-                        message: "Qwen3-ASR 0.6B is currently being updated or removed. Try again once the operation finishes."
-                            .to_owned(),
-                    });
-                }
-                drop(active);
-                if let Some(existing) = guard.as_ref()
-                    && existing.is_healthy()
+        let result = match backend_kind {
+            LocalAsrBackendKind::CandleQwen3 => {
+                self.unload_whisper_engine();
+                // Pre-check active_ops before paying WAV decode cost.
                 {
-                    existing.clone()
-                } else {
-                    let created = Arc::new(Qwen3AsrEngine::from_asset_manager(manager));
-                    *guard = Some(created.clone());
-                    created
+                    let active = self
+                        .active_ops
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if Self::has_active_op_for_model_locked(&active, effective_model) {
+                        return Err(TranscriptionError::Transport {
+                            code: "dictation_local_asr_unavailable",
+                            message: format!(
+                                "{model_label} is currently being updated or removed. Try again once the operation finishes."
+                            ),
+                        });
+                    }
                 }
-            };
-            let res = engine.transcribe_wav(wav, language_hint, cancel).await;
-            if res.is_err() && !engine.is_healthy() {
-                let mut guard = self
-                    .cached_qwen3_engine
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard
-                    .as_ref()
-                    .is_some_and(|existing| Arc::ptr_eq(existing, &engine))
-                {
-                    *guard = None;
-                }
-            }
-            res
-        } else {
-            self.unload_qwen3_engine();
-            let engine = {
-                let mut guard = self
-                    .cached_whisper_engine
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let active = self
-                    .active_ops
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if Self::has_active_op_for_model_locked(&active, effective_model) {
-                    let label = whisper_model_display_label(effective_model);
-                    return Err(TranscriptionError::Transport {
-                        code: "dictation_local_asr_unavailable",
-                        message: format!(
-                            "{label} is currently being updated or removed. Try again once the operation finishes."
-                        ),
-                    });
-                }
-                drop(active);
-                if let Some((cached_id, existing)) = guard.as_ref()
-                    && cached_id == effective_model
-                {
-                    existing.clone()
-                } else {
-                    let created = Arc::new(LocalWhisperEngine::from_asset_manager_for_model(
-                        manager,
-                        effective_model,
+                // Decode WAV before acquiring the cached Qwen3 engine handle so remove/install
+                // cannot complete `shutdown_and_wait()` during an off-thread WAV decode window.
+                if cancel.is_cancelled() {
+                    return Err(TranscriptionError::InvalidInput(
+                        "Dictation cancelled".into(),
                     ));
-                    *guard = Some((effective_model.to_owned(), created.clone()));
-                    created
                 }
-            };
-            engine.transcribe_wav(wav, language_hint, cancel).await
+                let samples =
+                    tokio::task::spawn_blocking(move || decode_wav_to_16khz_mono_pcm16(&wav))
+                        .await
+                        .map_err(|_| TranscriptionError::Transport {
+                            code: "dictation_local_asr_failed",
+                            message: "WAV decode worker panicked".into(),
+                        })?
+                        .map_err(|err| match err {
+                            VoiceError::EmptyAudio => {
+                                TranscriptionError::InvalidAudio("Recording is empty".into())
+                            }
+                            VoiceError::InvalidAudio(msg)
+                            | VoiceError::UnsupportedAudioFormat(msg) => {
+                                TranscriptionError::InvalidAudio(msg)
+                            }
+                            other => TranscriptionError::Transport {
+                                code: "dictation_local_asr_failed",
+                                message: other.to_string(),
+                            },
+                        })?;
+
+                let engine = {
+                    let mut guard = self
+                        .cached_qwen3_engine
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Re-check active_ops while holding the engine cache lock so install/remove
+                    // cannot race with a new engine reopening GGUF files on Windows.
+                    let active = self
+                        .active_ops
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if Self::has_active_op_for_model_locked(&active, effective_model) {
+                        return Err(TranscriptionError::Transport {
+                            code: "dictation_local_asr_unavailable",
+                            message: format!(
+                                "{model_label} is currently being updated or removed. Try again once the operation finishes."
+                            ),
+                        });
+                    }
+                    drop(active);
+                    if let Some(existing) = guard.as_ref()
+                        && existing.is_healthy()
+                    {
+                        existing.clone()
+                    } else {
+                        let created = Arc::new(Qwen3AsrEngine::from_asset_manager(manager));
+                        *guard = Some(created.clone());
+                        created
+                    }
+                };
+                let res = engine
+                    .transcribe_pcm16(samples, language_hint, cancel)
+                    .await;
+                if res.is_err() && !engine.is_healthy() {
+                    let mut guard = self
+                        .cached_qwen3_engine
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &engine))
+                    {
+                        *guard = None;
+                    }
+                }
+                res
+            }
+            LocalAsrBackendKind::OnnxWhisper => {
+                self.unload_qwen3_engine();
+                let engine = {
+                    let mut guard = self
+                        .cached_whisper_engine
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let active = self
+                        .active_ops
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if Self::has_active_op_for_model_locked(&active, effective_model) {
+                        return Err(TranscriptionError::Transport {
+                            code: "dictation_local_asr_unavailable",
+                            message: format!(
+                                "{model_label} is currently being updated or removed. Try again once the operation finishes."
+                            ),
+                        });
+                    }
+                    drop(active);
+                    if let Some((cached_id, existing)) = guard.as_ref()
+                        && cached_id == effective_model
+                    {
+                        existing.clone()
+                    } else {
+                        let created = Arc::new(LocalWhisperEngine::from_asset_manager_for_model(
+                            manager,
+                            effective_model,
+                        ));
+                        *guard = Some((effective_model.to_owned(), created.clone()));
+                        created
+                    }
+                };
+                engine.transcribe_wav(wav, language_hint, cancel).await
+            }
         };
 
         result.map_err(|err| match err {
@@ -2800,5 +2866,150 @@ mod tests {
             removed.freed_bytes,
             (enc.len() + dec.len() + tok.len()) as u64
         );
+    }
+
+    #[test]
+    fn has_active_op_for_model_uses_registry_for_whisper_small_base_and_qwen3() {
+        use crate::dictation::assets::{
+            WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+        };
+
+        let mut ops = HashMap::new();
+        ops.insert(
+            WHISPER_SMALL_INT8_ENCODER_ASSET_ID.to_owned(),
+            ActiveAssetOp::Removing,
+        );
+        assert!(VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_SMALL_INT8_MODEL_ID
+        ));
+        assert!(!VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_BASE_INT8_MODEL_ID
+        ));
+        assert!(!VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            QWEN3_ASR_0_6B_Q8_MODEL_ID
+        ));
+
+        ops.clear();
+        ops.insert(ONNX_RUNTIME_ASSET_ID.to_owned(), ActiveAssetOp::Removing);
+        assert!(VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_BASE_INT8_MODEL_ID
+        ));
+        assert!(VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_SMALL_INT8_MODEL_ID
+        ));
+        assert!(!VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            QWEN3_ASR_0_6B_Q8_MODEL_ID
+        ));
+
+        ops.clear();
+        ops.insert(
+            WHISPER_BASE_INT8_ENCODER_ASSET_ID.to_owned(),
+            ActiveAssetOp::Removing,
+        );
+        assert!(VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_BASE_INT8_MODEL_ID
+        ));
+        assert!(!VoiceAssetsCoordinator::has_active_op_for_model_locked(
+            &ops,
+            WHISPER_SMALL_INT8_MODEL_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn unload_qwen3_engine_and_wait_prevents_cloned_arc_from_reopening_backend() {
+        use super::super::qwen3_asr::{Qwen3AsrWorker, Qwen3InferenceBackend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        struct CountingBackend {
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for CountingBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for CountingBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            root.path(),
+            VoiceAssetCatalog::new(),
+            Arc::new(ScriptedAssetSource::new(HashMap::new())),
+        );
+        let l = loads.clone();
+        let d = drops.clone();
+        let worker = Qwen3AsrWorker::spawn_with_loader_and_idle_timeout(
+            move |_cancel| {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(CountingBackend { drops: d.clone() })
+            },
+            None,
+        );
+        let engine = Arc::new(Qwen3AsrEngine::with_worker(worker));
+        *coordinator.cached_qwen3_engine.lock().unwrap() = Some(engine.clone());
+
+        // Simulate a stale Arc cloned by a concurrent transcribe_local_wav before unload.
+        let stale = engine.clone();
+        engine
+            .transcribe_pcm16(vec![1i16; 160], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // unload_qwen3_engine_and_wait must permanently shut down the taken worker.
+        coordinator.unload_qwen3_engine_and_wait().await;
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(coordinator.cached_qwen3_engine.lock().unwrap().is_none());
+
+        // Stale Arc cannot reopen the backend afterward.
+        let err = stale
+            .transcribe_pcm16(vec![1i16; 160], None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VoiceError::Backend(msg) if msg.contains("shut down")));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 }

@@ -1613,7 +1613,6 @@
   "Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)": "Qwen3-ASR 0.6B (Apple Silicon GPU · Hohe Qualität)",
   "Qwen3-ASR 0.6B (CPU · High quality, slower)": "Qwen3-ASR 0.6B (CPU · Hohe Qualität, langsamer)",
   "Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)": "Qwen3-ASR 0.6B (Q8_0 · Apache-2.0)",
-  "Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.": "Qwen3-ASR Metal erfordert Apple Silicon. Wählen Sie auf diesem Gerät Whisper Base.",
   "Runs outside the sandbox with your user permissions. Saved until this file changes.": "Wird außerhalb der Sandbox mit Ihren Benutzerrechten ausgeführt. Gespeichert, bis sich diese Datei ändert.",
   "Show avatar in capsule": "Avatar in der Kapsel anzeigen",
   "Show error details": "Fehlerdetails anzeigen",

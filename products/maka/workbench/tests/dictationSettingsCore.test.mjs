@@ -2167,15 +2167,11 @@ test('createPolishEpochTracker bounds tracked composers and clears idle entries'
   assert.equal(tracker.isCurrent('c', c1), true);
 });
 
-test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsupported platform block', () => {
+test('Qwen3-ASR tier helpers resolve model ID, bundle states, and cross-platform acceleration modes', () => {
   assert.equal(selectedLocalVoiceModelId(null), 'whisper-base-int8');
   assert.equal(
     selectedLocalVoiceModelId({ kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID }),
     'qwen3-asr-0.6b-q8',
-  );
-  assert.equal(
-    blockedReasonMessageKey('local_metal_unsupported'),
-    'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
   );
 
   const qwenAssets = QWEN3_ASR_BUNDLE_IDS.map((id, idx) => ({
@@ -2222,19 +2218,19 @@ test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsuppor
     modelId: 'qwen3-asr-0.6b-q8',
   });
 
-  const unsupportedStatus = {
+  const missingAssetsStatus = {
     ...readyStatus,
     localNative: {
       ...readyStatus.localNative,
       ready: false,
       assetsReady: false,
-      blockedReason: 'local_metal_unsupported',
-      detail: 'Qwen3-ASR Metal requires Apple Silicon (macOS arm64)',
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing required Qwen3-ASR assets',
     },
   };
-  assert.deepEqual(resolveRecordingTarget(unsupportedStatus, false), {
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, false), {
     kind: 'blocked',
-    messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
   });
 
   // Cross-platform Qwen3-ASR acceleration mode differentiation (Apple Silicon Metal vs CPU)
