@@ -794,42 +794,42 @@ export function BakaReply(props: {
                                               const imageIndex =
                                                 typeof context.index === 'number'
                                                   ? context.index
-                                                : -1;
+                                                  : -1;
                                               const galleryId =
                                                 !linked && imageIndex >= 0
-                                                ? () => {
-                                                    const owner = props.galleryOwner?.(
-                                                      message().sequence,
-                                                    );
-                                                    return owner
-                                                      ? markdownImageId(
-                                                          owner,
-                                                          segKey,
+                                                  ? () => {
+                                                      const owner = props.galleryOwner?.(
+                                                        message().sequence,
+                                                      );
+                                                      return owner
+                                                        ? markdownImageId(
+                                                            owner,
+                                                            segKey,
                                                             imageIndex,
-                                                          image.src,
-                                                        )
-                                                      : undefined;
-                                                  }
-                                                : undefined;
+                                                            image.src,
+                                                          )
+                                                        : undefined;
+                                                    }
+                                                  : undefined;
                                               return (
-                                              <Each
-                                                of={[
-                                                  props.imageSession?.(image.src) ??
-                                                    props.sessionId!,
-                                                ]}
-                                                key={(id) => id}
-                                              >
-                                                {(id) => (
-                                                  <MarkdownImageView
-                                                    image={() => image}
-                                                    sessionId={id()}
+                                                <Each
+                                                  of={[
+                                                    props.imageSession?.(image.src) ??
+                                                      props.sessionId!,
+                                                  ]}
+                                                  key={(id) => id}
+                                                >
+                                                  {(id) => (
+                                                    <MarkdownImageView
+                                                      image={() => image}
+                                                      sessionId={id()}
                                                       linked={linked}
-                                                    flow={context.flow}
-                                                    lineHeight={context.lineHeight}
+                                                      flow={context.flow}
+                                                      lineHeight={context.lineHeight}
                                                       galleryId={galleryId}
-                                                  />
-                                                )}
-                                              </Each>
+                                                    />
+                                                  )}
+                                                </Each>
                                               );
                                             }
                                           : undefined
