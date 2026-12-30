@@ -2936,6 +2936,8 @@ export function ChatScreen(
   ) => ({
     artifact: (url: string) =>
       replyAttachment(url, sessionId, typeof turn === 'function' ? turn() : turn, reports),
+    canPreview: () =>
+      props.active() && generation() !== undefined && !codeBlockOpen() && !selection.active(),
     inlineImage: attachmentPreview.inlineImage,
     onPreviewImage: openPreview,
     imageActions(id: string, url: string) {

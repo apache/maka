@@ -19,8 +19,9 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { replyAttachment } from '../app/state/replyAttachment.ts';
-import { replyGallery } from '../app/state/replyImages.ts';
+import type { HistoryRow } from '../app/state/chat';
+import { attachmentReports, replyAttachment } from '../app/state/replyAttachment.ts';
+import { replyGallery, replyImageName } from '../app/state/replyImages.ts';
 import {
   collectReplyImages,
   fitReplyImage,
@@ -253,4 +254,25 @@ test('iOS groups only adjacent standalone photos, preserving cells, captions and
   assert.deepEqual(document.blocks.slice(2), [caption, linked, single, unresolved]);
   assert.deepEqual(document.blocks[0], table);
   assert.equal(replyGallery(sources, groups[0][1].source).gallery?.index, 2);
+});
+
+test('a worker photo keeps its explicit preview target without exposing the tool name', () => {
+  const image = { type: 'image' as const, src: 'attachment:shot', alt: 'tool-result-image-0' };
+  const reports = attachmentReports([
+    {
+      first: {
+        position: { kind: 'live' },
+        turnId: 'turn',
+        foldedWork: { reportedAttachments: [{ sessionId: 'worker', attachmentId: 'shot' }] },
+      },
+      text: '',
+    } as HistoryRow,
+  ]);
+  const { sources } = collectReplyImages(
+    { blocks: [{ type: 'paragraph', content: [image] }] },
+    (url) => replyAttachment(url, 'home', 'turn', () => reports),
+  );
+  assert.deepEqual(sources, [{ kind: 'artifact', id: 'shot', sessionId: 'worker' }]);
+  assert.equal(replyImageName(sources[0]!, image.alt, 'Original image'), 'Original image');
+  assert.equal(replyImageName(sources[0]!, 'Layout B', 'Original image'), 'Layout B');
 });

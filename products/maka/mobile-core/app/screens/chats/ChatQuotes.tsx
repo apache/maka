@@ -91,7 +91,7 @@ import {
 import { AttachmentMenu } from './AttachmentStrip';
 import { canLocateSentQuote, passageRange, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
-import { replyImageKey } from '../../state/replyImages';
+import { replyImageKey, replyImageName } from '../../state/replyImages';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -104,6 +104,7 @@ type ReplyImages = {
     id: string,
     url: string,
   ) => { name: string; draft?: { issue?: string; add(): void } } | undefined;
+  canPreview: () => boolean;
   inlineImage: AttachmentPreview['inlineImage'];
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
@@ -124,9 +125,16 @@ function ReplyImage(
     ? computed(() => (props.visible === false ? undefined : props.source))
     : () => props.source;
   const loaded = props.inlineImage(address);
+  const name = () => replyImageName(props.source, props.name, tr('Original image'));
+  const previewLabel = () => tr('Preview {name}', { name: name() });
+  const linked = () => props.context?.link != null;
+  const interactive = () => !linked() && props.canPreview();
+  const placeholder = () => {
+    const source = props.source;
+    return interactive() && source.kind === 'artifact' && source.sessionId ? previewLabel() : name();
+  };
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
-  const linked = () => props.context?.link != null;
   // Inline attachments are measured without a paragraph width constraint.
   const thumbnail = () =>
     props.context?.flow === 'inline'
@@ -155,7 +163,7 @@ function ReplyImage(
   const displayed = signal<string>();
   const imageDrag = chatDrag(() => {
     const url = displayed();
-    if (url && url === loaded()?.url && !linked()) return { image: url };
+    if (url && url === loaded()?.url && interactive()) return { image: url };
   });
   const border = () =>
     block && !props.strip && imageUrl()
@@ -166,7 +174,7 @@ function ReplyImage(
           overflow: 'hidden' as const,
         }
       : {};
-  const zoomSource = () => (imageUrl() && !linked() ? 'reply-image-' + instance : undefined);
+  const zoomSource = () => (imageUrl() && interactive() ? 'reply-image-' + instance : undefined);
   const open = () =>
     props.onPreviewImage({
       zoomSource: zoomSource(),
@@ -190,11 +198,11 @@ function ReplyImage(
             <Text
               style={{
                 ...type.body,
-                color: token('primary'),
+                color: token(interactive() ? 'primary' : 'muted-foreground'),
                 numberOfLines: thumbnail() ? 1 : undefined,
               }}
             >
-              {props.name}
+              {placeholder()}
             </Text>
           }
         >
@@ -212,7 +220,7 @@ function ReplyImage(
                 maxWidth: 96,
               }}
             >
-              {props.name}
+              {name()}
             </Text>
           </If>
         </If>
@@ -222,7 +230,7 @@ function ReplyImage(
         <Image
           sharedElement={zoomSource()}
           src={url()}
-          accessibilityLabel={props.name}
+          accessibilityLabel={name()}
           onLoad={() => displayed.set(url())}
           onError={({ message }) => {
             displayed.set(undefined);
@@ -265,16 +273,17 @@ function ReplyImage(
         borderColor: props.strip ? token('border') : undefined,
         borderRadius: props.strip ? 12 : undefined,
         overflow: props.strip ? 'hidden' : undefined,
-        pointerEvents: linked() ? 'none' : undefined,
+        pointerEvents: interactive() ? undefined : 'none',
       }}
     >
       <If
-        when={!linked()}
+        when={interactive()}
         else={
           <View style={frame()}>
             {content()}
             <If
               when={
+                linked() &&
                 block &&
                 imageUrl() &&
                 (frame().width ?? 0) >= spacing.rowMinHeight &&
@@ -300,9 +309,9 @@ function ReplyImage(
           </View>
         }
       >
-        <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
+        <AttachmentMenu name={name()} image={file()?.url} file={file()} open={open}>
           <Button
-            accessibilityLabel={tr('Preview {name}', { name: props.name })}
+            accessibilityLabel={previewLabel()}
             style={{
               ...frame(),
               width: props.strip ? '100%' : frame().width,
@@ -352,6 +361,7 @@ function renderReplyImage(
       name={image.alt?.trim() || tr('Original image')}
       context={context}
       imageActions={props.imageActions}
+      canPreview={props.canPreview}
       inlineImage={props.inlineImage}
       onPreviewImage={props.onPreviewImage}
     />
@@ -369,6 +379,7 @@ function GalleryThumbnail(props: {
 }) {
   const address = computed(() => (props.visible ? props.tile.source : undefined));
   const loaded = props.media.inlineImage(address);
+  const label = () => replyImageName(props.tile.source, props.tile.label, tr('Original image'));
   const file = () => {
     const url = loaded()?.url;
     const source = props.tile.source;
@@ -381,48 +392,51 @@ function GalleryThumbnail(props: {
     const actions = props.media.imageActions?.(source.id, url);
     if (actions) return { url, ...actions };
   };
-  return (
-    <AttachmentMenu name={props.tile.label} image={loaded()?.url} file={file()} open={props.open}>
-      <Button
-        accessibilityLabel={tr('Preview {name}', { name: props.tile.label })}
-        onPress={props.open}
-        style={{ width: 104, gap: 5 }}
+  const content = () => (
+    <View style={{ width: 104, gap: 5 }}>
+      <View
+        style={{
+          width: 104,
+          height: 128,
+          overflow: 'hidden',
+          borderRadius: 10,
+          backgroundColor: token('inline-card'),
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
       >
-        <View
-          style={{
-            width: 104,
-            height: 128,
-            overflow: 'hidden',
-            borderRadius: 10,
-            backgroundColor: token('inline-card'),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
+        <If
+          when={loaded()?.url}
+          else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
         >
-          <If
-            when={loaded()?.url}
-            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
-          >
-            {(url) => (
-              <Image
-                src={url()}
-                style={{ width: 104, height: 128, objectFit: 'cover', pointerEvents: 'none' }}
-              />
-            )}
-          </If>
-        </View>
-        <Text
-          style={{
-            ...type.caption,
-            color: token('muted-foreground'),
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {props.tile.label}
-        </Text>
-      </Button>
-    </AttachmentMenu>
+          {(url) => (
+            <Image
+              src={url()}
+              style={{ width: 104, height: 128, objectFit: 'cover', pointerEvents: 'none' }}
+            />
+          )}
+        </If>
+      </View>
+      <Text
+        style={{
+          ...type.caption,
+          color: token('muted-foreground'),
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {label()}
+      </Text>
+    </View>
+  );
+  return (
+    <If when={props.media.canPreview()} else={content()}>
+      <AttachmentMenu name={label()} image={loaded()?.url} file={file()} open={props.open}>
+        <Button accessibilityLabel={tr('Preview {name}', { name: label() })} onPress={props.open}>
+          {content()}
+        </Button>
+      </AttachmentMenu>
+    </If>
   );
 }
 
@@ -629,8 +643,10 @@ export function ReplyMarkdown(
     return { document, gallery };
   });
   const gallery = () => parsed()?.gallery;
-  const open = (source: ReplyImageSource, zoomSource?: string) =>
-    props.media!.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
+  const open = (source: ReplyImageSource, zoomSource?: string) => {
+    if (!props.media?.canPreview()) return;
+    props.media.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
+  };
   const link = (url: string) => {
     const source = resolve(url);
     if (source) open(source);
@@ -758,6 +774,7 @@ export function ReplyMarkdown(
                         Math.min(windowSize().width, 392) /
                         (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
                       }
+                      canPreview={props.media!.canPreview}
                       inlineImage={props.media!.inlineImage}
                       imageActions={props.media!.imageActions}
                       onPreviewImage={(request) => open(tile().source, request.zoomSource)}
@@ -800,6 +817,7 @@ export function ReplyMarkdown(
                           name={item().label || tr('Original image')}
                           visible={visible().has(index())}
                           strip
+                          canPreview={props.media!.canPreview}
                           inlineImage={props.media!.inlineImage}
                           imageActions={props.media!.imageActions}
                           onPreviewImage={(request) => open(item().source, request.zoomSource)}

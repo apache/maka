@@ -39,3 +39,7 @@ export function replyGallery(sources: readonly ReplyImageSource[], selected: Rep
     gallery: index >= 0 && sources.length > 1 ? { items: sources.map(item), index } : undefined,
   };
 }
+
+export function replyImageName(source: ReplyImageSource, name: string, original: string) {
+  return source.kind === 'artifact' && /^tool-result-image-\d+$/.test(name) ? original : name;
+}
