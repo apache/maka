@@ -2448,7 +2448,7 @@ export function ChatScreen(
     clearSections();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
-    awaySince.set(null);
+    if (!animated) awaySince.set(null);
   };
 
   const startEarlier = (retry = false) => {
@@ -6556,7 +6556,7 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!showContext() && !hostOnline()}>
+                <If when={!hostOnline() && (!showContext() || (tuckedPin() && !fitsTitleStatus()))}>
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
