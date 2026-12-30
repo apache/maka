@@ -1707,6 +1707,7 @@ function QuickToolPanel(props: {
   close(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  openStageUri?(uri: string): Promise<boolean>;
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
@@ -1721,6 +1722,7 @@ function QuickToolPanel(props: {
           close: props.close,
           enter: props.enter,
           openSession: props.openSession,
+          openStageUri: props.openStageUri,
         },
       )}
     </View>
@@ -2205,6 +2207,11 @@ export function QuickLauncher(
             enterToolEntry(current.tool, id, text);
           })
         }
+        openStageUri={async (uri) => {
+          const opened = await openToolStageUri(current.tool, uri);
+          if (opened) back();
+          return opened;
+        }}
         openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
       />
     );

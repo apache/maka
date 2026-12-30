@@ -23,10 +23,12 @@ import type {
   UiModule,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
+  quickPanelView,
   quickToolView,
   type QuickAction,
   type QuickEntry,
   type QuickItem,
+  type QuickPanelInput,
   type QuickPreview,
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -36,6 +38,8 @@ import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/l
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
+  collectUniqueNoteFolders,
+  DEFAULT_CAPTURE_FOLDER,
   initialNoteMarkdown,
   invalidatePreviewCache,
   MAX_NOTE_TITLE_LENGTH,
@@ -46,6 +50,7 @@ import {
   stripFrontmatterForCopy,
   upsertPreviewCache,
 } from '../notes';
+import { QuickNoteCapturePanel } from './capturePanel';
 import { QuickTodosTool } from './todos';
 
 type NoteSummary = Output<'notes', 'list'>['notes'][number];
@@ -65,8 +70,18 @@ interface SearchHitState {
   readonly hits: readonly NoteSearchHit[];
 }
 
+interface CapturePanelParams {
+  readonly initialTitle?: string;
+}
+
+interface QuickNotesBridge {
+  folders: () => readonly string[];
+  refresh: () => void;
+  openStageUri?: (uri: string) => Promise<boolean>;
+}
+
 const SEARCH_DEBOUNCE_MS = 120;
-const noteKeywords = () => localizedKeywords(['note', 'notes'], 'launcher.keywords.note');
+const noteKeywords = () => localizedKeywords(['note', 'notes', 'wiki'], 'launcher.keywords.note');
 
 function noteEntry(): QuickEntry {
   return {
@@ -85,8 +100,8 @@ function UnavailableNotesTool(props: { input: QuickToolInput }) {
   return null;
 }
 
-function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
-  const { input, host } = props;
+function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: QuickNotesBridge }) {
+  const { input, host, bridge } = props;
   const summaries = signal<readonly NoteSummary[]>([]);
   const contentHits = signal<SearchHitState>({ query: '', hits: [] });
   const previewCache = signal<ReadonlyMap<string, CachedPreview>>(new Map());
@@ -255,6 +270,12 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
+  bridge.folders = () => collectUniqueNoteFolders(summaries());
+  bridge.refresh = () => {
+    void refreshList();
+  };
+  bridge.openStageUri = (uri) => input.openStageUri(uri);
+
   cleanup(() => {
     alive = false;
     if (searchTimer !== null) clearTimeout(searchTimer);
@@ -419,31 +440,63 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       ...remoteOnly.map((hit) => toQuickItem(hit, 3)),
     ];
 
+    const openCapturePanel = (initialTitle = '') => {
+      void input.openPanel('capture', { params: { initialTitle } satisfies CapturePanelParams });
+    };
+
     const createTitle = scoped?.trim() ?? '';
     const exactTitleMatch =
       createTitle.length > 0 &&
       list.some((note) => note.title.trim().toLowerCase() === createTitle.toLowerCase());
-    if (
-      scoped !== null &&
-      createTitle.length > 0 &&
-      createTitle.length <= MAX_NOTE_TITLE_LENGTH &&
-      !exactTitleMatch
-    ) {
-      rows.push({
-        id: 'create:' + createTitle,
-        title: tr('Create note') + ' · ' + createTitle,
+
+    if (scoped !== null && createTitle.length === 0) {
+      rows.unshift({
+        id: 'capture:new',
+        title: tr('Quick capture note'),
+        detail: tr('Title, body, folder, and tags'),
         icon: 'note',
         source: command.title,
-        action: tr('Create and open'),
-        match: rows.length === 0 ? 0 : 10,
-        run: () => void createNote(createTitle, true),
-        actions: async (): Promise<readonly QuickAction[]> => [
-          {
-            icon: 'note',
-            title: tr('Create without switching'),
-            run: () => void createNote(createTitle, false),
-          },
-        ],
+        action: tr('Capture'),
+        match: 0,
+        run: () => openCapturePanel(''),
+      });
+    } else if (
+      scoped !== null &&
+      createTitle.length > 0 &&
+      createTitle.length <= MAX_NOTE_TITLE_LENGTH
+    ) {
+      if (!exactTitleMatch) {
+        rows.push({
+          id: 'create:' + createTitle,
+          title: tr('Create note') + ' · ' + createTitle,
+          icon: 'note',
+          source: command.title,
+          action: tr('Create and open'),
+          match: rows.length === 0 ? 0 : 10,
+          run: () => void createNote(createTitle, true),
+          actions: async (): Promise<readonly QuickAction[]> => [
+            {
+              icon: 'edit',
+              title: tr('Capture with body & tags'),
+              run: () => openCapturePanel(createTitle),
+            },
+            {
+              icon: 'note',
+              title: tr('Create without switching'),
+              run: () => void createNote(createTitle, false),
+            },
+          ],
+        });
+      }
+      rows.push({
+        id: 'capture:' + createTitle,
+        title: tr('Quick capture') + ' · ' + createTitle,
+        detail: tr('Title, body, folder, and tags'),
+        icon: 'note',
+        source: command.title,
+        action: tr('Capture'),
+        match: rows.length === 0 ? 0 : 11,
+        run: () => openCapturePanel(createTitle),
       });
     }
 
@@ -455,6 +508,20 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     items,
     preview: (id: string): QuickPreview | undefined => {
       if (id.startsWith('create:')) return undefined;
+      if (id.startsWith('capture:')) {
+        const folders = collectUniqueNoteFolders(summaries());
+        const fields: { label: string; value: string }[] = [
+          { label: tr('Action'), value: tr('Quick capture') },
+          { label: tr('Folder'), value: DEFAULT_CAPTURE_FOLDER },
+        ];
+        if (folders.length > 0) {
+          fields.push({ label: tr('Folders'), value: folders.slice(0, 3).join(', ') });
+        }
+        return {
+          text: tr('Title, body, folder, and tags'),
+          fields,
+        };
+      }
       const hitsState = contentHits();
       const note =
         summaries().find((candidate) => candidate.id === id) ??
@@ -489,6 +556,10 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const notes = context.services.notes?.[0];
   const host = notes ? createHost(context.application) : null;
+  const bridge: QuickNotesBridge = {
+    folders: () => [],
+    refresh: () => {},
+  };
   return {
     exports: {
       tool: {
@@ -496,7 +567,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           host ? (
-            <QuickNotesTool input={input} host={host} />
+            <QuickNotesTool input={input} host={host} bridge={bridge} />
           ) : (
             <UnavailableNotesTool input={input} />
           ),
@@ -510,6 +581,35 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           ) : (
             <UnavailableNotesTool input={input} />
           ),
+      },
+      capture: {
+        kind: 'view',
+        contract: quickPanelView.id,
+        render: ({ input }: UiEmbeddedViewProps<QuickPanelInput, JSX.Element>) => {
+          if (!host) {
+            input.back();
+            return null;
+          }
+          const params = input.params as CapturePanelParams | undefined;
+          return (
+            <QuickNoteCapturePanel
+              host={host}
+              initialTitle={params?.initialTitle}
+              folders={() => bridge.folders()}
+              back={input.back}
+              close={() => {
+                if (input.close) input.close();
+                else input.back();
+              }}
+              openStageUri={async (uri) => {
+                if (input.openStageUri) return await input.openStageUri(uri);
+                if (bridge.openStageUri) return await bridge.openStageUri(uri);
+                return false;
+              }}
+              onSaved={() => bridge.refresh()}
+            />
+          );
+        },
       },
     },
   };
