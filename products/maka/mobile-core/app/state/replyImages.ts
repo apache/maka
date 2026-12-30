@@ -41,5 +41,7 @@ export function replyGallery(sources: readonly ReplyImageSource[], selected: Rep
 }
 
 export function replyImageName(source: ReplyImageSource, name: string, original: string) {
-  return source.kind === 'artifact' && /^tool-result-image-\d+$/.test(name) ? original : name;
+  return source.kind === 'artifact' && /^tool-result-image-\d+$/.test(name.trim())
+    ? original
+    : name;
 }

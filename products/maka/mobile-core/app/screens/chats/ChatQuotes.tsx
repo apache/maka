@@ -64,6 +64,7 @@ import {
 } from '../../state/attachmentPreview';
 import {
   collectReplyImages,
+  normalizeReplyImageAlts,
   fitReplyImage,
   replyMarkdownInput,
   type GalleryTile,
@@ -131,7 +132,9 @@ function ReplyImage(
   const interactive = () => !linked() && props.canPreview();
   const placeholder = () => {
     const source = props.source;
-    return interactive() && source.kind === 'artifact' && source.sessionId ? previewLabel() : name();
+    return interactive() && source.kind === 'artifact' && source.sessionId
+      ? previewLabel()
+      : name();
   };
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
@@ -198,7 +201,7 @@ function ReplyImage(
             <Text
               style={{
                 ...type.body,
-                color: token(interactive() ? 'primary' : 'muted-foreground'),
+                color: token(linked() || interactive() ? 'primary' : 'muted-foreground'),
                 numberOfLines: thumbnail() ? 1 : undefined,
               }}
             >
@@ -277,13 +280,12 @@ function ReplyImage(
       }}
     >
       <If
-        when={interactive()}
+        when={!linked()}
         else={
           <View style={frame()}>
             {content()}
             <If
               when={
-                linked() &&
                 block &&
                 imageUrl() &&
                 (frame().width ?? 0) >= spacing.rowMinHeight &&
@@ -309,9 +311,17 @@ function ReplyImage(
           </View>
         }
       >
-        <AttachmentMenu name={name()} image={file()?.url} file={file()} open={open}>
+        <AttachmentMenu
+          disabled={!interactive()}
+          name={name()}
+          image={file()?.url}
+          file={file()}
+          open={open}
+        >
           <Button
-            accessibilityLabel={previewLabel()}
+            disabled={!interactive()}
+            disabledStyle={{ opacity: 1 }}
+            accessibilityLabel={interactive() ? previewLabel() : name()}
             style={{
               ...frame(),
               width: props.strip ? '100%' : frame().width,
@@ -392,51 +402,58 @@ function GalleryThumbnail(props: {
     const actions = props.media.imageActions?.(source.id, url);
     if (actions) return { url, ...actions };
   };
-  const content = () => (
-    <View style={{ width: 104, gap: 5 }}>
-      <View
-        style={{
-          width: 104,
-          height: 128,
-          overflow: 'hidden',
-          borderRadius: 10,
-          backgroundColor: token('inline-card'),
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-      >
-        <If
-          when={loaded()?.url}
-          else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
-        >
-          {(url) => (
-            <Image
-              src={url()}
-              style={{ width: 104, height: 128, objectFit: 'cover', pointerEvents: 'none' }}
-            />
-          )}
-        </If>
-      </View>
-      <Text
-        style={{
-          ...type.caption,
-          color: token('muted-foreground'),
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {label()}
-      </Text>
-    </View>
-  );
   return (
-    <If when={props.media.canPreview()} else={content()}>
-      <AttachmentMenu name={label()} image={loaded()?.url} file={file()} open={props.open}>
-        <Button accessibilityLabel={tr('Preview {name}', { name: label() })} onPress={props.open}>
-          {content()}
-        </Button>
-      </AttachmentMenu>
-    </If>
+    <AttachmentMenu
+      disabled={!props.media.canPreview()}
+      name={label()}
+      image={loaded()?.url}
+      file={file()}
+      open={props.open}
+    >
+      <Button
+        disabled={!props.media.canPreview()}
+        disabledStyle={{ opacity: 1 }}
+        accessibilityLabel={
+          props.media.canPreview() ? tr('Preview {name}', { name: label() }) : label()
+        }
+        onPress={props.open}
+        style={{ width: 104, gap: 5 }}
+      >
+        <View
+          style={{
+            width: 104,
+            height: 128,
+            overflow: 'hidden',
+            borderRadius: 10,
+            backgroundColor: token('inline-card'),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <If
+            when={loaded()?.url}
+            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
+          >
+            {(url) => (
+              <Image
+                src={url()}
+                style={{ width: 104, height: 128, objectFit: 'cover', pointerEvents: 'none' }}
+              />
+            )}
+          </If>
+        </View>
+        <Text
+          style={{
+            ...type.caption,
+            color: token('muted-foreground'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {label()}
+        </Text>
+      </Button>
+    </AttachmentMenu>
   );
 }
 
@@ -663,9 +680,15 @@ export function ReplyMarkdown(
         })
       : null;
   const markdown = (body: () => string, wholeReply: () => boolean) => {
-    const markdownInput = computed(() =>
-      replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
-    );
+    const markdownInput = computed(() => {
+      const text = body();
+      const parsedReply = wholeReply() ? parsed() : undefined;
+      if (!candidate() || !text.includes('tool-result-image-'))
+        return replyMarkdownInput(text, parsedReply);
+      const document = parsedReply?.document ?? TextView.parse(text, props.options, extensions());
+      normalizeReplyImageAlts(document, resolve, tr('Original image'));
+      return replyMarkdownInput(text, { document });
+    });
     const view = signal<TextViewRef>();
     const hasPassages = computed(() => !!props.passages?.length && wholeReply());
     const plain = computed(() =>
