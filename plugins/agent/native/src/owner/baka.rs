@@ -1984,14 +1984,6 @@ impl Owner {
         &self,
         run: maka_agent_facts::durable::RunId,
     ) -> Result<bool, String> {
-        self.has_isolated_origin(run, None).await
-    }
-
-    pub(super) async fn has_isolated_origin(
-        &self,
-        run: maka_agent_facts::durable::RunId,
-        private_baka: Option<&str>,
-    ) -> Result<bool, String> {
         use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
         let mut pending = vec![run];
         let mut seen = std::collections::BTreeSet::new();
@@ -2005,20 +1997,8 @@ impl Owner {
                 .await
                 .map_err(|e| e.to_string())?
             else {
-                if private_baka.is_some() {
-                    return Ok(true);
-                }
                 continue;
             };
-            if let Some(session) = private_baka {
-                use maka_agent_facts::memory::MemoryAdmission;
-                if view.spec.memory_admission == MemoryAdmission::Excluded
-                    || (view.spec.session_id == session
-                        && view.spec.memory_admission != MemoryAdmission::Enabled)
-                {
-                    return Ok(true);
-                }
-            }
             match view.spec.trigger {
                 Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
                     pending.push(source)
@@ -9985,7 +9965,6 @@ mod prompt_tests {
         fx.owner
             .prepare_notification_checked(
                 &baka_id,
-                Some(worker_wake_run),
                 &route,
                 drift_id,
                 |_| "Route anchor drifted since classification.".into(),

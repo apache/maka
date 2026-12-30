@@ -486,27 +486,27 @@ impl BoundCall {
             self.access.spec().owner.clone(),
             self.call.execution.session_id.clone(),
         );
-        let exclude_memory_tools = self.access.spec().memory_admission
-            == maka_agent_facts::memory::MemoryAdmission::Excluded;
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
         let resume = snapshot.select_resume(request);
         let mut active_stream = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
+                snapshot.record_read_error();
                 return Err(ToolError::Failed("agent_history_cancelled".into()));
             }
             guard = snapshot.active_stream().lock() => guard,
         };
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
-        let output = crate::service::history::readable_context_page(
+        let output = match crate::service::history::readable_context_page(
             &history,
             &snapshot.cut,
             snapshot.after_run,
-            exclude_memory_tools,
             request,
             budget,
             &snapshot.digest,
@@ -515,9 +515,16 @@ impl BoundCall {
             cancellation,
         )
         .await
-        .map_err(ToolError::Failed)?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                snapshot.record_read_error();
+                return Err(ToolError::Failed(error));
+            }
+        };
         drop(active_stream);
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
         snapshot.record_progress(

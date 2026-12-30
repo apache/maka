@@ -23,7 +23,7 @@
 //! across restarts.
 use super::*;
 use crate::owner::notifications::{
-    BackgroundGuard, NotificationAdmission, NotificationBackend, ReturnRoute, WakeSource,
+    NotificationAdmission, NotificationBackend, ReturnRoute, WakeSource,
 };
 use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
 use maka_agent_state::queue::{MessageResolution, PreparedEnqueue, RequestId};
@@ -1002,28 +1002,9 @@ impl Owner {
         outcome: &mut WakePassOutcome,
     ) -> Result<bool, String> {
         let local = self.owns(&wake.worker);
-        let admission = if local {
-            self.prepare_baka_notification(source, route, identity, render, wake, effort)
-                .await?
-        } else {
-            self.prepare_notification_inner(
-                &source.session_id,
-                None,
-                route,
-                identity,
-                render,
-                wake.origin(),
-                maka_agent_state::queue::Placement::Followup,
-                BackgroundGuard::Watch {
-                    worker: &wake.worker,
-                    revision: wake.revision,
-                },
-                effort,
-                maka_agent_facts::durable::UnixMillis(now() as i64),
-            )
-            .await
-            .map_err(String::from)?
-        };
+        let admission = self
+            .prepare_baka_notification(source, route, identity, render, wake, effort)
+            .await?;
         let admitted = match admission {
             NotificationAdmission::Superseded => return Ok(false),
             NotificationAdmission::Deferred => false,

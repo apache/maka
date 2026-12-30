@@ -1021,15 +1021,10 @@ impl Owner {
             let mut contents = Vec::new();
             let guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
-            let scheduled_wake = matches!(queued.spec.trigger, Trigger::Schedule { .. })
-                && queued.spec.memory_admission == MemoryAdmission::Enabled;
-            if scheduled_wake
-                || (queued.spec.budget_basis.is_none()
-                    && matches!(
-                        queued.spec.memory_admission,
-                        MemoryAdmission::Enabled | MemoryAdmission::Disabled
-                    ))
-            {
+            if matches!(
+                queued.spec.memory_admission,
+                MemoryAdmission::Enabled | MemoryAdmission::Disabled
+            ) {
                 queued.spec.memory_projection = None;
                 if self.is_baka_memory_session(session) && self.memory_read_enabled().await? {
                     queued.spec.memory_admission = MemoryAdmission::Enabled;
@@ -1065,8 +1060,8 @@ impl Owner {
                         queued.spec.memory_projection = Some(blob.reference().clone());
                         contents.push(blob);
                     }
-                } else if queued.spec.memory_admission == MemoryAdmission::Enabled {
-                    queued.spec.memory_admission = MemoryAdmission::Excluded;
+                } else {
+                    queued.spec.memory_admission = MemoryAdmission::Disabled;
                 }
             }
             let rebound_selection = {
@@ -1255,7 +1250,6 @@ impl Owner {
                 spec.allowed_tools.as_deref(),
                 editing_tools,
                 matches!(&spec.backend, BackendSpec::Model { .. }),
-                spec.memory_admission,
             )
             .excluding(excluded_host_tools);
         let uses_host_services = !matches!(

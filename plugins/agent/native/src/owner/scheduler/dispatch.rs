@@ -148,7 +148,6 @@ impl Owner {
         &self,
         plan: &Plan,
         sandbox_ceiling: Option<&maka_sandbox::Sandbox>,
-        allow_baka_memory: bool,
     ) -> Result<Approval, String> {
         let (target, model, thinking) = match &plan.task.effect {
             ScheduledEffect::Session {
@@ -173,7 +172,6 @@ impl Owner {
             }
             ScheduledEffect::ExecutorSession { target, selection } => {
                 let approval = ExecutorApproval {
-                    allow_baka_memory,
                     language: self.native_language,
                     target: target.clone(),
                     selection: selection.clone(),
@@ -251,7 +249,7 @@ impl Owner {
         self.capture_background_backend(
             target,
             BackendPreference::model(model, thinking),
-            PinCapture::Excluded,
+            PinCapture::Queued,
             kind,
             sandbox_ceiling,
         )
@@ -356,11 +354,7 @@ impl Owner {
                 self.capture_background_backend(
                     &approval.target,
                     backend,
-                    if approval.allow_baka_memory {
-                        PinCapture::BakaWake
-                    } else {
-                        PinCapture::Excluded
-                    },
+                    PinCapture::Queued,
                     kind,
                     approval.sandbox_ceiling.as_ref(),
                 )
