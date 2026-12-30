@@ -35,7 +35,10 @@ import {
   isLocalSpaceMessage,
   isRoomModelShareRequest,
   mountSpaceInLayout,
+  parseRoomCreateDraft,
   planRoomMessageReveal,
+  roomCreateDraftKey,
+  serializeRoomCreateDraft,
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
@@ -734,4 +737,36 @@ test('planRoomMessageReveal expands collapsed chat drawer or locally escapes plu
     planRoomMessageReveal(defaultChatLayout(), { pluginSpaceActive: false, chatDrawerOpen: false }),
     'none',
   );
+});
+
+test('room create drafts round-trip under a root-scoped key and reject malformed records', () => {
+  const draft = {
+    title: 'Release planning',
+    topic: 'Scope and owners',
+    workspace: { kind: 'directory', path: '/tmp/project' },
+    workspaceLabel: 'project',
+    space: {
+      packageId: 'acme.board',
+      packageRevision: 'rev-1',
+      version: '1.0.0',
+      spaceId: 'board',
+      displayName: 'Board',
+      description: 'Planning board',
+      defaultCompanionSpaces: ['chat'],
+      capabilities: ['write'],
+    },
+    includeChat: true,
+  };
+  const raw = serializeRoomCreateDraft('root-1', draft);
+  assert.deepEqual(parseRoomCreateDraft(raw, 'root-1'), draft);
+  assert.equal(parseRoomCreateDraft(raw, 'root-2'), null);
+  assert.equal(parseRoomCreateDraft('{broken', 'root-1'), null);
+  assert.equal(
+    parseRoomCreateDraft(
+      JSON.stringify({ rootId: 'root-1', draft: { ...draft, workspace: { kind: 'bad' } } }),
+      'root-1',
+    ),
+    null,
+  );
+  assert.notEqual(roomCreateDraftKey('root-1'), roomCreateDraftKey('root-2'));
 });

@@ -2608,6 +2608,7 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
+  const savedDraft = signal<EditorDraft | null>(null);
   const draftSaving = signal(false);
   // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
   const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
@@ -3072,6 +3073,11 @@ export function Automations(props: AutomationsProps) {
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
       const snapshot = { ...draft };
+      const saved = savedDraft();
+      if (saved && !isDraftDirty(snapshot, saved)) {
+        action();
+        return true;
+      }
       draftSaving.set(true);
       let ok = false;
       try {
@@ -3091,10 +3097,10 @@ export function Automations(props: AutomationsProps) {
         onCancel?.();
         return false;
       }
-      editorDraft.set(snapshot);
-      editor.set({ ...current, initial: snapshot });
+      savedDraft.set(snapshot);
     } else if (current) {
       clearMatchingAutomationDraft(current);
+      savedDraft.set(null);
     }
     action();
     return true;
@@ -3103,6 +3109,7 @@ export function Automations(props: AutomationsProps) {
 
   const openEditor = async (mode: 'create' | 'edit' | 'duplicate', taskId?: string) => {
     if (pending()) return;
+    savedDraft.set(null);
     actionError.set('');
     saveConflict.set(false);
     invalidateScriptTest();
@@ -3155,7 +3162,9 @@ export function Automations(props: AutomationsProps) {
     }
     await ensureSessionLoaded(restored?.sessionId ?? initial.sessionId ?? defaultSession);
     if (!alive) return;
-    editorDraft.set(restored ? { ...initial, ...restored } : { ...initial });
+    const draft = restored ? { ...initial, ...restored } : { ...initial };
+    editorDraft.set(draft);
+    savedDraft.set(restored ? { ...draft } : null);
     editor.set({ mode, detail: loaded, initial });
   };
 
@@ -3188,10 +3197,11 @@ export function Automations(props: AutomationsProps) {
   };
 
   const handleSave = async (change: AgentScheduleChange) => {
+    const current = editor();
     const result = await runChange(change);
     if (!result || result.kind !== 'committed') return false;
-    const current = editor();
-    if (current) clearMatchingAutomationDraft(current);
+    if (current) removeAutomationDraft(draftKey(current.mode, current.detail?.task.id ?? null));
+    savedDraft.set(null);
     editor.set(null);
     editorDraft.set(null);
     selectedId.set(result.taskId);

@@ -179,10 +179,14 @@ import {
   hasChatSpace,
   loadInstalledRoomSpaces,
   normalizeRoomLayout,
+  parseRoomCreateDraft,
   planRoomMessageReveal,
   primarySpaceBinding,
+  roomCreateDraftKey,
+  serializeRoomCreateDraft,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
+  type RoomCreateDraft,
   type RoomLayout,
 } from './roomSpacesCore';
 import {
@@ -378,14 +382,8 @@ export function createRoomWorkspace(options: {
   const createIncludeChat = signal(true);
   const createDirty = signal(false);
   const createWorkspaceChanged = signal(false);
-  const createDraft = signal<{
-    title: string;
-    topic: string;
-    workspace: AgentWorkspaceSelection | null;
-    workspaceLabel: string;
-    space: InstalledRoomSpaceOption | null;
-    includeChat: boolean;
-  } | null>(null);
+  const createSaving = signal(false);
+  const createDraft = signal<RoomCreateDraft | null>(null);
   const refreshInstalledSpaces = async () => {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
@@ -402,6 +400,12 @@ export function createRoomWorkspace(options: {
   const composers = new Map<string, RoomComposerHandle>();
   let alive = true;
   let navigation = 0;
+  const createDraftStorageKey = () => roomCreateDraftKey(host.rootId);
+  const clearCreateDraftStorage = () =>
+    Storage.removeItem(createDraftStorageKey()).catch((reason) => {
+      console.warn('Could not clear room draft:', reason);
+    });
+  let createDraftHydration: Promise<void> = Promise.resolve();
   const shown = () => options.active() && options.visible();
   const currentRoomId = () => (options.active() ? selected() : null);
   const activeComposer = () => {
@@ -411,6 +415,17 @@ export function createRoomWorkspace(options: {
   const report = (reason: unknown) => {
     toast.show({ tone: 'danger', message: reasonText(reason) });
   };
+  createDraftHydration = (async () => {
+    try {
+      const raw = await Storage.getItem(createDraftStorageKey());
+      if (!alive || !raw) return;
+      const saved = parseRoomCreateDraft(raw, host.rootId);
+      if (saved) createDraft.set(saved);
+      else void clearCreateDraftStorage();
+    } catch (reason) {
+      console.warn('Could not read room draft:', reason);
+    }
+  })();
 
   const historyCache = createSessionHistoryCache<AgentRoomHistoryPage>();
   const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
@@ -676,8 +691,8 @@ export function createRoomWorkspace(options: {
     }
   };
 
-  const saveCreateDraft = (): boolean => {
-    if (!createDirty()) return false;
+  const saveCreateDraft = (): RoomCreateDraft | null => {
+    if (!createDirty()) return null;
     const meaningful =
       Boolean(createTitle().trim()) ||
       Boolean(createTopic().trim()) ||
@@ -685,32 +700,64 @@ export function createRoomWorkspace(options: {
       createSpace() !== null;
     if (!meaningful) {
       createDraft.set(null);
-      return false;
+      return null;
     }
-    createDraft.set({
+    const draft: RoomCreateDraft = {
       title: createTitle(),
       topic: createTopic(),
       workspace: createWorkspace(),
       workspaceLabel: createWorkspaceLabel(),
       space: createSpace(),
       includeChat: createIncludeChat(),
-    });
-    return true;
+    };
+    createDraft.set(draft);
+    return draft;
   };
 
   const closeCreate = () => {
-    if (createBusy()) return;
-    if (saveCreateDraft()) {
-      toast.show({
-        id: 'room.new.draft-saved',
-        tone: 'info',
-        message: tr('Draft saved'),
-      });
+    if (createBusy() || createSaving()) return;
+    if (!createDirty()) {
+      creating.set(false);
+      return;
     }
-    creating.set(false);
+    const draft = saveCreateDraft();
+    if (!draft) {
+      createDirty.set(false);
+      createWorkspaceChanged.set(false);
+      void clearCreateDraftStorage();
+      creating.set(false);
+      return;
+    }
+    createSaving.set(true);
+    error.set('');
+    void Storage.setItem(
+      createDraftStorageKey(),
+      serializeRoomCreateDraft(host.rootId, draft),
+    ).then(
+      () => {
+        if (!alive) return;
+        createSaving.set(false);
+        createDirty.set(false);
+        createWorkspaceChanged.set(false);
+        toast.show({
+          id: 'room.new.draft-saved',
+          tone: 'info',
+          message: tr('Draft saved'),
+        });
+        creating.set(false);
+      },
+      (reason) => {
+        if (!alive) return;
+        createSaving.set(false);
+        console.warn('Could not save room draft:', reason);
+        error.set(tr('Could not save the draft.'));
+      },
+    );
   };
 
-  const newRoom = () => {
+  const newRoom = async () => {
+    await createDraftHydration;
+    if (!alive) return;
     options.closeNavigation();
     error.set('');
     void refreshInstalledSpaces();
@@ -808,6 +855,7 @@ export function createRoomWorkspace(options: {
       }
       if (!alive) return;
       remember([result.session]);
+      void clearCreateDraftStorage();
       batch(() => {
         createDraft.set(null);
         createDirty.set(false);
@@ -1769,13 +1817,13 @@ export function createRoomWorkspace(options: {
             label={tr('Cancel')}
             tone="quiet"
             onPress={closeCreate}
-            disabled={createBusy()}
+            disabled={createBusy() || createSaving()}
           />
           <ActionButton
             label={tr('New room')}
             tone="primary"
             onPress={() => void submitCreate()}
-            disabled={createBusy() || !createTitle().trim()}
+            disabled={createBusy() || createSaving() || !createTitle().trim()}
           />
         </DialogFooter>
       </ModalDialog>
