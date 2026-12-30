@@ -168,7 +168,10 @@ import { collectUnread, type UnreadSummary } from './notifications';
 import { sidebarPreferences, type SidebarSortMode } from './sidebarPreferences';
 import { formatSidebarRelativeTime } from './sidebarRelativeTime';
 import { workspaceSessions } from './sessionNesting';
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentSession,
+  ComposerDropBounds,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasForkPrefix,
   performSessionAction,
@@ -199,7 +202,20 @@ import {
   sidebarActionGap,
 } from './Workbench';
 
+/** A conversation on screen that takes a reference to another one. */
+export type ChatDropTarget = {
+  readonly sessionId: string;
+  measure(): Promise<ComposerDropBounds | null>;
+  insert(
+    session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
+      rootId: string;
+      rootName?: string;
+    },
+  ): void;
+};
+
 export type WorkspaceBrowserProps = {
+  chats?: (() => readonly ChatDropTarget[]) | undefined;
   fleet?: WorkspaceBrowserFleet | undefined;
   /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
   pinSidebar?: (() => void) | undefined;
@@ -790,8 +806,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     | { kind: 'unpin' }
     | { kind: 'group'; groupKey: string }
     | { kind: 'ungroup' }
-    | { kind: 'row'; sessionId: string };
+    | { kind: 'row'; sessionId: string }
+    | { kind: 'chat'; chat: ChatDropTarget };
   type ResolvedDropTarget =
+    | { kind: 'chat'; chat: ChatDropTarget; label: string }
     | { kind: 'pin'; label: string }
     | { kind: 'unpin'; label: string }
     | { kind: 'group'; groupKey: string; logicalGroup: LogicalSessionGroup; label: string }
@@ -1135,6 +1153,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     return !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
   };
   const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
+    if (data.kind === 'chat') return { kind: 'chat', chat: data.chat, label: '' };
     if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
     if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
     if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
@@ -1218,10 +1237,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     })();
   };
   const sessionDrop = createDropSession<UnifiedSessionEntry, SessionDropTarget>({
+    measureTargets: async () => {
+      const boxes = await Promise.all(
+        (props.chats?.() ?? []).map(async (chat) => {
+          const box = await chat.measure();
+          return box
+            ? {
+                id: `chat:${chat.sessionId}`,
+                data: { kind: 'chat' as const, chat },
+                rect: {
+                  left: box.x,
+                  top: box.y,
+                  width: box.width,
+                  height: box.height,
+                },
+              }
+            : null;
+        }),
+      );
+      return boxes.filter((box) => box !== null);
+    },
     canDrop: (entry, target) => {
       if (!canDragEntry(entry)) return false;
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return false;
+      if (resolved.kind === 'chat') return entry.session.id !== resolved.chat.sessionId;
       if (resolved.kind === 'pin') return !entry.session.pinned;
       if (resolved.kind === 'unpin') return entry.session.pinned;
       if (resolved.kind === 'group') {
@@ -1248,6 +1288,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     onDrop: (entry, target) => {
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return;
+      if (resolved.kind === 'chat') {
+        resolved.chat.insert({
+          id: entry.session.id,
+          title: entry.session.title,
+          kind: entry.session.kind,
+          rootId: entry.ref.rootId,
+          rootName: entry.root?.name,
+        });
+        return;
+      }
       if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
         void changeEntryPin(entry, resolved.kind).catch((reason) => {
           toast.show({
@@ -2238,7 +2288,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             label: s.label,
             point: s.point,
             icon: sessionDrop.icon(),
-            targetLabel: resolved?.label ?? s.target?.label,
+            ...(resolved?.kind === 'chat'
+              ? {
+                  zone: {
+                    rect: s.target!.rect,
+                    label: tr('Drop to reference {label}', { label: s.label }),
+                  },
+                }
+              : {
+                  targetLabel: resolved?.label ?? s.target?.label,
+                  lit: s.target?.rect,
+                }),
           };
         }}
       />
