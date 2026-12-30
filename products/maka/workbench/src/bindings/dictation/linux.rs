@@ -69,6 +69,7 @@ pub(crate) enum CaptureError {
     InUse,
     StartFailed,
     BackendUnavailable,
+    Cancelled,
 }
 
 impl CaptureError {
@@ -78,7 +79,7 @@ impl CaptureError {
             Self::NoMicrophone => NO_MIC,
             Self::SelectedUnavailable => MISSING,
             Self::InUse => IN_USE,
-            Self::StartFailed => FAILED,
+            Self::StartFailed | Self::Cancelled => FAILED,
             Self::BackendUnavailable => {
                 if selected {
                     MISSING
@@ -236,6 +237,48 @@ pub(crate) fn parse_alsa_hint(
     })
 }
 
+/// Feed one PulseAudio `pa_stream_peek` fragment (data or `None` buffer hole) into `pcm`,
+/// preserving 2-byte S16LE sample phase across odd-length fragments and odd-length holes.
+pub(crate) fn consume_pa_s16le_fragment(
+    pcm: &mut Pcm,
+    pending_byte: &mut Option<u8>,
+    scratch: &mut Vec<u8>,
+    data: Option<&[u8]>,
+    nbytes: usize,
+) -> Option<f64> {
+    if nbytes == 0 {
+        return None;
+    }
+    match data {
+        None => {
+            // PulseAudio represents buffer holes as data == NULL with nbytes > 0.
+            // Carry any odd trailing byte as silence (0) so subsequent S16LE frames never byte-swap.
+            let carry = usize::from(pending_byte.take().is_some());
+            let total = nbytes + carry;
+            let frames = total / 2;
+            if total % 2 == 1 {
+                *pending_byte = Some(0);
+            }
+            (frames > 0).then(|| pcm.packet(frames, None))
+        }
+        Some(bytes) => {
+            if pending_byte.is_none() && bytes.len().is_multiple_of(2) {
+                Some(pcm.packet(bytes.len() / 2, Some(bytes)))
+            } else {
+                scratch.clear();
+                if let Some(prev) = pending_byte.take() {
+                    scratch.push(prev);
+                }
+                scratch.extend_from_slice(bytes);
+                if scratch.len() % 2 == 1 {
+                    *pending_byte = scratch.pop();
+                }
+                (!scratch.is_empty()).then(|| pcm.packet(scratch.len() / 2, Some(scratch)))
+            }
+        }
+    }
+}
+
 pub(crate) trait AudioStream: Send {
     fn format(&self) -> CaptureFormat;
     /// Poll or read the next available audio packet and feed it into `pcm`.
@@ -249,7 +292,11 @@ pub(crate) trait AudioStream: Send {
 
 pub(crate) trait AudioBackend: Send + Sync {
     fn list_microphones(&self) -> Result<Vec<CaptureDevice>, CaptureError>;
-    fn open(&self, target: Option<&str>) -> Result<Box<dyn AudioStream>, CaptureError>;
+    fn open(
+        &self,
+        target: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<Box<dyn AudioStream>, CaptureError>;
 }
 
 pub(crate) struct FallbackBackend<P, S> {
@@ -278,20 +325,24 @@ impl<P: AudioBackend, S: AudioBackend> FallbackBackend<P, S> {
             .collect()
     }
 
-    pub(crate) fn open_target(&self, id: &str) -> Result<Box<dyn AudioStream>, String> {
+    pub(crate) fn open_target(
+        &self,
+        id: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Box<dyn AudioStream>, String> {
         let selected = !id.is_empty();
         let target = parse_device_target(id).map_err(|e| e.into_message(selected))?;
         let res = match target {
-            DeviceTarget::Default => match self.primary.open(None) {
+            DeviceTarget::Default => match self.primary.open(None, cancelled) {
                 Ok(stream) => Ok(stream),
-                Err(CaptureError::BackendUnavailable) => self.secondary.open(None),
+                Err(CaptureError::BackendUnavailable) => self.secondary.open(None, cancelled),
                 Err(err) => Err(err),
             },
-            DeviceTarget::Pulse(name) => self.primary.open(Some(name)),
-            DeviceTarget::Alsa(name) => self.secondary.open(Some(name)),
-            DeviceTarget::Any(name) => match self.primary.open(Some(name)) {
+            DeviceTarget::Pulse(name) => self.primary.open(Some(name), cancelled),
+            DeviceTarget::Alsa(name) => self.secondary.open(Some(name), cancelled),
+            DeviceTarget::Any(name) => match self.primary.open(Some(name), cancelled) {
                 Ok(stream) => Ok(stream),
-                Err(CaptureError::BackendUnavailable) => self.secondary.open(Some(name)),
+                Err(CaptureError::BackendUnavailable) => self.secondary.open(Some(name), cancelled),
                 Err(err) => Err(err),
             },
         };
@@ -319,6 +370,7 @@ impl Drop for Lease {
 
 struct Worker {
     _lease: Arc<Lease>,
+    cancelled: Arc<AtomicBool>,
     stop: mpsc::Sender<()>,
     join: thread::JoinHandle<Result<Option<Vec<u8>>, String>>,
 }
@@ -345,7 +397,7 @@ impl RecorderCore {
         pcm_sink: Option<PcmSink>,
     ) -> Result<oneshot::Receiver<Result<(), String>>, String>
     where
-        F: FnOnce() -> Result<Box<dyn AudioStream>, String> + Send + 'static,
+        F: FnOnce(&AtomicBool) -> Result<Box<dyn AudioStream>, String> + Send + 'static,
     {
         let mut slot = self
             .worker
@@ -356,6 +408,8 @@ impl RecorderCore {
         }
         let lease = Arc::new(Lease(self.active_flag.clone()));
         let capture_lease = lease.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let capture_cancelled = cancelled.clone();
         *self
             .level
             .lock()
@@ -368,9 +422,12 @@ impl RecorderCore {
             .spawn(move || {
                 let _lease = capture_lease;
                 let result = (|| {
-                    let mut stream = match open_stream() {
+                    let mut stream = match open_stream(&capture_cancelled) {
                         Ok(stream) => stream,
                         Err(e) => {
+                            if capture_cancelled.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
                             let _ = ready.send(Err(e.clone()));
                             return Err(e);
                         }
@@ -446,6 +503,7 @@ impl RecorderCore {
             .map_err(|e| e.to_string())?;
         *slot = Some(Worker {
             _lease: lease,
+            cancelled,
             stop,
             join,
         });
@@ -466,6 +524,7 @@ impl RecorderCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()?;
+        worker.cancelled.store(true, Ordering::Release);
         let _ = worker.stop.send(());
         Some(worker)
     }
@@ -522,7 +581,6 @@ impl Default for Recorder {
 
 #[cfg(target_os = "linux")]
 impl Recorder {
-    #[cfg(target_os = "linux")]
     pub(super) fn start(
         &self,
         id: String,
@@ -531,22 +589,19 @@ impl Recorder {
         let selected = !id.is_empty();
         self.core.start_with(
             selected,
-            move || ffi::system_backend().open_target(&id),
+            move |cancelled| ffi::system_backend().open_target(&id, cancelled),
             pcm_sink,
         )
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn level(&self) -> Result<f64, String> {
         self.core.level()
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn cancel(&self) {
         self.core.cancel();
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn finish(&self, path: &Path) -> Result<bool, String> {
         self.core.finish(path)
     }
@@ -595,11 +650,14 @@ mod ffi {
     }
 
     unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        const {
+            assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+        }
         let ptr = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: POSIX guarantees function pointers loaded via dlsym fit in *mut c_void.
+        // SAFETY: Compile-time size assertion plus POSIX guarantee that dlsym pointers match T.
         Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
     }
 
@@ -774,7 +832,7 @@ mod ffi {
     unsafe impl Send for PaSession {}
 
     impl PaSession {
-        fn connect(api: &'static PulseApi) -> Result<Self, CaptureError> {
+        fn connect(api: &'static PulseApi, cancelled: &AtomicBool) -> Result<Self, CaptureError> {
             let mainloop = unsafe { (api.mainloop_new)() };
             if mainloop.is_null() {
                 return Err(CaptureError::StartFailed);
@@ -806,6 +864,9 @@ mod ffi {
 
             let deadline = Instant::now() + CONNECT_TIMEOUT;
             loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(CaptureError::Cancelled);
+                }
                 unsafe { (api.mainloop_iterate)(mainloop, 0, ptr::null_mut()) };
                 let state = unsafe { (api.context_get_state)(context) };
                 match state {
@@ -850,7 +911,11 @@ mod ffi {
     unsafe impl Send for PulseStream {}
 
     impl PulseStream {
-        fn open(api: &'static PulseApi, device: Option<&str>) -> Result<Self, CaptureError> {
+        fn open(
+            api: &'static PulseApi,
+            device: Option<&str>,
+            cancelled: &AtomicBool,
+        ) -> Result<Self, CaptureError> {
             let selected = device.is_some();
             let dev_cstr = match device {
                 Some(name) => {
@@ -858,7 +923,7 @@ mod ffi {
                 }
                 None => None,
             };
-            let session = PaSession::connect(api)?;
+            let session = PaSession::connect(api, cancelled)?;
             let spec = PaSampleSpec {
                 format: PA_SAMPLE_S16LE,
                 rate: CAPTURE_RATE,
@@ -876,11 +941,11 @@ mod ffi {
                 let err = unsafe { (api.context_errno)(session.context) };
                 return Err(map_pa_error(err, selected, false));
             }
-            let this = Self {
+            let mut this = Self {
                 session,
                 stream,
                 selected,
-                disconnected: false,
+                disconnected: true,
                 pending_byte: None,
                 scratch: Vec::with_capacity(2048),
             };
@@ -900,9 +965,13 @@ mod ffi {
                 let err = unsafe { (api.context_errno)(this.session.context) };
                 return Err(map_pa_error(err, selected, false));
             }
+            this.disconnected = false;
 
             let deadline = Instant::now() + CONNECT_TIMEOUT;
             loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(CaptureError::Cancelled);
+                }
                 unsafe { (api.mainloop_iterate)(this.session.mainloop, 0, ptr::null_mut()) };
                 let ctx_state = unsafe { (api.context_get_state)(this.session.context) };
                 if matches!(ctx_state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
@@ -965,31 +1034,19 @@ mod ffi {
                 if nbytes == 0 {
                     break;
                 }
-                if data.is_null() {
-                    // PulseAudio represents buffer holes as data == NULL with nbytes > 0.
-                    let carry = usize::from(self.pending_byte.take().is_some());
-                    let frames = (nbytes + carry) / 2;
-                    if frames > 0 {
-                        latest_level = Some(pcm.packet(frames, None));
-                    }
+                let fragment = if data.is_null() {
+                    None
                 } else {
-                    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), nbytes) };
-                    if self.pending_byte.is_none() && nbytes.is_multiple_of(2) {
-                        latest_level = Some(pcm.packet(nbytes / 2, Some(bytes)));
-                    } else {
-                        self.scratch.clear();
-                        if let Some(prev) = self.pending_byte.take() {
-                            self.scratch.push(prev);
-                        }
-                        self.scratch.extend_from_slice(bytes);
-                        if self.scratch.len() % 2 == 1 {
-                            self.pending_byte = self.scratch.pop();
-                        }
-                        if !self.scratch.is_empty() {
-                            latest_level =
-                                Some(pcm.packet(self.scratch.len() / 2, Some(&self.scratch)));
-                        }
-                    }
+                    Some(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), nbytes) })
+                };
+                if let Some(level) = consume_pa_s16le_fragment(
+                    pcm,
+                    &mut self.pending_byte,
+                    &mut self.scratch,
+                    fragment,
+                    nbytes,
+                ) {
+                    latest_level = Some(level);
                 }
                 let drop_rc = unsafe { (api.stream_drop)(self.stream) };
                 if drop_rc < 0 {
@@ -1071,18 +1128,20 @@ mod ffi {
                 }
             }
 
-            // Keep state in outer scope so it strictly outlives PaSession teardown on timeout.
-            let mut state = ListState {
+            // Keep UnsafeCell state in outer scope so it strictly outlives PaSession teardown
+            // and never creates overlapping references while on_source mutates through raw pointer.
+            let state = std::cell::UnsafeCell::new(ListState {
                 devices: Vec::new(),
                 done: false,
-            };
+            });
+            let never_cancelled = AtomicBool::new(false);
             {
-                let session = PaSession::connect(api)?;
+                let session = PaSession::connect(api, &never_cancelled)?;
                 let op = unsafe {
                     (api.context_get_source_info_list)(
                         session.context,
                         on_source,
-                        (&raw mut state).cast(),
+                        state.get().cast(),
                     )
                 };
                 if op.is_null() {
@@ -1090,7 +1149,7 @@ mod ffi {
                     return Err(map_pa_error(err, false, false));
                 }
                 let deadline = Instant::now() + LIST_TIMEOUT;
-                while !state.done
+                while !unsafe { (*state.get()).done }
                     && unsafe { (api.operation_get_state)(op) } == PA_OPERATION_RUNNING
                 {
                     unsafe { (api.mainloop_iterate)(session.mainloop, 0, ptr::null_mut()) };
@@ -1107,12 +1166,16 @@ mod ffi {
                 unsafe { (api.operation_unref)(op) };
                 // Drop session here while state is still alive on stack.
             }
-            Ok(state.devices)
+            Ok(state.into_inner().devices)
         }
 
-        fn open(&self, target: Option<&str>) -> Result<Box<dyn AudioStream>, CaptureError> {
+        fn open(
+            &self,
+            target: Option<&str>,
+            cancelled: &AtomicBool,
+        ) -> Result<Box<dyn AudioStream>, CaptureError> {
             let api = PulseApi::load().ok_or(CaptureError::BackendUnavailable)?;
-            Ok(Box::new(PulseStream::open(api, target)?))
+            Ok(Box::new(PulseStream::open(api, target, cancelled)?))
         }
     }
 
@@ -1323,7 +1386,7 @@ mod ffi {
                     return Err(map_alsa_errno(rc, selected));
                 }
                 let rc = unsafe { (api.pcm_start)(handle) };
-                if rc < 0 && rc != -libc::EAGAIN {
+                if rc < 0 && rc != -libc::EAGAIN && rc != -libc::EINTR {
                     return Err(map_alsa_errno(rc, selected));
                 }
 
@@ -1373,7 +1436,7 @@ mod ffi {
                 let level = pcm.packet(frames, Some(&self.buf[..byte_len]));
                 return Ok(Some(level));
             }
-            if n == 0 || n == -(libc::EAGAIN as c_long) {
+            if n == 0 || n == -(libc::EAGAIN as c_long) || n == -(libc::EINTR as c_long) {
                 return Ok(None);
             }
             if n == -(libc::EPIPE as c_long) {
@@ -1472,7 +1535,14 @@ mod ffi {
             Ok(devices)
         }
 
-        fn open(&self, target: Option<&str>) -> Result<Box<dyn AudioStream>, CaptureError> {
+        fn open(
+            &self,
+            target: Option<&str>,
+            cancelled: &AtomicBool,
+        ) -> Result<Box<dyn AudioStream>, CaptureError> {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(CaptureError::Cancelled);
+            }
             let api = AlsaApi::load().ok_or(CaptureError::BackendUnavailable)?;
             Ok(Box::new(AlsaStream::open(api, target)?))
         }
@@ -1554,7 +1624,11 @@ mod tests {
             self.devices.clone()
         }
 
-        fn open(&self, target: Option<&str>) -> Result<Box<dyn AudioStream>, CaptureError> {
+        fn open(
+            &self,
+            target: Option<&str>,
+            _cancelled: &AtomicBool,
+        ) -> Result<Box<dyn AudioStream>, CaptureError> {
             self.opened_targets
                 .lock()
                 .unwrap()
@@ -1697,7 +1771,11 @@ mod tests {
                 stop_result: Ok(()),
             }))),
         );
-        let err = pa_selected.open_target("pa:my-mic").err().unwrap();
+        let not_cancelled = AtomicBool::new(false);
+        let err = pa_selected
+            .open_target("pa:my-mic", &not_cancelled)
+            .err()
+            .unwrap();
         assert_eq!(err, MISSING);
         assert!(
             pa_selected
@@ -1721,7 +1799,7 @@ mod tests {
                 stop_result: Ok(()),
             }))),
         );
-        let err = denied.open_target("").err().unwrap();
+        let err = denied.open_target("", &not_cancelled).err().unwrap();
         assert_eq!(err, PERMISSION_DENIED);
     }
 
@@ -1748,7 +1826,7 @@ mod tests {
         let started = recorder
             .start_with(
                 false,
-                move || {
+                move |_| {
                     Ok(Box::new(ScriptedStream {
                         format: CaptureFormat {
                             sample: Sample::Pcm16,
@@ -1766,7 +1844,7 @@ mod tests {
 
         // Second concurrent start must be rejected with already_active.
         let busy_err = recorder
-            .start_with(false, || Err(FAILED.into()), None)
+            .start_with(false, |_| Err(FAILED.into()), None)
             .err()
             .unwrap();
         assert_eq!(busy_err, BUSY);
@@ -1810,7 +1888,7 @@ mod tests {
         let started = recorder
             .start_with(
                 true,
-                move || {
+                move |_| {
                     Ok(Box::new(ScriptedStream {
                         format: CaptureFormat {
                             sample: Sample::Pcm16,
@@ -1844,7 +1922,7 @@ mod tests {
         let recorder = RecorderCore::with_active_flag(active.clone());
 
         let started = recorder
-            .start_with(false, || Err(PERMISSION_DENIED.into()), None)
+            .start_with(false, |_| Err(PERMISSION_DENIED.into()), None)
             .unwrap();
         assert_eq!(started.await.unwrap().unwrap_err(), PERMISSION_DENIED);
         assert_eq!(recorder.level().unwrap_err(), PERMISSION_DENIED);
@@ -1859,7 +1937,7 @@ mod tests {
         let started = recorder
             .start_with(
                 false,
-                || {
+                |_| {
                     Ok(Box::new(ScriptedStream {
                         format: CaptureFormat {
                             sample: Sample::Pcm16,
@@ -1883,6 +1961,118 @@ mod tests {
             !active.load(Ordering::Acquire),
             "active lease must be released promptly after cancel"
         );
+    }
+
+    #[test]
+    fn pulseaudio_buffer_holes_preserve_s16le_byte_phase() {
+        // Case A: odd data (1 byte) + even hole (2 bytes) + remaining odd byte + aligned samples.
+        // Without preserving the odd hole remainder, subsequent samples would be byte-swapped.
+        let mut pcm = Pcm::new(Sample::Pcm16, 1, 16_000);
+        let mut pending: Option<u8> = None;
+        let mut scratch = Vec::new();
+        let target: i16 = 0x1234;
+        let [lo, hi] = target.to_le_bytes();
+
+        // 1 stray byte -> carried in pending
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, Some(&[lo]), 1)
+                .is_none()
+        );
+        assert_eq!(pending, Some(lo));
+
+        // 2-byte hole: carry(1) + hole(2) = 3 bytes -> 1 silence frame + 1 pending silence byte (0)
+        assert!(consume_pa_s16le_fragment(&mut pcm, &mut pending, &mut scratch, None, 2).is_some());
+        assert_eq!(pending, Some(0));
+        assert_eq!(pcm.samples_since(0), &[0]);
+
+        // 1 stray byte completing the odd hole frame + 2 aligned samples [0x1234, 0x1234]
+        let payload = [0x00, lo, hi, lo, hi];
+        assert!(
+            consume_pa_s16le_fragment(
+                &mut pcm,
+                &mut pending,
+                &mut scratch,
+                Some(&payload),
+                payload.len()
+            )
+            .is_some()
+        );
+        assert_eq!(pending, None);
+        assert_eq!(pcm.samples_since(0), &[0, 0, target, target]);
+
+        // Case B: aligned stream + 1-byte odd hole + 1-byte odd tail + aligned sample.
+        let mut pcm2 = Pcm::new(Sample::Pcm16, 1, 16_000);
+        let mut pending2: Option<u8> = None;
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, Some(&[lo, hi]), 2)
+                .is_some()
+        );
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, None, 1).is_none()
+        );
+        assert_eq!(pending2, Some(0));
+        let recovery = [0x00, lo, hi];
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm2, &mut pending2, &mut scratch, Some(&recovery), 3)
+                .is_some()
+        );
+        assert_eq!(pending2, None);
+        assert_eq!(pcm2.samples_since(0), &[target, 0, target]);
+
+        // Case C: 1-byte odd data + 1-byte odd hole -> cancels out cleanly to 1 silence frame.
+        let mut pcm3 = Pcm::new(Sample::Pcm16, 1, 16_000);
+        let mut pending3: Option<u8> = None;
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, Some(&[lo]), 1)
+                .is_none()
+        );
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, None, 1).is_some()
+        );
+        assert_eq!(pending3, None);
+        assert!(
+            consume_pa_s16le_fragment(&mut pcm3, &mut pending3, &mut scratch, Some(&[lo, hi]), 2)
+                .is_some()
+        );
+        assert_eq!(pcm3.samples_since(0), &[0, target]);
+    }
+
+    #[tokio::test]
+    async fn recorder_core_cancels_promptly_while_opening_stream() {
+        let active = Arc::new(AtomicBool::new(false));
+        let recorder = RecorderCore::with_active_flag(active.clone());
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+
+        let started = recorder
+            .start_with(
+                false,
+                move |cancelled| {
+                    let _ = entered_tx.send(());
+                    while !cancelled.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(CaptureError::Cancelled.into_message(false))
+                },
+                None,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        recorder.cancel();
+
+        // Worker must exit promptly and release active lease without waiting for a multi-second timeout.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while active.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !active.load(Ordering::Acquire),
+            "cancel during open_stream must release lease promptly"
+        );
+        assert!(started.await.is_err());
     }
 
     #[cfg(unix)]

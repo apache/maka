@@ -1796,6 +1796,7 @@ mod tests {
     async fn linux_recorder_streams_pcm_into_local_whisper_pipeline_and_saves_wav() {
         struct BurstStream {
             remaining: usize,
+            drained: Option<tokio::sync::oneshot::Sender<()>>,
         }
         impl linux::AudioStream for BurstStream {
             fn format(&self) -> linux::CaptureFormat {
@@ -1810,6 +1811,9 @@ mod tests {
                 pcm: &mut pcm::Pcm,
             ) -> Result<Option<f64>, linux::CaptureError> {
                 if self.remaining == 0 {
+                    if let Some(tx) = self.drained.take() {
+                        let _ = tx.send(());
+                    }
                     return Ok(None);
                 }
                 let frames = self.remaining.min(1600);
@@ -1860,11 +1864,17 @@ mod tests {
             dropped.clone(),
         ));
 
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
         let recorder = linux::RecorderCore::with_active_flag(Arc::new(AtomicBool::new(false)));
         let started = recorder
             .start_with(
                 false,
-                || Ok(Box::new(BurstStream { remaining: 6400 })),
+                move |_| {
+                    Ok(Box::new(BurstStream {
+                        remaining: 6400,
+                        drained: Some(drained_tx),
+                    }))
+                },
                 Some(linux::PcmSink {
                     tx: pcm_tx,
                     dropped: dropped.clone(),
@@ -1873,8 +1883,10 @@ mod tests {
             .unwrap();
         started.await.unwrap().unwrap();
 
-        // Wait briefly for the worker thread to read all 6400 frames (4 chunks).
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(2), drained_rx)
+            .await
+            .unwrap()
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let wav_path = dir.path().join("speech.wav");
         assert!(recorder.finish(&wav_path).unwrap());
