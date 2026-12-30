@@ -162,6 +162,8 @@ test('session title summaries recognize system wrappers and bound long titles', 
   assert.equal(sessionTitleSummary('a'.repeat(78) + ' 【', labels), 'a'.repeat(78));
   assert.equal(sessionTitleSummary('a'.repeat(78) + '👩🏽x', labels), 'a'.repeat(78) + '…');
   assert.equal(sessionTitleSummary('a'.repeat(77) + '👨‍💻x', labels), 'a'.repeat(77) + '…');
+  assert.equal(sessionTitleSummary('a'.repeat(77) + 'क्षz', labels), 'a'.repeat(77) + '…');
+  assert.equal(sessionTitleSummary('a'.repeat(76) + 'क्षzz', labels), 'a'.repeat(76) + 'क्ष…');
   assert.equal(sessionTitleSummary('a'.repeat(50) + ' 【若', labels), 'a'.repeat(50) + ' 【若');
   assert.equal(sessionTitleFull('<skills_instructions> ## Skills ...', labels), 'Skills');
   assert.equal(

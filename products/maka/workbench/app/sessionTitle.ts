@@ -78,16 +78,150 @@ function stripMarkup(text: string): string {
   return text.replace(PROMPT_WRAPPER_TAGS, ' ').replace(/\s+/g, ' ').trim();
 }
 
-const GRAPHEME_CLUSTER =
-  /\p{Regional_Indicator}{2}|.[\p{M}\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200d.[\p{M}\p{Emoji_Modifier}]*)*/gsu;
+type GraphemeSegmenter = {
+  segment(text: string): Iterable<{ segment: string }>;
+};
+
+const REGIONAL_INDICATOR = /\p{Regional_Indicator}/u;
+const LETTER = /\p{L}/u;
+const COMBINING_MARK = /\p{M}/u;
+const EMOJI_MODIFIER = /\p{Emoji_Modifier}/u;
+const EMOJI_TAG = /[\u{E0020}-\u{E007F}]/u;
+// QuickJS lacks Intl.Segmenter; these linkers keep Indic conjuncts together.
+const INDIC_LINKERS = new Set([
+  '\u094d',
+  '\u09cd',
+  '\u0a4d',
+  '\u0acd',
+  '\u0b4d',
+  '\u0bcd',
+  '\u0c4d',
+  '\u0ccd',
+  '\u0d3b',
+  '\u0d3c',
+  '\u0d4d',
+  '\u0dca',
+  '\u0f84',
+  '\u1039',
+  '\u103a',
+  '\u17d2',
+  '\u1a60',
+  '\u1b44',
+  '\u1baa',
+  '\u1bf2',
+  '\u1bf3',
+  '\ua806',
+  '\ua82c',
+  '\ua8c4',
+  '\ua953',
+  '\ua9c0',
+  '\uaaf6',
+  '\uabed',
+  '\u10a3f',
+  '\u11046',
+  '\u11070',
+  '\u1107f',
+  '\u110b9',
+  '\u11133',
+  '\u11134',
+  '\u111c0',
+  '\u11235',
+  '\u112ea',
+  '\u1134d',
+  '\u113ce',
+  '\u11442',
+  '\u11446',
+  '\u114c2',
+  '\u115bf',
+  '\u1163f',
+  '\u116b6',
+  '\u1172b',
+  '\u11839',
+  '\u1193d',
+  '\u1193e',
+  '\u119e0',
+  '\u11a34',
+  '\u11a47',
+  '\u11a99',
+  '\u11c3f',
+  '\u11d44',
+  '\u11d45',
+  '\u11d97',
+  '\u11f41',
+  '\u11f42',
+]);
+let graphemeSegmenter: GraphemeSegmenter | null | undefined;
+
+function fallbackGraphemes(text: string): string[] {
+  const chars = Array.from(text);
+  const clusters: string[] = [];
+  for (let index = 0; index < chars.length; ) {
+    let cluster = chars[index++];
+    if (REGIONAL_INDICATOR.test(cluster)) {
+      if (index < chars.length && REGIONAL_INDICATOR.test(chars[index])) cluster += chars[index++];
+      clusters.push(cluster);
+      continue;
+    }
+    let linked = false;
+    while (index < chars.length) {
+      const next = chars[index];
+      if (next === '\u200d') {
+        cluster += next;
+        index++;
+        if (index < chars.length) cluster += chars[index++];
+        linked = false;
+        continue;
+      }
+      if (
+        next === '\u200c' ||
+        COMBINING_MARK.test(next) ||
+        EMOJI_MODIFIER.test(next) ||
+        EMOJI_TAG.test(next)
+      ) {
+        cluster += next;
+        index++;
+        linked = INDIC_LINKERS.has(next);
+        continue;
+      }
+      if (linked && LETTER.test(next)) {
+        cluster += next;
+        index++;
+        linked = false;
+        continue;
+      }
+      break;
+    }
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
+function graphemeClusters(text: string): string[] {
+  if (graphemeSegmenter === undefined) {
+    const Segmenter = (
+      Intl as unknown as {
+        Segmenter?: new (
+          locales?: string | string[],
+          options?: { granularity: 'grapheme' },
+        ) => GraphemeSegmenter;
+      }
+    ).Segmenter;
+    graphemeSegmenter =
+      typeof Segmenter === 'function'
+        ? new Segmenter(undefined, { granularity: 'grapheme' })
+        : null;
+  }
+  return graphemeSegmenter
+    ? Array.from(graphemeSegmenter.segment(text), (part) => part.segment)
+    : fallbackGraphemes(text);
+}
 
 function truncateSummary(text: string): string {
   if (Array.from(text).length <= SUMMARY_LIMIT) return text;
   const budget = SUMMARY_LIMIT - 1;
   let used = 0;
   let kept = '';
-  for (const match of text.matchAll(GRAPHEME_CLUSTER)) {
-    const cluster = match[0];
+  for (const cluster of graphemeClusters(text)) {
     const length = Array.from(cluster).length;
     if (used + length > budget) break;
     kept += cluster;
