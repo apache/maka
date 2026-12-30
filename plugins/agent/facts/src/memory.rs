@@ -308,15 +308,15 @@ impl MemoryProjection {
     }
 }
 
-/// Retained on RunSpec so historical RunSpec JSON blobs continue to deserialize cleanly.
+/// Persisted on RunSpec. Historical "excluded" records deserialize as Disabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryAdmission {
     #[default]
     Unknown,
     Enabled,
+    #[serde(alias = "excluded")]
     Disabled,
-    Excluded,
 }
 
 impl MemoryAdmission {

@@ -1563,6 +1563,21 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
 }
 
 pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+    c.execute(
+        "UPDATE agent_queue_events AS e
+         SET memory_admission = 'disabled'
+         FROM contents b
+         WHERE e.session = ?1
+           AND b.id = e.body_content_id
+           AND (
+             e.memory_admission = 'excluded'
+             OR (
+               e.memory_admission IS NULL
+               AND maka_content_text(b.payload, b.encoding)->>'$.edit.request.spec.memoryAdmission' = 'excluded'
+             )
+           )",
+        [session],
+    )?;
     replay_queue_events(
         c,
         session,
@@ -1680,10 +1695,8 @@ pub(crate) fn consume(
         original.memory_admission,
         MemoryAdmission::Enabled | MemoryAdmission::Disabled
     ) && (spec.memory_admission == MemoryAdmission::Enabled
-        || (matches!(
-            spec.memory_admission,
-            MemoryAdmission::Disabled | MemoryAdmission::Excluded
-        ) && spec.memory_projection.is_none()));
+        || (spec.memory_admission == MemoryAdmission::Disabled
+            && spec.memory_projection.is_none()));
     if !entry.placement.is_followup()
         || !(same_memory || fresh_memory)
         || !entry.request.matches_run_input(spec.clone())

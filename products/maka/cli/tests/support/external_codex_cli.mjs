@@ -689,6 +689,16 @@ async function acp(id, method, params) {
       await record('history_read', { thread, historyUri, ...readReport });
       return reply(id, { stopReason: 'end_turn' });
     }
+    if (job.label === 'ACP-history-skip-read') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      await record('history_skip_read', {
+        thread,
+        historyUri: match[0],
+      });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (job.label === 'ACP-history-after-confirmed') {
       await record('history_after_confirmed', {
         thread,

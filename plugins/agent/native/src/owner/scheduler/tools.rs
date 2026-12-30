@@ -503,8 +503,6 @@ impl Owner {
                 self.baka.load().await.map_err(reason)?;
             }
             let is_baka = self.settings.baka && self.baka.is(&context.execution.session_id);
-            let private_baka = is_baka
-                && view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled;
             let mut catalog = self.scheduler.load().await?;
             if let Input::List { after } = &input {
                 let catalog_revision = catalog.revision.unwrap_or(0);
@@ -644,7 +642,6 @@ impl Owner {
                                     },
                                     Some(Approval::Execution {
                                         approval: BackgroundGrant::Executor(ExecutorApproval {
-                                            allow_baka_memory: private_baka,
                                             language: view.spec.language,
                                             target,
                                             selection,
@@ -794,12 +791,6 @@ impl Owner {
                                     at,
                                 )
                                 .map_err(reason)?;
-                            if let Some(Approval::Execution {
-                                approval: BackgroundGrant::Executor(grant),
-                            }) = &mut updated.authorization
-                            {
-                                grant.allow_baka_memory &= private_baka;
-                            }
                             if is_discovery {
                                 // Editing an approved discovery plan requires fresh user approval.
                                 updated.authorization = None;

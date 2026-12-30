@@ -60,7 +60,7 @@ pub(super) enum BackgroundGuard<'a> {
 
 /// Captured policy for background execution.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct BackgroundApproval {
     pub(super) target: ScheduledTarget,
     pub(super) model: ModelSelection,
@@ -279,14 +279,8 @@ impl Owner {
         } else {
             QueuePlacement::Followup
         };
-        let memory_source = match &origin {
-            MessageOrigin::BakaWorker { run_id, .. } => *run_id,
-            MessageOrigin::SessionCompletion { .. } => Some(source.run_id),
-            _ => None,
-        };
         self.prepare_notification_checked(
             &source.session_id,
-            memory_source,
             route,
             identity,
             render,
@@ -311,7 +305,6 @@ impl Owner {
     ) -> Result<NotificationAdmission, String> {
         self.prepare_notification_inner(
             &source.session_id,
-            Some(wake.run),
             route,
             identity,
             render,
@@ -332,7 +325,6 @@ impl Owner {
     pub(super) async fn prepare_notification_checked(
         &self,
         session_id: &str,
-        memory_source: Option<RunId>,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
@@ -345,7 +337,6 @@ impl Owner {
         match self
             .prepare_notification_inner(
                 session_id,
-                memory_source,
                 route,
                 identity,
                 render,
@@ -369,7 +360,6 @@ impl Owner {
     pub(super) async fn prepare_notification_inner(
         &self,
         session_id: &str,
-        memory_source: Option<RunId>,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
@@ -398,15 +388,7 @@ impl Owner {
         {
             return Ok(NotificationAdmission::Deferred);
         }
-        let pins = if let Some(run) = memory_source
-            && self.is_baka_memory_session(session_id)
-            && matches!(route.backend, NotificationBackend::Executor { .. })
-            && !self.has_isolated_origin(run, Some(session_id)).await?
-        {
-            PinCapture::BakaWake
-        } else {
-            PinCapture::Excluded
-        };
+        let pins = PinCapture::Queued;
         // A current native scope owns preparation. The stored route only selects data;
         // current Session/workspace gates and the issuer determine actual authority.
         let native = self
