@@ -3935,11 +3935,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       const base =
                                         isRemote() && entry()?.root
                                           ? tr('{title} on {computer}', {
-                                              title: rowTitle(),
+                                              title: rowFullTitle(),
                                               computer: entry()!.root!.name,
                                             })
                                           : tr('Open conversation {title}', {
-                                              title: rowTitle(),
+                                              title: rowFullTitle(),
                                             });
                                       if (kind() === 'blocked')
                                         return `${base} · ${sessionStatusCaption.waiting}`;
@@ -4206,7 +4206,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     trigger={
                                       <Button
                                         accessibilityLabel={tr('Actions for {title}', {
-                                          title: rowTitle(),
+                                          title: rowFullTitle(),
                                         })}
                                         disabled={!session()}
                                         style={[

@@ -27,7 +27,7 @@ const labels = {
   context: 'Context',
   instructions: 'Instructions',
   skills: 'Skills',
-  systemPrompt: 'System prompt',
+  forkPrefix: 'Fork · ',
 };
 
 test('session title summaries strip prompt-template suffixes and markup', () => {
@@ -98,6 +98,15 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
 test('session title summaries recognize system wrappers and bound long titles', () => {
   assert.equal(sessionTitleSummary('<skills_instructions> ## Skills ...', labels), 'Skills');
   assert.equal(sessionTitleSummary('<environment_context> repo', labels), 'Context');
+  assert.equal(sessionTitleSummary('Fork · <environment_context> repo', labels), 'Fork · Context');
+  assert.equal(
+    sessionTitleSummary('Fork · <skills_instructions> ## Skills ...', labels),
+    'Fork · Skills',
+  );
+  assert.equal(
+    sessionTitleFull('Fork · <command-name>/clear</command-name>', labels),
+    'Fork · /clear',
+  );
   assert.equal(
     sessionTitleSummary(
       '<command-name>/clear</command-name> <command-message>clear</command-message>',

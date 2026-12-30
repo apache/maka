@@ -939,13 +939,13 @@ export function RecallSearch(props: {
                                 accessibilityLabel={
                                   result().kind === 'passage'
                                     ? tr('Open matching passage in {title}', {
-                                        title: title(),
+                                        title: fullTitle(),
                                       })
                                     : kind() === 'agent'
                                       ? tr('Open conversation {title}', {
-                                          title: title(),
+                                          title: fullTitle(),
                                         })
-                                      : tr('Open {name}', { name: title() })
+                                      : tr('Open {name}', { name: fullTitle() })
                                 }
                                 tooltip={textTooltip(() => fullTitle())}
                                 onPress={inputAction(choose, {

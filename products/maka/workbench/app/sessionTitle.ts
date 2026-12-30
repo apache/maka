@@ -23,7 +23,7 @@ export type SessionTitleLabels = {
   context: string;
   instructions: string;
   skills: string;
-  systemPrompt: string;
+  forkPrefix: string;
 };
 
 const ZERO_WIDTH = /[\u200b\u2060-\u2064\ufeff]/g;
@@ -233,6 +233,13 @@ function truncateSummary(text: string): string {
 function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
   const normalized = normalizeRaw(raw);
   if (!normalized) return labels.untitled;
+  const forkPrefix = labels.forkPrefix;
+  if (forkPrefix && normalized.startsWith(forkPrefix)) {
+    const rest = normalized.slice(forkPrefix.length);
+    if (!rest.trim()) return labels.untitled;
+    const cleaned = cleanSessionTitle(rest, labels);
+    return cleaned === labels.untitled ? cleaned : `${forkPrefix}${cleaned}`;
+  }
   const command = /^<command-name>\s*([^<]*?)\s*<\/command-name>/i.exec(normalized);
   const partialCommand = /^<command-name>\s*([^<]*)$/i.exec(normalized);
   if (command || partialCommand)

@@ -269,7 +269,7 @@ export function SessionTree(props: {
                           </Text>
                           <Button
                             accessibilityLabel={tr('Refresh children of {name}', {
-                              name: summaryTitle(parent()),
+                              name: fullTitle(parent()),
                             })}
                             disabled={!interactive()}
                             onPress={inputAction(() => load(parent().id, true), null)}
@@ -295,7 +295,7 @@ export function SessionTree(props: {
                           >
                             <Button
                               accessibilityLabel={tr('Load more children of {name}', {
-                                name: summaryTitle(parent()),
+                                name: fullTitle(parent()),
                               })}
                               disabled={!interactive()}
                               onPress={inputAction(() => load(parent().id), null)}
@@ -379,7 +379,7 @@ export function SessionTree(props: {
                           <View
                             role="treeitem"
                             accessibilityLevel={row().depth + 1}
-                            accessibilityLabel={summaryTitle(session())}
+                            accessibilityLabel={fullTitle(session())}
                             accessibilityState={{
                               expanded: leaf() ? undefined : expanded().has(session().id),
                             }}
@@ -396,7 +396,7 @@ export function SessionTree(props: {
                                   expanded().has(session().id)
                                     ? 'Collapse {name}'
                                     : 'Expand {name}',
-                                  { name: summaryTitle(session()) },
+                                  { name: fullTitle(session()) },
                                 )}
                                 disabled={!interactive() || !present()}
                                 onPress={inputAction(toggle, session().id)}
@@ -419,7 +419,7 @@ export function SessionTree(props: {
                             <Button
                               role="link"
                               accessibilityLabel={tr('Open {name}', {
-                                name: summaryTitle(session()),
+                                name: fullTitle(session()),
                               })}
                               tooltip={textTooltip(() => fullTitle(session()))}
                               disabled={!interactive() || !present()}
@@ -461,7 +461,7 @@ export function SessionTree(props: {
                               trigger={
                                 <Button
                                   accessibilityLabel={tr('Actions for {title}', {
-                                    title: summaryTitle(session()),
+                                    title: fullTitle(session()),
                                   })}
                                   tooltip={textTooltip(() => tr('Conversation actions'))}
                                   disabled={!interactive() || !present()}

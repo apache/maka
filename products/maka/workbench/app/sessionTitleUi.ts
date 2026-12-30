@@ -27,6 +27,6 @@ export function sessionTitleLabels(): SessionTitleLabels {
     context: tr('Context'),
     instructions: tr('Instructions'),
     skills: tr('Skills'),
-    systemPrompt: tr('System prompt'),
+    forkPrefix: tr('Fork · {title}', { title: '' }),
   };
 }
