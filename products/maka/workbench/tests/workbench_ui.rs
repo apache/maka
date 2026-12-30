@@ -36,6 +36,8 @@ mod composer_paste;
 mod composer_selection;
 #[path = "workbench_ui/composer_todo_bar.rs"]
 mod composer_todo_bar;
+#[path = "workbench_ui/cross_root_message_row.rs"]
+mod cross_root_message_row;
 #[path = "workbench_ui/csv_table_viewer.rs"]
 mod csv_table_viewer;
 #[path = "workbench_ui/desktop_restart_menus.rs"]
@@ -74,6 +76,8 @@ mod pdf_viewer;
 mod permission_settings_copy_path;
 #[path = "workbench_ui/plugin_hot_swap.rs"]
 mod plugin_hot_swap;
+#[path = "workbench_ui/project_mcp_consent.rs"]
+mod project_mcp_consent;
 #[path = "workbench_ui/prompt_dialogs.rs"]
 mod prompt_dialogs;
 #[path = "workbench_ui/quick_launcher_split_layout.rs"]
@@ -96,6 +100,8 @@ mod room_plugin_surface;
 mod room_space_escape;
 #[path = "workbench_ui/room_switch_perf.rs"]
 mod room_switch_perf;
+#[path = "workbench_ui/runtime_snapshot_tool_cards.rs"]
+mod runtime_snapshot_tool_cards;
 #[path = "workbench_ui/session_inspector_changes.rs"]
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]

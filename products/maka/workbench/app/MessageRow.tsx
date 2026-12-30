@@ -435,8 +435,9 @@ export function MessageRow(props: {
       : null;
   };
   const ActivityMessageRow = () => {
-    const remoteLabel = (rootId: string, id: string) =>
-      id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
+    const rootName = (rootId: string) => senders?.rootName?.(rootId) ?? roomRootLabel([], rootId);
+    const remoteLabel = (rootId: string, id: string) => id + ' · ' + rootName(rootId);
+    const shortRemoteSession = (id: string) => (id.length > 16 ? `…${id.slice(-8)}` : id);
     const title = () => {
       const task = scheduled();
       if (task)
@@ -446,6 +447,13 @@ export function MessageRow(props: {
       const rawOrigin = row().origin;
       if (rawOrigin?.kind === 'work_facts_delta') return tr('Task update');
       if (rawOrigin?.kind === 'room_space') return `${tr('Room spaces')} · ${rawOrigin.spaceId}`;
+      if (rawOrigin?.kind === 'cross_root') {
+        const root = rootName(rawOrigin.rootId);
+        const label = rawOrigin.sessionId
+          ? `${root} · ${shortRemoteSession(rawOrigin.sessionId)}`
+          : root;
+        return tr('From {title}', { title: label });
+      }
       if (rawOrigin?.kind === 'room') {
         const roomName = rawOrigin.rootId
           ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
@@ -473,6 +481,15 @@ export function MessageRow(props: {
         });
       }
       return senderLabel(sender()!, senders);
+    };
+    const tooltip = () => {
+      const rawOrigin = row().origin;
+      if (rawOrigin?.kind === 'cross_root' && rawOrigin.sessionId) {
+        return tr('From {title}', {
+          title: `${rootName(rawOrigin.rootId)} · ${rawOrigin.sessionId}`,
+        });
+      }
+      return title();
     };
     const preview = computed(() => {
       const value = row();
@@ -519,7 +536,7 @@ export function MessageRow(props: {
       <View style={{ width: '100%', minWidth: 0 }}>
         <Disclosure
           label={preview() ? `${title()} · ${preview()}` : title()}
-          tooltip={title()}
+          tooltip={tooltip()}
           icon={scheduled() || row().origin?.kind === 'work_facts_delta' ? 'activity' : 'split'}
           open={expanded()}
           terminalInset={controlStyle().paddingHorizontal}
@@ -559,7 +576,7 @@ export function MessageRow(props: {
                   ...captionTextStyle,
                   minWidth: 0,
                   maxWidth: preview() ? '48%' : undefined,
-                  flexShrink: 1,
+                  flexShrink: preview() ? 0 : 1,
                   color: expanded() ? C.text : C.secondary,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -594,7 +611,7 @@ export function MessageRow(props: {
               when={original()}
               else={
                 <If
-                  when={sender()}
+                  when={sender() || row().origin?.kind === 'cross_root'}
                   else={
                     <Text style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}>
                       <SourceText row={row} sourceId={sourceId()} />
@@ -608,7 +625,7 @@ export function MessageRow(props: {
               <FullAgentMessage
                 original={original()!}
                 sourceId={sourceId()}
-                render={sender() ? agentMarkdown : undefined}
+                render={sender() || row().origin?.kind === 'cross_root' ? agentMarkdown : undefined}
               />
             </If>
             <If when={(row().attachments?.length ?? 0) > 0}>

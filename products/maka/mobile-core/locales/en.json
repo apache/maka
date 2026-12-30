@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Approve workspace connections, then retry this message.",
   "Switch to {name}": "Switch to {name}",
   "Enter fullscreen": "Enter fullscreen",
   "Exit fullscreen": "Exit fullscreen",
@@ -1263,6 +1264,7 @@
   "Could not display this interface.": "Could not display this interface.",
   "Rendering interface…": "Rendering interface…",
   "Scheduled": "Scheduled",
+  "Check runtime snapshot": "Check runtime snapshot",
   "Active": "Active",
   "After completion": "After completion",
   "Automation changed. Reopen it to edit the latest version.": "This automation changed. Reopen it to edit the latest version.",

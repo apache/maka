@@ -56,6 +56,7 @@ const actions = new Map<string, MessageKey>([
   ['SessionList', 'Find conversations'],
   ['SessionRead', 'Inspect conversation'],
   ['SessionCreate', 'Create conversation'],
+  ['GetRuntimeSnapshot', 'Check runtime snapshot'],
   ['GroupWork', 'Group tasks'],
   ['SessionSend', 'Send message to agent'],
   ['SessionStop', 'Stop conversation run'],

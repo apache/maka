@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "请先批准工作区连接，再重试这条消息。",
   "Switch to {name}": "切换到 {name}",
   "Enter fullscreen": "全屏",
   "Exit fullscreen": "退出全屏",
@@ -1263,6 +1264,7 @@
   "Could not display this interface.": "界面暂时无法显示。",
   "Rendering interface…": "正在生成界面…",
   "Scheduled": "定时消息",
+  "Check runtime snapshot": "查看运行态快照",
   "Active": "活动",
   "After completion": "完成后计时",
   "Automation changed. Reopen it to edit the latest version.": "这条自动化已更新。请重新打开后编辑。",

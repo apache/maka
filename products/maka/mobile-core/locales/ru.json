@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Одобрите подключения рабочей области, затем повторите отправку этого сообщения.",
   "Switch to {name}": "Переключиться на {name}",
   "Enter fullscreen": "На весь экран",
   "Exit fullscreen": "Выйти из полноэкранного режима",
@@ -1263,6 +1264,7 @@
   "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
   "Rendering interface…": "Отрисовка интерфейса…",
   "Scheduled": "Запланировано",
+  "Check runtime snapshot": "Проверить снимок состояния",
   "Active": "Активно",
   "After completion": "После завершения",
   "Automation changed. Reopen it to edit the latest version.": "Эта автоматизация изменилась. Откройте её заново, чтобы редактировать актуальную версию.",

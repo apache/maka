@@ -1307,6 +1307,7 @@ fn format_send_rejection(reason: &SendRejection) -> &'static str {
     match reason {
         SendRejection::ModelUnavailable => "model unavailable",
         SendRejection::WorkspaceUnavailable => "workspace unavailable",
+        SendRejection::McpTrustRequired => "workspace MCP approval required",
         SendRejection::SkillsUnavailable => "skills unavailable",
         SendRejection::TurnStopped => "turn stopped",
         SendRejection::OriginalOperationUnsettled => "original operation unsettled",

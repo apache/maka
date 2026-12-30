@@ -117,6 +117,15 @@ function Fixture() {
             }));
           return { packages };
         }
+        if (method === 'roomCore') {
+          reads.update((n) => n + 1);
+          const spaces = ['chat', 'poker', 'arena'].map((id) => ({
+            id,
+            package: `maka.room.${id}`,
+            entry: 'main',
+          }));
+          return { layout: { primary, spaces, bindings: [] }, actors: [] };
+        }
         if (method === 'roomState') return { topic: '', members: [], pinned: [] };
         if (method === 'resolveFileLink') {
           status.set('Resolved from ' + input.sessionId);
@@ -165,18 +174,6 @@ function Fixture() {
           return { kind: 'projects', revision: '1', projects: [], next: null };
         if (method === 'connections') return { connections: [{}], next: null };
         throw new Error(`Unexpected query ${method}`);
-      },
-      async control(method: string) {
-        if (method !== 'roomManage') throw new Error(`Unexpected control ${method}`);
-        reads.update((n) => n + 1);
-        const spaces = ['chat', 'poker', 'arena'].map((id) => ({
-          id,
-          package: `maka.room.${id}`,
-          entry: 'main',
-        }));
-        const value = { kind: 'core', core: { layout: { primary, spaces, bindings: [] } } };
-        const outcome = { kind: 'returned', result: { kind: 'success', value } };
-        return { operationId: 'read', reply: { receipt: { kind: 'recorded', outcome } } };
       },
       async subscribe(
         _endpoint: string,

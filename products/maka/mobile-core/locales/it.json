@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Approva le connessioni del workspace, quindi riprova questo messaggio.",
   "Switch to {name}": "Passa a {name}",
   "Enter fullscreen": "Schermo intero",
   "Exit fullscreen": "Esci da schermo intero",
@@ -1263,6 +1264,7 @@
   "Could not display this interface.": "Impossibile visualizzare questa interfaccia.",
   "Rendering interface…": "Rendering interfaccia…",
   "Scheduled": "Pianificato",
+  "Check runtime snapshot": "Controlla stato di esecuzione",
   "Active": "Attivo",
   "After completion": "Dopo il completamento",
   "Automation changed. Reopen it to edit the latest version.": "Questa automazione è cambiata. Riaprila per modificare la versione più recente.",
