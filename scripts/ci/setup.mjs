@@ -35,14 +35,22 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { rustTarget } from '../rust/build-cli.mjs';
 import { command } from './command.mjs';
 import { manifests } from './suites.mjs';
 
+export const FORGE_RELEASE_VERSION = 'v0.2.4';
+export const FORGE_STORE_MAX_SIZE = '2G';
 const hash = (input) => createHash('sha256').update(input).digest('hex');
+export function forgeHomeDir(env = process.env) {
+  const configured = env.MAKA_FORGE_HOME || env.FORGE_HOME;
+  if (configured) return resolve(configured);
+  return join(env.HOME || env.USERPROFILE || homedir(), '.forge');
+}
 const cargoHome = () => process.env.CARGO_HOME || join(homedir(), '.cargo');
 const role = process.env.MAKA_CI_ROLE;
 const cacheRole = process.env.MAKA_CI_CACHE_ROLE || role;
@@ -175,19 +183,31 @@ function toolRelease(spec, platform = process.platform, arch = process.arch) {
   throw new Error(`Unsupported CI tool: ${spec}`);
 }
 
-async function installForge() {
+export async function installForge({
+  ci = true,
+  targets = process.env.RUST_TARGETS,
+  home = forgeHomeDir(),
+} = {}) {
   const suffix = `-${rustTarget()}.tar.gz`;
   const { asset, bytes } = await downloadReleaseAsset(
-    '/repos/0xtlt/forge/releases/latest',
+    `/repos/0xtlt/forge/releases/tags/${FORGE_RELEASE_VERSION}`,
     (entry) => entry.name.endsWith(suffix),
   );
-  const home = mkdtempSync(join(tmpdir(), 'maka-forge-'));
-  console.log(`Installing ${asset.name}`);
-  writeFileSync(join(home, asset.name), bytes);
-  await command('tar', ['-xzf', asset.name], { cwd: home });
+  mkdirSync(home, { recursive: true });
+  const archivePath = join(home, asset.name);
+  console.log(`Installing ${asset.name} into ${home}`);
+  writeFileSync(archivePath, bytes);
+  try {
+    await command('tar', ['-xzf', asset.name], { cwd: home });
+  } finally {
+    rmSync(archivePath, { force: true });
+  }
   const { rustc_toolchain: toolchain, version } = JSON.parse(
     readFileSync(join(home, 'manifest.json'), 'utf8'),
   );
+  if (version !== FORGE_RELEASE_VERSION) {
+    throw new Error(`Forge ${FORGE_RELEASE_VERSION} manifest reports version ${version}`);
+  }
   await command('rustup', [
     'toolchain',
     'install',
@@ -197,31 +217,48 @@ async function installForge() {
     '--no-self-update',
     '--component',
     'llvm-tools,rustfmt,clippy',
-    ...(process.env.RUST_TARGETS ? ['--target', process.env.RUST_TARGETS] : []),
+    ...(targets ? ['--target', targets] : []),
   ]);
   const cargo = await command('rustup', ['which', '--toolchain', toolchain, 'cargo'], {
     capture: true,
   });
   const bin = join(home, 'bin');
   const ext = process.platform === 'win32' ? '.exe' : '';
-  linkSync(join(bin, `forge${ext}`), join(bin, `cargo${ext}`));
-  appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
-  appendFileSync(
-    process.env.GITHUB_ENV,
-    [
-      `RUSTUP_TOOLCHAIN=${toolchain}`,
-      `FORGE_HOME=${home}`,
-      `FORGE_CARGO=${cargo.trim()}`,
-      `MAKA_CI_FORGE_VERSION=${version}`,
-      'FORGE_NO_LLVM_FALLBACK=1',
-      // Parallel rustc queries overflow monty's strum FromRepr discriminant chain.
-      'FORGE_THREADS=1',
-      ...(process.platform === 'win32' || (process.env.RUST_TARGETS ?? '').includes('-windows-')
-        ? ['FORGE_EXPERIMENTAL_WINDOWS=1']
-        : []),
-      '',
-    ].join('\n'),
-  );
+  const cargoLink = join(bin, `cargo${ext}`);
+  rmSync(cargoLink, { force: true });
+  linkSync(join(bin, `forge${ext}`), cargoLink);
+  mkdirSync(join(home, 'store'), { recursive: true });
+  mkdirSync(join(home, 'native-cache'), { recursive: true });
+  if (ci) {
+    if (!process.env.GITHUB_PATH || !process.env.GITHUB_ENV) {
+      throw new Error('Forge CI install requires GITHUB_PATH and GITHUB_ENV');
+    }
+    appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
+    appendFileSync(
+      process.env.GITHUB_ENV,
+      [
+        `RUSTUP_TOOLCHAIN=${toolchain}`,
+        `FORGE_HOME=${home}`,
+        `FORGE_CARGO=${cargo.trim()}`,
+        `MAKA_CI_FORGE_VERSION=${version}`,
+        'FORGE_NO_LLVM_FALLBACK=1',
+        // Parallel rustc queries overflow monty's strum FromRepr discriminant chain.
+        'FORGE_THREADS=1',
+        ...(process.platform === 'win32' || (targets ?? '').includes('-windows-')
+          ? ['FORGE_EXPERIMENTAL_WINDOWS=1']
+          : []),
+        '',
+      ].join('\n'),
+    );
+  }
+  return {
+    home,
+    bin,
+    cargo: cargo.trim(),
+    forge: join(bin, `forge${ext}`),
+    toolchain,
+    version,
+  };
 }
 
 async function installTool(spec) {
@@ -391,6 +428,18 @@ async function cleanPackages(manifest, packages) {
 async function main(action) {
   if (action === 'forge') {
     await installForge();
+  } else if (action === 'forge-gc') {
+    const home = forgeHomeDir();
+    if (!existsSync(join(home, 'store'))) return;
+    const forge = join(home, 'bin', process.platform === 'win32' ? 'forge.exe' : 'forge');
+    await command(existsSync(forge) ? forge : 'forge', [
+      'store',
+      'gc',
+      '--max-size',
+      FORGE_STORE_MAX_SIZE,
+      '--lock-timeout',
+      '60',
+    ]);
   } else if (action === 'tool-list') {
     output({ tools: tools.join(' ') });
   } else if (action === 'tools') {
@@ -432,12 +481,16 @@ async function main(action) {
       ]),
     );
     const compiled = `rust-deps-${process.env.RUNNER_OS}-${process.env.RUNNER_ARCH}-${hash(compiler)}-${cacheRole}-${configuration}`;
+    const forgeStore = `forge-store-${process.env.RUNNER_OS}-${process.env.RUNNER_ARCH}-${process.env.MAKA_CI_FORGE_VERSION || 'llvm'}-${hash(compiler)}`;
     output({
       compiled: `${compiled}-${thirdPartyTree}-${lock}-${hash(readFileSync(new URL(import.meta.url)))}`,
       compiled_prefix: `${compiled}-`,
       downloads: `cargo-sources-${workspace}-${lock}`,
       downloads_prefix: `cargo-sources-${workspace}-`,
       downloads_writer: role === 'root' || role === 'nsh' || role === 'termina',
+      forge_store: forgeStore,
+      forge_store_prefix: `${forgeStore}-`,
+      forge_writer: role === 'root' || role === 'native-macos' || role === 'native-windows',
     });
   } else if (action === 'stamp-third-party') {
     const fixed = new Date('2020-01-01T00:00:00Z');
@@ -553,7 +606,9 @@ async function main(action) {
   }
 }
 
-main(process.argv[2]).catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv[2]).catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

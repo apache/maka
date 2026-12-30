@@ -30,6 +30,16 @@
 - **Windows** — 需要 Visual Studio Build Tools（MSVC）、Git for Windows（`sh` 加入 `PATH`）以及 LLVM（支持 `wasm32` 目标的 `clang` 加入 `PATH` 并提供 `libclang`，如 `LIBCLANG_PATH=C:\Program Files\LLVM\bin`，用于 `maka-server-web` 构建内嵌 NSH Web 资源与 `bindgen`）。
 - **V8 缓存** — Release 构建按 [`v8-prebuilts.json`](v8-prebuilts.json) 下载关闭了 LGPL glibc 数学库的预编译 V8 静态库并缓存至 `target/v8`（或 `$CARGO_TARGET_DIR/v8`），校验 SHA-256 摘要后复用；若未命中锁定配置则会回退到耗时的 V8 源码编译（需 Python、Git 与 Clang/libclang 19+）。
 
+## 本地加速与磁盘占用
+
+运行一次 `just setup-forge`，把固定版本的 Forge 后端安装到 `~/.forge`。`just build-forge` 与 `just run-forge` 会设置 `MAKA_USE_FORGE=1`，用 Forge 执行同样的 Cargo 命令，并从 `~/.forge/store` 的内容寻址缓存复用编译结果。同一台机器上的多个 checkout / worktree 通过写时复制共享该缓存，不再各自保留完整 target 产物；普通 `cargo` 与 Forge 不能共用同一个 `target/` 目录（可用 `FORGE_HOME` 指定其他缓存位置，或不设置 `MAKA_USE_FORGE` 继续使用普通 Cargo）。
+
+磁盘紧张时限制缓存：
+
+```sh
+~/.forge/bin/forge store gc --max-size 2G
+```
+
 ## 依赖与许可证清单
 
 增删改 Cargo 依赖或前端打包依赖后，重新生成并校验许可证与 Notice 清单：
@@ -53,7 +63,7 @@ node scripts/ci.mjs plan --base origin/main
 node scripts/ci.mjs run bridge
 ```
 
-PR 仅运行轻量 `test` 门禁（`node scripts/ci.mjs check pr`）；合入 `main` 后按 Cargo 反向依赖图与声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）执行全量 root 验证，并由每日定时任务跑全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。
+PR 仅运行轻量 `test` 门禁（`node scripts/ci.mjs check pr`）；合入 `main` 后按 Cargo 反向依赖图与声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）执行全量 root 验证，并由每日定时任务跑全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。CI 改为发布共享 Forge store（`~/.forge/store` 与 `native-cache`，保存前裁剪到 2 GB），而不是完整 `target/` 缓存；仅受信任的 push 由生产者 worker 发布。
 
 ## 性能基准测试
 

@@ -18,13 +18,46 @@
  */
 
 import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
-export async function cargoBuild(args, { cwd, env, command = 'cargo' }) {
-  const child = spawn(command, [...args, '--message-format=json'], {
+export function resolveCargo(env = process.env, platform = process.platform) {
+  if (
+    !['1', 'true', 'yes', 'on'].includes(
+      String(env.MAKA_USE_FORGE ?? '')
+        .trim()
+        .toLowerCase(),
+    )
+  ) {
+    return { command: 'cargo', env };
+  }
+  const home =
+    env.MAKA_FORGE_HOME ||
+    env.FORGE_HOME ||
+    join(env.HOME || env.USERPROFILE || homedir(), '.forge');
+  const forge = join(home, 'bin', platform === 'win32' ? 'forge.exe' : 'forge');
+  if (!existsSync(forge)) {
+    throw new Error(`MAKA_USE_FORGE requires Forge at ${forge}; run: just setup-forge`);
+  }
+  const nextEnv = { ...env };
+  if (!nextEnv.RUSTUP_TOOLCHAIN) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(home, 'manifest.json'), 'utf8'));
+      if (manifest.rustc_toolchain) nextEnv.RUSTUP_TOOLCHAIN = manifest.rustc_toolchain;
+    } catch {
+      // Partial installs without a readable manifest use the active toolchain.
+    }
+  }
+  return { command: forge, env: nextEnv };
+}
+
+export async function cargoBuild(args, { cwd, env = process.env, command } = {}) {
+  const resolved = command ? { command, env } : resolveCargo(env);
+  const child = spawn(resolved.command, [...args, '--message-format=json'], {
     cwd,
-    env,
+    env: resolved.env,
     stdio: ['inherit', 'pipe', 'inherit'],
     windowsHide: true,
   });

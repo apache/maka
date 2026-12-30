@@ -41,6 +41,21 @@ build *args: setup
 setup-dev-signing:
     node scripts/rust/setup-dev-signing.mjs
 
+# Install the pinned Forge backend and shared compiler cache under ~/.forge.
+[group('Development')]
+setup-forge:
+    node scripts/rust/setup-forge.mjs
+
+# Build Maka with Forge (run setup-forge once); shares compiled units across worktrees.
+[group('Development')]
+build-forge *args: setup
+    MAKA_USE_FORGE=1 node scripts/rust/build-cli.mjs "$@"
+
+# Run Maka with Forge (run setup-forge once).
+[group('Development')]
+run-forge *args: setup
+    MAKA_USE_FORGE=1 node scripts/rust/run-cli.mjs "$@"
+
 # Export the selected plugins using the lightweight NSH compiler.
 [group('Development')]
 product *args: setup

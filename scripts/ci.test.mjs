@@ -774,7 +774,7 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
 
   const forgeTar = makeTarGz({
     [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
-    'manifest.json': JSON.stringify({ version: 'v0.2.3', rustc_toolchain: '1.100.1' }),
+    'manifest.json': JSON.stringify({ version: 'v0.2.4', rustc_toolchain: '1.101.0' }),
   });
   let corruptForge = true;
   let corruptNextest = false;
@@ -794,12 +794,12 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       res.writeHead(504).end('Gateway Time-out');
       return;
     }
-    if (req.url === '/repos/0xtlt/forge/releases/latest') {
+    if (req.url === '/repos/0xtlt/forge/releases/tags/v0.2.4') {
       res.end(
         JSON.stringify({
           assets: [
             {
-              name: `forge-v0.2.3-${hostTarget}.tar.gz`,
+              name: `forge-v0.2.4-${hostTarget}.tar.gz`,
               url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
               digest: sha256(forgeTar),
             },
@@ -916,6 +916,10 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       'Forge rejects a corrupt download and exposes the verified binary as Cargo',
       async () => {
         const env = {
+          HOME: workspaceDir,
+          USERPROFILE: workspaceDir,
+          MAKA_FORGE_HOME: '',
+          FORGE_HOME: '',
           TMPDIR: workspaceDir,
           TEMP: workspaceDir,
           TMP: workspaceDir,
@@ -931,11 +935,11 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
           childProcess.spawn = (cmd, args, options) => {
             if (cmd !== 'rustup') return spawn(cmd, args, options);
             if (args[0] === 'toolchain') {
-              assert.deepEqual(args.slice(1, 3), ['install', '1.100.1']);
+              assert.deepEqual(args.slice(1, 3), ['install', '1.101.0']);
               assert.ok(!args.includes('--target'));
               return spawn(process.execPath, ['-e', ''], options);
             }
-            assert.deepEqual(args, ['which', '--toolchain', '1.100.1', 'cargo']);
+            assert.deepEqual(args, ['which', '--toolchain', '1.101.0', 'cargo']);
             return spawn(process.execPath, ['-e', 'console.log("real-cargo")'], options);
           };
           syncBuiltinESMExports();
@@ -951,8 +955,12 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
         corruptForge = false;
         await install();
         const bin = readFileSync(env.GITHUB_PATH, 'utf8').trim();
+        const home = dirname(bin);
         const cargo = join(bin, `cargo${exeSuffix}`);
         const forge = join(bin, `forge${exeSuffix}`);
+        assert.equal(home, join(workspaceDir, '.forge'));
+        assert.ok(existsSync(join(home, 'store')));
+        assert.ok(existsSync(join(home, 'native-cache')));
         assert.equal(readFileSync(cargo, 'utf8'), 'forge-binary-payload');
         assert.equal(
           lstatSync(cargo, { bigint: true }).ino,
@@ -961,10 +969,10 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
         assert.deepEqual(
           new Set(readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n')),
           new Set([
-            'RUSTUP_TOOLCHAIN=1.100.1',
-            `FORGE_HOME=${dirname(bin)}`,
+            'RUSTUP_TOOLCHAIN=1.101.0',
+            `FORGE_HOME=${home}`,
             'FORGE_CARGO=real-cargo',
-            'MAKA_CI_FORGE_VERSION=v0.2.3',
+            'MAKA_CI_FORGE_VERSION=v0.2.4',
             'FORGE_NO_LLVM_FALLBACK=1',
             'FORGE_THREADS=1',
             ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
@@ -1970,10 +1978,16 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
     );
   };
   const llvmKeys = await readOutputs({});
-  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.3' });
+  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.4' });
   assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
   assert.equal(llvmKeys.downloads, forgeKeys.downloads);
   assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
+  assert.match(forgeKeys.forge_store, /^forge-store-Linux-ARM64-v0\.2\.4-[0-9a-f]{64}$/u);
+  assert.equal(forgeKeys.forge_store_prefix, `${forgeKeys.forge_store}-`);
+  assert.match(llvmKeys.forge_store, /^forge-store-Linux-ARM64-llvm-[0-9a-f]{64}$/u);
+  assert.equal(forgeKeys.forge_writer, 'false');
+  const rootKeys = await readOutputs({ MAKA_CI_ROLE: 'root', MAKA_CI_PROFILE: 'dev' });
+  assert.equal(rootKeys.forge_writer, 'true');
 });
 
 test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {
