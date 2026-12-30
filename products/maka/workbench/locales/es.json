@@ -5379,5 +5379,6 @@
   "Save and open": "Guardar y abrir",
   "Note saved, but it could not be opened.": "La nota se guardó, pero no se pudo abrir.",
   "Page not found: {title}": "Página no encontrada: {title}",
-  "Multiple pages match {target}": "Varias páginas coinciden con {target}"
+  "Multiple pages match {target}": "Varias páginas coinciden con {target}",
+  "{count} matches": "{count} coincidencias"
 }

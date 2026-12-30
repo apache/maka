@@ -146,6 +146,62 @@
           "target": "AfterExactClose"
         }
       ]
+    },
+    {
+      "name": "skips fenced code blocks nested inside blockquotes",
+      "markdown": "> ```md\n> [[InQuotedFence]]\n> [x](note://quoted-fence)\n> ```\n> [[AfterQuotedFence]]\n",
+      "expectedLinks": ["AfterQuotedFence"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterQuotedFence"
+        }
+      ]
+    },
+    {
+      "name": "skips 4-space and tab indented code blocks after blank lines while keeping nested list items",
+      "markdown": "Intro\n\n    [[InFourSpaceCode]]\n\t[x](note://in-tab-code)\n\n- list item\n    - [[NestedListLink]]\n\n[[AfterIndented]]\n",
+      "expectedLinks": ["NestedListLink", "AfterIndented"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "NestedListLink"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterIndented"
+        }
+      ]
+    },
+    {
+      "name": "skips multi-line inline code spans within a paragraph while keeping links after blank line or unclosed backticks",
+      "markdown": "Start `code\n[[InMultilineCode]]\n[x](note://in-multiline-code) end` and [[AfterMultilineCode]].\n\nStill `unclosed across\nparagraph\n\n[[AfterBlankLine]]\n",
+      "expectedLinks": ["AfterMultilineCode", "AfterBlankLine"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterMultilineCode"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterBlankLine"
+        }
+      ]
+    },
+    {
+      "name": "strips heading anchors from wikilinks and ignores local-only anchors",
+      "markdown": "See [[projects/roadmap#Q1 Milestones|Q1 Plan]], [[Design Doc#Architecture]], and [[#Local Section]].\n",
+      "expectedLinks": ["projects/roadmap", "Design Doc"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "projects/roadmap"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Design Doc"
+        }
+      ]
     }
   ]
 }

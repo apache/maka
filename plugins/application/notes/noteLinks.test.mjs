@@ -23,6 +23,7 @@ import test from 'node:test';
 import {
   buildWikiSuggestionInsertText,
   computeCollectionBacklinks,
+  createNoteLinkIndex,
   extractAllNoteLinks,
   extractNoteLinks,
   findExternalLinkInSpans,
@@ -33,6 +34,7 @@ import {
   percentDecodeFaultTolerant,
   planCreateNoteFromLinkTarget,
   resolveNoteLink,
+  resolveNoteLinkWithIndex,
   resolvePersonalUriTarget,
   scanDocLinks,
   stableLinkChipKey,
@@ -258,7 +260,7 @@ test('scanDocLinks scans wikilinks, note:// marks, and external links while skip
   );
 });
 
-test('planCreateNoteFromLinkTarget preserves explicitId for valid note:// targets and validates segments', () => {
+test('planCreateNoteFromLinkTarget preserves explicitId, anchors wikilink targets, and rejects invalid note:// or folder paths', () => {
   assert.deepEqual(planCreateNoteFromLinkTarget('note://projects/q2-plan', 'Q2 Plan', 'note-uri'), {
     title: 'Q2 Plan',
     folder: 'projects',
@@ -267,18 +269,35 @@ test('planCreateNoteFromLinkTarget preserves explicitId for valid note:// target
   assert.deepEqual(planCreateNoteFromLinkTarget('projects/new-idea', undefined, 'wikilink'), {
     title: 'new-idea',
     folder: 'projects',
+    explicitId: 'projects/new-idea',
   });
-  assert.deepEqual(planCreateNoteFromLinkTarget('assets/forbidden', 'Forbidden', 'note-uri'), {
-    title: 'Forbidden',
+  assert.deepEqual(
+    planCreateNoteFromLinkTarget('projects/new-idea', 'New Idea Alias', 'wikilink'),
+    {
+      title: 'New Idea Alias',
+      folder: 'projects',
+      explicitId: 'projects/new-idea',
+    },
+  );
+  assert.deepEqual(planCreateNoteFromLinkTarget('roadmap', '路线图', 'wikilink'), {
+    title: '路线图',
+    explicitId: 'roadmap',
   });
+  assert.deepEqual(planCreateNoteFromLinkTarget('What? Why!', 'Short Alias', 'wikilink'), {
+    title: 'What? Why!',
+  });
+  assert.equal(planCreateNoteFromLinkTarget('assets/forbidden', 'Forbidden', 'note-uri'), null);
+  assert.equal(planCreateNoteFromLinkTarget('assets/forbidden', 'Forbidden', 'wikilink'), null);
+  assert.equal(planCreateNoteFromLinkTarget('../escape', 'Escape', 'note-uri'), null);
   assert.equal(planCreateNoteFromLinkTarget('   '), null);
 
-  // P2-2: Multi-byte UTF-8 total id length must enforce the 512-byte Host ceiling (not UTF-16 code units).
+  // Multi-byte UTF-8 total id length must enforce the 512-byte Host ceiling (not UTF-16 code units).
   const seg40Cjk = '中'.repeat(40);
   const over512Bytes = `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`;
-  assert.deepEqual(planCreateNoteFromLinkTarget(`note://${over512Bytes}`, 'Too Long', 'note-uri'), {
-    title: 'Too Long',
-  });
+  assert.equal(
+    planCreateNoteFromLinkTarget(`note://${over512Bytes}`, 'Too Long', 'note-uri'),
+    null,
+  );
 
   const within512Bytes = `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`;
   assert.deepEqual(
@@ -288,6 +307,210 @@ test('planCreateNoteFromLinkTarget preserves explicitId for valid note:// target
       folder: `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`,
       explicitId: within512Bytes,
     },
+  );
+});
+
+test('created notes from planCreateNoteFromLinkTarget resolve back cleanly from the original link', () => {
+  const cases = [
+    { raw: 'projects/new-idea', label: undefined, syntax: 'wikilink' },
+    { raw: 'projects/new-idea', label: 'Display Alias', syntax: 'wikilink' },
+    { raw: 'roadmap', label: '路线图', syntax: 'wikilink' },
+    { raw: 'What? Why!', label: 'Alias', syntax: 'wikilink' },
+    { raw: 'note://projects/spec-v2', label: 'Spec V2', syntax: 'note-uri' },
+  ];
+
+  for (const tc of cases) {
+    const plan = planCreateNoteFromLinkTarget(tc.raw, tc.label, tc.syntax);
+    assert.ok(plan, tc.raw);
+    const createdId = plan.explicitId ?? 'auto-generated-slug';
+    const items = [
+      {
+        key: `personal:${createdId}`,
+        scope: 'personal',
+        title: plan.title,
+        subtitle: plan.folder ?? 'Personal note',
+        personalId: createdId,
+        links: [],
+        linkRefs: [],
+      },
+    ];
+    const resolved = resolveNoteLink(
+      tc.raw,
+      items,
+      tc.syntax === 'note-uri' ? 'note_uri' : 'wikilink',
+    );
+    assert.equal(resolved.kind, 'resolved', tc.raw);
+    assert.equal(resolved.item.personalId, createdId, tc.raw);
+  }
+});
+
+test('scanDocLinks preserves exact ProseMirror positions across empty blocks and merges styled note-uri runs', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      { type: 'paragraph' },
+      { type: 'heading', attrs: { level: 2 } },
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Before ' },
+          { type: 'hardBreak' },
+          { type: 'text', text: '[[target]]' },
+        ],
+      },
+      { type: 'horizontalRule' },
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: [
+              { type: 'tableCell' },
+              {
+                type: 'tableCell',
+                content: [
+                  {
+                    type: 'paragraph',
+                    content: [
+                      {
+                        type: 'text',
+                        text: 'Bold ',
+                        marks: [
+                          { type: 'bold' },
+                          { type: 'link', attrs: { href: 'note://projects/roadmap' } },
+                        ],
+                      },
+                      {
+                        type: 'text',
+                        text: 'Italic',
+                        marks: [
+                          { type: 'italic' },
+                          { type: 'link', attrs: { href: 'note://projects/roadmap' } },
+                        ],
+                      },
+                      { type: 'text', text: ' and ' },
+                      {
+                        type: 'text',
+                        text: 'Ext',
+                        marks: [
+                          { type: 'bold' },
+                          { type: 'link', attrs: { href: 'https://example.com/a' } },
+                        ],
+                      },
+                      {
+                        type: 'text',
+                        text: 'Link',
+                        marks: [{ type: 'link', attrs: { href: 'https://example.com/a' } }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  // Position audit:
+  // 0..2: empty paragraph (nodeSize 2)
+  // 2..4: empty heading (nodeSize 2)
+  // 4: open paragraph -> 5..12 "Before " (7) -> 12..13 hardBreak (1) -> 13..23 "[[target]]" (10) -> 24 close paragraph
+  // 24..25: horizontalRule (nodeSize 1)
+  // 25: open table -> 26: open tableRow -> 27..29: empty tableCell (nodeSize 2) -> 29: open tableCell -> 30: open paragraph
+  // 31..36 "Bold " (5) + 36..42 "Italic" (6) => merged note-uri span 31..42
+  // 42..47 " and " (5)
+  // 47..50 "Ext" (3) + 50..54 "Link" (4) => merged external span 47..54
+  const scanned = scanDocLinks(doc);
+  assert.equal(scanned.noteLinks.length, 2);
+  assert.equal(scanned.noteLinks[0].kind, 'wikilink');
+  assert.equal(scanned.noteLinks[0].from, 13);
+  assert.equal(scanned.noteLinks[0].to, 23);
+
+  assert.equal(scanned.noteLinks[1].kind, 'note-uri');
+  assert.equal(scanned.noteLinks[1].target, 'projects/roadmap');
+  assert.equal(scanned.noteLinks[1].label, 'Bold Italic');
+  assert.equal(scanned.noteLinks[1].from, 31);
+  assert.equal(scanned.noteLinks[1].to, 42);
+
+  assert.equal(scanned.externalLinks.length, 1);
+  assert.equal(scanned.externalLinks[0].href, 'https://example.com/a');
+  assert.equal(scanned.externalLinks[0].label, 'ExtLink');
+  assert.equal(scanned.externalLinks[0].from, 47);
+  assert.equal(scanned.externalLinks[0].to, 54);
+});
+
+test('createNoteLinkIndex matches Host priority and supports workspace-only backlinks filtering', () => {
+  const items = [
+    {
+      key: 'personal:n-1',
+      scope: 'personal',
+      title: 'Roadmap',
+      subtitle: 'Personal note',
+      personalId: 'n-1',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:Roadmap.md',
+      scope: 'workspace',
+      title: 'Roadmap',
+      subtitle: 'Roadmap.md',
+      workspaceLabel: 'Roadmap.md',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'personal:source-p',
+      scope: 'personal',
+      title: 'Personal Source',
+      subtitle: 'Personal note',
+      personalId: 'source-p',
+      links: ['Roadmap'],
+      linkRefs: [{ syntax: 'wikilink', target: 'Roadmap' }],
+    },
+    {
+      key: 'workspace:notes/source-w.md',
+      scope: 'workspace',
+      title: 'Workspace Source',
+      subtitle: 'notes/source-w.md',
+      workspaceLabel: 'notes/source-w.md',
+      links: ['Roadmap#quarter'],
+      linkRefs: [{ syntax: 'wikilink', target: 'Roadmap' }],
+    },
+  ];
+
+  const index = createNoteLinkIndex(items);
+  // Personal title wins over workspace path "Roadmap.md" so UI and Host share one rule.
+  const resolved = resolveNoteLinkWithIndex(index, 'Roadmap', 'wikilink');
+  assert.equal(resolved.kind, 'resolved');
+  assert.equal(resolved.item.key, 'personal:n-1');
+  assert.equal(resolved.matchedBy, 'title');
+
+  // Anchor stripping inside resolver also matches Host.
+  const withAnchor = resolveNoteLinkWithIndex(index, 'Roadmap#quarter', 'wikilink');
+  assert.equal(withAnchor.kind, 'resolved');
+  assert.equal(withAnchor.item.key, 'personal:n-1');
+
+  const workspaceOnly = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'n-1', title: 'Roadmap' },
+    items,
+    { scopeFilter: 'workspace', index },
+  );
+  assert.deepEqual(
+    workspaceOnly.map((item) => item.key),
+    ['workspace:notes/source-w.md'],
+  );
+
+  const all = computeCollectionBacklinks(
+    { scope: 'personal', personalId: 'n-1', title: 'Roadmap' },
+    items,
+    { scopeFilter: 'all', index },
+  );
+  assert.deepEqual(
+    all.map((item) => item.key),
+    ['personal:source-p', 'workspace:notes/source-w.md'],
   );
 });
 

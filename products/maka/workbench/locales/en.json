@@ -5379,5 +5379,6 @@
   "Save and open": "Save and open",
   "Note saved, but it could not be opened.": "Note saved, but it could not be opened.",
   "Page not found: {title}": "Page not found: {title}",
-  "Multiple pages match {target}": "Multiple pages match {target}"
+  "Multiple pages match {target}": "Multiple pages match {target}",
+  "{count} matches": "{count} matches"
 }

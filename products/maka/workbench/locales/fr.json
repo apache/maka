@@ -5379,5 +5379,6 @@
   "Save and open": "Enregistrer et ouvrir",
   "Note saved, but it could not be opened.": "Note enregistrée, mais impossible de l’ouvrir.",
   "Page not found: {title}": "Page introuvable : {title}",
-  "Multiple pages match {target}": "Plusieurs pages correspondent à {target}"
+  "Multiple pages match {target}": "Plusieurs pages correspondent à {target}",
+  "{count} matches": "{count} correspondances"
 }

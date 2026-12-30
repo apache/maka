@@ -5379,5 +5379,6 @@
   "Save and open": "儲存並開啟",
   "Note saved, but it could not be opened.": "筆記已儲存，但暫時無法開啟。",
   "Page not found: {title}": "找不到頁面：{title}",
-  "Multiple pages match {target}": "多個頁面符合 {target}"
+  "Multiple pages match {target}": "多個頁面符合 {target}",
+  "{count} matches": "{count} 個符合"
 }

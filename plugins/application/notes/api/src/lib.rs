@@ -40,6 +40,24 @@ pub fn configuration_schema() -> Value {
     schemars::schema_for!(Configuration).into()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "NoteLinkSyntax")]
+pub enum NoteLinkSyntax {
+    #[default]
+    Auto,
+    NoteUri,
+    Wikilink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteLinkRef")]
+pub struct NoteLinkRef {
+    pub syntax: NoteLinkSyntax,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NoteSummary")]
@@ -52,6 +70,8 @@ pub struct NoteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
     pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_refs: Vec<NoteLinkRef>,
     pub revision: String,
     pub updated_at: u64,
 }
@@ -669,16 +689,6 @@ pub enum WatchEvent {
         to_path: String,
         moved_notes: Vec<MovedNoteRef>,
     },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "NoteLinkSyntax")]
-pub enum NoteLinkSyntax {
-    #[default]
-    Auto,
-    NoteUri,
-    Wikilink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]

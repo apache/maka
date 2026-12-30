@@ -5407,10 +5407,14 @@ export type NotesApplyPatchOutput_NotesApplyPatchChange =
       fromId: string;
       note: NotesApplyPatchOutput_NoteDocument;
     };
+export type NotesBacklinksOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesBacklinksOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesListOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesReadInput_NotesReadMode = 'full' | 'outline';
 export type NotesResolveLinkInput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
+export type NotesResolveLinkOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesResolveLinkOutput_NoteLinkMatchKind = 'exact_id' | 'title' | 'unique_leaf_id';
+export type NotesSearchOutput_NoteLinkSyntax = 'auto' | 'note_uri' | 'wikilink';
 export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
@@ -14878,8 +14882,13 @@ export interface NotesBacklinksOutput_NoteSummary {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesBacklinksOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesBacklinksOutput_NoteLinkRef {
+  syntax: NotesBacklinksOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesCreateOutput_NoteDocument {
   id: string;
@@ -14905,8 +14914,13 @@ export interface NotesListOutput_NoteSummary {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesListOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesListOutput_NoteLinkRef {
+  syntax: NotesListOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesListAssetsOutput_NotesAssetInfo {
   id: string;
@@ -14977,8 +14991,13 @@ export interface NotesResolveLinkOutput_NoteSummary {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesResolveLinkOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesResolveLinkOutput_NoteLinkRef {
+  syntax: NotesResolveLinkOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesSearchOutput_NoteSearchHit {
   id: string;
@@ -14988,9 +15007,14 @@ export interface NotesSearchOutput_NoteSearchHit {
   tags: string[];
   priority?: string | null;
   links: string[];
+  linkRefs?: NotesSearchOutput_NoteLinkRef[];
   revision: string;
   updatedAt: number;
   matches?: NotesSearchOutput_NoteSearchMatch[];
+}
+export interface NotesSearchOutput_NoteLinkRef {
+  syntax: NotesSearchOutput_NoteLinkSyntax;
+  target: string;
 }
 export interface NotesSearchOutput_NoteSearchMatch {
   line: number;

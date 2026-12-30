@@ -5379,5 +5379,6 @@
   "Save and open": "保存并打开",
   "Note saved, but it could not be opened.": "笔记已保存，但暂时无法打开。",
   "Page not found: {title}": "未找到页面：{title}",
-  "Multiple pages match {target}": "多个页面匹配 {target}"
+  "Multiple pages match {target}": "多个页面匹配 {target}",
+  "{count} matches": "{count} 个匹配"
 }

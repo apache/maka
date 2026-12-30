@@ -32,7 +32,6 @@ export type NotesListAssetsOutput = ServiceMethods['notes']['listAssets']['outpu
 export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
 type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
-export type NotesResolveLinkOutput = ServiceMethods['notes']['resolveLink']['output'];
 export type NotesBacklinksOutput = ServiceMethods['notes']['backlinks']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -48,7 +47,6 @@ import {
   extractNoteLinks,
   normalizeNoteUriTarget,
   type ExtractedNoteLink,
-  type NoteLinkSyntax,
 } from './noteLinks';
 import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNote.ts';
 import {
@@ -93,7 +91,21 @@ export interface CollectionDocSummary {
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
   const normalizedStatus = normalizeNoteStatus(s.status);
-  const linkRefs = cachedContent !== undefined ? extractNoteLinks(cachedContent) : undefined;
+  const hostLinkRefs: ExtractedNoteLink[] | undefined = Array.isArray(s.linkRefs)
+    ? s.linkRefs.flatMap((ref) =>
+        ref.syntax === 'note_uri' || ref.syntax === 'wikilink'
+          ? [{ syntax: ref.syntax, target: ref.target }]
+          : [],
+      )
+    : undefined;
+  const linkRefs =
+    cachedContent !== undefined
+      ? extractNoteLinks(cachedContent)
+      : hostLinkRefs !== undefined
+        ? hostLinkRefs
+        : s.links.length === 0
+          ? []
+          : undefined;
   return {
     id: s.id,
     title: s.title,
@@ -933,8 +945,6 @@ export function createPersonalNotesStore(host: Host) {
     readAssetAsDataUri,
     resolveAssetDataUri,
     searchPersonal,
-    resolveLink: (target: string, syntax: NoteLinkSyntax = 'auto') =>
-      host.query('notes', 'resolveLink', { target, syntax }),
     getBacklinks: (id: string) => host.query('notes', 'backlinks', { id }),
     vault,
   };

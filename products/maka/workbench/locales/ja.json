@@ -5379,5 +5379,6 @@
   "Save and open": "保存して開く",
   "Note saved, but it could not be opened.": "ノートは保存されましたが、開けませんでした。",
   "Page not found: {title}": "ページが見つかりません：{title}",
-  "Multiple pages match {target}": "{target} に一致するページが複数あります"
+  "Multiple pages match {target}": "{target} に一致するページが複数あります",
+  "{count} matches": "{count} 件一致"
 }

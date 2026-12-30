@@ -112971,6 +112971,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  linkRefs: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteLinkRef',
+                    },
+                  },
                   revision: {
                     type: 'string',
                   },
@@ -112990,6 +112996,23 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              NoteLinkRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  syntax: {
+                    $ref: '#/$defs/NoteLinkSyntax',
+                  },
+                  target: {
+                    type: 'string',
+                  },
+                },
+                required: ['syntax', 'target'],
+              },
+              NoteLinkSyntax: {
+                type: 'string',
+                enum: ['auto', 'note_uri', 'wikilink'],
               },
               NoteLinkMatchKind: {
                 type: 'string',
@@ -113484,6 +113507,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  linkRefs: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteLinkRef',
+                    },
+                  },
                   revision: {
                     type: 'string',
                   },
@@ -113503,6 +113532,23 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              NoteLinkRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  syntax: {
+                    $ref: '#/$defs/NoteLinkSyntax',
+                  },
+                  target: {
+                    type: 'string',
+                  },
+                },
+                required: ['syntax', 'target'],
+              },
+              NoteLinkSyntax: {
+                type: 'string',
+                enum: ['auto', 'note_uri', 'wikilink'],
               },
             },
           },
@@ -114243,6 +114289,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  linkRefs: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteLinkRef',
+                    },
+                  },
                   revision: {
                     type: 'string',
                   },
@@ -114262,6 +114314,23 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              NoteLinkRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  syntax: {
+                    $ref: '#/$defs/NoteLinkSyntax',
+                  },
+                  target: {
+                    type: 'string',
+                  },
+                },
+                required: ['syntax', 'target'],
+              },
+              NoteLinkSyntax: {
+                type: 'string',
+                enum: ['auto', 'note_uri', 'wikilink'],
               },
               NoteLinkMatchKind: {
                 type: 'string',
@@ -114374,6 +114443,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  linkRefs: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteLinkRef',
+                    },
+                  },
                   revision: {
                     type: 'string',
                   },
@@ -114389,6 +114464,23 @@ export const contracts: {
                     },
                   },
                 },
+              },
+              NoteLinkRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  syntax: {
+                    $ref: '#/$defs/NoteLinkSyntax',
+                  },
+                  target: {
+                    type: 'string',
+                  },
+                },
+                required: ['syntax', 'target'],
+              },
+              NoteLinkSyntax: {
+                type: 'string',
+                enum: ['auto', 'note_uri', 'wikilink'],
               },
               NoteSearchMatch: {
                 type: 'object',

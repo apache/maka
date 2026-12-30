@@ -103,6 +103,15 @@ export type PersonalUriResolution<T extends NoteLinkCandidate = NoteLinkCandidat
   | { readonly kind: 'ambiguous'; readonly target: string; readonly candidates: readonly T[] }
   | { readonly kind: 'missing'; readonly target: string };
 
+export interface NoteLinkIndex<T extends NoteLinkCandidate = NoteLinkCandidate> {
+  readonly byPersonalIdExact: ReadonlyMap<string, T>;
+  readonly byPersonalIdLower: ReadonlyMap<string, readonly T[]>;
+  readonly byPersonalTitleLower: ReadonlyMap<string, readonly T[]>;
+  readonly byPersonalLeafLower: ReadonlyMap<string, readonly T[]>;
+  readonly byWorkspacePathLower: ReadonlyMap<string, readonly T[]>;
+  readonly byWorkspaceStemLower: ReadonlyMap<string, readonly T[]>;
+}
+
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8Encoder = new TextEncoder();
 
@@ -164,6 +173,15 @@ export function normalizeNoteUriTarget(raw: string): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+export function normalizeWikilinkTarget(raw: string): string | null {
+  const pipeIdx = raw.indexOf('|');
+  const beforePipe = pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw;
+  const hashIdx = beforePipe.indexOf('#');
+  const beforeAnchor = hashIdx >= 0 ? beforePipe.slice(0, hashIdx) : beforePipe;
+  const cleaned = beforeAnchor.trim().replace(/^\/+|\/+$/g, '');
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 function stripFrontmatterBody(markdown: string): string {
   const text = markdown.startsWith('\uFEFF') ? markdown.slice(1) : markdown;
   const lines = text.split(/\r?\n/);
@@ -175,6 +193,47 @@ function stripFrontmatterBody(markdown: string): string {
     }
   }
   return text;
+}
+
+function stripBlockquotePrefix(line: string): { depth: number; inner: string } {
+  let rest = line;
+  let depth = 0;
+  for (;;) {
+    let i = 0;
+    while (i < rest.length && i < 3 && rest[i] === ' ') i++;
+    if (i < rest.length && rest[i] === '>') {
+      depth++;
+      i++;
+      if (i < rest.length && (rest[i] === ' ' || rest[i] === '\t')) i++;
+      rest = rest.slice(i);
+    } else {
+      break;
+    }
+  }
+  return { depth, inner: rest };
+}
+
+function isBlankLine(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== ' ' && line[i] !== '\t') return false;
+  }
+  return true;
+}
+
+function isIndentedCodeLine(line: string): boolean {
+  if (line[0] === '\t') return true;
+  let spaces = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') {
+      spaces++;
+      if (spaces >= 4) return true;
+    } else if (line[i] === '\t') {
+      return true;
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 function openingFence(line: string): { ch: string; len: number } | null {
@@ -202,24 +261,24 @@ function closesFence(line: string, marker: { ch: string; len: number }): boolean
   return true;
 }
 
-function advanceEscaped(line: string, backslashIdx: number): number {
-  if (backslashIdx + 1 >= line.length) return line.length;
-  const cp = line.codePointAt(backslashIdx + 1);
+function advanceEscaped(text: string, backslashIdx: number): number {
+  if (backslashIdx + 1 >= text.length) return text.length;
+  const cp = text.codePointAt(backslashIdx + 1);
   return backslashIdx + 1 + (cp !== undefined && cp > 0xffff ? 2 : 1);
 }
 
 function findClosingBacktickRun(
-  line: string,
+  text: string,
   start: number,
   runLen: number,
   unclosedLens: Set<number>,
 ): number {
   if (unclosedLens.has(runLen)) return -1;
   let i = start;
-  while (i < line.length) {
-    if (line[i] === '`') {
+  while (i < text.length) {
+    if (text[i] === '`') {
       const runStart = i;
-      while (i < line.length && line[i] === '`') i++;
+      while (i < text.length && text[i] === '`') i++;
       if (i - runStart === runLen) return i;
     } else {
       i++;
@@ -229,19 +288,19 @@ function findClosingBacktickRun(
   return -1;
 }
 
-function matchLineBrackets(line: string): Map<number, number> {
+function matchBrackets(text: string): Map<number, number> {
   const stack: number[] = [];
   const matches = new Map<number, number>();
   const unclosedBackticks = new Set<number>();
   let i = 0;
-  while (i < line.length) {
-    const ch = line[i];
+  while (i < text.length) {
+    const ch = text[i];
     if (ch === '\\') {
-      i = advanceEscaped(line, i);
+      i = advanceEscaped(text, i);
     } else if (ch === '`') {
       const runStart = i;
-      while (i < line.length && line[i] === '`') i++;
-      const after = findClosingBacktickRun(line, i, i - runStart, unclosedBackticks);
+      while (i < text.length && text[i] === '`') i++;
+      const after = findClosingBacktickRun(text, i, i - runStart, unclosedBackticks);
       if (after >= 0) i = after;
     } else if (ch === '[') {
       stack.push(i);
@@ -258,41 +317,43 @@ function matchLineBrackets(line: string): Map<number, number> {
 }
 
 function parseMarkdownLinkDestination(
-  line: string,
+  text: string,
   openParen: number,
 ): { dest: string; afterParen: number } | null {
   let i = openParen + 1;
-  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
-  if (i >= line.length) return null;
-  if (line[i] === '<') {
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+  if (i >= text.length) return null;
+  if (text[i] === '<') {
     const start = i + 1;
     i = start;
-    while (i < line.length && line[i] !== '>' && line[i] !== '\n' && line[i] !== '\r') i++;
-    if (i >= line.length || line[i] !== '>') return null;
-    const dest = line.slice(start, i).trim();
+    while (i < text.length && text[i] !== '>' && text[i] !== '\n' && text[i] !== '\r') i++;
+    if (i >= text.length || text[i] !== '>') return null;
+    const dest = text.slice(start, i).trim();
     i++;
-    while (i < line.length && line[i] !== ')') i++;
-    if (i < line.length && line[i] === ')') return { dest, afterParen: i + 1 };
+    while (i < text.length && text[i] !== ')' && text[i] !== '\n' && text[i] !== '\r') i++;
+    if (i < text.length && text[i] === ')') return { dest, afterParen: i + 1 };
     return null;
   }
   const start = i;
   let depth = 0;
-  while (i < line.length) {
-    const ch = line[i];
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') return null;
     if (ch === '(') {
       depth++;
       i++;
     } else if (ch === ')') {
       if (depth === 0) {
-        return { dest: line.slice(start, i).trim(), afterParen: i + 1 };
+        return { dest: text.slice(start, i).trim(), afterParen: i + 1 };
       }
       depth--;
       i++;
     } else if (ch === ' ' || ch === '\t') {
-      const dest = line.slice(start, i).trim();
+      const dest = text.slice(start, i).trim();
       let end = i;
-      while (end < line.length && line[end] !== ')') end++;
-      if (end < line.length && line[end] === ')') return { dest, afterParen: end + 1 };
+      while (end < text.length && text[end] !== ')' && text[end] !== '\n' && text[end] !== '\r')
+        end++;
+      if (end < text.length && text[end] === ')') return { dest, afterParen: end + 1 };
       return null;
     } else {
       i++;
@@ -301,89 +362,143 @@ function parseMarkdownLinkDestination(
   return null;
 }
 
+function scanParagraphLinks(text: string, seen: Set<string>, out: ExtractedNoteLink[]): void {
+  if (!text) return;
+  const hasNote = text.toLowerCase().includes('note://');
+  const bracketMatches = hasNote ? matchBrackets(text) : null;
+  const unclosedBackticks = new Set<number>();
+  let noDoubleClose = false;
+  let nextDoubleClose = -1;
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i = advanceEscaped(text, i);
+    } else if (ch === '`') {
+      const runStart = i;
+      while (i < text.length && text[i] === '`') i++;
+      const after = findClosingBacktickRun(text, i, i - runStart, unclosedBackticks);
+      if (after >= 0) i = after;
+    } else if (ch === '[' && text[i + 1] === '[') {
+      const contentStart = i + 2;
+      if (!noDoubleClose) {
+        if (nextDoubleClose < contentStart) {
+          nextDoubleClose = text.indexOf(']]', contentStart);
+          if (nextDoubleClose < 0) noDoubleClose = true;
+        }
+        if (nextDoubleClose >= contentStart) {
+          const inner = text.slice(contentStart, nextDoubleClose);
+          if (!inner.includes('[') && !inner.includes('\n') && !inner.includes('\r')) {
+            const target = normalizeWikilinkTarget(inner);
+            if (target) {
+              const dedupKey = 'wikilink:' + target.toLowerCase();
+              if (!seen.has(dedupKey)) {
+                seen.add(dedupKey);
+                out.push({ syntax: 'wikilink', target });
+              }
+            }
+            i = nextDoubleClose + 2;
+            continue;
+          }
+        }
+      }
+      i++;
+    } else if (ch === '[' && hasNote && bracketMatches) {
+      const isImage = i > 0 && text[i - 1] === '!';
+      const closeIdx = isImage ? undefined : bracketMatches.get(i);
+      if (closeIdx !== undefined && text[closeIdx + 1] === '(') {
+        const parsed = parseMarkdownLinkDestination(text, closeIdx + 1);
+        if (parsed && hasNoteUriScheme(parsed.dest)) {
+          const target = normalizeNoteUriTarget(parsed.dest);
+          if (target) {
+            const dedupKey = 'note_uri:' + target.toLowerCase();
+            if (!seen.has(dedupKey)) {
+              seen.add(dedupKey);
+              out.push({ syntax: 'note_uri', target });
+            }
+          }
+          i = parsed.afterParen;
+          continue;
+        }
+      }
+      i++;
+    } else {
+      i++;
+    }
+  }
+}
+
 export function extractNoteLinks(markdown: string): ExtractedNoteLink[] {
   const body = stripFrontmatterBody(markdown);
   const out: ExtractedNoteLink[] = [];
   const seen = new Set<string>();
-  let activeFence: { ch: string; len: number } | null = null;
+  let activeFence: { depth: number; ch: string; len: number } | null = null;
+  let inIndentedCode = false;
+  let prevBlank = true;
+  let paragraphLines: string[] = [];
+  let paragraphQuoteDepth: number | null = null;
+
+  const flushParagraph = () => {
+    if (paragraphLines.length > 0) {
+      scanParagraphLinks(paragraphLines.join('\n'), seen, out);
+      paragraphLines = [];
+    }
+    paragraphQuoteDepth = null;
+  };
 
   for (const line of body.split(/\r?\n/)) {
+    const { depth: quoteDepth, inner } = stripBlockquotePrefix(line);
+
     if (activeFence) {
-      if (closesFence(line, activeFence)) activeFence = null;
-      continue;
-    }
-    const fence = openingFence(line);
-    if (fence) {
-      activeFence = fence;
-      continue;
-    }
-
-    const hasNote = line.toLowerCase().includes('note://');
-    const bracketMatches = hasNote ? matchLineBrackets(line) : null;
-    const unclosedBackticks = new Set<number>();
-    let noDoubleClose = false;
-    let nextDoubleClose = -1;
-
-    let i = 0;
-    while (i < line.length) {
-      const ch = line[i];
-      if (ch === '\\') {
-        i = advanceEscaped(line, i);
-      } else if (ch === '`') {
-        const runStart = i;
-        while (i < line.length && line[i] === '`') i++;
-        const after = findClosingBacktickRun(line, i, i - runStart, unclosedBackticks);
-        if (after >= 0) i = after;
-      } else if (ch === '[' && line[i + 1] === '[') {
-        const contentStart = i + 2;
-        if (!noDoubleClose) {
-          if (nextDoubleClose < contentStart) {
-            nextDoubleClose = line.indexOf(']]', contentStart);
-            if (nextDoubleClose < 0) noDoubleClose = true;
-          }
-          if (nextDoubleClose >= contentStart) {
-            const inner = line.slice(contentStart, nextDoubleClose);
-            if (!inner.includes('[')) {
-              const pipeIdx = inner.indexOf('|');
-              const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
-              if (target.length > 0) {
-                const dedupKey = `wikilink:${target.toLowerCase()}`;
-                if (!seen.has(dedupKey)) {
-                  seen.add(dedupKey);
-                  out.push({ syntax: 'wikilink', target });
-                }
-              }
-              i = nextDoubleClose + 2;
-              continue;
-            }
-          }
-        }
-        i++;
-      } else if (ch === '[' && hasNote && bracketMatches) {
-        const isImage = i > 0 && line[i - 1] === '!';
-        const closeIdx = isImage ? undefined : bracketMatches.get(i);
-        if (closeIdx !== undefined && line[closeIdx + 1] === '(') {
-          const parsed = parseMarkdownLinkDestination(line, closeIdx + 1);
-          if (parsed && hasNoteUriScheme(parsed.dest)) {
-            const target = normalizeNoteUriTarget(parsed.dest);
-            if (target) {
-              const dedupKey = `note_uri:${target.toLowerCase()}`;
-              if (!seen.has(dedupKey)) {
-                seen.add(dedupKey);
-                out.push({ syntax: 'note_uri', target });
-              }
-            }
-            i = parsed.afterParen;
-            continue;
-          }
-        }
-        i++;
+      if (quoteDepth < activeFence.depth) {
+        activeFence = null;
       } else {
-        i++;
+        if (quoteDepth === activeFence.depth && closesFence(inner, activeFence)) {
+          activeFence = null;
+        }
+        prevBlank = false;
+        continue;
       }
     }
+
+    if (isBlankLine(inner)) {
+      flushParagraph();
+      prevBlank = true;
+      continue;
+    }
+
+    const fence = openingFence(inner);
+    if (fence) {
+      flushParagraph();
+      activeFence = { depth: quoteDepth, ch: fence.ch, len: fence.len };
+      inIndentedCode = false;
+      prevBlank = false;
+      continue;
+    }
+
+    if (inIndentedCode) {
+      if (isIndentedCodeLine(inner)) {
+        prevBlank = false;
+        continue;
+      }
+      inIndentedCode = false;
+    } else if (prevBlank && isIndentedCodeLine(inner)) {
+      flushParagraph();
+      inIndentedCode = true;
+      prevBlank = false;
+      continue;
+    }
+
+    if (paragraphQuoteDepth !== null && paragraphQuoteDepth !== quoteDepth) {
+      flushParagraph();
+    }
+    paragraphLines.push(inner);
+    paragraphQuoteDepth = quoteDepth;
+    prevBlank = false;
   }
 
+  flushParagraph();
   return out;
 }
 
@@ -409,10 +524,42 @@ function isExternalHref(href: string): boolean {
   return lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('mailto:');
 }
 
+function isAtomicLeafNodeType(type: string): boolean {
+  return (
+    type === 'hardBreak' || type === 'horizontalRule' || type === 'image' || type.startsWith('maka')
+  );
+}
+
 export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDocLinks {
   const noteLinks: InlineNoteLinkSpan[] = [];
   const externalLinks: ExternalLinkSpan[] = [];
   if (!doc) return { noteLinks, externalLinks };
+
+  const pushNoteUriSpan = (span: InlineNoteLinkSpan) => {
+    const prev = noteLinks[noteLinks.length - 1];
+    if (prev && prev.kind === 'note-uri' && prev.to === span.from && prev.raw === span.raw) {
+      noteLinks[noteLinks.length - 1] = {
+        ...prev,
+        to: span.to,
+        label: (prev.label + span.label).trim() || prev.target,
+      };
+      return;
+    }
+    noteLinks.push(span);
+  };
+
+  const pushExternalSpan = (span: ExternalLinkSpan) => {
+    const prev = externalLinks[externalLinks.length - 1];
+    if (prev && prev.to === span.from && prev.href === span.href) {
+      externalLinks[externalLinks.length - 1] = {
+        ...prev,
+        to: span.to,
+        label: (prev.label + span.label).trim() || prev.href,
+      };
+      return;
+    }
+    externalLinks.push(span);
+  };
 
   const walk = (node: NoteLinkDocNode, pos: number, inCodeBlock: boolean): number => {
     const type = node.type ?? '';
@@ -425,32 +572,32 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
       return innerSize + 2;
     }
 
-    if (typeof node.text === 'string') {
-      const text = node.text;
+    if (type === 'text' || typeof node.text === 'string') {
+      const text = typeof node.text === 'string' ? node.text : '';
       const marks = node.marks ?? [];
       const hasCodeMark = inCodeBlock || marks.some((m) => m.type === 'code');
-      if (!hasCodeMark) {
+      if (!hasCodeMark && text.length > 0) {
         const linkMark = marks.find((m) => m.type === 'link' && typeof m.attrs?.href === 'string');
         const href = typeof linkMark?.attrs?.href === 'string' ? linkMark.attrs.href.trim() : '';
         if (href && hasNoteUriScheme(href)) {
           const target = normalizeNoteUriTarget(href);
           if (target) {
-            noteLinks.push({
+            pushNoteUriSpan({
               kind: 'note-uri',
               syntax: 'note_uri',
               from: pos,
               to: pos + text.length,
               target,
-              label: text.trim() || target,
+              label: text,
               raw: href,
             });
           }
         } else if (href && isExternalHref(href)) {
-          externalLinks.push({
+          pushExternalSpan({
             from: pos,
             to: pos + text.length,
             href,
-            label: text.trim() || href,
+            label: text,
           });
         } else {
           let noDoubleClose = false;
@@ -472,9 +619,9 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
                   const inner = text.slice(contentStart, nextDoubleClose);
                   if (!inner.includes('[')) {
                     const pipeIdx = inner.indexOf('|');
-                    const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+                    const target = normalizeWikilinkTarget(inner);
                     const alias = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : '';
-                    if (target.length > 0) {
+                    if (target) {
                       noteLinks.push({
                         kind: 'wikilink',
                         syntax: 'wikilink',
@@ -498,6 +645,10 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
       return text.length;
     }
 
+    if (isAtomicLeafNodeType(type)) {
+      return 1;
+    }
+
     const children = node.content ?? [];
     if (type === 'doc') {
       let offset = 0;
@@ -505,10 +656,6 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
         offset += walk(child, pos + offset, inCodeBlock);
       }
       return offset;
-    }
-
-    if (children.length === 0) {
-      return 1;
     }
 
     let innerOffset = 0;
@@ -519,7 +666,16 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
   };
 
   walk(doc, 0, false);
-  return { noteLinks, externalLinks };
+
+  // Normalize trimmed labels after adjacent text-node merging.
+  const normalizedNoteLinks = noteLinks.map((span) =>
+    span.kind === 'note-uri' ? { ...span, label: span.label.trim() || span.target } : span,
+  );
+  const normalizedExternalLinks = externalLinks.map((span) => ({
+    ...span,
+    label: span.label.trim() || span.href,
+  }));
+  return { noteLinks: normalizedNoteLinks, externalLinks: normalizedExternalLinks };
 }
 
 export function findInlineNoteLinksInDoc(doc: NoteLinkDocNode): InlineNoteLinkSpan[] {
@@ -557,9 +713,64 @@ function workspaceStemOf(label: string): string {
   );
 }
 
-export function resolveNoteLink<T extends NoteLinkCandidate>(
-  rawTarget: string,
+function pushIndexBucket<T>(map: Map<string, T[]>, key: string, item: T): void {
+  if (!key) return;
+  let list = map.get(key);
+  if (!list) {
+    list = [item];
+    map.set(key, list);
+  } else if (!list.includes(item)) {
+    list.push(item);
+  }
+}
+
+export function createNoteLinkIndex<T extends NoteLinkCandidate>(
   items: readonly T[],
+): NoteLinkIndex<T> {
+  const byPersonalIdExact = new Map<string, T>();
+  const byPersonalIdLower = new Map<string, T[]>();
+  const byPersonalTitleLower = new Map<string, T[]>();
+  const byPersonalLeafLower = new Map<string, T[]>();
+  const byWorkspacePathLower = new Map<string, T[]>();
+  const byWorkspaceStemLower = new Map<string, T[]>();
+
+  for (const item of items) {
+    if (item.scope === 'personal') {
+      if (item.personalId) {
+        byPersonalIdExact.set(item.personalId, item);
+        pushIndexBucket(byPersonalIdLower, item.personalId.toLowerCase(), item);
+        const leaf = item.personalId.split('/').at(-1)?.toLowerCase() ?? '';
+        if (leaf) pushIndexBucket(byPersonalLeafLower, leaf, item);
+      }
+      const titleLower = item.title.trim().toLowerCase();
+      if (titleLower) pushIndexBucket(byPersonalTitleLower, titleLower, item);
+    } else {
+      const titleLower = item.title.trim().toLowerCase();
+      if (titleLower) pushIndexBucket(byWorkspaceStemLower, titleLower, item);
+      if (item.workspaceLabel) {
+        const labelLower = item.workspaceLabel.trim().toLowerCase();
+        const withoutExt = labelLower.replace(/\.(md|markdown|mdx)$/i, '');
+        pushIndexBucket(byWorkspacePathLower, labelLower, item);
+        pushIndexBucket(byWorkspacePathLower, withoutExt, item);
+        const stem = workspaceStemOf(labelLower);
+        if (stem) pushIndexBucket(byWorkspaceStemLower, stem, item);
+      }
+    }
+  }
+
+  return {
+    byPersonalIdExact,
+    byPersonalIdLower,
+    byPersonalTitleLower,
+    byPersonalLeafLower,
+    byWorkspacePathLower,
+    byWorkspaceStemLower,
+  };
+}
+
+export function resolveNoteLinkWithIndex<T extends NoteLinkCandidate>(
+  index: NoteLinkIndex<T>,
+  rawTarget: string,
   syntax: NoteLinkSyntax = 'auto',
 ): NoteLinkResolution<T> {
   const isScheme = hasNoteUriScheme(rawTarget);
@@ -568,28 +779,24 @@ export function resolveNoteLink<T extends NoteLinkCandidate>(
 
   const normalized = isScheme
     ? normalizeNoteUriTarget(rawTarget)
-    : rawTarget.trim().replace(/^\/+|\/+$/g, '');
+    : normalizeWikilinkTarget(rawTarget);
   if (!normalized) {
     return { kind: 'missing', normalizedTarget: '' };
   }
 
   const lower = normalized.toLowerCase();
 
-  // 1. Exact personal note id (exact case first, then case-insensitive with ambiguity check)
-  const exactCasePersonal = items.find(
-    (item) => item.scope === 'personal' && item.personalId === normalized,
-  );
-  if (exactCasePersonal) {
-    return { kind: 'resolved', item: exactCasePersonal, matchedBy: 'exact_id' };
+  // 1. Exact personal ID (exact case first, then case-insensitive with ambiguity check)
+  const exactPersonal = index.byPersonalIdExact.get(normalized);
+  if (exactPersonal) {
+    return { kind: 'resolved', item: exactPersonal, matchedBy: 'exact_id' };
   }
 
-  const lowerPersonalIds = items.filter(
-    (item) => item.scope === 'personal' && item.personalId?.toLowerCase() === lower,
-  );
-  if (lowerPersonalIds.length === 1) {
+  const lowerPersonalIds = index.byPersonalIdLower.get(lower);
+  if (lowerPersonalIds && lowerPersonalIds.length === 1) {
     return { kind: 'resolved', item: lowerPersonalIds[0]!, matchedBy: 'exact_id' };
   }
-  if (lowerPersonalIds.length > 1) {
+  if (lowerPersonalIds && lowerPersonalIds.length > 1) {
     return {
       kind: 'ambiguous',
       normalizedTarget: normalized,
@@ -598,38 +805,17 @@ export function resolveNoteLink<T extends NoteLinkCandidate>(
     };
   }
 
-  // Exact note:// URI references never fall back to symbolic titles or workspace files.
+  // Exact note:// URIs never fall back to symbolic titles or workspace files.
   if (effectiveSyntax === 'note_uri') {
     return { kind: 'missing', normalizedTarget: normalized };
   }
 
-  // 2. Exact workspace relative path / label
-  const workspacePathMatches = items.filter((item) => {
-    if (item.scope !== 'workspace' || !item.workspaceLabel) return false;
-    const label = item.workspaceLabel.trim().toLowerCase();
-    const withoutExt = label.replace(/\.(md|markdown|mdx)$/i, '');
-    return label === lower || withoutExt === lower;
-  });
-  if (workspacePathMatches.length === 1) {
-    return { kind: 'resolved', item: workspacePathMatches[0]!, matchedBy: 'workspace_path' };
-  }
-  if (workspacePathMatches.length > 1) {
-    return {
-      kind: 'ambiguous',
-      normalizedTarget: normalized,
-      candidates: workspacePathMatches,
-      matchedBy: 'workspace_path',
-    };
-  }
-
-  // 3. Personal title (personal notes take deterministic precedence over workspace files)
-  const personalTitleMatches = items.filter(
-    (item) => item.scope === 'personal' && item.title.trim().toLowerCase() === lower,
-  );
-  if (personalTitleMatches.length === 1) {
+  // 2. Personal title (aligned 1:1 with Host LinkIndex priority)
+  const personalTitleMatches = index.byPersonalTitleLower.get(lower);
+  if (personalTitleMatches && personalTitleMatches.length === 1) {
     return { kind: 'resolved', item: personalTitleMatches[0]!, matchedBy: 'title' };
   }
-  if (personalTitleMatches.length > 1) {
+  if (personalTitleMatches && personalTitleMatches.length > 1) {
     return {
       kind: 'ambiguous',
       normalizedTarget: normalized,
@@ -638,42 +824,13 @@ export function resolveNoteLink<T extends NoteLinkCandidate>(
     };
   }
 
-  // 4. Workspace title or file stem
-  const workspaceTitleMatches = items.filter((item) => {
-    if (item.scope !== 'workspace') return false;
-    if (item.title.trim().toLowerCase() === lower) return true;
-    if (!item.workspaceLabel) return false;
-    const label = item.workspaceLabel.trim().toLowerCase();
-    const stem = workspaceStemOf(label);
-    return (
-      stem === lower ||
-      label.endsWith(`/${lower}.md`) ||
-      label.replace(/\.(md|markdown|mdx)$/i, '').endsWith(`/${lower}`)
-    );
-  });
-  if (workspaceTitleMatches.length === 1) {
-    return { kind: 'resolved', item: workspaceTitleMatches[0]!, matchedBy: 'workspace_stem' };
-  }
-  if (workspaceTitleMatches.length > 1) {
-    return {
-      kind: 'ambiguous',
-      normalizedTarget: normalized,
-      candidates: workspaceTitleMatches,
-      matchedBy: 'workspace_stem',
-    };
-  }
-
-  // 5. Unique personal leaf id (only when target has no folder separator)
+  // 3. Unique personal leaf ID (only when target has no folder separator)
   if (!lower.includes('/')) {
-    const leafMatches = items.filter((item) => {
-      if (item.scope !== 'personal' || !item.personalId) return false;
-      const leaf = item.personalId.split('/').at(-1)?.toLowerCase();
-      return leaf === lower;
-    });
-    if (leafMatches.length === 1) {
+    const leafMatches = index.byPersonalLeafLower.get(lower);
+    if (leafMatches && leafMatches.length === 1) {
       return { kind: 'resolved', item: leafMatches[0]!, matchedBy: 'unique_leaf_id' };
     }
-    if (leafMatches.length > 1) {
+    if (leafMatches && leafMatches.length > 1) {
       return {
         kind: 'ambiguous',
         normalizedTarget: normalized,
@@ -683,16 +840,53 @@ export function resolveNoteLink<T extends NoteLinkCandidate>(
     }
   }
 
+  // 4. Workspace relative path / label (checked after personal notes for single-source parity)
+  const workspacePathMatches = index.byWorkspacePathLower.get(lower);
+  if (workspacePathMatches && workspacePathMatches.length === 1) {
+    return { kind: 'resolved', item: workspacePathMatches[0]!, matchedBy: 'workspace_path' };
+  }
+  if (workspacePathMatches && workspacePathMatches.length > 1) {
+    return {
+      kind: 'ambiguous',
+      normalizedTarget: normalized,
+      candidates: workspacePathMatches,
+      matchedBy: 'workspace_path',
+    };
+  }
+
+  // 5. Workspace title or file stem
+  const workspaceStemMatches = index.byWorkspaceStemLower.get(lower);
+  if (workspaceStemMatches && workspaceStemMatches.length === 1) {
+    return { kind: 'resolved', item: workspaceStemMatches[0]!, matchedBy: 'workspace_stem' };
+  }
+  if (workspaceStemMatches && workspaceStemMatches.length > 1) {
+    return {
+      kind: 'ambiguous',
+      normalizedTarget: normalized,
+      candidates: workspaceStemMatches,
+      matchedBy: 'workspace_stem',
+    };
+  }
+
   return { kind: 'missing', normalizedTarget: normalized };
+}
+
+export function resolveNoteLink<T extends NoteLinkCandidate>(
+  rawTarget: string,
+  items: readonly T[],
+  syntax: NoteLinkSyntax = 'auto',
+): NoteLinkResolution<T> {
+  return resolveNoteLinkWithIndex(createNoteLinkIndex(items), rawTarget, syntax);
 }
 
 export function resolvePersonalUriTarget<T extends NoteLinkCandidate>(
   uri: string,
   items: readonly T[],
+  index?: NoteLinkIndex<T>,
 ): PersonalUriResolution<T> {
   const target = normalizeNoteUriTarget(uri);
   if (!target) return { kind: 'empty' };
-  const resolution = resolveNoteLink(uri, items, 'note_uri');
+  const resolution = resolveNoteLinkWithIndex(index ?? createNoteLinkIndex(items), uri, 'note_uri');
   if (resolution.kind === 'resolved' && resolution.item.personalId) {
     return { kind: 'personal', id: resolution.item.personalId, item: resolution.item };
   }
@@ -720,6 +914,7 @@ function isSameBacklinkDoc(item: NoteLinkCandidate, current: BacklinkCurrentDoc)
 export function computeCollectionBacklinks<T extends NoteLinkCandidate>(
   current: BacklinkCurrentDoc,
   items: readonly T[],
+  options?: { readonly scopeFilter?: 'all' | 'workspace'; readonly index?: NoteLinkIndex<T> },
 ): T[] {
   if (
     current.scope === 'personal'
@@ -729,17 +924,20 @@ export function computeCollectionBacklinks<T extends NoteLinkCandidate>(
     return [];
   }
 
+  const index = options?.index ?? createNoteLinkIndex(items);
+  const scopeFilter = options?.scopeFilter ?? 'all';
   const out: T[] = [];
   for (const item of items) {
+    if (scopeFilter === 'workspace' && item.scope !== 'workspace') continue;
     if (isSameBacklinkDoc(item, current)) continue;
     const matchesCurrent =
       item.linkRefs !== undefined
         ? item.linkRefs.some((ref) => {
-            const resolution = resolveNoteLink(ref.target, items, ref.syntax);
+            const resolution = resolveNoteLinkWithIndex(index, ref.target, ref.syntax);
             return resolution.kind === 'resolved' && isSameBacklinkDoc(resolution.item, current);
           })
         : (item.links ?? []).some((link) => {
-            const resolution = resolveNoteLink(link, items, 'auto');
+            const resolution = resolveNoteLinkWithIndex(index, link, 'auto');
             return resolution.kind === 'resolved' && isSameBacklinkDoc(resolution.item, current);
           });
     if (matchesCurrent) out.push(item);
@@ -751,16 +949,12 @@ export function mergeHostAndLocalBacklinks<T extends NoteLinkCandidate>(
   hostBacklinkIds: readonly string[] | null,
   localBacklinks: readonly T[],
   items: readonly T[],
+  index?: NoteLinkIndex<T>,
 ): T[] {
   if (hostBacklinkIds === null) {
     return [...localBacklinks];
   }
-  const byPersonalId = new Map<string, T>();
-  for (const item of items) {
-    if (item.scope === 'personal' && item.personalId) {
-      byPersonalId.set(item.personalId, item);
-    }
-  }
+  const byPersonalId = index?.byPersonalIdExact ?? createNoteLinkIndex(items).byPersonalIdExact;
   const merged: T[] = [];
   const seenKeys = new Set<string>();
   for (const id of hostBacklinkIds) {
@@ -791,15 +985,15 @@ export function buildWikiSuggestionInsertText(
       (item) => item.title.trim().toLowerCase() === lower,
     ).length;
     if (sameTitleCount > 1) {
-      return `[[${selected.personalId}|${title}]]`;
+      return '[[' + selected.personalId + '|' + title + ']]';
     }
   }
-  return `[[${title}]]`;
+  return '[[' + title + ']]';
 }
 
 const VALID_NOTE_SEGMENT_RE = /^[^\\/:*?"<>|\x00-\x1f]+$/;
 
-function isValidHostNoteId(id: string): boolean {
+export function isValidHostNoteId(id: string): boolean {
   if (!id || utf8ByteLength(id) > 512 || id.startsWith('/') || id.endsWith('/')) return false;
   const segments = id.split('/');
   if (segments.length === 0 || segments.length > 8) return false;
@@ -827,32 +1021,43 @@ export function planCreateNoteFromLinkTarget(
   preferredLabel?: string,
   kind: 'wikilink' | 'note-uri' = 'wikilink',
 ): CreateNotePlan | null {
-  const normalizedUri = normalizeNoteUriTarget(rawTarget);
-  const cleaned = (normalizedUri ?? rawTarget).trim().replace(/^\/+|\/+$/g, '');
-  if (!cleaned) return null;
-
-  const slash = cleaned.lastIndexOf('/');
-  const leaf = slash >= 0 ? cleaned.slice(slash + 1).trim() : cleaned;
-  const folderRaw = slash > 0 ? cleaned.slice(0, slash).trim() : '';
-  const safeLabel = preferredLabel?.trim();
-  const title = safeLabel || leaf || cleaned;
-
-  if (kind === 'note-uri' && isValidHostNoteId(cleaned)) {
+  if (kind === 'note-uri' || hasNoteUriScheme(rawTarget)) {
+    const cleaned = hasNoteUriScheme(rawTarget)
+      ? normalizeNoteUriTarget(rawTarget)
+      : rawTarget.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleaned || !isValidHostNoteId(cleaned)) return null;
+    const slash = cleaned.lastIndexOf('/');
+    const leaf = slash >= 0 ? cleaned.slice(slash + 1).trim() : cleaned;
+    const folderRaw = slash > 0 ? cleaned.slice(0, slash).trim() : '';
+    const safeLabel = preferredLabel?.trim();
     return {
-      title,
+      title: safeLabel || leaf || cleaned,
       ...(folderRaw ? { folder: folderRaw } : {}),
       explicitId: cleaned,
     };
   }
 
-  if (folderRaw && isValidHostNoteId(cleaned)) {
+  const cleaned = normalizeWikilinkTarget(rawTarget);
+  if (!cleaned) return null;
+
+  if (isValidHostNoteId(cleaned)) {
+    const slash = cleaned.lastIndexOf('/');
+    const leaf = slash >= 0 ? cleaned.slice(slash + 1).trim() : cleaned;
+    const folderRaw = slash > 0 ? cleaned.slice(0, slash).trim() : '';
+    const safeLabel = preferredLabel?.trim();
     return {
-      title: safeLabel || leaf || title,
-      folder: folderRaw,
+      title: safeLabel || leaf || cleaned,
+      ...(folderRaw ? { folder: folderRaw } : {}),
+      explicitId: cleaned,
     };
   }
 
-  return { title };
+  // Targets containing path separators that fail Host ID validation cannot resolve after creation.
+  if (cleaned.includes('/')) return null;
+
+  // Non-ID symbolic titles (e.g. punctuation like "What? Why!") must keep title === target
+  // so returning to the source note resolves cleanly by title.
+  return { title: cleaned };
 }
 
 export function stableLinkChipKey(
@@ -860,7 +1065,16 @@ export function stableLinkChipKey(
   occurrenceIndex: number,
   stateKey: string,
 ): string {
-  return `link-chip-${span.kind}-${span.target.toLowerCase()}-${occurrenceIndex}-${stateKey}`;
+  return (
+    'link-chip-' +
+    span.kind +
+    '-' +
+    span.target.toLowerCase() +
+    '-' +
+    occurrenceIndex +
+    '-' +
+    stateKey
+  );
 }
 
 export function noteLinkDecorationSignature(
@@ -871,7 +1085,15 @@ export function noteLinkDecorationSignature(
   return spans
     .map(
       (span, index) =>
-        `${span.kind}:${span.from}-${span.to}:${span.target}:${stateKeys[index] ?? ''}`,
+        span.kind +
+        ':' +
+        span.from +
+        '-' +
+        span.to +
+        ':' +
+        span.target +
+        ':' +
+        (stateKeys[index] ?? ''),
     )
     .join('|');
 }

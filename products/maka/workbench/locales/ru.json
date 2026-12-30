@@ -5379,5 +5379,6 @@
   "Save and open": "Сохранить и открыть",
   "Note saved, but it could not be opened.": "Заметка сохранена, но открыть её не удалось.",
   "Page not found: {title}": "Страница не найдена: {title}",
-  "Multiple pages match {target}": "Несколько страниц соответствуют {target}"
+  "Multiple pages match {target}": "Несколько страниц соответствуют {target}",
+  "{count} matches": "{count} совпадений"
 }

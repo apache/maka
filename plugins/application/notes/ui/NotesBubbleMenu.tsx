@@ -57,6 +57,7 @@ export type ActiveCaretLink =
   | {
       readonly kind: 'note-missing';
       readonly span: InlineNoteLinkSpan;
+      readonly canCreate: boolean;
     }
   | {
       readonly kind: 'external';
@@ -334,6 +335,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
       );
     }
     const exists = caretLink.kind === 'note-resolved';
+    const canCreate = caretLink.kind === 'note-missing' ? caretLink.canCreate : false;
     return (
       <View
         testID="notes-inline-link-bar"
@@ -347,7 +349,11 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           maxWidth: 340,
         }}
       >
-        <Icon name={exists ? 'note' : 'plus'} size={13} color={exists ? C.accentText : C.muted} />
+        <Icon
+          name={exists ? 'note' : canCreate ? 'plus' : 'info'}
+          size={13}
+          color={exists ? C.accentText : C.muted}
+        />
         <View style={{ flexShrink: 1, minWidth: 0 }}>
           <Text
             style={[
@@ -374,34 +380,36 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             </Text>
           ) : null}
         </View>
-        <Button
-          testID={exists ? 'notes-inline-link-open' : 'notes-inline-link-create'}
-          accessibilityLabel={
-            exists
-              ? tr('Open linked page {title}', { title: caretLink.item.title })
-              : tr('Create note')
-          }
-          onPress={exists ? () => props.onOpenCaretLink?.() : () => props.onCreateCaretLink?.()}
-          style={{
-            height: 24,
-            paddingHorizontal: 8,
-            borderRadius: radius(6),
-            backgroundColor: exists ? C.accent : stateLayer('selected'),
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
-        >
-          <Text
+        {exists || canCreate ? (
+          <Button
+            testID={exists ? 'notes-inline-link-open' : 'notes-inline-link-create'}
+            accessibilityLabel={
+              exists
+                ? tr('Open linked page {title}', { title: caretLink.item.title })
+                : tr('Create note')
+            }
+            onPress={exists ? () => props.onOpenCaretLink?.() : () => props.onCreateCaretLink?.()}
             style={{
-              ...captionTextStyle,
-              color: exists ? C.onAccent : C.accentText,
-              fontWeight: fontWeights.semibold,
+              height: 24,
+              paddingHorizontal: 8,
+              borderRadius: radius(6),
+              backgroundColor: exists ? C.accent : stateLayer('selected'),
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
             }}
           >
-            {exists ? tr('Open') : tr('Create note')}
-          </Text>
-        </Button>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: exists ? C.onAccent : C.accentText,
+                fontWeight: fontWeights.semibold,
+              }}
+            >
+              {exists ? tr('Open') : tr('Create note')}
+            </Text>
+          </Button>
+        ) : null}
       </View>
     );
   }
