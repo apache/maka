@@ -2454,7 +2454,7 @@ export function ChatScreen(
     clearSections();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
-    awaySince.set(null);
+    if (!animated) awaySince.set(null);
   };
 
   const startEarlier = (retry = false) => {
@@ -4257,8 +4257,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
-      headerTransparent={useLiquidGlass() && !props.bakaHome}
-      headerBackgroundOnScroll={useLiquidGlass() && !props.bakaHome}
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -4291,12 +4291,13 @@ export function ChatScreen(
         platform.os === 'ios' && isBaka() && groups.activeCount && groups.leadItem
           ? {
               id: 'baka-work',
-              title:
-                tr('Tasks') +
-                ' · ' +
-                (groups.needsYou
+              title: tr('Tasks'),
+              work: {
+                label: groups.needsYou
                   ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
-                  : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
+                  : tr('{count} in progress', { count: formatCount(groups.inProgress) }),
+                needsYou: groups.needsYou > 0,
+              },
               detail: groups.leadItem.title,
               subtitle: hostName(),
             }
@@ -4380,13 +4381,24 @@ export function ChatScreen(
         contextPins().items.findIndex((pin) => pin.id === resolvedPin()),
       );
     const contextSource = (id: ContextPin['id']) => {
-      if (!showContext() || dropHint()) return;
+      if (!showContext() || tuckedPin() || dropHint()) return;
       const pin = contextPins().items[contextPage()];
       return pin?.id === id ? pin.zoomSource : undefined;
     };
     const openContextSide = (session: AgentSession) => openSide(session, contextSource('sides'));
     const folded = signal(false);
     const pillHeight = signal(26);
+    const glassHeader = () => useLiquidGlass() && !ctrl.isRoom() && !pending;
+    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const tuckedPin = () => {
+      if (!glassHeader() || !showLatest() || dropHint()) return false;
+      const id = contextPins().items[contextPage()]?.id;
+      return id === 'baka-work' || id === 'goal';
+    };
+    const headerEdge = () =>
+      showContext() && !tuckedPin() && !dropHint() && contextPins().items.length
+        ? transcriptLayout().overlayTop + contextPageHeight(folded())
+        : insets().top;
     const contextHeight = () =>
       contextPins().items.length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const transcriptGap = 16;
@@ -4401,8 +4413,6 @@ export function ChatScreen(
       folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
-    const pinnedHome = () =>
-      platform.os === 'ios' && !!props.bakaHome && contextPins().items.length > 0;
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
@@ -4419,7 +4429,6 @@ export function ChatScreen(
       const target = pendingWorkerReply(page.generation, page.outbox);
       if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
     });
-    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
     const workerJump = () =>
       !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
@@ -4482,7 +4491,11 @@ export function ChatScreen(
           (ctrl.isRoom() && roomSpace.escapedFromPlugin()),
       }),
     );
-    const transcriptTop = () => transcriptLayout().listTop;
+    // Reclaim the reading viewport, never the list's start padding or scroll anchor.
+    const transcriptTop = () =>
+      tuckedPin() && showContext() && transcriptLayout().headerTop === null
+        ? transcriptLayout().listTop - contextHeight()
+        : transcriptLayout().listTop;
     const firstUnread = signal<string>();
     const roomForeground = () =>
       props.active() && lifecycle() === 'active' && !isPairingModalOpen();
@@ -5590,7 +5603,7 @@ export function ChatScreen(
             paddingLeft: left(),
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
-            paddingTop: transcriptTop(),
+            paddingTop: transcriptLayout().listTop,
             paddingBottom: transcriptBottom() + tailGap(),
             gap: transcriptGap,
           }}
@@ -6021,6 +6034,26 @@ export function ChatScreen(
           }}
         </List>
 
+        {/* UIKit's own fade can stop above the title when the context pager is mounted. */}
+        <If when={glassHeader()}>
+          <View
+            ios={{
+              scrollEdgeElement: transcriptRef()
+                ? { scrollView: transcriptRef()!, edge: 'top' }
+                : undefined,
+            }}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: headerEdge() + 12,
+              pointerEvents: 'none',
+              backdropFilter: 'blur(20px)',
+              maskImage: `linear-gradient(black ${headerEdge() - 4}px, transparent)`,
+            }}
+          />
+        </If>
         <If when={searching()}>
           <View
             onLayout={({ bounds }) => {
@@ -6056,7 +6089,7 @@ export function ChatScreen(
             />
           </View>
         </If>
-        <If when={showContext()}>
+        <If when={showContext() && !tuckedPin()}>
           <View
             style={{
               position: 'absolute',
@@ -6066,7 +6099,6 @@ export function ChatScreen(
               paddingTop: transcriptLayout().overlayTop,
               paddingLeft: left(),
               paddingRight: right(),
-              backgroundColor: pinnedHome() ? token('canvas') : undefined,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
@@ -6132,6 +6164,7 @@ export function ChatScreen(
                 }
               >
                 <ChatContext
+                  inline={glassHeader()}
                   pins={contextPins().items}
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
@@ -6540,7 +6573,7 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!showContext() && !hostOnline()}>
+                <If when={!hostOnline() && (!showContext() || (tuckedPin() && !fitsTitleStatus()))}>
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
