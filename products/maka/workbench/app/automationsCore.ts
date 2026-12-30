@@ -31,6 +31,7 @@ import type {
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { pathBasename } from './pathUtils.ts';
+import { extractInlineMentionIds, formatRoomPreviewText } from './roomMessage.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -913,28 +914,12 @@ export function buildDraftSchedule(
   }
 }
 
-export function validateAndBuildInput(
+function validateTaskLimits(
   draft: EditorDraft,
-  session: AgentSession | undefined,
   existing: AgentScheduledDetail | null,
   nowMs: number,
-): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+): { errors: DraftErrors; maxFires?: number; expiresAt?: number } {
   const errors: DraftErrors = {};
-  if (!draft.intentBody.trim()) {
-    errors.intentBody = 'Automation message required';
-  }
-  const backend = session?.backend;
-  if (!session || !backend) {
-    errors.sessionId = 'Choose a target conversation';
-  }
-
-  const scheduleResult = buildDraftSchedule(
-    draft,
-    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
-    nowMs,
-  );
-  Object.assign(errors, scheduleResult.errors);
-
   let maxFires: number | undefined;
   const rawMax = draft.maxFires.trim();
   if (rawMax) {
@@ -984,6 +969,32 @@ export function validateAndBuildInput(
       }
     }
   }
+  return { errors, maxFires, expiresAt };
+}
+
+export function validateAndBuildInput(
+  draft: EditorDraft,
+  session: AgentSession | undefined,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Automation message required';
+  }
+  const backend = session?.backend;
+  if (!session || !backend) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
 
   if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !session || !backend) {
     return { input: null, errors };
@@ -1023,8 +1034,54 @@ export function validateAndBuildInput(
         intentBody: draft.intentBody,
         effect,
         schedule: scheduleResult.schedule,
-        ...(maxFires !== undefined ? { maxFires } : {}),
-        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
+      },
+    },
+    errors: {},
+  };
+}
+
+export function validateAndBuildRoomInput(
+  draft: EditorDraft,
+  roomId: string,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Automation message required';
+  }
+  if (!roomId.trim()) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
+  if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !roomId.trim()) {
+    return { input: null, errors };
+  }
+  const mentions = [...new Set(extractInlineMentionIds(draft.intentBody))];
+  return {
+    input: {
+      timezone: draft.timezone.trim(),
+      misfire: draft.misfire,
+      task: {
+        title: deriveAutomationTitle(draft.title, formatRoomPreviewText(draft.intentBody)),
+        intentBody: draft.intentBody,
+        effect: {
+          kind: 'room_message',
+          roomId,
+          ...(mentions.length > 0 ? { mentions } : {}),
+        },
+        schedule: scheduleResult.schedule,
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
       },
     },
     errors: {},

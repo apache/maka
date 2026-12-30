@@ -36,6 +36,7 @@ import type {
   AgentRoomDeliveryState,
   AgentRoomMember,
   AgentRoomMessage,
+  AgentScheduledSummary,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -44,6 +45,7 @@ import { createHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
 import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomInvites } from './RoomInvites';
+import { RoomScheduledPanel } from './RoomSchedules';
 import { changeRoomMember, type RoomMemberChange } from './roomMembership';
 import { scopeRoot } from './rootClient';
 import { toast } from './toastStore';
@@ -2590,7 +2592,7 @@ export function RoomMembersModal(props: {
   );
 }
 
-export type RoomInspectorTab = 'members' | 'pinned' | 'connection';
+export type RoomInspectorTab = 'members' | 'pinned' | 'connection' | 'scheduled';
 
 /** Collapsible desktop right inspector pane for Room members, pinned messages, and connection info. */
 export function RoomInspectorPane(props: {
@@ -2601,6 +2603,7 @@ export function RoomInspectorPane(props: {
   tab?: () => RoomInspectorTab;
   onSelectTab?: (tab: RoomInspectorTab) => void;
   sessionId: string;
+  host: Host;
   members(): readonly AgentRoomMember[];
   pinned(): readonly AgentRoomMessage[];
   inspecting(): string | null;
@@ -2609,6 +2612,12 @@ export function RoomInspectorPane(props: {
   onOpenMembers(): void;
   onJump(messageId: string): void;
   onUnpin(messageId: string): void;
+  scheduled?: () => readonly AgentScheduledSummary[];
+  scheduledLoading?: () => boolean;
+  scheduledError?: () => string;
+  onRetrySchedules?: () => void;
+  onNewSchedule?: () => void;
+  onEditSchedule?: (taskId: string) => void;
 }) {
   const localTab = signal<RoomInspectorTab>('members');
   const tab = () => props.tab?.() ?? localTab();
@@ -2786,6 +2795,14 @@ export function RoomInspectorPane(props: {
         {inspectorTab('pinned', () =>
           props.pinned().length > 0 ? `${tr('Pinned')} (${props.pinned().length})` : tr('Pinned'),
         )}
+        <If when={!props.guest && Boolean(props.scheduled)}>
+          {inspectorTab('scheduled', () => {
+            const count = (props.scheduled?.() ?? []).filter(
+              (task) => task.status === 'active' || task.status === 'paused',
+            ).length;
+            return count > 0 ? `${tr('Scheduled')} (${count})` : tr('Scheduled');
+          })}
+        </If>
         <If when={Boolean(props.guest)}>{inspectorTab('connection', () => tr('Connection'))}</If>
       </Tabs>
 
@@ -2950,6 +2967,19 @@ export function RoomInspectorPane(props: {
               </If>
             </View>
           </View>
+        </If>
+
+        <If when={tab() === 'scheduled' && !props.guest && Boolean(props.scheduled)}>
+          <RoomScheduledPanel
+            host={props.host}
+            roomId={props.sessionId}
+            tasks={() => props.scheduled?.() ?? []}
+            loading={() => props.scheduledLoading?.() ?? false}
+            error={() => props.scheduledError?.() ?? ''}
+            onRetry={() => props.onRetrySchedules?.()}
+            onNew={() => props.onNewSchedule?.()}
+            onEdit={(taskId) => props.onEditSchedule?.(taskId)}
+          />
         </If>
       </Scroll>
     </View>

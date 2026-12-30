@@ -21,8 +21,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   canBulkClearFinishedAutomations,
+  createEditorDraft,
   hasActiveAutomationSearch,
   shouldResetClearFinishedConfirmation,
+  validateAndBuildRoomInput,
 } from '../app/automationsCore.ts';
 
 test('Automations bulk clear-finished is disabled during active search and resets open confirmation', () => {
@@ -106,4 +108,37 @@ test('Automations bulk clear-finished is disabled during active search and reset
     }),
     false,
   );
+});
+
+test('Room schedule input posts to the Room and derives inline mentions', () => {
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const draft = createEditorDraft(null, 'room-1', 'Asia/Shanghai', now, 'create');
+  const checked = validateAndBuildRoomInput(
+    {
+      ...draft,
+      intentBody: 'Standup [@Agent](maka://session/agent-1) ',
+    },
+    'room-1',
+    null,
+    now,
+  );
+  assert.equal(checked.errors.intentBody, undefined);
+  assert.equal(checked.errors.sessionId, undefined);
+  assert.ok(checked.input);
+  assert.equal(checked.input.task.title, 'Standup @Agent');
+  assert.deepEqual(checked.input.task.effect, {
+    kind: 'room_message',
+    roomId: 'room-1',
+    mentions: ['agent-1'],
+  });
+  assert.equal(checked.input.timezone, 'Asia/Shanghai');
+  assert.equal(checked.input.misfire, 'skip');
+});
+
+test('Room schedule input requires a non-empty message', () => {
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const draft = createEditorDraft(null, 'room-1', 'Asia/Shanghai', now, 'create');
+  const checked = validateAndBuildRoomInput({ ...draft, intentBody: '   ' }, 'room-1', null, now);
+  assert.equal(checked.input, null);
+  assert.equal(checked.errors.intentBody, 'Automation message required');
 });

@@ -594,3 +594,122 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.close().await;
     fixture.finish().await;
 }
+
+pub(super) async fn desktop_room_scheduled_messages_panel_and_editor() {
+    let fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let helper = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Release helper", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(helper["kind"], "created", "{helper}");
+    let helper_id = helper["session"]["id"].as_str().unwrap().to_owned();
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Release planning group", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [helper_id]},
+        }),
+    )
+    .await;
+    assert!(added.is_object(), "{added}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let scheduled = mutate(
+        &client,
+        "schedule",
+        json!({
+            "kind": "create",
+            "input": {
+                "timezone": "UTC",
+                "misfire": "skip",
+                "task": {
+                    "title": "Weekly release reminder",
+                    "intentBody": "Please review the release checklist before standup.",
+                    "schedule": {
+                        "kind": "interval",
+                        "everySeconds": 3600,
+                        "startAt": now + 3_600_000,
+                    },
+                    "effect": {
+                        "kind": "room_message",
+                        "roomId": room_id,
+                        "mentions": [helper_id],
+                    },
+                },
+            },
+        }),
+    )
+    .await;
+    assert_eq!(scheduled["kind"], "committed", "{scheduled}");
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1280),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop
+        .press_until("Release planning group", "Mention a session")
+        .await;
+    desktop.press("Scheduled (1)").await;
+    desktop.control("Pause").await;
+    desktop.artifact("room-scheduled-panel");
+    desktop.press("New").await;
+    desktop.control("Save").await;
+    desktop.control("@Release helper").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("scheduled message editor settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("room-schedule-editor");
+    desktop.press("Cancel").await;
+    desktop
+        .until("scheduled message editor did not close", || {
+            desktop.controls("Save").is_empty().then_some(())
+        })
+        .await;
+    desktop.press("Automations").await;
+    desktop.control("New automation").await;
+    desktop.control("Active").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Automations overview settle", || {
+            (settle.elapsed() >= Duration::from_millis(800)).then_some(())
+        })
+        .await;
+    desktop.artifact("automations-room-scheduled-overview");
+    desktop.close().await;
+    fixture.finish().await;
+}
