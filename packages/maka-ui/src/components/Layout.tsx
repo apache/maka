@@ -21,23 +21,26 @@ import { Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
-import { resolveButtonRecipe, resolveListRowDangerRecipe } from './recipes.ts';
+import { resolveButtonRecipe, resolveDividerColor, resolveListRowDangerRecipe } from './recipes.ts';
 import { Surface } from './Surface.tsx';
 
 export type DividerProps = {
   orientation?: 'horizontal' | 'vertical';
   /** Stronger hairline (`colors.line` instead of `colors.lineSoft`). */
   strong?: boolean;
+  /** Backing surface context (pass `'canvas'` on dark/custom sidebars for soft hairlines). */
+  surface?: SurfaceLevel;
   /** Leading inset in points for inset list dividers. */
   inset?: number;
   style?: ViewStyle;
 };
 
-/** 1-line-width semantic hairline divider. */
+/** 1-line-width semantic hairline divider with surface-aware contrast on dark sidebars. */
 export function Divider(props: DividerProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const orientation = () => props.orientation ?? 'horizontal';
-  const color = () => (props.strong ? theme().colors.line : theme().colors.lineSoft);
+  const color = () =>
+    resolveDividerColor(theme(), { surface: props.surface, strong: props.strong });
   const thickness = () => theme().geometry.lineWidth;
 
   return (

@@ -50,6 +50,8 @@ export type ButtonProps = ButtonForwardProps & {
   size?: ButtonSize;
   /** Backing surface context (default `'panel'`; pass `'canvas'` on dark/custom chrome sidebars). */
   surface?: ControlSurface;
+  /** Optional opaque backing color (e.g. tinted card fill) for rest/hover/press contrast solving. */
+  backdrop?: string;
   /** Optional text label; alternatively pass custom `children`. */
   label?: string;
   /** Optional leading host icon name resolved via `UiContext.ui.icon`. */
@@ -107,6 +109,7 @@ export function Button(props: ButtonProps): JSX.Element {
       'tone',
       'size',
       'surface',
+      'backdrop',
       'label',
       'icon',
       'trailingIcon',
@@ -143,6 +146,7 @@ export function Button(props: ButtonProps): JSX.Element {
       tone: own.tone ?? 'neutral',
       size: own.size ?? 'md',
       surface: own.surface ?? 'panel',
+      backdrop: own.backdrop,
       disabled: Boolean(rest.disabled),
       loading: loading(),
       selected: Boolean(rest.selected),

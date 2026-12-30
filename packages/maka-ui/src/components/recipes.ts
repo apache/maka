@@ -64,6 +64,8 @@ export type ButtonRecipeInput = {
   tone?: ButtonTone;
   size?: ButtonSize;
   surface?: ControlSurface;
+  /** Optional opaque backing color (e.g. tinted card fill) used to verify rest/hover/press contrast. */
+  backdrop?: string;
   disabled?: boolean;
   loading?: boolean;
   selected?: boolean;
@@ -202,7 +204,9 @@ export function resolveButtonRecipe(
   const iconOnly = Boolean(input.iconOnly);
   const c = theme.colors;
   const surfaceRecipe = theme.surfaces[surface];
-  const surfaceDark = darkBackground(surfaceRecipe.background);
+  const actualBackdrop = input.backdrop ?? surfaceRecipe.background;
+  const hasExplicitBackdrop = Boolean(input.backdrop);
+  const surfaceDark = darkBackground(actualBackdrop);
   const surfaceFg = surfaceRecipe.foregrounds;
 
   const minHeight = terminal ? 24 : size === 'sm' ? 24 : 28;
@@ -286,6 +290,64 @@ export function resolveButtonRecipe(
                 false,
               ) ?? undefined)
             : undefined,
+        focusRingColor,
+        focusBorderColor,
+        pressScale,
+        fontWeight: '500',
+      };
+    }
+
+    const minTextRatio = theme.highContrast ? 7.0 : 4.5;
+    const minUiRatio = theme.highContrast ? 4.5 : 3.0;
+    const needsInvertedCanvasPrimary =
+      !terminal &&
+      !primaryDisabledTerminal &&
+      surface === 'canvas' &&
+      contrast(c.action, actualBackdrop) < minUiRatio;
+
+    if (needsInvertedCanvasPrimary) {
+      const targetDark = darkBackground(actualBackdrop);
+      const fillCandidate = resolveReadableToneAcross(
+        surfaceRecipe.foregrounds.text,
+        [actualBackdrop],
+        { dark: targetDark, highContrast: theme.highContrast },
+        minUiRatio,
+      );
+      const solid = resolveOnSolidColor(fillCandidate, theme);
+      const solidDark = darkBackground(solid.fill);
+      const rawHover = layeredColor(
+        solid.fill,
+        solid.foreground,
+        'hover',
+        solidDark,
+        theme.highContrast,
+      );
+      const hoverBg =
+        contrast(solid.foreground, rawHover) >= minTextRatio &&
+        contrast(rawHover, actualBackdrop) >= minUiRatio
+          ? rawHover
+          : mix(solid.fill, solid.foreground, theme.highContrast ? 0.14 : 0.1);
+      const pressBg = actionPressColorOf(hoverBg, solid.foreground, solidDark, minTextRatio);
+      return {
+        emphasis,
+        tone,
+        size,
+        surface,
+        minHeight,
+        paddingHorizontal,
+        paddingVertical,
+        borderRadius,
+        backgroundColor: solid.fill,
+        hoverBackgroundColor: hoverBg,
+        pressBackgroundColor: pressBg,
+        terminalFocusBackgroundColor: hoverBg,
+        borderColor: undefined,
+        borderWidth: 0,
+        foregroundColor: solid.foreground,
+        iconColor: solid.foreground,
+        boxShadow:
+          resolveElevationShadow(1, theme.isCustomLook ? theme.look : null, c, theme.dark, false) ??
+          undefined,
         focusRingColor,
         focusBorderColor,
         pressScale,
@@ -399,25 +461,43 @@ export function resolveButtonRecipe(
   }
 
   if (emphasis === 'subtle') {
-    const restBg = surfaceRecipe.background;
+    const restBg = actualBackdrop;
     const groupBg =
-      surface === 'canvas' ? surfaceRecipe.background : theme.surfaces.group.background;
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.group.background;
     const selectedBg =
       surface === 'canvas' ? surfaceRecipe.states.selected : theme.surfaces.group.states.selected;
-    const hoverBg =
+    const clampTintedState = (candidate: string, state: 'hover' | 'press'): string => {
+      if (!hasExplicitBackdrop || terminal) return candidate;
+      const minRatio = theme.highContrast ? 7.0 : 4.5;
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return candidate;
+      }
+      const toward = surfaceDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const hoverBg = clampTintedState(
       tone === 'danger' && !terminal
         ? withAlpha(c.danger, surfaceDark ? 0.12 : 0.08)
         : surface === 'canvas'
           ? surfaceRecipe.states.quiet
-          : theme.states.quiet;
-    const pressBg =
+          : theme.states.quiet,
+      'hover',
+    );
+    const pressBg = clampTintedState(
       tone === 'danger' && !terminal
         ? withAlpha(c.danger, surfaceDark ? 0.18 : 0.13)
         : surface === 'canvas'
           ? surfaceRecipe.states.press
-          : theme.states.press;
+          : theme.states.press,
+      'press',
+    );
     const sheetBg =
-      surface === 'canvas' ? surfaceRecipe.background : theme.surfaces.sheet.background;
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.sheet.background;
     const fg =
       terminal && disabled
         ? c.muted
@@ -429,7 +509,7 @@ export function resolveButtonRecipe(
                 groupBg,
                 sheetBg,
                 resolveOpaqueLayer(selectedBg, groupBg),
-                ...(surface === 'canvas'
+                ...(hasExplicitBackdrop || surface === 'canvas'
                   ? []
                   : [
                       resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
@@ -442,7 +522,18 @@ export function resolveButtonRecipe(
               ],
               { dark: surfaceDark, highContrast: theme.highContrast },
             )
-          : surfaceFg.text;
+          : hasExplicitBackdrop
+            ? resolveReadableToneAcross(
+                surfaceFg.text,
+                [
+                  restBg,
+                  resolveOpaqueLayer(selectedBg, restBg),
+                  resolveOpaqueLayer(hoverBg, restBg),
+                  resolveOpaqueLayer(pressBg, restBg),
+                ],
+                { dark: surfaceDark, highContrast: theme.highContrast },
+              )
+            : surfaceFg.text;
     return {
       emphasis,
       tone,
@@ -469,22 +560,38 @@ export function resolveButtonRecipe(
   }
 
   if (emphasis === 'quiet') {
-    const restBg = surfaceRecipe.background;
+    const restBg = actualBackdrop;
     const groupBg =
-      surface === 'canvas' ? surfaceRecipe.background : theme.surfaces.group.background;
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.group.background;
     const selectedBg = surface === 'canvas' ? surfaceRecipe.states.selected : theme.states.selected;
-    const hoverBg =
+    const clampTintedState = (candidate: string, state: 'hover' | 'press'): string => {
+      if (!hasExplicitBackdrop || terminal) return candidate;
+      const minRatio = theme.highContrast ? 7.0 : 4.5;
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return candidate;
+      }
+      const toward = surfaceDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const hoverBg = clampTintedState(
       tone === 'danger' && !terminal
         ? withAlpha(c.danger, surfaceDark ? 0.12 : 0.08)
         : surface === 'canvas'
           ? surfaceRecipe.states.hover
-          : theme.states.hover;
-    const pressBg =
+          : theme.states.hover,
+      'hover',
+    );
+    const pressBg = clampTintedState(
       tone === 'danger' && !terminal
         ? withAlpha(c.danger, surfaceDark ? 0.18 : 0.13)
         : surface === 'canvas'
           ? surfaceRecipe.states.press
-          : theme.states.press;
+          : theme.states.press,
+      'press',
+    );
     const fg =
       terminal && disabled
         ? c.muted
@@ -514,7 +621,17 @@ export function resolveButtonRecipe(
                 ],
                 { dark: surfaceDark, highContrast: theme.highContrast },
               )
-            : surfaceFg.secondary;
+            : hasExplicitBackdrop
+              ? resolveReadableToneAcross(
+                  surfaceFg.secondary,
+                  [
+                    restBg,
+                    resolveOpaqueLayer(hoverBg, restBg),
+                    resolveOpaqueLayer(pressBg, restBg),
+                  ],
+                  { dark: surfaceDark, highContrast: theme.highContrast },
+                )
+              : surfaceFg.secondary;
     return {
       emphasis,
       tone,
@@ -541,8 +658,9 @@ export function resolveButtonRecipe(
   }
 
   // emphasis === 'bare'
-  const bareBackdrops =
-    surface === 'canvas'
+  const bareBackdrops = hasExplicitBackdrop
+    ? [actualBackdrop]
+    : surface === 'canvas'
       ? [surfaceRecipe.background]
       : [
           theme.surfaces.panel.background,
@@ -616,13 +734,20 @@ export type PillRecipe = {
 
 export function resolvePillRecipe(
   theme: ResolvedTheme,
-  options: { tone?: PillTone; selected?: boolean; size?: 'sm' | 'md' } = {},
+  options: { tone?: PillTone; selected?: boolean; size?: 'sm' | 'md'; surface?: SurfaceLevel } = {},
 ): PillRecipe {
   const tone: PillTone = options.tone ?? 'neutral';
   const size = options.size ?? 'md';
+  const surface: SurfaceLevel = options.surface ?? 'panel';
   const height = size === 'sm' ? 20 : 24;
   const borderRadius = theme.terminal ? 0 : capsuleRadius(height);
   const c = theme.colors;
+  const isCanvas = surface === 'canvas';
+  const canvasSurface = theme.surfaces.canvas;
+  const backingBg = isCanvas ? canvasSurface.background : theme.surfaces.panel.background;
+  const effectiveDark = isCanvas ? darkBackground(backingBg) : theme.dark;
+  const effectiveTheme = { dark: effectiveDark, highContrast: theme.highContrast };
+  const inkForLayers = isCanvas ? canvasSurface.foregrounds.text : c.text;
   const statusMap: Record<Exclude<PillTone, 'neutral'>, StatusDotTone> = {
     accent: 'accent',
     success: 'success',
@@ -631,17 +756,46 @@ export function resolvePillRecipe(
   };
 
   if (tone === 'neutral') {
-    const bg = options.selected
-      ? theme.surfaces.sheet.background
-      : theme.surfaces.inline.background;
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    const rawBg = isCanvas
+      ? resolveOpaqueLayer(
+          options.selected
+            ? theme.highContrast && effectiveDark
+              ? withAlpha(canvasSurface.foregrounds.text, 0.1)
+              : canvasSurface.states.selected
+            : withAlpha(canvasSurface.foregrounds.text, effectiveDark ? 0.08 : 0.06),
+          backingBg,
+        )
+      : options.selected
+        ? theme.surfaces.sheet.background
+        : theme.surfaces.inline.background;
+    const clampForContrast = (candidate: string, step: number): string =>
+      theme.terminal ||
+      Math.max(contrast('#ffffff', candidate), contrast('#0d1016', candidate)) >= minRatio
+        ? candidate
+        : mix(candidate, effectiveDark ? '#000000' : '#ffffff', step);
+    const bg = clampForContrast(rawBg, 0.25);
     const hoverBg = theme.terminal
       ? c.pressed
-      : layeredColor(bg, c.text, 'hover', theme.dark, theme.highContrast);
+      : clampForContrast(
+          layeredColor(bg, inkForLayers, 'hover', effectiveDark, theme.highContrast),
+          0.3,
+        );
     const pressBg = theme.terminal
       ? c.pressed
-      : layeredColor(bg, c.text, 'press', theme.dark, theme.highContrast);
-    const baseFg = options.selected ? c.text : c.secondary;
-    const fg = resolveReadableToneAcross(baseFg, [bg, hoverBg, pressBg], theme);
+      : clampForContrast(
+          layeredColor(bg, inkForLayers, 'press', effectiveDark, theme.highContrast),
+          0.4,
+        );
+    const baseFg = isCanvas
+      ? options.selected
+        ? canvasSurface.foregrounds.text
+        : canvasSurface.foregrounds.secondary
+      : options.selected
+        ? c.text
+        : c.secondary;
+    const fg = resolveReadableToneAcross(baseFg, [bg, hoverBg, pressBg], effectiveTheme);
+    const dotColor = resolveStatusDotColor(theme, 'muted', surface, bg);
     return {
       height,
       borderRadius,
@@ -649,45 +803,54 @@ export function resolvePillRecipe(
       backgroundColor: bg,
       hoverBackgroundColor: hoverBg,
       pressBackgroundColor: pressBg,
-      borderColor: options.selected ? c.line : c.lineSoft,
+      borderColor: isCanvas
+        ? resolveDividerColor(theme, { surface: 'canvas', strong: Boolean(options.selected) })
+        : options.selected
+          ? c.line
+          : c.lineSoft,
       borderWidth: theme.terminal ? 0 : theme.geometry.lineWidth,
       foregroundColor: fg,
-      dotColor: c.muted,
+      dotColor,
     };
   }
 
   const dot = resolveStatusDot(statusMap[tone], c);
-  const tintAlpha = theme.dark
+  const tintAlpha = effectiveDark
     ? options.selected
       ? theme.highContrast
         ? 0.12
-        : 0.2
+        : 0.22
       : theme.highContrast
         ? 0.08
-        : 0.14
+        : 0.16
     : options.selected
       ? theme.highContrast
         ? 0.12
         : 0.16
       : 0.1;
-  const bg = theme.terminal ? c.raised : mix(theme.surfaces.panel.background, dot.color, tintAlpha);
+  const bg = theme.terminal ? c.raised : mix(backingBg, dot.color, tintAlpha);
   const hoverBg = theme.terminal
     ? c.pressed
-    : layeredColor(bg, c.text, 'hover', theme.dark, theme.highContrast);
+    : layeredColor(bg, inkForLayers, 'hover', effectiveDark, theme.highContrast);
   const rawPress = theme.terminal
     ? c.pressed
-    : layeredColor(bg, c.text, 'press', theme.dark, theme.highContrast);
+    : layeredColor(bg, inkForLayers, 'press', effectiveDark, theme.highContrast);
   const minRatio = theme.highContrast ? 7.0 : 4.5;
   const pressBg =
     theme.terminal ||
     Math.max(contrast('#ffffff', rawPress), contrast('#0d1016', rawPress)) >= minRatio
       ? rawPress
-      : mix(bg, theme.dark ? '#000000' : '#ffffff', theme.highContrast ? 0.16 : 0.12);
+      : mix(bg, effectiveDark ? '#000000' : '#ffffff', theme.highContrast ? 0.16 : 0.12);
   const fg = resolveReadableToneAcross(
-    tone === 'accent' ? c.accentText : dot.color,
+    tone === 'accent'
+      ? isCanvas
+        ? canvasSurface.foregrounds.accentText
+        : c.accentText
+      : dot.color,
     [bg, hoverBg, pressBg],
-    theme,
+    effectiveTheme,
   );
+  const dotColor = resolveStatusDotColor(theme, statusMap[tone], surface, bg);
   return {
     height,
     borderRadius,
@@ -695,10 +858,12 @@ export function resolvePillRecipe(
     backgroundColor: bg,
     hoverBackgroundColor: hoverBg,
     pressBackgroundColor: pressBg,
-    borderColor: withAlpha(dot.color, theme.highContrast ? 0.75 : 0.3),
+    borderColor: theme.terminal
+      ? c.line
+      : resolveOpaqueLayer(withAlpha(dotColor, options.selected ? 0.45 : 0.28), backingBg),
     borderWidth: theme.terminal ? 0 : theme.geometry.lineWidth,
     foregroundColor: fg,
-    dotColor: dot.color,
+    dotColor,
   };
 }
 
@@ -1241,6 +1406,46 @@ export function createDelayedLoadingController(options: DelayedLoadingController
     isVisible: () => visible,
     dispose: clearTimers,
   };
+}
+
+/**
+ * Resolves a WCAG-verified `StatusDot` color against the actual backing surface (or an explicit
+ * opaque background), guaranteeing >= 3.0:1 UI contrast (>= 4.5:1 under high contrast) across
+ * all 36 built-in themes and mixed-polarity dark sidebars (`surface="canvas"`).
+ */
+export function resolveStatusDotColor(
+  theme: ResolvedTheme,
+  tone: StatusDotTone = 'muted',
+  surface: SurfaceLevel = 'panel',
+  backgroundOverride?: string,
+): string {
+  const baseColor = resolveStatusDot(tone, theme.colors).color;
+  const backdrop = backgroundOverride ?? theme.surfaces[surface].background;
+  const minUiContrast = theme.highContrast ? 4.5 : 3.0;
+  return resolveReadableToneAcross(
+    baseColor,
+    [backdrop],
+    { dark: darkBackground(backdrop), highContrast: theme.highContrast },
+    minUiContrast,
+  );
+}
+
+/**
+ * Resolves a semantic hairline divider color scoped to `surface`, preventing light-theme opaque
+ * hairlines (e.g. Paper Light `#e5ddcc`) from flaring harshly on dark `canvas` sidebars.
+ */
+export function resolveDividerColor(
+  theme: ResolvedTheme,
+  options: { readonly surface?: SurfaceLevel; readonly strong?: boolean } = {},
+): string {
+  const surface = options.surface ?? 'panel';
+  if (surface === 'canvas') {
+    const canvas = theme.surfaces.canvas;
+    const isDark = darkBackground(canvas.background);
+    const alpha = isDark ? (options.strong ? 0.24 : 0.14) : options.strong ? 0.18 : 0.1;
+    return resolveOpaqueLayer(withAlpha(canvas.foregrounds.text, alpha), canvas.background);
+  }
+  return options.strong ? theme.colors.line : theme.colors.lineSoft;
 }
 
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };
