@@ -37,8 +37,8 @@ inputs:
     description: Cache compiler outputs.
     default: "true"
   nextest:
-    description: Producer version for archive consumers; otherwise resolve latest.
-    default: ""
+    description: Use the producer version when consuming a test archive.
+    default: "0.9.155"
 outputs:
   compiled_key:
     description: Compiler cache key.
