@@ -88,7 +88,7 @@ impl Evidence {
             .filter(|_| used_up_plan)
             .find_map(|record| record.get("resets_at")?.as_u64())
             .map(|seconds| seconds.saturating_mul(1_000));
-        let retry_at_unix_ms = retry_at_unix_ms.or(self.retry_at_unix_ms).or(plan_reset);
+        let retry_at_unix_ms = retry_at_unix_ms.or(self.retry_at_unix_ms).max(plan_reset);
         if overflow::explicit(&error, &identifiers) {
             return ModelError::ContextOverflow {
                 observed_output: self.observed,
@@ -137,7 +137,9 @@ impl Evidence {
                 "permission_error",
                 "invalid_api_key",
             ]);
-        let rate_limited = error.status == Some(429)
+        // An error inside a stream has no status.
+        let rate_limited = used_up_plan
+            || error.status == Some(429)
             || identifiers.iter().any(|code| {
                 code.contains("rate_limit")
                     || matches!(code.as_str(), "too_many_requests" | "throttlingexception")

@@ -219,11 +219,20 @@ async fn responses_ws_error_frames_preserve_top_level_status_and_retry_headers()
         json!({
             "type": "error",
             "status": 429,
+            "headers": {"retry-after": "2"},
             "error": {
                 "type": "usage_limit_reached",
                 "message": "The usage limit has been reached",
-                "resets_at": 1_800_000_000
+                "resets_at": 4_000_000_000_u64
             }
+        }),
+        json!({
+            "type": "response.failed",
+            "response": {"error": {
+                "code": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "resets_at": 4_000_000_000_u64
+            }}
         }),
     ];
 
@@ -270,14 +279,21 @@ async fn responses_ws_error_frames_preserve_top_level_status_and_retry_headers()
         ModelError::Http { status: 401, message: Some(ref msg) } if msg == "Unauthorized"
     ));
 
-    // A used-up ChatGPT plan has the time of its reset in the error itself.
-    let used_up = drain_error(&executor, ws_request(&base_url, "d"), &conversation).await;
-    assert!(matches!(
-        used_up,
-        ModelError::Provider(ref failure)
-            if failure.reason() == ProviderFailureReason::RateLimit
-                && failure.retry_at_unix_ms() == Some(1_800_000_000_000)
-    ));
+    // A used-up ChatGPT plan has the time of its reset in the error itself, also in a
+    // failure inside the stream, which has no status.
+    for (text, status) in [("d", Some(429)), ("e", None)] {
+        let used_up = drain_error(&executor, ws_request(&base_url, text), &conversation).await;
+        assert!(
+            matches!(
+                used_up,
+                ModelError::Provider(ref failure)
+                    if failure.reason() == ProviderFailureReason::RateLimit
+                        && failure.status() == status
+                        && failure.retry_at_unix_ms() == Some(4_000_000_000_000)
+            ),
+            "{used_up:?}"
+        );
+    }
 
     server.await.unwrap();
 }

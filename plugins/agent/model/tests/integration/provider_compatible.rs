@@ -348,6 +348,10 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
             json!({"error":{"code":503,"message":"The model is overloaded."}}),
             "provider failed (ProviderUnavailable): The model is overloaded.",
         ),
+        (
+            json!({"error":{"code":"usage_limit_reached","message":"stop","resets_at":4_000_000_000_u64}}),
+            "provider failed (RateLimit): stop (retry at Unix 4000000000000 ms)",
+        ),
         // Zhipu reports these as finish reasons.
         (
             finish("network_error"),
