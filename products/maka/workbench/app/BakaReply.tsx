@@ -488,7 +488,7 @@ export function BakaReply(props: {
           );
           const selection = createMessageSelection();
           if (props.scrollTick) {
-            let lastTick = props.scrollTick();
+            let lastTick = untracked(props.scrollTick);
             effect(() => {
               const nextTick = props.scrollTick!();
               if (nextTick !== lastTick) {

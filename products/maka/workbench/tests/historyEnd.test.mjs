@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createHistoryEnd,
+  createHistoryPagingJump,
+  historyJumpDirection,
   historyScrollMovement,
 } from '../../../../plugins/agent/conversations/ui/historyEnd.ts';
 
@@ -130,4 +132,40 @@ test('initial fill follows unread messages first and stops when the viewport can
   assert.equal(list.fillEdge(false), null);
   list.onLayout({ width: 600, height: 500 });
   assert.equal(list.fillEdge(false), null);
+});
+
+test('programmatic scrollToBlock with zero delta.y records direction from offset change without leaving stale state', () => {
+  const list = conversation();
+  const jump = createHistoryPagingJump();
+  list.onLayout(size);
+  list.onScroll({ size, contentSize: { width: 800, height: 1400 }, offset: { y: 850 } });
+
+  // Same-row scrollToBlock jumps upward (850 -> 200) while NSH reports delta.y === 0 on the ACK.
+  const firstToken = jump.begin(list.offset);
+  assert.equal(jump.active(), true);
+  assert.equal(historyScrollMovement(200, 0, list.maxOffset), 0);
+
+  list.onScroll({ size, contentSize: { width: 800, height: 1400 }, offset: { y: 200 } });
+  assert.equal(jump.resolve(list.offset), 'before');
+  assert.equal(jump.active(), false);
+
+  // Clearing a superseded token does not touch a newer jump, and a no-op jump leaves no residue.
+  const secondToken = jump.begin(list.offset);
+  jump.clear(firstToken);
+  assert.equal(jump.active(), true);
+  assert.equal(jump.resolve(200), null);
+  jump.clear(secondToken);
+  assert.equal(jump.active(), false);
+
+  // A subsequent layout shift after the no-op jump settled must not be misread as a TOC jump.
+  assert.equal(jump.resolve(50), null);
+
+  // An aborted or failed jump (onAfterJump(false)) clears origin unconditionally.
+  jump.begin(list.offset);
+  assert.equal(jump.active(), true);
+  jump.clear();
+  assert.equal(jump.active(), false);
+  assert.equal(jump.resolve(20), null);
+  assert.equal(historyJumpDirection(200, 200.4), null);
+  assert.equal(historyJumpDirection(200, 600), 'after');
 });
