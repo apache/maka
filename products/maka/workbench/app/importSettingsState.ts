@@ -50,6 +50,7 @@ import {
   groupImportEntries,
   IMPORT_DEFAULT_PROBES,
   IMPORT_TOOLS,
+  importDraftTitle,
   importEntryKey,
   importToolSpec,
   inferImportProbeId,
@@ -440,7 +441,7 @@ export function createImportSettings(
           preview.set(page.preview);
           previewItems.set(page.preview.items);
           if (!options?.keepTitle || !untracked(titleEditedByUser)) {
-            titleDraft.set(page.preview.title || item.entry.title || '');
+            titleDraft.set(importDraftTitle(item.entry, page.preview.title));
           }
           loadingPreview.set(false);
         });
@@ -997,8 +998,7 @@ export function createImportSettings(
     const myLoadGen = loadGeneration;
     const title =
       titleDraft().trim() ||
-      currentPreview.title ||
-      item.entry.title ||
+      importDraftTitle(item.entry, currentPreview.title) ||
       tr('Imported conversation');
 
     // Reuse the pending operationId across retries for the exact same copy intent

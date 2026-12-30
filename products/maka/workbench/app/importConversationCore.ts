@@ -290,6 +290,11 @@ export interface ImportEntryGroup {
   readonly items: readonly ImportCatalogItem[];
 }
 
+export function importDraftTitle(entry: AgentImportEntry, previewTitle: string): string {
+  const listed = entry.title.trim();
+  return listed && listed !== entry.id ? listed : previewTitle.trim() || listed;
+}
+
 export function mergeCatalogItems(items: readonly ImportCatalogItem[]): ImportCatalogItem[] {
   const seen = new Map<string, ImportCatalogItem>();
   for (const item of items) {

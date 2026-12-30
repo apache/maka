@@ -25,6 +25,7 @@ import {
   formatImportBytes,
   formatImportToolPreview,
   groupImportEntries,
+  importDraftTitle,
   importEntryKey,
   importToolDefaultPathHint,
   importToolSpec,
@@ -91,6 +92,15 @@ test('mergeCatalogItems deduplicates and sorts descending by updatedAt', () => {
     merged.map((m) => m.entry.id),
     ['2', '1'],
   );
+});
+
+test('importDraftTitle keeps the listed name and only replaces a bare session id', () => {
+  const entry = (title) => ({ id: 'session-1', title });
+  const typed = 'Why is the total one cent off?';
+  assert.equal(importDraftTitle(entry('Fix tax rounding'), typed), 'Fix tax rounding');
+  assert.equal(importDraftTitle(entry('session-1'), typed), typed);
+  assert.equal(importDraftTitle(entry(''), typed), typed);
+  assert.equal(importDraftTitle(entry('session-1'), ''), 'session-1');
 });
 
 test('groupImportEntries buckets items into today, yesterday, this_week, earlier', () => {
