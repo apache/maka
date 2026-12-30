@@ -20,6 +20,7 @@
 import {
   cleanup,
   context,
+  effect,
   signal,
   untracked,
   View,
@@ -117,6 +118,8 @@ export type PatternActionBarProps = {
   readonly actions: readonly TaskAction[];
   readonly pattern?: string;
   readonly surface?: PatternSurface;
+  /** Optional opaque backing fill (e.g. tinted status card) forwarded to descendant buttons. */
+  readonly backdrop?: string;
   readonly align?: 'start' | 'end' | 'between';
   readonly primaryCtaPolicy?: SinglePrimaryCtaPolicy;
   readonly onPrimaryCtaViolation?: (violation: SinglePrimaryCtaViolation) => void;
@@ -134,6 +137,12 @@ export function PatternActionBar(props: PatternActionBarProps): JSX.Element {
   const inheritedPolicy = PolicyContext();
   const regionId = `pattern-region-${++nextRegionId}`;
   const controlSurface = () => toControlSurface(props.surface ?? 'panel');
+
+  effect(() => {
+    if (props.actions.length === 0) {
+      scope?.release(regionId);
+    }
+  });
 
   cleanup(() => {
     scope?.release(regionId);
@@ -209,6 +218,7 @@ export function PatternActionBar(props: PatternActionBarProps): JSX.Element {
               tone={item().tone ?? 'neutral'}
               size={item().size ?? 'md'}
               surface={controlSurface()}
+              backdrop={props.backdrop}
               icon={item().icon}
               trailingIcon={item().trailingIcon}
               disabled={item().disabled}

@@ -39,7 +39,8 @@ import {
   TaskPatternScope,
   UI_RUNTIME_CONTRACT_VERSION,
 } from '@maka-agent/ui';
-import type { UiToolkit } from '@maka-agent/plugin-sdk';
+import type { UiContext, UiHost, UiToolkit } from '@maka-agent/plugin-sdk';
+import { BrowserToolCard } from '../../../../../plugins/application/stage-browser/ui/BrowserToolCard';
 
 function makeRuntime(): UiToolkit<JSX.Element> {
   const resolved = () =>
@@ -130,13 +131,22 @@ mount(() => {
     { id: '3', title: 'Gamma task', group: 'done' },
   ] as const;
 
-  // 7. P2-1 local demote override under throw policy + sibling bar reactive handoff
+  // 7. P2-1 local demote override under throw policy + Blocking 3 empty-actions lock release
   const localDemoteViolations = signal(0);
   const showPrimaryBar1 = signal(true);
+  const bar1HasActions = signal(true);
   const siblingViolations = signal(0);
 
   // 8. P2-6 vague destructive confirmLabel detection
   const vagueLabelCaught = signal('none');
+
+  // 9. Blocking 4 Escape blocked while leave save is in flight
+  const slowLeaveSaving = signal(false);
+  const slowLeaveOpen = signal(false);
+
+  // 10. Blocking 5 BrowserToolCard queued status preservation
+  const queuedOpenedUrl = signal('none');
+  const browserUiContext = { ui } as unknown as UiContext<UiHost, JSX.Element>;
   const filteredItems = () => {
     const f = activeFilter();
     if (f === 'all') return allItems;
@@ -368,15 +378,22 @@ mount(() => {
           <View style={{ flexDirection: 'row', gap: 8 }}>
             <If when={showPrimaryBar1()}>
               <PatternActionBar
-                actions={[
-                  { id: 'b1', label: 'Bar 1 Primary', emphasis: 'primary', onPress: () => {} },
-                ]}
+                actions={
+                  bar1HasActions()
+                    ? [{ id: 'b1', label: 'Bar 1 Primary', emphasis: 'primary', onPress: () => {} }]
+                    : []
+                }
               />
             </If>
             <PatternActionBar
               actions={[
                 { id: 'b2', label: 'Bar 2 Primary', emphasis: 'primary', onPress: () => {} },
               ]}
+            />
+            <Button
+              testID="empty-bar1-btn"
+              label="Empty bar 1"
+              onPress={() => bar1HasActions.set(false)}
             />
             <Button
               testID="unmount-bar1-btn"
@@ -386,6 +403,58 @@ mount(() => {
           </View>
         </TaskPatternScope>
         <Text testID="sibling-violations">{`siblingViolations:${siblingViolations()}`}</Text>
+
+        {/* Blocking 4: Escape while saving=true must NOT dismiss SettingsPattern leave dialog */}
+        <Button
+          testID="open-saving-leave-btn"
+          label="Open saving leave"
+          onPress={() => {
+            slowLeaveSaving.set(true);
+            slowLeaveOpen.set(true);
+          }}
+        />
+        <SettingsPattern
+          mode="draft"
+          dirty
+          saving={slowLeaveSaving()}
+          leavePromptOpen={slowLeaveOpen()}
+          leaveDialogTestID="saving-leave-dialog"
+          onCancelLeave={() => slowLeaveOpen.set(false)}
+          onConfirmLeave={() => slowLeaveOpen.set(false)}
+          onSaveAndLeave={() => {}}
+        >
+          <View />
+        </SettingsPattern>
+
+        {/* Blocking 5: BrowserToolCard queued payload maps to queued (not completed) with Open CTA */}
+        <View testID="queued-browser-card">
+          <BrowserToolCard
+            context={browserUiContext}
+            uiContext={browserUiContext}
+            field="result"
+            sessionId="s1"
+            through={1}
+            tool={{
+              toolUseId: 'q1',
+              call: null,
+              result: null,
+            }}
+            userScroll={() => false}
+            value={{
+              ok: false,
+              openedInStage: false,
+              queued: true,
+              url: 'https://queued.example.com',
+              title: 'Queued page',
+            }}
+            t={Object.assign(
+              (key: string) => (key === 'toolCardOpenButton' ? 'Open queued' : key),
+              { keywords: () => [] as string[] },
+            )}
+            openInBrowser={(url) => queuedOpenedUrl.set(`queuedOpen:${url}`)}
+          />
+        </View>
+        <Text testID="queued-opened-url">{queuedOpenedUrl()}</Text>
 
         {/* P2-6: vague confirmLabel detection */}
         <DestructiveActionPattern

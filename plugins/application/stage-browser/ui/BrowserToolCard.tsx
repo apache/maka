@@ -27,16 +27,18 @@ import type {
 import { formatHostLabel, validateStrictHttpUrl } from '../urlSecurity';
 import type { BrowserTranslator } from './i18n';
 
-interface ParsedBrowserOpenPayload {
-  readonly ok: boolean;
+export type BrowserToolCardStatus = 'completed' | 'queued' | 'failed';
+
+export interface ParsedBrowserOpenPayload {
+  readonly status: BrowserToolCardStatus;
   readonly url: string | null;
   readonly title: string | null;
   readonly error: string | null;
 }
 
-function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
+export function parseBrowserOpenPayload(raw: unknown): ParsedBrowserOpenPayload {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, url: null, title: null, error: null };
+    return { status: 'failed', url: null, title: null, error: null };
   }
   const obj = raw as Record<string, unknown>;
   const rawUrl = typeof obj.url === 'string' ? obj.url : null;
@@ -45,8 +47,12 @@ function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
   const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : null;
   const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : null;
   const queued = obj.queued === true && url !== null;
-  const ok = obj.ok === false ? queued : url !== null;
-  return { ok, url, title, error };
+  const status: BrowserToolCardStatus = queued
+    ? 'queued'
+    : obj.ok === false || url === null
+      ? 'failed'
+      : 'completed';
+  return { status, url, title, error };
 }
 
 function BrowserToolCardBody(props: {
@@ -56,22 +62,23 @@ function BrowserToolCardBody(props: {
   readonly openInBrowser: (url: string, title: string | undefined, sessionId: string) => void;
 }) {
   const { payload, t, openInBrowser } = props;
+  const failed = payload.status === 'failed';
 
   return (
     <AgentActivityPattern
       compact
       surface="sheet"
-      status={payload.ok ? 'completed' : 'failed'}
+      status={payload.status}
       showStatusLabel={false}
       icon="globe"
       title={
-        payload.ok
-          ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
-          : t('toolCardFailed')
+        failed
+          ? t('toolCardFailed')
+          : (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
       }
-      detail={payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
+      detail={failed ? (payload.error ?? t('invalidUrlGeneric')) : (payload.url ?? '')}
       actions={
-        payload.ok && payload.url !== null
+        !failed && payload.url !== null
           ? [
               {
                 id: 'open',
@@ -102,7 +109,7 @@ export function BrowserToolCard(
   // Render only on the tool result so ToolCard does not display duplicate cards for arguments and result.
   if (props.field !== 'result') return null;
 
-  const payload = parsePayload(props.value);
+  const payload = parseBrowserOpenPayload(props.value);
   const ui = props.uiContext.ui;
 
   if (ui) {

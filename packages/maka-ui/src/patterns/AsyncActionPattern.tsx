@@ -59,6 +59,7 @@ export type AsyncActionPatternProps = {
   /** Determinate progress ratio in `0..1`. */
   readonly progress?: number | null;
   readonly statusMessage?: string | null;
+  readonly workingMessage?: string;
   readonly error?: string | null;
   readonly errorTitle?: string;
   readonly retryLabel?: string;
@@ -92,6 +93,8 @@ export function AsyncActionPattern(props: AsyncActionPatternProps): JSX.Element 
 
   const controller = createAsyncActionController({
     action: async (reporter) => props.onRun?.(reporter),
+    // Layer 3 Button already manages the 300ms delay / 500ms min-hold spinner via useDelayedLoading.
+    trackSpinner: false,
     onChange: (snap) => {
       internalSnapshot.set({
         status: snap.status,
@@ -234,7 +237,8 @@ export function AsyncActionPattern(props: AsyncActionPatternProps): JSX.Element 
                     numberOfLines: 1,
                   }}
                 >
-                  {messageText() ?? (effectiveStatus() === 'running' ? 'Working…' : '')}
+                  {messageText() ??
+                    (effectiveStatus() === 'running' ? (props.workingMessage ?? 'Working…') : '')}
                 </Text>
                 <If when={progressPercent() !== null}>
                   <Text

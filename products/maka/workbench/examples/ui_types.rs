@@ -72,6 +72,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
     "products/maka/workbench/tests/fixtures/rich-input-height.tsx",
     "products/maka/workbench/tests/fixtures/composer-selection.tsx",
+    "products/maka/workbench/tests/fixtures/maka-ui-patterns.tsx",
     "products/maka/workbench/tests/fixtures/maka-ui-provider.tsx",
     "products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
     "products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",

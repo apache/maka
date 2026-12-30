@@ -64,6 +64,11 @@ export type CollectionPatternProps = {
   readonly onClearFilters?: () => void;
 
   /** Empty / filtered-empty copy and actions. */
+  readonly loadingLabel?: string;
+  readonly errorTitle?: string;
+  readonly refreshErrorTitle?: string;
+  readonly retryLabel?: string;
+  readonly clearFiltersLabel?: string;
   readonly emptyTitle?: string;
   readonly emptyDescription?: string;
   readonly emptyIcon?: string;
@@ -196,6 +201,7 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
                         testID={props.testID ? `${props.testID}-filter-${filter().id}` : undefined}
                         label={label()}
                         size="sm"
+                        surface={surface()}
                         tone={selected() ? 'accent' : 'neutral'}
                         selected={selected()}
                         onPress={() => props.onFilterChange?.(filter().id)}
@@ -212,7 +218,7 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
           <View
             testID={props.testID ? `${props.testID}-skeleton` : undefined}
             role="status"
-            accessibilityLabel="Loading items"
+            accessibilityLabel={props.loadingLabel ?? 'Loading items'}
             style={{ gap: 8 }}
           >
             <Each of={skeletonRows()} key={(row) => String(row.index)}>
@@ -256,11 +262,18 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
             tone="danger"
             compact={props.compact}
             surface={toFeedbackSurface(surface())}
-            title="Could not load items"
+            title={props.errorTitle ?? 'Could not load items'}
             description={props.error ?? undefined}
             actions={
               props.onRetry
-                ? [{ label: 'Retry', emphasis: 'default', tone: 'danger', onPress: props.onRetry }]
+                ? [
+                    {
+                      label: props.retryLabel ?? 'Retry',
+                      emphasis: 'default',
+                      tone: 'danger',
+                      onPress: props.onRetry,
+                    },
+                  ]
                 : undefined
             }
           />
@@ -302,7 +315,13 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
             }
             actions={
               props.onClearFilters
-                ? [{ label: 'Clear filters', emphasis: 'default', onPress: props.onClearFilters }]
+                ? [
+                    {
+                      label: props.clearFiltersLabel ?? 'Clear filters',
+                      emphasis: 'default',
+                      onPress: props.onClearFilters,
+                    },
+                  ]
                 : undefined
             }
           />
@@ -313,12 +332,12 @@ export function CollectionPattern(props: CollectionPatternProps): JSX.Element {
             testID={props.testID ? `${props.testID}-refresh-error` : undefined}
             tone="danger"
             surface={toFeedbackSurface(surface())}
-            title="Could not refresh items"
+            title={props.refreshErrorTitle ?? 'Could not refresh items'}
             message={props.error!}
             action={
               props.onRetry
                 ? {
-                    label: 'Retry',
+                    label: props.retryLabel ?? 'Retry',
                     emphasis: 'default',
                     tone: 'danger',
                     onPress: props.onRetry,

@@ -362,6 +362,8 @@ export function createSettingsController<T>(
   let leavePromptOpen = false;
   let pendingLeaveProceed: (() => void) | null = null;
   let generation = 0;
+  let invalidatedGen = 0;
+  let lastCommittedOpGen = 0;
   let draftVersion = 0;
 
   const isDirty = () => options.mode === 'draft' && !equals(current, committed);
@@ -399,18 +401,25 @@ export function createSettingsController<T>(
     try {
       const handler = options.onApply ?? options.onSave;
       await handler?.(next, previous);
-      if (opGen !== generation) return false;
-      committed = next;
-      current = next;
+      if (opGen <= invalidatedGen) return false;
+      if (opGen > lastCommittedOpGen) {
+        committed = next;
+        lastCommittedOpGen = opGen;
+      }
+      if (opGen !== generation) {
+        emit();
+        return true;
+      }
+      current = committed;
       saving = false;
       error = null;
       rolledBack = false;
       emit();
       return true;
     } catch (reason) {
-      if (opGen !== generation) return false;
-      current = previous;
-      committed = previous;
+      if (opGen <= invalidatedGen || opGen !== generation) return false;
+      // Roll back to the latest persisted value (e.g. B if update(B) succeeded before update(C) failed).
+      current = committed;
       saving = false;
       rolledBack = true;
       error = formatError(reason, 'Could not apply setting. Previous value restored.');
@@ -462,7 +471,8 @@ export function createSettingsController<T>(
   };
 
   const discard = () => {
-    generation++;
+    invalidatedGen = ++generation;
+    lastCommittedOpGen = invalidatedGen;
     draftVersion++;
     saveInFlight = false;
     current = committed;
@@ -475,7 +485,8 @@ export function createSettingsController<T>(
   };
 
   const rollback = () => {
-    generation++;
+    invalidatedGen = ++generation;
+    lastCommittedOpGen = invalidatedGen;
     draftVersion++;
     saveInFlight = false;
     current = committed;
@@ -493,7 +504,8 @@ export function createSettingsController<T>(
 
   const syncCommitted = (next: T) => {
     if (options.mode === 'instant') {
-      generation++;
+      invalidatedGen = ++generation;
+      lastCommittedOpGen = invalidatedGen;
       draftVersion++;
       committed = next;
       current = next;
@@ -525,7 +537,8 @@ export function createSettingsController<T>(
 
   const confirmLeave = () => {
     const proceed = pendingLeaveProceed;
-    generation++;
+    invalidatedGen = ++generation;
+    lastCommittedOpGen = invalidatedGen;
     draftVersion++;
     saveInFlight = false;
     saving = false;
@@ -551,6 +564,7 @@ export function createSettingsController<T>(
   };
 
   const cancelLeave = () => {
+    if (saving || saveInFlight) return;
     leavePromptOpen = false;
     pendingLeaveProceed = null;
     emit();
@@ -665,6 +679,8 @@ export type AsyncActionProgressReporter = {
 
 export type AsyncActionControllerOptions<TResult = unknown> = {
   readonly action: (reporter: AsyncActionProgressReporter) => Promise<TResult> | TResult;
+  /** Disable internal delayed spinner timers when delegating spinner timing to Layer 3 `Button`. */
+  readonly trackSpinner?: boolean;
   readonly delayMs?: number;
   readonly minHoldMs?: number;
   readonly now?: () => number;
@@ -716,17 +732,20 @@ export function createAsyncActionController<TResult = unknown>(
 
   const emit = () => options.onChange?.(snapshot());
 
-  const delayed = createDelayedLoadingController({
-    delay: options.delayMs ?? 300,
-    minHold: options.minHoldMs ?? 500,
-    now: options.now,
-    schedule: options.schedule,
-    cancel: options.cancel,
-    onChange: (visible) => {
-      spinnerVisible = visible;
-      emit();
-    },
-  });
+  const delayed =
+    options.trackSpinner === false
+      ? null
+      : createDelayedLoadingController({
+          delay: options.delayMs ?? 300,
+          minHold: options.minHoldMs ?? 500,
+          now: options.now,
+          schedule: options.schedule,
+          cancel: options.cancel,
+          onChange: (visible) => {
+            spinnerVisible = visible;
+            emit();
+          },
+        });
 
   const run = async (): Promise<boolean> => {
     if (status === 'running') return false;
@@ -736,7 +755,7 @@ export function createAsyncActionController<TResult = unknown>(
     error = null;
     progress = null;
     statusMessage = null;
-    delayed.setLoading(true);
+    delayed?.setLoading(true);
     emit();
 
     const reporter: AsyncActionProgressReporter = {
@@ -760,14 +779,14 @@ export function createAsyncActionController<TResult = unknown>(
       result = value;
       error = null;
       if (progress !== null) progress = 1;
-      delayed.setLoading(false);
+      delayed?.setLoading(false);
       emit();
       return true;
     } catch (reason) {
       if (token !== runToken) return false;
       status = 'failed';
       error = formatError(reason, 'Action failed. Try again.');
-      delayed.setLoading(false);
+      delayed?.setLoading(false);
       emit();
       return false;
     }
@@ -778,6 +797,8 @@ export function createAsyncActionController<TResult = unknown>(
   const dismissError = () => {
     if (status !== 'failed' && error === null) return;
     error = null;
+    progress = null;
+    statusMessage = null;
     if (status === 'failed') status = 'idle';
     emit();
   };
@@ -789,13 +810,13 @@ export function createAsyncActionController<TResult = unknown>(
     statusMessage = null;
     error = null;
     result = undefined;
-    delayed.setLoading(false);
+    delayed?.setLoading(false);
     emit();
   };
 
   const dispose = () => {
     runToken++;
-    delayed.dispose();
+    delayed?.dispose();
   };
 
   return {
@@ -945,7 +966,7 @@ export function createDestructiveActionController(
   };
 
   const trigger = async (): Promise<boolean> => {
-    if (disposed || executing || undoing) return false;
+    if (disposed || executing || undoing || undoOpen) return false;
     error = null;
     if (options.path === 'confirm') {
       confirmOpen = true;

@@ -222,6 +222,11 @@ export type ChoiceOptionRecipe = {
   readonly focusRingColor: string;
 };
 
+/** Resolves the actual container surface tier rendered by `ChoiceApprovalPattern`. */
+export function resolveChoiceContainerSurface(surface: PatternSurface = 'panel'): PatternSurface {
+  return surface === 'panel' ? 'group' : surface;
+}
+
 export function resolveChoiceOptionRecipe(
   theme: ResolvedTheme,
   options: {
@@ -230,23 +235,27 @@ export function resolveChoiceOptionRecipe(
     readonly disabled?: boolean;
   } = {},
 ): ChoiceOptionRecipe {
-  const surface = options.surface ?? 'panel';
+  const containerSurface = resolveChoiceContainerSurface(options.surface ?? 'panel');
   const selected = Boolean(options.selected);
-  const palette = resolvePatternSurfacePalette(theme, surface);
-  const surfaceRecipe = theme.surfaces[surface];
+  const palette = resolvePatternSurfacePalette(theme, containerSurface);
+  const surfaceRecipe = theme.surfaces[containerSurface];
   const backdrop = palette.backgroundColor;
 
+  // Step unselected options off the container fill (sheet on light group, inline on dark group,
+  // translucent lift on canvas) to avoid identical-fill box-in-box nesting.
   const restLayer = selected
     ? theme.terminal
       ? surfaceRecipe.states.selected
-      : surface === 'canvas'
+      : containerSurface === 'canvas'
         ? withAlpha(palette.textColor, palette.dark ? 0.16 : 0.11)
         : withAlpha(theme.colors.accent, palette.dark ? 0.16 : 0.1)
-    : surface === 'panel'
-      ? theme.surfaces.group.background
-      : surface === 'canvas'
-        ? withAlpha(palette.textColor, palette.dark ? 0.06 : 0.04)
-        : backdrop;
+    : containerSurface === 'canvas'
+      ? withAlpha(palette.textColor, palette.dark ? 0.06 : 0.04)
+      : containerSurface === 'group'
+        ? palette.dark
+          ? theme.surfaces.inline.background
+          : theme.surfaces.sheet.background
+        : theme.surfaces.group.background;
 
   const backgroundColor = resolveOpaqueLayer(restLayer, backdrop);
   const hoverBackgroundColor = resolveOpaqueLayer(surfaceRecipe.states.hover, backgroundColor);
@@ -280,13 +289,16 @@ export function resolveChoiceOptionRecipe(
     : solveInk(palette.mutedColor, [backgroundColor], theme.highContrast, palette.minUiContrast);
   const indicatorMarkColor = selectedSolid ? selectedSolid.foreground : titleColor;
 
+  const containerRadius = resolveThemeCornerRadius(theme, { kind: 'group' });
+  const optionRadius = theme.terminal ? 0 : concentricRadius(containerRadius, 4, 6);
+
   return {
     backgroundColor,
     hoverBackgroundColor,
     pressBackgroundColor,
     borderColor: selected ? accentBorder : palette.borderColor,
     borderWidth: theme.geometry.lineWidth,
-    borderRadius: resolveThemeCornerRadius(theme, { kind: 'row' }),
+    borderRadius: optionRadius,
     titleColor,
     descriptionColor,
     indicatorBackgroundColor,
@@ -459,9 +471,19 @@ export function resolveCollectionRecipe(
 // 6. InspectorPattern Header Ruler & Property Recipe
 // ---------------------------------------------------------------------------
 
+/** Resolves the inner `Section` surface tier paired with `InspectorPattern`. */
+export function resolveInspectorSectionSurface(
+  surface: PatternSurface = 'panel',
+): Extract<SurfaceLevel, 'group' | 'sheet' | 'panel'> {
+  if (surface === 'group') return 'sheet';
+  if (surface === 'canvas') return 'panel';
+  return 'group';
+}
+
 export type InspectorRecipe = {
   readonly headerHeight: number;
   readonly controlSize: number;
+  readonly sectionSurface: Extract<SurfaceLevel, 'group' | 'sheet' | 'panel'>;
   readonly backgroundColor: string;
   readonly cardBackgroundColor: string;
   readonly borderColor: string;
@@ -476,15 +498,14 @@ export function resolveInspectorRecipe(
   surface: PatternSurface = 'panel',
 ): InspectorRecipe {
   const palette = resolvePatternSurfacePalette(theme, surface);
+  const sectionSurface = resolveInspectorSectionSurface(surface);
   const cardBg =
-    surface === 'panel'
-      ? theme.surfaces.group.background
-      : surface === 'canvas'
-        ? resolveOpaqueLayer(
-            withAlpha(palette.textColor, palette.dark ? 0.07 : 0.04),
-            palette.backgroundColor,
-          )
-        : palette.backgroundColor;
+    surface === 'canvas'
+      ? resolveOpaqueLayer(
+          withAlpha(palette.textColor, palette.dark ? 0.07 : 0.04),
+          palette.backgroundColor,
+        )
+      : theme.surfaces[sectionSurface].background;
   const targets = [cardBg, palette.backgroundColor];
 
   const valueDefault = solveInk(
@@ -506,6 +527,7 @@ export function resolveInspectorRecipe(
   return {
     headerHeight: INSPECTOR_HEADER_HEIGHT,
     controlSize: INSPECTOR_CONTROL_SIZE,
+    sectionSurface,
     backgroundColor: palette.backgroundColor,
     cardBackgroundColor: cardBg,
     borderColor: palette.borderColor,

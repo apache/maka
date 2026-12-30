@@ -90,6 +90,8 @@ export type PillProps = {
   label: string;
   tone?: PillTone;
   size?: 'sm' | 'md';
+  /** Backing surface context (pass `'canvas'` on dark/custom chrome sidebars). */
+  surface?: SurfaceLevel;
   icon?: string;
   dot?: StatusDotTone;
   selected?: boolean;
@@ -108,6 +110,7 @@ export function Pill(props: PillProps): JSX.Element {
       tone: props.tone ?? 'neutral',
       selected: props.selected,
       size: props.size ?? 'md',
+      surface: props.surface ?? 'panel',
     });
   const fontSize = () =>
     props.size === 'sm' ? theme().typography.fontSizes.caption : theme().typography.fontSizes.small;
@@ -115,7 +118,7 @@ export function Pill(props: PillProps): JSX.Element {
   const inner = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
       <If when={props.dot !== undefined}>
-        <StatusDot tone={props.dot} />
+        <StatusDot tone={props.dot} surface={props.surface} color={recipe().dotColor} />
       </If>
       <If when={props.icon !== undefined}>
         <UiIcon

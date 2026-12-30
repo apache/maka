@@ -195,6 +195,7 @@ export function AgentActivityPattern(props: AgentActivityPatternProps): JSX.Elem
             <PatternActionBar
               pattern="AgentActivityPattern"
               surface={surface()}
+              backdrop={recipe().backgroundColor}
               align="end"
               actions={props.actions ?? []}
               testID={props.testID ? `${props.testID}-actions` : undefined}
@@ -208,6 +209,7 @@ export function AgentActivityPattern(props: AgentActivityPatternProps): JSX.Elem
           <PatternActionBar
             pattern="AgentActivityPattern"
             surface={surface()}
+            backdrop={recipe().backgroundColor}
             align="end"
             actions={props.actions ?? []}
             testID={props.testID ? `${props.testID}-actions` : undefined}

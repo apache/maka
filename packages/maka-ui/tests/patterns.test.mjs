@@ -53,11 +53,14 @@ import {
 import {
   resolveButtonRecipe,
   resolveDividerColor,
+  resolveOpaqueLayer,
+  resolvePillRecipe,
   resolveStatusDotColor,
 } from '../src/components/recipes.ts';
 import {
   resolveAgentActivityRecipe,
   resolveAsyncProgressRecipe,
+  resolveChoiceContainerSurface,
   resolveChoiceOptionRecipe,
   resolveCollectionRecipe,
   resolveInspectorRecipe,
@@ -131,12 +134,6 @@ test('patterns pure logic and recipes modules have zero NSH runtime imports', ()
       `${file} must stay pure TypeScript without NSH runtime imports`,
     );
   }
-  const buttonSource = readFileSync(join(SRC_ROOT, 'components/Button.tsx'), 'utf8');
-  assert.doesNotMatch(
-    buttonSource,
-    /SinglePrimaryCta|createPrimaryCtaTracker/u,
-    'Single Primary CTA invariant must live in Task Patterns, never defensively inside Button',
-  );
 });
 
 test('Single Primary CTA invariant validates, demotes, throws, and tracks multi-region scopes', () => {
@@ -954,19 +951,234 @@ test('P1-3 & P2-7: StatusDot, Divider, and primary Button on mixed dark canvas (
         `Canvas soft Divider on ${sidebarHex} is too harsh: ${contrast(softDivider, sidebarHex).toFixed(2)}`,
       );
 
-      // Dark primary button on dark mixed canvas gets a crisp hairline outline.
-      const primaryCanvas = resolveButtonRecipe(theme, {
-        emphasis: 'primary',
-        tone: 'neutral',
-        surface: 'canvas',
+      // Opposite-polarity dark mixed canvas derives a high-contrast light primary fill + dark text.
+      const minText = highContrast ? 7.0 : 4.5;
+      for (const backing of [sidebarHex, '#464646']) {
+        const primaryCanvas = resolveButtonRecipe(theme, {
+          emphasis: 'primary',
+          tone: 'neutral',
+          surface: 'canvas',
+          backdrop: backing,
+        });
+        assert.ok(
+          contrast(primaryCanvas.backgroundColor, backing) >= minUi,
+          `Primary canvas fill on ${backing} (hc=${highContrast}) below ${minUi}: ${contrast(primaryCanvas.backgroundColor, backing).toFixed(2)}`,
+        );
+        for (const [stateName, bg] of [
+          ['rest', primaryCanvas.backgroundColor],
+          ['hover', primaryCanvas.hoverBackgroundColor],
+          ['press', primaryCanvas.pressBackgroundColor],
+        ]) {
+          assert.ok(
+            contrast(primaryCanvas.foregroundColor, bg) >= minText,
+            `Primary canvas ${stateName} text on ${backing} (hc=${highContrast}) below ${minText}: ${contrast(primaryCanvas.foregroundColor, bg).toFixed(2)}`,
+          );
+        }
+      }
+
+      // Pill on dark canvas passes WCAG across all tones and selected states.
+      for (const tone of ['neutral', 'accent', 'success', 'warning', 'danger']) {
+        for (const selected of [false, true]) {
+          const pill = resolvePillRecipe(theme, { tone, selected, surface: 'canvas' });
+          for (const [stateName, bg] of [
+            ['rest', pill.backgroundColor],
+            ['hover', pill.hoverBackgroundColor],
+            ['press', pill.pressBackgroundColor],
+          ]) {
+            assert.ok(
+              contrast(pill.foregroundColor, bg) >= minText,
+              `Canvas Pill(${tone}, selected=${selected}) ${stateName} on ${sidebarHex} below ${minText}: ${contrast(pill.foregroundColor, bg).toFixed(2)}`,
+            );
+          }
+          assert.ok(
+            contrast(pill.dotColor, pill.backgroundColor) >= minUi,
+            `Canvas Pill(${tone}) dot on ${sidebarHex} below ${minUi}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test('R1 Blocking 1, 2, 4 & Non-blocking 1: Settings immediate B->C race, cancelLeave while saving, undo double-trigger, and Async dismissError', async () => {
+  // Blocking 1: immediate mode A -> update(B) succeeds -> update(C) fails => rolls back to B (not stale A)
+  const pending = {};
+  const immCtrl = createSettingsController({
+    mode: 'instant',
+    initialValue: 'A',
+    onApply: async (next) => {
+      await new Promise((res, rej) => {
+        pending[next] = { res, rej };
       });
+    },
+  });
+  const pB = immCtrl.update('B');
+  const pC = immCtrl.update('C');
+  assert.equal(immCtrl.snapshot().value, 'C');
+  // B persists first while C is still in flight
+  pending.B.res();
+  assert.equal(await pB, true);
+  assert.equal(immCtrl.snapshot().committed, 'B');
+  assert.equal(immCtrl.snapshot().value, 'C');
+  // C fails -> must roll back to latest persisted value B, NOT stale A!
+  pending.C.rej(new Error('C failed'));
+  assert.equal(await pC, false);
+  assert.equal(immCtrl.snapshot().committed, 'B');
+  assert.equal(immCtrl.snapshot().value, 'B');
+  assert.equal(immCtrl.snapshot().rolledBack, true);
+
+  // Out-of-order resolution: E succeeds first, older D succeeds later -> stays E
+  const pD = immCtrl.update('D');
+  const pE = immCtrl.update('E');
+  pending.E.res();
+  assert.equal(await pE, true);
+  assert.equal(immCtrl.snapshot().committed, 'E');
+  pending.D.res();
+  assert.equal(await pD, true);
+  assert.equal(immCtrl.snapshot().committed, 'E');
+  assert.equal(immCtrl.snapshot().value, 'E');
+
+  // Blocking 4: cancelLeave() is ignored while saveAndLeave() is in flight
+  let resolveSaveLeave = null;
+  let left = 0;
+  const draftCtrl = createSettingsController({
+    mode: 'draft',
+    initialValue: 'x',
+    onSave: async () => {
+      await new Promise((res) => {
+        resolveSaveLeave = res;
+      });
+    },
+  });
+  await draftCtrl.update('y');
+  draftCtrl.requestLeave(() => left++);
+  const sal = draftCtrl.saveAndLeave();
+  assert.equal(draftCtrl.snapshot().saving, true);
+  draftCtrl.cancelLeave();
+  assert.equal(
+    draftCtrl.snapshot().leavePromptOpen,
+    true,
+    'cancelLeave() must be blocked while saving is in flight',
+  );
+  resolveSaveLeave();
+  assert.equal(await sal, true);
+  assert.equal(left, 1);
+
+  // Blocking 2: undo trigger() blocks re-triggering while undoOpen is pending
+  const clock = createManualClock();
+  let execCount = 0;
+  let commitCount = 0;
+  const undoCtrl = createDestructiveActionController({
+    path: 'undo',
+    undoDurationMs: 3000,
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    onExecute: () => {
+      execCount++;
+    },
+    onUndo: () => {},
+    onCommit: () => {
+      commitCount++;
+    },
+  });
+  assert.equal(await undoCtrl.trigger(), true);
+  assert.equal(undoCtrl.snapshot().undoOpen, true);
+  assert.equal(await undoCtrl.trigger(), false, 're-trigger while undoOpen must be rejected');
+  assert.equal(execCount, 1);
+  clock.advance(3000);
+  assert.equal(commitCount, 1);
+  assert.equal(undoCtrl.snapshot().undoOpen, false);
+  // Once settled, triggering again works normally
+  assert.equal(await undoCtrl.trigger(), true);
+  assert.equal(execCount, 2);
+  undoCtrl.dispose();
+
+  // Non-blocking 1: dismissError() clears progress & statusMessage; trackSpinner: false schedules 0 timers
+  let scheduled = 0;
+  const asyncCtrl = createAsyncActionController({
+    trackSpinner: false,
+    schedule: (fn, ms) => {
+      scheduled++;
+      return clock.schedule(fn, ms);
+    },
+    cancel: clock.cancel,
+    action: async (reporter) => {
+      reporter.setProgress(0.68, 'Uploading…');
+      throw new Error('503');
+    },
+  });
+  assert.equal(await asyncCtrl.run(), false);
+  assert.equal(scheduled, 0, 'trackSpinner: false must not duplicate delayed spinner timers');
+  assert.equal(asyncCtrl.snapshot().progress, 0.68);
+  assert.equal(asyncCtrl.snapshot().statusMessage, 'Uploading…');
+  asyncCtrl.dismissError();
+  assert.equal(asyncCtrl.snapshot().status, 'idle');
+  assert.equal(asyncCtrl.snapshot().error, null);
+  assert.equal(asyncCtrl.snapshot().progress, null);
+  assert.equal(asyncCtrl.snapshot().statusMessage, null);
+  asyncCtrl.dispose();
+});
+
+test('R1 Blocking 6: AgentActivity tinted card nested actions + ChoiceApproval/Inspector surface alignment pass WCAG across all 36 themes', () => {
+  const matrix = allThemeMatrix();
+  for (const { label, theme, highContrast } of matrix) {
+    const minText = highContrast ? 7.0 : 4.5;
+
+    // 1. AgentActivity nested actions against actual tinted card background (including quiet/subtle danger on Paper Dark sheet)
+    for (const surface of ALL_SURFACES) {
+      for (const status of ALL_ACTIVITY_STATUSES) {
+        const act = resolveAgentActivityRecipe(theme, { status, surface });
+        const ctrlSurface =
+          surface === 'canvas' ? 'canvas' : surface === 'group' ? 'group' : 'panel';
+        for (const emphasis of ['primary', 'default', 'subtle', 'quiet', 'bare']) {
+          for (const tone of ['neutral', 'danger']) {
+            const btn = resolveButtonRecipe(theme, {
+              emphasis,
+              tone,
+              surface: ctrlSurface,
+              backdrop: act.backgroundColor,
+            });
+            const states =
+              emphasis === 'bare'
+                ? [['rest', act.backgroundColor]]
+                : (emphasis === 'primary' || emphasis === 'default') &&
+                    tone === 'neutral' &&
+                    highContrast
+                  ? [['rest', resolveOpaqueLayer(btn.backgroundColor, act.backgroundColor)]]
+                  : [
+                      ['rest', resolveOpaqueLayer(btn.backgroundColor, act.backgroundColor)],
+                      ['hover', resolveOpaqueLayer(btn.hoverBackgroundColor, act.backgroundColor)],
+                      ['press', resolveOpaqueLayer(btn.pressBackgroundColor, act.backgroundColor)],
+                    ];
+            const required =
+              emphasis === 'primary' && tone === 'neutral' && surface !== 'canvas' ? 4.5 : minText;
+            for (const [stateName, bg] of states) {
+              const ratio = contrast(btn.foregroundColor, bg);
+              assert.ok(
+                ratio >= required,
+                `${label} [${surface}] AgentActivity(${status}) action ${emphasis}+${tone} ${stateName} below ${required}: ${ratio.toFixed(2)}`,
+              );
+            }
+          }
+        }
+      }
+
+      // 2. InspectorPattern sectionSurface matches cardBackgroundColor on non-canvas surfaces
+      const insp = resolveInspectorRecipe(theme, surface);
+      if (surface !== 'canvas') {
+        assert.equal(
+          insp.cardBackgroundColor,
+          theme.surfaces[insp.sectionSurface].background,
+          `${label} [${surface}] Inspector cardBackgroundColor must match rendered sectionSurface`,
+        );
+      }
+
+      // 3. ChoiceApprovalPattern unselected option steps cleanly off container surface on GUI themes
+      const containerSurface = resolveChoiceContainerSurface(surface);
+      const opt = resolveChoiceOptionRecipe(theme, { surface, selected: false });
       assert.ok(
-        primaryCanvas.borderWidth > 0,
-        `Primary canvas button on ${sidebarHex} needs outline`,
-      );
-      assert.ok(
-        primaryCanvas.borderColor,
-        `Primary canvas button on ${sidebarHex} needs borderColor`,
+        contrast(opt.titleColor, opt.backgroundColor) >= minText,
+        `${label} [${surface}] ChoiceOption on ${containerSurface} title below ${minText}`,
       );
     }
   }

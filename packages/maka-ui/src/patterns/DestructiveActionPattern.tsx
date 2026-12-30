@@ -63,6 +63,7 @@ export type DestructiveActionPatternProps = {
   readonly undoMessage?: string;
   readonly undoDetail?: string;
   readonly undoLabel?: string;
+  readonly dismissLabel?: string;
   readonly undoDurationMs?: number;
 
   /** Irreversible (`path="confirm"`) options. */
@@ -72,10 +73,6 @@ export type DestructiveActionPatternProps = {
   readonly confirmLabel?: string;
   readonly cancelLabel?: string;
   readonly confirmContent?: JSX.Element;
-
-  /** Optional controlled state overrides for fixtures/screenshots. */
-  readonly confirmOpen?: boolean;
-  readonly undoOpen?: boolean;
   readonly primaryCtaPolicy?: SinglePrimaryCtaPolicy;
   readonly onPrimaryCtaViolation?: (violation: SinglePrimaryCtaViolation) => void;
   /** Invoked when a `path="confirm"` CTA uses a vague label like "OK", "Yes", or "Confirm". */
@@ -129,9 +126,8 @@ export function DestructiveActionPattern(props: DestructiveActionPatternProps): 
 
   let cancelButtonRef: ViewRef | null = null;
 
-  const isConfirmOpen = () =>
-    props.confirmOpen !== undefined ? props.confirmOpen : snap().confirmOpen;
-  const isUndoOpen = () => (props.undoOpen !== undefined ? props.undoOpen : snap().undoOpen);
+  const isConfirmOpen = () => snap().confirmOpen;
+  const isUndoOpen = () => snap().undoOpen;
 
   const inheritedPolicy = useTaskPatternPolicy();
   const confirmVerb = () => props.confirmLabel ?? props.triggerLabel;
@@ -172,7 +168,10 @@ export function DestructiveActionPattern(props: DestructiveActionPatternProps): 
             size={props.triggerSize ?? 'md'}
             surface={toControlSurface(surface())}
             icon={props.triggerIcon}
-            disabled={props.disabled}
+            disabled={
+              Boolean(props.disabled) ||
+              (props.path === 'undo' && (snap().undoOpen || snap().undoing))
+            }
             loading={props.path === 'undo' && snap().executing}
             onPress={() => {
               void controller.trigger();
@@ -247,7 +246,7 @@ export function DestructiveActionPattern(props: DestructiveActionPatternProps): 
                 surface={toControlSurface(surface())}
                 icon="close"
                 iconSize={12}
-                label="Dismiss"
+                label={props.dismissLabel ?? 'Dismiss'}
                 disabled={snap().undoing}
                 onPress={() => controller.dismissUndo()}
               />

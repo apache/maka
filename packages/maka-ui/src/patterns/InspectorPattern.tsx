@@ -189,7 +189,7 @@ export function InspectorPattern(props: InspectorPatternProps): JSX.Element {
                   <Section
                     title={surface() === 'canvas' ? undefined : group().title}
                     description={surface() === 'canvas' ? undefined : group().description}
-                    surface={surface() === 'panel' ? 'group' : 'panel'}
+                    surface={recipe().sectionSurface}
                     bordered={surface() !== 'canvas'}
                     bodyStyle={
                       surface() === 'canvas'

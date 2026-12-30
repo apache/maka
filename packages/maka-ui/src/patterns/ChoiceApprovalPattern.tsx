@@ -44,6 +44,7 @@ import {
   type TaskAction,
 } from './logic.ts';
 import {
+  resolveChoiceContainerSurface,
   resolveChoiceOptionRecipe,
   resolvePatternSurfacePalette,
   toControlSurface,
@@ -83,8 +84,9 @@ export type ChoiceApprovalPatternProps = {
 export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const surface = () => props.surface ?? 'panel';
+  const containerSurface = () => resolveChoiceContainerSurface(surface());
   const mode = () => props.selectionMode ?? 'single';
-  const palette = () => resolvePatternSurfacePalette(theme(), surface());
+  const palette = () => resolvePatternSurfacePalette(theme(), containerSurface());
   const titleSize = () => theme().typography.fontSizes.title;
   const descSize = () => theme().typography.fontSizes.secondary;
   const optionTitleSize = () => theme().typography.fontSizes.secondary;
@@ -155,13 +157,13 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
       onPrimaryCtaViolation={props.onPrimaryCtaViolation}
     >
       <Surface
-        level={surface() === 'panel' ? 'group' : surface()}
-        bordered={surface() !== 'canvas'}
+        level={containerSurface()}
+        bordered={containerSurface() !== 'canvas'}
         testID={props.testID}
         style={{
-          padding: theme().terminal ? 10 : 14,
+          padding: theme().terminal ? 10 : 12,
           gap: 12,
-          ...(surface() === 'canvas'
+          ...(containerSurface() === 'canvas'
             ? {
                 backgroundColor: palette().backgroundColor,
                 borderWidth: palette().borderWidth,
@@ -187,7 +189,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
               {props.title}
             </Text>
             <If when={Boolean(props.badge)}>
-              <Pill label={props.badge!} size="sm" tone="accent" />
+              <Pill label={props.badge!} size="sm" tone="accent" surface={containerSurface()} />
             </If>
           </View>
           <If when={Boolean(props.description)}>
@@ -216,7 +218,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
                 const isSelected = () => selectedSet().has(opt().id);
                 const optRecipe = () =>
                   resolveChoiceOptionRecipe(theme(), {
-                    surface: surface(),
+                    surface: containerSurface(),
                     selected: isSelected(),
                     disabled: opt().disabled,
                   });
@@ -226,7 +228,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
                     <Button
                       emphasis="bare"
                       fullWidth
-                      surface={toControlSurface(surface())}
+                      surface={toControlSurface(containerSurface())}
                       disabled={opt().disabled}
                       selected={isSelected()}
                       role={isSingle() ? 'radio' : 'checkbox'}
@@ -323,7 +325,12 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
                               {opt().label}
                             </Text>
                             <If when={Boolean(opt().badge)}>
-                              <Pill label={opt().badge!} size="sm" tone="neutral" />
+                              <Pill
+                                label={opt().badge!}
+                                size="sm"
+                                tone="neutral"
+                                surface={containerSurface()}
+                              />
                             </If>
                           </View>
                           <If when={Boolean(opt().description)}>
@@ -370,7 +377,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
 
         <PatternActionBar
           pattern="ChoiceApprovalPattern"
-          surface={surface()}
+          surface={containerSurface()}
           align="end"
           actions={resolvedActions()}
           testID={props.testID ? `${props.testID}-actions` : undefined}

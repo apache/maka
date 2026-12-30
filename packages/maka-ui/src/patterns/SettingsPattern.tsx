@@ -56,6 +56,8 @@ export type SettingsPatternProps = {
   readonly error?: string | null;
   /** Optional notice indicating the previous value was restored after failure. */
   readonly rolledBack?: boolean;
+  readonly errorTitle?: string;
+  readonly rolledBackTitle?: string;
   readonly rolledBackMessage?: string;
   readonly dirtyLabel?: string;
   readonly dirtyDetail?: string;
@@ -288,7 +290,9 @@ export function SettingsPattern(props: SettingsPatternProps): JSX.Element {
             props.leaveDescription ?? 'Leave without saving? Your draft changes will be discarded.'
           }
           onOpen={() => stayButtonRef?.focus()}
-          onCancel={() => props.onCancelLeave?.()}
+          onCancel={() => {
+            if (!props.saving) props.onCancelLeave?.();
+          }}
           footer={
             <>
               <Button

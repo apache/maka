@@ -142,11 +142,18 @@ fn task_patterns_enforce_invariants_and_interactive_flows_in_quickjs() {
     app.wait_for("text:async:succeeded").unwrap();
     assert!(app.shows("async:succeeded"));
 
-    // 5. DestructiveActionPattern: reversible Undo bar restores state cleanly.
+    // 5. DestructiveActionPattern: reversible Undo bar blocks re-trigger while open and restores cleanly.
     assert!(app.shows("archived:no"));
     app.press("id:undo-pattern-trigger").unwrap();
     app.wait_for("text:archived:yes").unwrap();
     app.wait_for("Thread archived").unwrap();
+    assert!(
+        app.screen()
+            .accessibility_state("id:undo-pattern-trigger")
+            .unwrap()
+            .disabled,
+        "Undo trigger button must be disabled while pending undo bar is open"
+    );
     app.press("id:undo-pattern-undo-btn").unwrap();
     app.wait_for("text:archived:no").unwrap();
     assert!(!app.screen().matches("id:undo-pattern-undo-bar").unwrap());
