@@ -230,14 +230,21 @@ function truncateSummary(text: string): string {
   return `${kept}…`;
 }
 
-const FORK_PREFIX = /^.{1,40} · /;
-const FORKED_PROMPT_START =
-  /^(?:<command-name\b|<(?:skills_instructions|environment_context|app-context|user_instructions)\b)/i;
+// Persisted titles may keep the fork marker from the locale active at fork time.
+const KNOWN_FORK_PREFIXES = [
+  'Fork · ',
+  '分支 · ',
+  'Bifurcação · ',
+  'Bifurcación · ',
+  '분기 · ',
+  'フォーク · ',
+  'Abzweigung · ',
+  'Ветка · ',
+];
 
 function forkPrefixOf(normalized: string, labels: SessionTitleLabels): string | null {
-  if (labels.forkPrefix && normalized.startsWith(labels.forkPrefix)) return labels.forkPrefix;
-  const match = FORK_PREFIX.exec(normalized);
-  return match && FORKED_PROMPT_START.test(normalized.slice(match[0].length)) ? match[0] : null;
+  const prefixes = [labels.forkPrefix, ...KNOWN_FORK_PREFIXES];
+  return prefixes.find((prefix) => prefix && normalized.startsWith(prefix)) ?? null;
 }
 
 function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {

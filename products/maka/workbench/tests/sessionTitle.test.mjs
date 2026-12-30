@@ -115,6 +115,10 @@ test('session title summaries recognize system wrappers and bound long titles', 
     '分支 · Context',
   );
   assert.equal(
+    sessionTitleSummary('Investigate · <environment_context> truncation', labels),
+    'Investigate · truncation',
+  );
+  assert.equal(
     sessionTitleSummary(
       '<command-name>/clear</command-name> <command-message>clear</command-message>',
       labels,
