@@ -1240,5 +1240,6 @@
   "Back to {name}": "返回 {name}",
   "Archived “{title}”": "已归档“{title}”",
   "Search chats": "搜索对话",
-  "Group tasks": "归并任务"
+  "Group tasks": "归并任务",
+  "Scheduled": "定时消息"
 }

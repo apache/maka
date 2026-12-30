@@ -3080,6 +3080,14 @@ export type AgentScheduledEffect =
       selectedTools?: {
         [k: string]: DiscoveryToolGroup | undefined;
       } | null;
+    }
+  | {
+      kind: 'room_message';
+      roomId: string;
+      /**
+       * Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+       */
+      mentions?: string[];
     };
 export type AutomationDelivery = 'steering' | 'followup';
 export type DiscoveryWorkerTools = 'read_only' | 'session';
@@ -5134,6 +5142,9 @@ export type AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliveryPage =
   | {
@@ -8637,6 +8648,7 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  room?: boolean;
   sessionTitle?: string | null;
   homeRoomTitle?: string | null;
   homeRoomSessionId?: string | null;

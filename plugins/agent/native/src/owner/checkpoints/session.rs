@@ -82,7 +82,7 @@ impl Owner {
             .await?
             .plans
             .values()
-            .any(|saved| saved.plan.task.effect.target().session_id == session)
+            .any(|saved| saved.plan.task.effect.session_id() == Some(session))
         {
             Some(ContinuationRejection::Schedule)
         } else if self

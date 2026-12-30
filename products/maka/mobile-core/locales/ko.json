@@ -1240,5 +1240,6 @@
   "Back to {name}": "{name}(으)로 돌아가기",
   "Archived “{title}”": "“{title}” 보관됨",
   "Search chats": "대화 검색",
-  "Group tasks": "작업 묶기"
+  "Group tasks": "작업 묶기",
+  "Scheduled": "예약됨"
 }

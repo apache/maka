@@ -1240,5 +1240,6 @@
   "Back to {name}": "{name} に戻る",
   "Archived “{title}”": "「{title}」をアーカイブしました",
   "Search chats": "会話を検索",
-  "Group tasks": "タスクをまとめる"
+  "Group tasks": "タスクをまとめる",
+  "Scheduled": "予約済み"
 }

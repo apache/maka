@@ -852,6 +852,9 @@ export type AgentDeliverRootOperationInput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliverRootOperationInput_CompletionDestination =
   | {
@@ -2455,6 +2458,9 @@ export type AgentRoomManageOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomManageOutput_RunId = string;
 export type AgentRoomManageOutput_AttachmentKind =
@@ -2599,6 +2605,9 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind =
@@ -2723,6 +2732,9 @@ export type AgentRoomStateOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentRoomStateOutput_RunId = string;
 export type AgentRoomStateOutput_AttachmentKind =
@@ -3658,6 +3670,9 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentSessionManageOutput_AttachmentKind =
   | 'image'
@@ -4205,6 +4220,9 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentSessionReadOutput_RoomDelivery =
   | {

@@ -779,10 +779,38 @@ impl Owner {
 
     pub(super) async fn send_room_relay(
         self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        relay: Option<RoomRelay>,
+    ) -> Result<NativeMutation<SendResult>, String> {
+        self.send_room_relay_with_scheduled(input, operation, scope, relay, None)
+            .await
+    }
+
+    pub(super) async fn send_scheduled_room_message(
+        self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        message_id: String,
+    ) -> Result<SendResult, String> {
+        match self
+            .send_room_relay_with_scheduled(input, operation, scope, None, Some(message_id))
+            .await?
+        {
+            NativeMutation::Returned(result) => Ok(result),
+            _ => Err("agent_room_scheduled_commit_missing".into()),
+        }
+    }
+
+    async fn send_room_relay_with_scheduled(
+        self: &Arc<Self>,
         mut input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         mut relay: Option<RoomRelay>,
+        scheduled_message_id: Option<String>,
     ) -> Result<NativeMutation<SendResult>, String> {
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
@@ -806,14 +834,22 @@ impl Owner {
         let writer = self.message_writer(scope)?;
         let room = RoomStore::new(writer.clone(), self.run_owner());
         let reference = serde_json::to_vec(operation).expect("admitted operation reference");
-        let message_id = maka_operation_id::room_post(&input.session_id, &reference)
-            .ok_or("agent_session_unavailable")?;
+        let scheduled = scheduled_message_id.is_some();
+        let message_id = match scheduled_message_id {
+            Some(message_id) => message_id,
+            None => maka_operation_id::room_post(&input.session_id, &reference)
+                .ok_or("agent_session_unavailable")?,
+        };
         let caller_agent = scope.identity.agent();
-        let author = match &relay {
-            Some(relay) => relay.author.clone(),
-            None => caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
-                execution: execution.clone(),
-            }),
+        let author = if scheduled {
+            RoomAuthor::Scheduled
+        } else {
+            match &relay {
+                Some(relay) => relay.author.clone(),
+                None => caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
+                    execution: execution.clone(),
+                }),
+            }
         };
 
         if !matches!(
@@ -1338,23 +1374,37 @@ impl Owner {
             deliveries,
             published_evidence,
         };
+        let statement = RoomPost {
+            room,
+            post,
+            landmark,
+            hop: hop_count.unwrap_or(0),
+            owner: self.run_owner(),
+            source: relay.map(|relay| relay.source),
+            outgoing_requests,
+            relay_uploads,
+            room_copies,
+            artifacts,
+            writer: writer.clone(),
+            targets,
+        };
+        if scheduled {
+            let result =
+                writer
+                    .write(statement)
+                    .await
+                    .map_err(|error| match error.underlying() {
+                        StoreError::InvalidTransition(reason)
+                            if reason == "Chat is not mounted in this Room" =>
+                        {
+                            "agent_room_chat_not_mounted".to_owned()
+                        }
+                        _ => error.to_string(),
+                    })?;
+            return Ok(NativeMutation::Returned(result));
+        }
         let change = writer
-            .prepare_result(|_| {
-                Ok(RoomPost {
-                    room,
-                    post,
-                    landmark,
-                    hop: hop_count.unwrap_or(0),
-                    owner: self.run_owner(),
-                    source: relay.map(|relay| relay.source),
-                    outgoing_requests,
-                    relay_uploads,
-                    room_copies,
-                    artifacts,
-                    writer: writer.clone(),
-                    targets,
-                })
-            })
+            .prepare_result(|_| Ok(statement))
             .map_err(|error| error.to_string())?;
         Ok(NativeMutation::Computed { change })
     }

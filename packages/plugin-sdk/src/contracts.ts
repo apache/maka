@@ -13614,6 +13614,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               AgentPublishedRoomEvidence: {
@@ -21464,6 +21475,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -25218,6 +25240,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -34360,6 +34393,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -37117,6 +37161,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -45082,6 +45137,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -53746,6 +53812,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -54824,6 +54901,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -55898,6 +55986,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -58030,6 +58129,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -58560,6 +58683,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -59069,6 +59216,9 @@ export const contracts: {
                   },
                   sessionId: {
                     type: 'string',
+                  },
+                  room: {
+                    type: 'boolean',
                   },
                   sessionTitle: {
                     type: ['string', 'null'],
@@ -59677,6 +59827,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },
@@ -66910,6 +67084,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               ExecutionIdentity: {
@@ -69921,6 +70106,17 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                 ],
               },
@@ -74069,6 +74265,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               HistoryRowAddress: {
@@ -76670,6 +76877,17 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'scheduled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
               AgentQueueKind: {
@@ -78994,6 +79212,30 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
                   },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
+                  },
                 ],
               },
               AutomationDelivery: {
@@ -79503,6 +79745,9 @@ export const contracts: {
                   },
                   sessionId: {
                     type: 'string',
+                  },
+                  room: {
+                    type: 'boolean',
                   },
                   sessionTitle: {
                     type: ['string', 'null'],
@@ -80111,6 +80356,30 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target', 'model', 'workerTools'],
+                  },
+                  {
+                    description:
+                      'Host-executed Room message. The Room has no execution target or sandbox.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_message',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      mentions: {
+                        description:
+                          'Explicit local, remote, or guest member targets. Text mentions remain in the intent body.',
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId'],
                   },
                 ],
               },

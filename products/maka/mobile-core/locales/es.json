@@ -1240,5 +1240,6 @@
   "Back to {name}": "Volver a {name}",
   "Archived “{title}”": "Se archivó «{title}»",
   "Search chats": "Buscar conversaciones",
-  "Group tasks": "Agrupar tareas"
+  "Group tasks": "Agrupar tareas",
+  "Scheduled": "Programado"
 }

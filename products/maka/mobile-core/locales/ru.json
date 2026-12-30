@@ -1240,5 +1240,6 @@
   "Back to {name}": "Назад к {name}",
   "Archived “{title}”": "«{title}» в архиве",
   "Search chats": "Поиск диалогов",
-  "Group tasks": "Объединить задачи"
+  "Group tasks": "Объединить задачи",
+  "Scheduled": "Запланировано"
 }

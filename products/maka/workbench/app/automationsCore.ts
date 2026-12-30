@@ -647,7 +647,8 @@ export function createEditorDraft(
   return {
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
-    sessionId: effect?.target.sessionId ?? defaultSessionId,
+    sessionId:
+      effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId ?? defaultSessionId,
     deliveryMode,
     busyBehavior,
     triggerKind,
