@@ -147,12 +147,15 @@ jobs:
         with:
           forge_key: ${{ steps.setup.outputs.forge_key }}
           forge_hit: ${{ steps.setup.outputs.forge_hit }}
+          nsh_key: ${{ steps.setup.outputs.nsh_key }}
+          nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report producer storage
         if: always()
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
           if [ -d "$HOME/.forge/store" ]; then du -sh "$HOME/.forge/store"; fi
+          if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   root-tests:
     needs: root-build
@@ -247,12 +250,15 @@ jobs:
         with:
           forge_key: ${{ steps.setup.outputs.forge_key }}
           forge_hit: ${{ steps.setup.outputs.forge_hit }}
+          nsh_key: ${{ steps.setup.outputs.nsh_key }}
+          nsh_hit: ${{ steps.setup.outputs.nsh_hit }}
       - name: Report worker storage
         if: always()
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
           if [ -d "$HOME/.forge/store" ]; then du -sh "$HOME/.forge/store"; fi
+          if [ -d third-party/nsh/target ]; then du -sh third-party/nsh/target; fi
 
   test:
     name: ${{ inputs.worker && format('test ({0})', inputs.worker) || 'test' }}
