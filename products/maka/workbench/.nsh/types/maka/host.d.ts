@@ -495,12 +495,14 @@ export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element)
 
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
+  initialScrollY?: number;
   linkColor: string;
   accessibilityLabel: string;
   styles: RichEditorStyles;
   previewStyles?: TextViewStyles;
   renderDiagram?: (value: string) => JSX.Element;
   onChange?: (event: { value: string }) => void;
+  onScroll?: (event: { y: number }) => void;
   onSave?: () => void;
   onFind?: () => void;
 }

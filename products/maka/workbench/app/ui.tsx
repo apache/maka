@@ -413,6 +413,12 @@ export const motion = {
   spin: 800,
   pulse: 2000,
 
+  /** What a press pushes aside: it has mass, so turned back halfway it keeps its speed, and it
+   * settles without passing its place, where it would run into its neighbour. */
+  weight: { stiffness: 420, damping: 41, mass: 1 },
+  /** Something let go of by hand: it lands with a hint of give. */
+  toss: { stiffness: 420, damping: 33, mass: 1 },
+
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
   easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
   easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -1154,7 +1160,10 @@ export const composerFieldStyle = (focused = false, standalone = false) => ({
 export const floatingStyle = () => ({
   padding: 4,
   minHeight: 0,
-  maxWidth: Math.max(0, windowSize().width - 16),
+  maxWidth:
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
   borderColor: C.lineSoft,
@@ -1878,7 +1887,8 @@ export function animateDisclosure() {
   if (!reduceMotion())
     LayoutAnimation.configureNext({
       duration: motion.collapse,
-      update: { type: 'bezier', bezier: [...motion.easeCurve] },
+      update: { type: 'spring', ...motion.weight },
+      delete: { type: 'easeOut', property: 'opacity', duration: motion.listExit },
     });
 }
 export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {

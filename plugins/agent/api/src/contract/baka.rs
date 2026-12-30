@@ -18,7 +18,7 @@
  */
 
 //! The Baka is a mode of this Agent: one persistent Session per installation that
-//! speaks to its user only through `SendUser`. Ordinary model output stays internal.
+//! uses a Host-owned outbox for user-facing replies. Ordinary model output stays internal.
 use super::*;
 
 /// Open this installation's Baka Session, creating it on first use.
@@ -205,19 +205,34 @@ pub struct BakaHandoff {
     pub summary: Option<String>,
 }
 
-/// One message the Baka deliberately sent to its user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaWorkerResult")]
+pub struct BakaWorkerResult {
+    pub root_id: String,
+    pub session_id: String,
+    pub run_id: maka_agent_facts::durable::RunId,
+    pub title: String,
+    pub dispatch_id: String,
+    pub row: maka_agent_facts::history::HistoryRowAddress,
+    pub through: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBakaMessage")]
 pub struct BakaMessage {
+    /// Identifies the worker run when the Host posted its answer directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_result: Option<BakaWorkerResult>,
     /// Original investigation behind this publication, independent of later Baka Turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<DiscoveryPublication>,
     /// Monotonic position in the outbox, starting at 1.
     pub sequence: u64,
-    /// The model-chosen idempotency key of the `SendUser` call.
+    /// Idempotency key chosen by SendUser or assigned by the Host for a worker result.
     pub message_id: String,
-    /// Position of this message within its `SendUser` call.
+    /// Position within the publication. A worker result always has index zero.
     pub index: u32,
     pub text: String,
     /// Optional attachments delivered alongside or instead of text.
@@ -230,8 +245,7 @@ pub struct BakaMessage {
     pub handoff: Option<BakaHandoff>,
     /// Milliseconds since the Unix epoch when the message was recorded.
     pub at: i64,
-    /// The Turn whose work sent this message, so clients can show it as that
-    /// Turn's reply.
+    /// Originating Baka Turn, including for a worker result delivered during a later Turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     /// Optional user message ID in this Baka session that this message explicitly replies to.
@@ -304,6 +318,9 @@ pub struct BakaOutbox {
     pub messages: Vec<BakaMessage>,
     /// Durable, monotonic acknowledgement of messages actually shown to the user.
     pub read_through: u64,
+    /// Earliest unread direct answer across all pages, including outside this window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unread_worker_sequence: Option<u64>,
     /// Latest `SendUser` text, bounded for list previews. Never internal model output.
     #[schemars(length(max = 160))]
     pub preview: String,

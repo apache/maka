@@ -3438,6 +3438,7 @@ mod tests {
             .unwrap()
             .into_prompt(7);
         let choice_only = BakaMessage {
+            worker_result: None,
             discovery: None,
             sequence: 7,
             message_id: "m-choice".into(),

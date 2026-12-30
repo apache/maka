@@ -31,6 +31,7 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import type { RichEditorRef } from 'nsh/base';
 import {
   command,
   createRichEditor,
@@ -137,6 +138,10 @@ import {
   currentDaySnapshot,
   useLocalDayClock,
 } from '../../../../products/maka/workbench/app/localDayClock';
+import {
+  readingPlace,
+  type ReadingPlace,
+} from '../../../../products/maka/workbench/app/readingPlace';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
@@ -159,6 +164,7 @@ import {
 import { NotesTasksView } from './NotesTasksView';
 import {
   createNotesDocSession,
+  docKeyOf,
   renamedNoteId,
   type LoadedDoc,
   type NotesSessionSnapshot,
@@ -213,6 +219,29 @@ export function NotesStageView(props: {
     loading: false,
     openError: null,
   });
+  // A note opens where it was last read, also after its tab was left.
+  let editorView: RichEditorRef | undefined;
+  let place: ReadingPlace | null = null;
+  let returning: { x: number; y: number } | undefined;
+  const shownNote = computed(() => {
+    const target = sessionState().doc?.target;
+    return target ? docKeyOf(target) : null;
+  });
+  effect(() => {
+    const note = shownNote();
+    place = note === null ? null : readingPlace(store, note);
+    returning = place?.start();
+  });
+  // The first frames lay out only a part of the note, too short to scroll that far.
+  const returnTo = async (to: { x: number; y: number }) => {
+    for (let frame = 0; frame < 20 && alive && returning === to; frame++) {
+      editorView?.setScrollOffset(to);
+      await new Promise(requestAnimationFrame);
+      const at = await editorView?.scrollOffset();
+      if (at && Math.abs(at.y - to.y) < 1) break;
+    }
+    if (returning === to) returning = undefined;
+  };
   const docMode = computed<'personal' | 'workspace'>(() =>
     sessionState().doc?.target.kind === 'workspace' ? 'workspace' : 'personal',
   );
@@ -4148,6 +4177,16 @@ export function NotesStageView(props: {
           </If>
 
           <RichEditor
+            ref={(node) => {
+              editorView = node;
+            }}
+            onLayout={({ bounds }) => {
+              // The editor has no size until its note is loaded, and cannot scroll before.
+              if (returning && bounds.size.height > 0) void returnTo(returning);
+            }}
+            onScroll={({ offset }) => {
+              if (alive && !returning) place?.keep(offset);
+            }}
             editor={editor}
             placeholder={tr('Write something, type / for live blocks, or [[ to link a page…')}
             bubbleMenu={activeBubbleMenu()}

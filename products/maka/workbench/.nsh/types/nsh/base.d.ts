@@ -5304,6 +5304,8 @@ export interface ResizablePanelProps extends ComponentHostProps {
   children?: JSX.Element;
   /** A drag, double-click reset, keyboard step or accessibility action changed this panel's size. Pass the new size back as `size` to keep it. */
   onResize?: (event: { size: number }) => void;
+  /** A drag of the handle after this panel went `by` points past where the panel stops (negative: below its least size), and 0 once the hand is back or lets go. The panel keeps its limit; an app can draw the give. */
+  onOverdrag?: (event: { by: number }) => void;
 }
 
 /** A panel of a `ResizablePanelGroup`, one of its direct children (`gpui-base`'s `ResizablePanel`): the group sizes it along its axis from its `size`, within `minSize` and `maxSize`, and stretches it across. Its look and its content are the app's (`class`, `style`, children); its flex basis, grow and shrink and its minimum and maximum along the axis are the group's. Outside a group it is a plain view. */

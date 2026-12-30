@@ -27,7 +27,7 @@ import {
 } from './bakaWorkerPillsCore';
 import { tr } from './locale';
 import { CARD_GAP } from './sideCardLayout';
-import { SidebarStatusDot } from './SidebarStatusDot';
+import { SidebarStatusMark } from './SidebarStatusMark';
 import {
   Button,
   C,
@@ -49,6 +49,8 @@ import {
   tooltipMotionProps,
   tooltipTextStyle,
 } from './ui';
+
+const PILL_MARKS = { waiting: 'blocked', failed: 'failed', working: 'working' } as const;
 
 function pillStatusLabel(state: BakaWorkerPillState): string {
   switch (state) {
@@ -178,7 +180,11 @@ export function BakaWorkerPills(props: {
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <SidebarStatusDot kind={() => pill().state} visible={props.visible} />
+            <SidebarStatusMark
+              kind={() => PILL_MARKS[pill().state]}
+              size={12}
+              visible={props.visible}
+            />
             <If when={hasDistinctTitle()}>
               <Text
                 style={[

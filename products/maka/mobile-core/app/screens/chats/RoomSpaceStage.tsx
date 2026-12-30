@@ -960,12 +960,50 @@ export function RoomSpacesSheet(props: {
   onUpdateLayout: (next: RoomLayout) => Promise<boolean>;
   onClose: () => void;
 }): JSX.Element {
-  const spaceLabel = (binding: RoomSpaceBinding) => {
+  const spaceName = (binding: RoomSpaceBinding) => {
     if (binding.package === CHAT_PACKAGE) return tr('Chat');
     const matched = props
       .installedSpaces()
       .find((item) => item.packageId === binding.package && item.spaceId === binding.entry);
     return matched?.displayName ?? binding.id;
+  };
+
+  const spaceLabels = computed(() => {
+    const labels = new Map<string, string>();
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const space of props.layout().spaces) {
+      const name = spaceName(space);
+      if (seen.has(name)) duplicates.add(name);
+      seen.add(name);
+      labels.set(space.id, name);
+    }
+    for (const [id, name] of labels) {
+      if (duplicates.has(name)) labels.set(id, name + ' · ' + id);
+    }
+    return labels;
+  });
+
+  const removable = computed(() => {
+    const { spaces } = props.layout();
+    return props.guest || spaces.length <= 1
+      ? []
+      : spaces.filter((space) => space.package !== CHAT_PACKAGE);
+  });
+  const selected = (space: RoomSpaceBinding) =>
+    props.escapedToChat() ? space.package === CHAT_PACKAGE : space.id === props.activeSpaceId();
+  const removalId = (space: RoomSpaceBinding) =>
+    JSON.stringify([space.id, space.package, space.entry]);
+  const switchTo = (space: RoomSpaceBinding) => {
+    if (props.guest) {
+      if (space.package === CHAT_PACKAGE) props.onEscapeToChat();
+      else props.onSelectLocalSpace(space.id);
+      props.onClose();
+    } else {
+      void props.onUpdateLayout(switchPrimarySpace(props.layout(), space.id)).then((ok) => {
+        if (ok) props.onClose();
+      });
+    }
   };
 
   const unmountedInstalled = computed(() => {
@@ -999,68 +1037,61 @@ export function RoomSpacesSheet(props: {
           )}
         </If>
         <If when={!props.layoutError()}>
-          <InsetGroup header={tr('Mounted spaces')}>
-            <Each of={props.layout().spaces} key={(s) => s.id}>
+          <InsetGroup
+            header={tr('Mounted spaces')}
+            headerTrailing={
+              <View style={{ minHeight: spacing.rowMinHeight, marginVertical: -6 }}>
+                <If when={removable().length > 0}>
+                  <MenuButton
+                    accessibilityLabel={tr('Remove') + ' · ' + tr('Mounted spaces')}
+                    disabled={props.busy()}
+                    class="disabled:opacity-40"
+                    style={{
+                      minHeight: spacing.rowMinHeight,
+                      minWidth: spacing.rowMinHeight,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-end',
+                      gap: 4,
+                    }}
+                    items={removable().map((space) => ({
+                      id: removalId(space),
+                      label: tr('Remove {name}', { name: spaceLabels().get(space.id)! }),
+                      destructive: true,
+                      icon: 'trash',
+                    }))}
+                    onSelect={({ id }) => {
+                      const space = removable().find((candidate) => removalId(candidate) === id);
+                      if (space && !props.busy())
+                        void props.onUpdateLayout(unmountSpaceFromLayout(props.layout(), space.id));
+                    }}
+                  >
+                    <Text style={{ ...type.subheadlineMedium, color: token('muted-foreground') }}>
+                      {tr('Remove')}
+                    </Text>
+                    <Icon name="chevronDown" size={12} color={token('muted-foreground')} />
+                  </MenuButton>
+                </If>
+              </View>
+            }
+          >
+            {/* Remount when switching between a pressable row and a static checkmark. */}
+            <Each of={props.layout().spaces} key={(s) => JSON.stringify([s.id, selected(s)])}>
               {(space, index) => {
-                const isPrimary = () =>
-                  space().id === props.activeSpaceId() && !props.escapedToChat();
-                const isChat = () => space().package === CHAT_PACKAGE;
+                const isPrimary = () => selected(space());
                 return (
-                  <View>
-                    <If when={index() > 0}>
-                      <GroupDivider />
-                    </If>
-                    <GroupRow
-                      title={spaceLabel(space())}
-                      selected={isPrimary()}
-                      trailing={
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <If when={!isPrimary()}>
-                            <ActionButton
-                              pill
-                              compact
-                              variant="secondary"
-                              minHeight={30}
-                              disabled={props.busy()}
-                              title={tr('Switch')}
-                              onPress={() => {
-                                if (props.guest) {
-                                  if (isChat()) props.onEscapeToChat();
-                                  else props.onSelectLocalSpace(space().id);
-                                  props.onClose();
-                                } else {
-                                  void props
-                                    .onUpdateLayout(switchPrimarySpace(props.layout(), space().id))
-                                    .then((ok) => {
-                                      if (ok) props.onClose();
-                                    });
-                                }
-                              }}
-                            />
-                          </If>
-                          <If when={!props.guest && !isChat()}>
-                            <Button
-                              accessibilityLabel={tr('Remove')}
-                              disabled={props.busy()}
-                              style={{
-                                minWidth: 32,
-                                minHeight: 32,
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                              }}
-                              onPress={() =>
-                                void props.onUpdateLayout(
-                                  unmountSpaceFromLayout(props.layout(), space().id),
-                                )
-                              }
-                            >
-                              <Icon name="trash" color={token('destructive')} size={16} />
-                            </Button>
-                          </If>
-                        </View>
-                      }
-                    />
-                  </View>
+                  <GroupRow
+                    title={spaceLabels().get(space().id)!}
+                    selected={isPrimary()}
+                    divider={index() + 1 < props.layout().spaces.length}
+                    trailing={
+                      isPrimary() ? (
+                        <Icon name="check" size={18} color={token('primary')} />
+                      ) : undefined
+                    }
+                    disabled={props.busy()}
+                    onPress={isPrimary() ? undefined : () => switchTo(space())}
+                  />
                 );
               }}
             </Each>

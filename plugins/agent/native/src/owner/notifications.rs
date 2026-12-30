@@ -35,6 +35,7 @@ pub(super) struct WakeSource {
     pub(super) run: RunId,
     pub(super) worker: String,
     pub(super) revision: u64,
+    pub(super) older_review: bool,
 }
 
 impl WakeSource {
@@ -55,7 +56,11 @@ pub(super) enum NotificationAdmission {
 #[derive(Clone, Copy)]
 pub(super) enum BackgroundGuard<'a> {
     Target(Option<&'a ScheduledTarget>),
-    Watch { worker: &'a str, revision: u64 },
+    Watch {
+        worker: &'a str,
+        revision: u64,
+        older_review: bool,
+    },
 }
 
 /// Captured policy for background execution.
@@ -313,6 +318,7 @@ impl Owner {
             BackgroundGuard::Watch {
                 worker: &wake.worker,
                 revision: wake.revision,
+                older_review: wake.older_review,
             },
             effort,
             UnixMillis(now() as i64),
@@ -566,9 +572,16 @@ impl Owner {
             } else {
                 None
             };
+            let older_review = matches!(
+                guard,
+                BackgroundGuard::Watch {
+                    older_review: true,
+                    ..
+                }
+            );
             if let Some(other) = other
                 && queue
-                    .has_effective_entry(session.to_owned(), RequestId(other))
+                    .has_effective_entry(session.to_owned(), RequestId(other), older_review)
                     .await
                     .map_err(|e| e.to_string())?
             {
@@ -646,7 +659,9 @@ impl Owner {
             },
         };
         match guard {
-            BackgroundGuard::Watch { worker, revision } => {
+            BackgroundGuard::Watch {
+                worker, revision, ..
+            } => {
                 let enqueue = PreparedEnqueue {
                     session: session.to_owned(),
                     command,

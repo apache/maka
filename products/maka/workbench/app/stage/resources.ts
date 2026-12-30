@@ -60,6 +60,7 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
+import type { PullRequestShown } from '../PullRequestTab';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
@@ -133,6 +134,7 @@ export type ResourceTab = {
       sessionId: string;
       repo?: { host: string; owner: string; repo: string };
       number: number;
+      shown: PullRequestShown;
     }
   | {
       kind: 'stage';
@@ -483,6 +485,7 @@ export function createResources(
       title: initialTitle,
       ...(target.repo ? { repo: target.repo } : {}),
       number: target.number,
+      shown: { tab: 'summary' },
     }));
     recordStep({ kind: 'pr', target });
     opener = headerOpener(target.sessionId);

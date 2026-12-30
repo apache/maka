@@ -1055,7 +1055,7 @@ fn project_with_encoding(
                 QueueEdit::ClaimCompletion { request, reader } => {
                     if check
                         && !matches!(
-                            report_entry(c, session, &request.0)?,
+                            report_entry(c, session, &request.0, false)?,
                             Some(ReportEntry::Pending | ReportEntry::RetiredReader)
                         )
                     {
@@ -1385,13 +1385,17 @@ pub(super) fn entry(
 enum ReportEntry {
     Pending,
     SteeringOrphan,
+    FailedReview,
     RetiredReader,
     Occupied,
 }
 
 impl ReportEntry {
     fn recoverable(self) -> bool {
-        matches!(self, Self::SteeringOrphan | Self::RetiredReader)
+        matches!(
+            self,
+            Self::SteeringOrphan | Self::FailedReview | Self::RetiredReader
+        )
     }
 }
 
@@ -1414,6 +1418,14 @@ const REPORT_ENTRY_SQL: &str = "SELECT q.state='pending' AND q.lane<>'held',
         JOIN contents b ON b.id=f.body_content_id
         WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
           AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
+    ) ELSE 0 END,
+    CASE WHEN ?5 AND q.state='delivered' THEN EXISTS(
+        SELECT 1 FROM agent_runs r
+        WHERE r.run=q.accepted_run AND r.session=q.session AND r.stop_request IS NULL
+          AND r.terminal IN (json_quote('failed'), json_quote('cancelled'))
+          AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+          AND NOT EXISTS(SELECT 1 FROM agent_queue_items h
+              WHERE h.session=q.session AND h.interrupted_run=r.run)
     ) ELSE 0 END
     FROM agent_queue_items q WHERE q.session=?1 AND q.request=?2";
 
@@ -1421,10 +1433,17 @@ fn report_entry(
     c: &Connection,
     session: &str,
     request: &str,
+    older_review: bool,
 ) -> Result<Option<ReportEntry>, StoreError> {
     Ok(c.prepare_cached(REPORT_ENTRY_SQL)?
         .query_row(
-            params![session, request, STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            params![
+                session,
+                request,
+                STEERING_INTERRUPT,
+                EXECUTOR_REPLACED,
+                older_review
+            ],
             |row| {
                 let pending = row.get(0)?;
                 let accepted = row.get(1)?;
@@ -1433,6 +1452,7 @@ fn report_entry(
                     (true, _, _) => ReportEntry::Pending,
                     (_, true, true) => ReportEntry::RetiredReader,
                     (_, false, true) => ReportEntry::SteeringOrphan,
+                    (_, true, false) if row.get(3)? => ReportEntry::FailedReview,
                     _ => ReportEntry::Occupied,
                 })
             },
@@ -1455,15 +1475,21 @@ fn worker_report(
     session: &str,
     completion: RequestId,
     wake: RequestId,
+    older_review: bool,
 ) -> Result<WorkerReport, StoreError> {
-    use ReportEntry::{Occupied, Pending, RetiredReader, SteeringOrphan};
-    let finished = report_entry(c, session, &completion.0)?;
+    use ReportEntry::{FailedReview, Occupied, Pending, RetiredReader, SteeringOrphan};
+    let finished = report_entry(c, session, &completion.0, older_review)?;
     if matches!(finished, Some(Occupied)) {
         return Ok(WorkerReport::Occupied);
     }
-    Ok(match (finished, report_entry(c, session, &wake.0)?) {
+    let wake_entry = report_entry(c, session, &wake.0, older_review)?;
+    Ok(match (finished, wake_entry) {
         (None, None) => WorkerReport::New(wake),
-        (Some(SteeringOrphan), None) => WorkerReport::Recover {
+        (None, Some(FailedReview)) => WorkerReport::Recover {
+            retry: completion,
+            claim: None,
+        },
+        (Some(SteeringOrphan | FailedReview), None) => WorkerReport::Recover {
             retry: wake,
             claim: None,
         },
@@ -1486,6 +1512,7 @@ fn worker_report_for_run(
     session: &str,
     worker: &str,
     run: RunId,
+    older_review: bool,
 ) -> Result<WorkerReport, StoreError> {
     use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
     worker_report(
@@ -1493,6 +1520,7 @@ fn worker_report_for_run(
         session,
         RequestId(finished_run_identity(worker, run)),
         RequestId(worker_wake_identity(worker, run)),
+        older_review,
     )
 }
 
@@ -1501,8 +1529,10 @@ pub(super) fn worker_report_delivery(
     session: &str,
     worker: &str,
     run: RunId,
+    older_review: bool,
 ) -> Result<Option<RequestId>, StoreError> {
-    Ok(match worker_report_for_run(c, session, worker, run)? {
+    let report = worker_report_for_run(c, session, worker, run, older_review)?;
+    Ok(match report {
         WorkerReport::New(id) | WorkerReport::Recover { retry: id, .. } => Some(id),
         _ => None,
     })
@@ -1516,12 +1546,12 @@ pub(super) fn claimable_completion(
 ) -> Result<Option<RequestId>, StoreError> {
     let Some(wake) = wake else {
         return Ok(matches!(
-            report_entry(c, session, &request.0)?,
+            report_entry(c, session, &request.0, false)?,
             Some(ReportEntry::Pending)
         )
         .then_some(request));
     };
-    Ok(match worker_report(c, session, request, wake)? {
+    Ok(match worker_report(c, session, request, wake, false)? {
         WorkerReport::Recover { claim, .. } => claim,
         WorkerReport::Claim(id) => Some(id),
         _ => None,
@@ -1532,22 +1562,25 @@ pub(super) fn has_effective_entry(
     c: &Connection,
     session: &str,
     request: &RequestId,
+    older_review: bool,
 ) -> Result<bool, StoreError> {
     id(session)?;
     id(&request.0)?;
-    Ok(report_entry(c, session, &request.0)?.is_some_and(|entry| !entry.recoverable()))
+    Ok(report_entry(c, session, &request.0, older_review)?
+        .is_some_and(|entry| !entry.recoverable()))
 }
 
 pub(super) fn orphaned_worker_reports(
     c: &Connection,
     session: &str,
     workers: &[(String, RunId)],
+    older_reviews: &BTreeSet<RunId>,
 ) -> Result<BTreeSet<RunId>, StoreError> {
     id(session)?;
     let mut orphaned = BTreeSet::new();
     for (worker, run) in workers {
         if matches!(
-            worker_report_for_run(c, session, worker, *run)?,
+            worker_report_for_run(c, session, worker, *run, older_reviews.contains(run))?,
             WorkerReport::Recover { .. }
         ) {
             orphaned.insert(*run);
@@ -1571,7 +1604,7 @@ pub(super) fn entry_enqueued_at(
     .optional()?
     .map(UnixMillis))
 }
-pub(super) fn resolve(
+pub(crate) fn resolve(
     c: &Connection,
     session: &str,
     message: &str,
@@ -2050,7 +2083,13 @@ fn report_entry_uses_only_indexed_lookups() {
         .prepare(&format!("EXPLAIN QUERY PLAN {REPORT_ENTRY_SQL}"))
         .unwrap()
         .query_map(
-            params!["baka", "request", STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            params![
+                "baka",
+                "request",
+                STEERING_INTERRUPT,
+                EXECUTOR_REPLACED,
+                true
+            ],
             |row| row.get::<_, String>(3),
         )
         .unwrap()

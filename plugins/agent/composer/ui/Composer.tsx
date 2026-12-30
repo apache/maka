@@ -157,7 +157,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     composerCardRef = null;
     props.measureComposerCard?.(null);
   });
-  const externalDrop = () => props.dropHighlight?.() ?? null;
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
   if (desktopAvailable && supportsDictation()) {
@@ -912,7 +911,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
               : composerFieldStyle(editorFocused(), !hasShelf())),
             borderRadius: cardRadius(),
-            ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
+            ...(fileDragging() ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -1632,58 +1631,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             </View>
           </ToolbarCompactProvider>
           <FileDropHint visible={fileDragging()} radius={cardRadius()} />
-          <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
-            <View
-              style={[
-                {
-                  position: 'absolute',
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  borderRadius: cardRadius(),
-                  backgroundColor: stateLayer('selected'),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  paddingHorizontal: 12,
-                },
-                { pointerEvents: 'none' },
-              ]}
-            >
-              <If when={Boolean(externalDrop()?.label)}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    maxWidth: '100%',
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: radius(PILL),
-                    backgroundColor: C.floating,
-                    borderWidth: lineWidth(),
-                    borderColor: C.accent,
-                  }}
-                >
-                  <Icon name="reply" size={13} color={C.accentText} />
-                  <Text
-                    style={[
-                      {
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: C.accentText,
-                        flexShrink: 1,
-                        minWidth: 0,
-                      },
-                      { numberOfLines: 1, textOverflow: 'ellipsis' },
-                    ]}
-                  >
-                    {externalDrop()?.label}
-                  </Text>
-                </View>
-              </If>
-            </View>
-          </If>
           <ComposerCompletion state={completion} />
         </View>
         {/* The terminal reserves the warning row so the composer never jumps;

@@ -1087,7 +1087,7 @@ impl Owner {
                     queued.spec.trigger,
                     Trigger::Message { .. } | Trigger::Schedule { .. } | Trigger::Goal { .. }
                 )
-                && let Some((text, write)) = self.work_facts_delta(session).await?
+                && let Some((text, write)) = self.work_facts_for_admission(session, &queued).await?
             {
                 let content = MessageInput::from(text);
                 let delta = ContentBlob::json(&DeliveredMessage {

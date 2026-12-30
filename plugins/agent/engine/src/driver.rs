@@ -105,7 +105,7 @@ pub struct PendingPublication {
     head: Head,
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
-    steering: Option<maka_agent_state::queue::Consume>,
+    steering: Option<maka_agent_state::queue::SteeringAdmission>,
 }
 #[derive(Debug)]
 pub enum PublicationResolution {

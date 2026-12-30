@@ -175,6 +175,8 @@
   "Keep room agents in Conversations": "在對話中保留群組專屬 Agent",
   "Room agents that will also be deleted ({count})": "亦會刪除 {count} 個群組專屬 Agent。",
   "Others collaborating in this room ({count})": "群組內仍有 {count} 人正在協作。",
+  "Cron expression": "Cron 表達式",
+  "Script condition": "腳本條件",
   "Create a new agent": "新增 Agent",
   "Group tasks": "整合任務"
 }
