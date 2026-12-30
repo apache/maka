@@ -290,67 +290,121 @@ export function formatChoiceResolutionSummary(
  * When `resolution` is present, appends the recorded decision so copies and exports
  * preserve the settled outcome.
  */
-function choiceAnchor(
-  prompt: BakaChoicePromptLike,
-  sequence?: number,
-): {
-  anchor: string;
-  code: string;
-} {
-  if (typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 1) {
-    const code = `D${sequence}`;
-    return { anchor: prompt.id === code ? code : `${code} / ${prompt.id}`, code };
-  }
-  return { anchor: prompt.id, code: prompt.id };
+const CJK_HAN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+const KANA_OR_HANGUL_RE = /[\u3040-\u30FF\u31F0-\u31FF\uAC00-\uD7AF\u1100-\u11FF]/;
+
+function isChineseLocale(locale: string): boolean {
+  const normalized = locale.trim().toLowerCase();
+  return normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_');
 }
 
-export function formatBakaChoicePlainText(prompt: BakaChoicePromptLike, sequence?: number): string {
-  const modeHint = prompt.mode === 'single' ? 'Single choice' : 'Multiple choice';
-  const { anchor, code } = choiceAnchor(prompt, sequence);
-  const lines = [`[Decision ${anchor}] ${collapseSingleLine(prompt.prompt)} (${modeHint})`];
+function promptLooksChinese(prompt: BakaChoicePromptLike): boolean {
+  const parts: string[] = [prompt.prompt];
+  for (const option of prompt.options) {
+    parts.push(option.label);
+    if (option.description) parts.push(option.description);
+  }
+  if (prompt.resolution) {
+    parts.push(...prompt.resolution.selectedLabels);
+    if (prompt.resolution.note) parts.push(prompt.resolution.note);
+  }
+  let hasHan = false;
+  for (const part of parts) {
+    if (KANA_OR_HANGUL_RE.test(part)) return false;
+    if (CJK_HAN_RE.test(part)) hasHan = true;
+  }
+  return hasHan;
+}
+
+function resolveChoicePlainTextZh(prompt: BakaChoicePromptLike, locale?: string | null): boolean {
+  const trimmed = locale?.trim() ?? '';
+  if (trimmed && trimmed.toLowerCase() !== 'auto') {
+    return isChineseLocale(trimmed);
+  }
+  return promptLooksChinese(prompt);
+}
+
+function choiceSequenceCode(sequence?: number): string | null {
+  if (typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 1) {
+    return `D${sequence}`;
+  }
+  return null;
+}
+
+export function formatBakaChoicePlainText(
+  prompt: BakaChoicePromptLike,
+  sequence?: number,
+  locale?: string | null,
+): string {
+  const zh = resolveChoicePlainTextZh(prompt, locale);
+  const code = choiceSequenceCode(sequence);
+  const header = zh
+    ? code
+      ? `【请选择 · ${code} · ${prompt.mode === 'single' ? '单选' : '多选'}】`
+      : `【请选择 · ${prompt.mode === 'single' ? '单选' : '多选'}】`
+    : code
+      ? `[Choice · ${code} · ${prompt.mode === 'single' ? 'Single choice' : 'Multiple choice'}]`
+      : `[Choice · ${prompt.mode === 'single' ? 'Single choice' : 'Multiple choice'}]`;
+  const lines = [header, collapseSingleLine(prompt.prompt), ''];
   for (let i = 0; i < prompt.options.length; i += 1) {
     const option = prompt.options[i]!;
     const label = collapseSingleLine(option.label);
     const description = option.description ? collapseSingleLine(option.description) : '';
     lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
   }
+  const footer: string[] = [];
   if (prompt.resolution) {
     if (isBakaChoiceDismissed(prompt.resolution)) {
       const reason = prompt.resolution.note?.trim();
-      lines.push(reason ? `Closed: ${reason}` : 'Closed.');
+      if (zh) {
+        footer.push(reason ? `已关闭：${reason}` : '已关闭。');
+      } else {
+        footer.push(reason ? `Closed: ${reason}` : 'Closed.');
+      }
     } else {
       const labels = prompt.resolution.selectedLabels
         .map(collapseSingleLine)
         .filter((label) => label.length > 0);
-      if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
+      if (labels.length > 0) {
+        footer.push(zh ? `已选择：${labels.join('、')}` : `Selected: ${labels.join(', ')}`);
+      }
       const note = prompt.resolution.note?.trim();
-      if (note) lines.push(`Note: ${note}`);
+      if (note) footer.push(zh ? `备注：${note}` : `Note: ${note}`);
     }
-  } else if (prompt.mode === 'single') {
-    lines.push(
-      prompt.allowOther
-        ? `Reply "${code} <number>" (e.g. "${code} 1"), "${code} <number> <note>", or "${code} other <note>".`
-        : `Reply "${code} <number>" (e.g. "${code} 1").`,
-    );
-  } else {
-    lines.push(
-      prompt.allowOther
-        ? `Reply "${code} <numbers>" (e.g. "${code} 1,2"), "${code} <numbers> <note>", or "${code} other <note>".`
-        : `Reply "${code} <numbers>" (e.g. "${code} 1,2").`,
-    );
+  } else if (code) {
+    const sample = prompt.mode === 'single' || prompt.options.length < 2 ? '1' : '1,2';
+    if (zh) {
+      footer.push(
+        prompt.allowOther
+          ? `直接回复「${code} ${sample}」即可（附备注回「${code} ${sample} 备注」；自定义回「${code} 其他 内容」）。`
+          : `直接回复「${code} ${sample}」即可。`,
+      );
+    } else {
+      footer.push(
+        prompt.allowOther
+          ? `Reply "${code} ${sample}" to choose (add a note like "${code} ${sample} note", or reply "${code} other your reply").`
+          : `Reply "${code} ${sample}" to choose.`,
+      );
+    }
+  }
+  if (footer.length > 0) {
+    lines.push('', ...footer);
   }
   return lines.join('\n');
 }
 
-export function formatBakaMessagePlainText(message: {
-  readonly sequence?: number;
-  readonly text: string;
-  readonly choices?: BakaChoicePromptLike | null;
-}): string {
+export function formatBakaMessagePlainText(
+  message: {
+    readonly sequence?: number;
+    readonly text: string;
+    readonly choices?: BakaChoicePromptLike | null;
+  },
+  locale?: string | null,
+): string {
   const trimmed = message.text.trim();
   if (!message.choices) return message.text;
-  const formattedChoices = formatBakaChoicePlainText(message.choices, message.sequence);
-  return trimmed ? `${trimmed}\n\n${formattedChoices}` : formattedChoices;
+  const formattedChoices = formatBakaChoicePlainText(message.choices, message.sequence, locale);
+  return trimmed ? `${trimmed}\n\n---\n\n${formattedChoices}` : formattedChoices;
 }
 
 export function mapBakaChoiceErrorKey(error: unknown): BakaChoiceErrorMessageKey {

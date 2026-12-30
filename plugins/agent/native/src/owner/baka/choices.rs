@@ -30,6 +30,7 @@ use crate::contract::{
 use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
 use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 use maka_agent_facts::input::QuoteRef;
+use maka_agent_facts::language::Language;
 use maka_agent_state::queue::QueueEdit;
 use maka_event_log::{
     StoreError as RootError,
@@ -259,24 +260,125 @@ fn choice_anchor_label(sequence: u64, prompt: &BakaChoicePrompt) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChoicePlainTextLang {
+    En,
+    Zh,
+}
+
+fn is_chinese_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::ZH_CN | Language::ZH_TW | Language::ZH_HK
+    )
+}
+
+fn is_cjk_han(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn is_japanese_kana_or_korean_hangul(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{1100}'..='\u{11FF}'
+    )
+}
+
+fn prompt_looks_chinese(prompt: &BakaChoicePrompt) -> bool {
+    let mut has_han = false;
+    let mut inspect = |text: &str| -> bool {
+        for ch in text.chars() {
+            if is_japanese_kana_or_korean_hangul(ch) {
+                return false;
+            }
+            if is_cjk_han(ch) {
+                has_han = true;
+            }
+        }
+        true
+    };
+    if !inspect(&prompt.prompt) {
+        return false;
+    }
+    for option in &prompt.options {
+        if !inspect(&option.label) {
+            return false;
+        }
+        if let Some(desc) = option.description.as_deref()
+            && !inspect(desc)
+        {
+            return false;
+        }
+    }
+    if let Some(resolution) = &prompt.resolution {
+        for label in &resolution.selected_labels {
+            if !inspect(label) {
+                return false;
+            }
+        }
+        if let Some(note) = resolution.note.as_deref()
+            && !inspect(note)
+        {
+            return false;
+        }
+    }
+    has_han
+}
+
+fn resolve_choice_plain_text_lang(
+    explicit_language: Option<Language>,
+    prompt: &BakaChoicePrompt,
+) -> ChoicePlainTextLang {
+    if let Some(language) = explicit_language {
+        return if is_chinese_language(language) {
+            ChoicePlainTextLang::Zh
+        } else {
+            ChoicePlainTextLang::En
+        };
+    }
+    if prompt_looks_chinese(prompt) {
+        ChoicePlainTextLang::Zh
+    } else {
+        ChoicePlainTextLang::En
+    }
+}
+
 /// Pure plain-text fallback projection used by all IM channels and plain-text exports.
-/// Uses explicit `D<sequence>` command syntax (never bare numbers) so IM replies never
-/// collide with pending approval or worker-question interactive prompts.
+/// Hides internal `prompt.id` slugs from user-facing text and uses explicit `D<sequence>`
+/// command syntax (never bare numbers) so IM replies never collide with pending approval
+/// or worker-question interactive prompts.
 /// When `prompt.resolution` is present, outputs the settled summary without a reply hint.
 pub(in crate::owner) fn format_baka_choice_prompt_plain_text(
     sequence: u64,
     prompt: &BakaChoicePrompt,
+    explicit_language: Option<Language>,
 ) -> String {
-    let mode_hint = match prompt.mode {
-        BakaChoiceMode::Single => "Single choice",
-        BakaChoiceMode::Multi => "Multiple choice",
+    let lang = resolve_choice_plain_text_lang(explicit_language, prompt);
+    let code = format!("D{sequence}");
+    let header = match (lang, prompt.mode) {
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Single) => {
+            format!("【请选择 · {code} · 单选】")
+        }
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Multi) => {
+            format!("【请选择 · {code} · 多选】")
+        }
+        (ChoicePlainTextLang::En, BakaChoiceMode::Single) => {
+            format!("[Choice · {code} · Single choice]")
+        }
+        (ChoicePlainTextLang::En, BakaChoiceMode::Multi) => {
+            format!("[Choice · {code} · Multiple choice]")
+        }
     };
-    let anchor = choice_anchor_label(sequence, prompt);
-    let mut lines = Vec::with_capacity(prompt.options.len() + 3);
-    lines.push(format!(
-        "[Decision {anchor}] {} ({mode_hint})",
-        prompt.prompt
-    ));
+    let mut lines = Vec::with_capacity(prompt.options.len() + 6);
+    lines.push(header);
+    lines.push(prompt.prompt.clone());
+    lines.push(String::new());
     for (idx, option) in prompt.options.iter().enumerate() {
         let num = idx + 1;
         match option.description.as_deref().map(str::trim) {
@@ -286,11 +388,18 @@ pub(in crate::owner) fn format_baka_choice_prompt_plain_text(
             _ => lines.push(format!("{num}. {}", option.label)),
         }
     }
+    let mut footer = Vec::with_capacity(2);
     if let Some(resolution) = &prompt.resolution {
         if resolution.is_dismissed() {
-            match resolution.note.as_deref().map(str::trim) {
-                Some(reason) if !reason.is_empty() => lines.push(format!("Closed: {reason}")),
-                _ => lines.push("Closed.".into()),
+            match (lang, resolution.note.as_deref().map(str::trim)) {
+                (ChoicePlainTextLang::Zh, Some(reason)) if !reason.is_empty() => {
+                    footer.push(format!("已关闭：{reason}"));
+                }
+                (ChoicePlainTextLang::Zh, _) => footer.push("已关闭。".into()),
+                (ChoicePlainTextLang::En, Some(reason)) if !reason.is_empty() => {
+                    footer.push(format!("Closed: {reason}"));
+                }
+                (ChoicePlainTextLang::En, _) => footer.push("Closed.".into()),
             }
         } else {
             let labels: Vec<&str> = resolution
@@ -301,35 +410,69 @@ pub(in crate::owner) fn format_baka_choice_prompt_plain_text(
                 .filter(|label| !label.is_empty())
                 .collect();
             if !labels.is_empty() {
-                lines.push(format!("Selected: {}", labels.join(", ")));
+                match lang {
+                    ChoicePlainTextLang::Zh => {
+                        footer.push(format!("已选择：{}", labels.join("、")));
+                    }
+                    ChoicePlainTextLang::En => {
+                        footer.push(format!("Selected: {}", labels.join(", ")));
+                    }
+                }
             }
             if let Some(note) = resolution.note.as_deref().map(str::trim)
                 && !note.is_empty()
             {
-                lines.push(format!("Note: {note}"));
+                match lang {
+                    ChoicePlainTextLang::Zh => footer.push(format!("备注：{note}")),
+                    ChoicePlainTextLang::En => footer.push(format!("Note: {note}")),
+                }
             }
         }
     } else {
-        let code = format!("D{sequence}");
-        let reply_hint = match (prompt.mode, prompt.allow_other) {
-            (BakaChoiceMode::Single, false) => {
-                format!("Reply \"{code} <number>\" (e.g. \"{code} 1\").")
+        let multi_sample = if prompt.options.len() >= 2 {
+            "1,2"
+        } else {
+            "1"
+        };
+        let reply_hint = match (lang, prompt.mode, prompt.allow_other) {
+            (ChoicePlainTextLang::Zh, BakaChoiceMode::Single, false) => {
+                format!("直接回复「{code} 1」即可。")
             }
-            (BakaChoiceMode::Single, true) => {
+            (ChoicePlainTextLang::Zh, BakaChoiceMode::Single, true) => {
                 format!(
-                    "Reply \"{code} <number>\" (e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
+                    "直接回复「{code} 1」即可（附备注回「{code} 1 备注」；自定义回「{code} 其他 内容」）。"
                 )
             }
-            (BakaChoiceMode::Multi, false) => {
-                format!("Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\").")
+            (ChoicePlainTextLang::Zh, BakaChoiceMode::Multi, false) => {
+                format!("直接回复「{code} {multi_sample}」即可。")
             }
-            (BakaChoiceMode::Multi, true) => {
+            (ChoicePlainTextLang::Zh, BakaChoiceMode::Multi, true) => {
                 format!(
-                    "Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
+                    "直接回复「{code} {multi_sample}」即可（附备注回「{code} {multi_sample} 备注」；自定义回「{code} 其他 内容」）。"
+                )
+            }
+            (ChoicePlainTextLang::En, BakaChoiceMode::Single, false) => {
+                format!("Reply \"{code} 1\" to choose.")
+            }
+            (ChoicePlainTextLang::En, BakaChoiceMode::Single, true) => {
+                format!(
+                    "Reply \"{code} 1\" to choose (add a note like \"{code} 1 note\", or reply \"{code} other your reply\")."
+                )
+            }
+            (ChoicePlainTextLang::En, BakaChoiceMode::Multi, false) => {
+                format!("Reply \"{code} {multi_sample}\" to choose.")
+            }
+            (ChoicePlainTextLang::En, BakaChoiceMode::Multi, true) => {
+                format!(
+                    "Reply \"{code} {multi_sample}\" to choose (add a note like \"{code} {multi_sample} note\", or reply \"{code} other your reply\")."
                 )
             }
         };
-        lines.push(reply_hint);
+        footer.push(reply_hint);
+    }
+    if !footer.is_empty() {
+        lines.push(String::new());
+        lines.extend(footer);
     }
     lines.join("\n")
 }
@@ -339,16 +482,17 @@ pub(in crate::owner) fn combine_baka_message_text_and_choices(
     sequence: u64,
     text: &str,
     choices: Option<&BakaChoicePrompt>,
+    explicit_language: Option<Language>,
 ) -> String {
     let trimmed = text.trim();
     let Some(prompt) = choices else {
         return text.to_owned();
     };
-    let formatted = format_baka_choice_prompt_plain_text(sequence, prompt);
+    let formatted = format_baka_choice_prompt_plain_text(sequence, prompt, explicit_language);
     if trimmed.is_empty() {
         formatted
     } else {
-        format!("{trimmed}\n\n{formatted}")
+        format!("{trimmed}\n\n---\n\n{formatted}")
     }
 }
 
@@ -579,11 +723,23 @@ fn parse_option_list_token(prompt: &BakaChoicePrompt, token: &str) -> Option<Vec
     Some(ids)
 }
 
+fn is_option_list_separator(ch: char) -> bool {
+    matches!(ch, ',' | '，' | '、')
+}
+
+fn is_option_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || is_option_list_separator(ch) || matches!(ch, ':' | '：')
+}
+
+fn is_other_subcommand(head: &str) -> bool {
+    head.eq_ignore_ascii_case("other") || head == "其他" || head == "其它"
+}
+
 /// Strictly classify the body after `D<sequence>`:
-/// - Explicit `other <note>` subcommand (only valid when `allow_other` is true and note is non-empty);
-/// - Explicit option number(s) (`1`, `1,2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
-/// - Recognizable invalid numeric/option syntax (e.g. `99` or `1,2` on single mode) -> `InvalidSyntax`;
-/// - Any other ordinary text (e.g. `"怎么画柱状图"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
+/// - Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand (only valid when `allow_other` is true and note is non-empty);
+/// - Explicit option number(s) (`1`, `1,2`, `1，2`, `1、2`, `1, 2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
+/// - Recognizable invalid numeric/option syntax (e.g. `99`, `1, 99`, or `1,2` on single mode) -> `InvalidSyntax`;
+/// - Any other ordinary text (e.g. `"怎么画柱状图"`, `"其他人怎么看"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
 pub(in crate::owner) fn parse_baka_choice_im_selection(
     prompt: &BakaChoicePrompt,
     body: &str,
@@ -593,126 +749,185 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
         return BakaChoiceImSelection::NotAChoiceReply;
     }
 
-    let split_at = trimmed
+    let head_split = trimmed
         .find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
         .unwrap_or(trimmed.len());
-    let head = &trimmed[..split_at];
-    let tail = trimmed[split_at..]
+    let head = &trimmed[..head_split];
+    let head_tail = trimmed[head_split..]
         .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
         .trim();
 
-    // 1. Explicit `other <note>` subcommand for note-only submissions.
-    if head.eq_ignore_ascii_case("other") {
-        if !prompt.allow_other || tail.is_empty() || tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+    // 1. Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand for note-only submissions.
+    if is_other_subcommand(head) {
+        if !prompt.allow_other
+            || head_tail.is_empty()
+            || head_tail.chars().count() > MAX_CHOICE_NOTE_CHARS
+        {
             return BakaChoiceImSelection::InvalidSyntax;
         }
         return BakaChoiceImSelection::Valid {
             selected_option_ids: Vec::new(),
-            note: Some(tail.to_owned()),
+            note: Some(head_tail.to_owned()),
         };
     }
 
-    // 2. Full comma-separated list of explicit option numbers/ids (allowing spaces like "1, 2").
-    let comma_compact = trimmed.replace(['、', '，'], ",");
-    if comma_compact.contains(',') {
-        if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
-            if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
-                return BakaChoiceImSelection::InvalidSyntax;
-            }
-            return BakaChoiceImSelection::Valid {
-                selected_option_ids: ids,
-                note: None,
-            };
-        }
-        if is_numeric_selector_token(&comma_compact) {
-            return BakaChoiceImSelection::InvalidSyntax;
-        }
+    // 2. Leading explicit option token (number or option id), optionally followed by
+    //    comma / full-width comma / enumeration comma separated options (allowing spaces
+    //    like "1, 2", "1，2 备注", "1、2 备注") and an optional trailing note.
+    let first_end = trimmed
+        .find(is_option_token_delimiter)
+        .unwrap_or(trimmed.len());
+    let first_tok = &trimmed[..first_end];
+    if first_tok.is_empty() {
+        return BakaChoiceImSelection::NotAChoiceReply;
     }
+    let Some(first_opt) = match_explicit_option_token(prompt, first_tok) else {
+        if is_numeric_selector_token(first_tok) {
+            return BakaChoiceImSelection::InvalidSyntax;
+        }
+        return BakaChoiceImSelection::NotAChoiceReply;
+    };
 
-    // 3. Leading explicit option token (number / id / comma list) + optional trailing note.
-    if let Some(ids) = parse_option_list_token(prompt, head) {
-        if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
-            return BakaChoiceImSelection::InvalidSyntax;
-        }
-        if tail.is_empty() {
-            return BakaChoiceImSelection::Valid {
-                selected_option_ids: ids,
-                note: None,
-            };
-        }
-        if !prompt.allow_other {
-            // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
-            if matches!(prompt.mode, BakaChoiceMode::Multi) {
-                let mut all_ids = ids;
-                let mut seen: HashSet<String> = all_ids.iter().cloned().collect();
-                let mut all_matched = true;
-                for extra in tail.split_whitespace() {
-                    if let Some(extra_ids) = parse_option_list_token(prompt, extra) {
-                        for id in extra_ids {
-                            if seen.insert(id.clone()) {
-                                all_ids.push(id);
-                            }
-                        }
-                    } else {
-                        all_matched = false;
-                        break;
-                    }
-                }
-                if all_matched {
-                    return BakaChoiceImSelection::Valid {
-                        selected_option_ids: all_ids,
-                        note: None,
-                    };
-                }
-            }
-            return BakaChoiceImSelection::InvalidSyntax;
-        }
-        if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
-            return BakaChoiceImSelection::InvalidSyntax;
-        }
-        return BakaChoiceImSelection::Valid {
-            selected_option_ids: ids,
-            note: Some(tail.to_owned()),
+    let mut ids = vec![first_opt.id.clone()];
+    let mut seen: HashSet<String> = HashSet::from([first_opt.id.clone()]);
+    let mut rest = &trimmed[first_end..];
+
+    loop {
+        let after_ws = rest.trim_start();
+        let Some(sep) = after_ws.chars().next() else {
+            break;
         };
+        if !is_option_list_separator(sep) {
+            break;
+        }
+        let after_sep = after_ws[sep.len_utf8()..].trim_start();
+        if after_sep.is_empty() {
+            return BakaChoiceImSelection::InvalidSyntax;
+        }
+        let next_end = after_sep
+            .find(is_option_token_delimiter)
+            .unwrap_or(after_sep.len());
+        let next_tok = &after_sep[..next_end];
+        if let Some(next_opt) = match_explicit_option_token(prompt, next_tok) {
+            if seen.insert(next_opt.id.clone()) {
+                ids.push(next_opt.id.clone());
+            }
+            rest = &after_sep[next_end..];
+        } else if is_numeric_selector_token(next_tok) {
+            return BakaChoiceImSelection::InvalidSyntax;
+        } else {
+            // Non-option text after a Chinese/ASCII comma (e.g. "1，下午三点后再发")
+            // becomes the trailing note so mobile users are not rejected on natural punctuation.
+            rest = after_sep;
+            break;
+        }
     }
 
-    // 4. Explicit out-of-range numeric selector (e.g. "D2 99" or "D2 0").
-    if is_numeric_selector_token(head) {
+    if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
         return BakaChoiceImSelection::InvalidSyntax;
     }
 
-    // 5. Ordinary chat text (e.g. "D3 怎么画柱状图") — never hijack!
-    BakaChoiceImSelection::NotAChoiceReply
+    let tail = rest
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .trim();
+    if tail.is_empty() {
+        return BakaChoiceImSelection::Valid {
+            selected_option_ids: ids,
+            note: None,
+        };
+    }
+
+    if !prompt.allow_other {
+        // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
+        if matches!(prompt.mode, BakaChoiceMode::Multi) {
+            let mut all_ids = ids;
+            let mut all_matched = true;
+            for extra in tail.split_whitespace() {
+                if let Some(extra_ids) = parse_option_list_token(prompt, extra) {
+                    for id in extra_ids {
+                        if seen.insert(id.clone()) {
+                            all_ids.push(id);
+                        }
+                    }
+                } else {
+                    all_matched = false;
+                    break;
+                }
+            }
+            if all_matched {
+                return BakaChoiceImSelection::Valid {
+                    selected_option_ids: all_ids,
+                    note: None,
+                };
+            }
+        }
+        return BakaChoiceImSelection::InvalidSyntax;
+    }
+
+    if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+        return BakaChoiceImSelection::InvalidSyntax;
+    }
+    BakaChoiceImSelection::Valid {
+        selected_option_ids: ids,
+        note: Some(tail.to_owned()),
+    }
 }
 
 pub(in crate::owner) fn format_baka_choice_im_already_resolved(
     sequence: u64,
+    prompt: &BakaChoicePrompt,
     resolution: &BakaChoiceResolution,
+    explicit_language: Option<Language>,
 ) -> String {
+    let lang = resolve_choice_plain_text_lang(explicit_language, prompt);
     if resolution.is_dismissed() {
-        return match resolution.note.as_deref().map(str::trim) {
-            Some(reason) if !reason.is_empty() => {
-                format!("Decision D{sequence} is closed ({reason}).")
+        return match (lang, resolution.note.as_deref().map(str::trim)) {
+            (ChoicePlainTextLang::Zh, Some(reason)) if !reason.is_empty() => {
+                format!("选择项 D{sequence} 已关闭（{reason}）。")
             }
-            _ => format!("Decision D{sequence} is closed."),
+            (ChoicePlainTextLang::Zh, _) => format!("选择项 D{sequence} 已关闭。"),
+            (ChoicePlainTextLang::En, Some(reason)) if !reason.is_empty() => {
+                format!("Choice D{sequence} is closed ({reason}).")
+            }
+            (ChoicePlainTextLang::En, _) => format!("Choice D{sequence} is closed."),
         };
     }
-    let mut parts = Vec::new();
-    if !resolution.selected_labels.is_empty() {
-        parts.push(resolution.selected_labels.join(", "));
-    }
-    if let Some(note) = resolution.note.as_deref().map(str::trim)
-        && !note.is_empty()
-    {
-        parts.push(format!("Note: {note}"));
-    }
-    if parts.is_empty() {
-        format!("Decision D{sequence} is already resolved.")
-    } else {
-        format!(
-            "Decision D{sequence} is already resolved ({}).",
-            parts.join(" — ")
-        )
+    match lang {
+        ChoicePlainTextLang::Zh => {
+            let mut parts = Vec::new();
+            if !resolution.selected_labels.is_empty() {
+                parts.push(resolution.selected_labels.join("、"));
+            }
+            if let Some(note) = resolution.note.as_deref().map(str::trim)
+                && !note.is_empty()
+            {
+                parts.push(format!("备注：{note}"));
+            }
+            if parts.is_empty() {
+                format!("选择项 D{sequence} 已完成。")
+            } else {
+                format!("选择项 D{sequence} 已完成（{}）。", parts.join("；"))
+            }
+        }
+        ChoicePlainTextLang::En => {
+            let mut parts = Vec::new();
+            if !resolution.selected_labels.is_empty() {
+                parts.push(resolution.selected_labels.join(", "));
+            }
+            if let Some(note) = resolution.note.as_deref().map(str::trim)
+                && !note.is_empty()
+            {
+                parts.push(format!("Note: {note}"));
+            }
+            if parts.is_empty() {
+                format!("Choice D{sequence} is already resolved.")
+            } else {
+                format!(
+                    "Choice D{sequence} is already resolved ({}).",
+                    parts.join(" — ")
+                )
+            }
+        }
     }
 }
 
@@ -726,33 +941,69 @@ pub(in crate::owner) fn format_open_choices(items: &[BakaOpenChoice]) -> String 
 pub(in crate::owner) fn format_baka_choice_im_invalid(
     sequence: u64,
     prompt: &BakaChoicePrompt,
+    explicit_language: Option<Language>,
 ) -> String {
+    let lang = resolve_choice_plain_text_lang(explicit_language, prompt);
     let code = format!("D{sequence}");
     let range = if prompt.options.len() == 1 {
         "1".to_owned()
     } else {
         format!("1-{}", prompt.options.len())
     };
-    match (prompt.mode, prompt.allow_other) {
-        (BakaChoiceMode::Single, false) => {
+    let multi_sample = if prompt.options.len() >= 2 {
+        "1,2"
+    } else {
+        "1"
+    };
+    match (lang, prompt.mode, prompt.allow_other) {
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Single, false) => {
+            format!("未识别到有效选项（{code}，可选 {range}）。请直接回复「{code} 1」。")
+        }
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Single, true) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\")."
+                "未识别到有效选项（{code}，可选 {range}）。请回复「{code} 1」、「{code} 1 备注」或「{code} 其他 内容」。"
             )
         }
-        (BakaChoiceMode::Single, true) => {
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Multi, false) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
+                "未识别到有效选项（{code}，可选 {range}）。请直接回复「{code} {multi_sample}」。"
             )
         }
-        (BakaChoiceMode::Multi, false) => {
+        (ChoicePlainTextLang::Zh, BakaChoiceMode::Multi, true) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\")."
+                "未识别到有效选项（{code}，可选 {range}）。请回复「{code} {multi_sample}」、「{code} {multi_sample} 备注」或「{code} 其他 内容」。"
             )
         }
-        (BakaChoiceMode::Multi, true) => {
+        (ChoicePlainTextLang::En, BakaChoiceMode::Single, false) => {
+            format!("Invalid choice for {code} ({range}). Reply \"{code} 1\" to choose.")
+        }
+        (ChoicePlainTextLang::En, BakaChoiceMode::Single, true) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
+                "Invalid choice for {code} ({range}). Reply \"{code} 1\", \"{code} 1 note\", or \"{code} other your reply\"."
             )
+        }
+        (ChoicePlainTextLang::En, BakaChoiceMode::Multi, false) => {
+            format!(
+                "Invalid choice for {code} ({range}). Reply \"{code} {multi_sample}\" to choose."
+            )
+        }
+        (ChoicePlainTextLang::En, BakaChoiceMode::Multi, true) => {
+            format!(
+                "Invalid choice for {code} ({range}). Reply \"{code} {multi_sample}\", \"{code} {multi_sample} note\", or \"{code} other your reply\"."
+            )
+        }
+    }
+}
+
+pub(in crate::owner) fn format_baka_choice_im_submit_failed(
+    sequence: u64,
+    prompt: &BakaChoicePrompt,
+    explicit_language: Option<Language>,
+) -> String {
+    match resolve_choice_plain_text_lang(explicit_language, prompt) {
+        ChoicePlainTextLang::Zh => format!("暂时无法提交选择项 D{sequence}，请稍后再试。"),
+        ChoicePlainTextLang::En => {
+            format!("Could not submit choice D{sequence} right now. Try again.")
         }
     }
 }
@@ -2167,8 +2418,8 @@ mod tests {
             normalized_ml.options[0].description.as_deref(),
             Some("Verify migration first")
         );
-        let rendered = format_baka_choice_prompt_plain_text(3, &normalized_ml);
-        assert_eq!(rendered.lines().count(), 4, "{rendered}");
+        let rendered = format_baka_choice_prompt_plain_text(3, &normalized_ml, None);
+        assert_eq!(rendered.lines().count(), 7, "{rendered}");
     }
 
     #[test]
@@ -2230,27 +2481,56 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_fallback_uses_explicit_card_id_and_renders_resolved_summaries() {
-        let single = validate_and_normalize_choice(&sample_choice_input())
+    fn plain_text_fallback_hides_internal_slug_localizes_and_renders_resolved_summaries() {
+        let mut single_in = sample_choice_input();
+        single_in.id = Some("wechat_preview_1230".into());
+        let single = validate_and_normalize_choice(&single_in)
             .unwrap()
             .into_prompt(12);
-        let rendered = format_baka_choice_prompt_plain_text(12, &single);
-        assert!(rendered.contains("[Decision D12] Deploy to production? (Single choice)"));
-        assert!(rendered.contains("1. Staging first — Verify migration on staging"));
-        assert!(rendered.contains("2. Direct to production"));
+        let rendered = format_baka_choice_prompt_plain_text(12, &single, None);
+        assert_eq!(
+            rendered,
+            concat!(
+                "[Choice · D12 · Single choice]\n",
+                "Deploy to production?\n",
+                "\n",
+                "1. Staging first — Verify migration on staging\n",
+                "2. Direct to production\n",
+                "\n",
+                "Reply \"D12 1\" to choose (add a note like \"D12 1 note\", or reply \"D12 other your reply\")."
+            )
+        );
         assert!(
-            rendered.contains(
-                r#"Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>"."#
-            ),
-            "{rendered}"
+            !rendered.contains("wechat_preview_1230"),
+            "internal choice slug must never leak in plain-text fallback: {rendered}"
+        );
+        assert!(!rendered.contains("<number>"), "{rendered}");
+
+        let combined = combine_baka_message_text_and_choices(
+            12,
+            "Release summary ready.",
+            Some(&single),
+            None,
+        );
+        assert!(
+            combined.starts_with("Release summary ready.\n\n---\n\n[Choice · D12 · Single choice]"),
+            "{combined}"
         );
 
-        let combined =
-            combine_baka_message_text_and_choices(12, "Release summary ready.", Some(&single));
-        assert!(combined.starts_with("Release summary ready.\n\n[Decision D12]"));
+        let choice_only = combine_baka_message_text_and_choices(12, "   ", Some(&single), None);
+        assert!(
+            choice_only.starts_with("[Choice · D12 · Single choice]"),
+            "{choice_only}"
+        );
 
-        let choice_only = combine_baka_message_text_and_choices(12, "   ", Some(&single));
-        assert!(choice_only.starts_with("[Decision D12]"));
+        // Single choice without allow_other renders a concise English reply hint.
+        let mut single_no_other = single.clone();
+        single_no_other.allow_other = false;
+        let single_no_other_text = format_baka_choice_prompt_plain_text(12, &single_no_other, None);
+        assert!(
+            single_no_other_text.ends_with(r#"Reply "D12 1" to choose."#),
+            "{single_no_other_text}"
+        );
 
         // Resolved single-choice card with note renders Selected/Note and omits reply hint.
         let mut resolved_single = single.clone();
@@ -2263,7 +2543,7 @@ mod tests {
             turn_id: Some("turn-2".into()),
             dismissed_by: None,
         });
-        let single_done = format_baka_choice_prompt_plain_text(12, &resolved_single);
+        let single_done = format_baka_choice_prompt_plain_text(12, &resolved_single, None);
         assert!(
             single_done.contains("Selected: Staging first"),
             "{single_done}"
@@ -2274,7 +2554,7 @@ mod tests {
         );
         assert!(!single_done.contains("Reply "), "{single_done}");
 
-        // Resolved multi-choice card renders joined labels and omits reply hint.
+        // Resolved multi-choice card hides internal slug, renders joined labels, and omits reply hint.
         let mut multi_in = sample_choice_input();
         multi_in.id = Some("qa_targets".into());
         multi_in.mode = BakaChoiceMode::Multi;
@@ -2291,18 +2571,149 @@ mod tests {
             turn_id: None,
             dismissed_by: None,
         });
-        let multi_done = format_baka_choice_prompt_plain_text(5, &resolved_multi);
+        let multi_done = format_baka_choice_prompt_plain_text(5, &resolved_multi, None);
         assert!(
-            multi_done
-                .contains("[Decision D5 / qa_targets] Deploy to production? (Multiple choice)"),
+            multi_done.starts_with("[Choice · D5 · Multiple choice]\nDeploy to production?"),
             "{multi_done}"
         );
+        assert!(!multi_done.contains("qa_targets"), "{multi_done}");
         assert!(
             multi_done.contains("Selected: Staging first, Direct to production"),
             "{multi_done}"
         );
         assert!(!multi_done.contains("Note:"), "{multi_done}");
         assert!(!multi_done.contains("Reply "), "{multi_done}");
+
+        // Chinese card auto-detects CJK Han, hides internal slug, and uses natural Chinese copy.
+        let zh_single = BakaChoicePrompt {
+            id: "wechat_preview_1230".into(),
+            prompt: "明天中午想吃什么？".into(),
+            mode: BakaChoiceMode::Single,
+            options: vec![
+                BakaChoiceOption {
+                    id: "sichuan".into(),
+                    label: "川菜".into(),
+                    description: Some("辣度适中，离公司近".into()),
+                },
+                BakaChoiceOption {
+                    id: "japanese".into(),
+                    label: "日料".into(),
+                    description: None,
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        let zh_rendered = format_baka_choice_prompt_plain_text(3285, &zh_single, None);
+        assert_eq!(
+            zh_rendered,
+            concat!(
+                "【请选择 · D3285 · 单选】\n",
+                "明天中午想吃什么？\n",
+                "\n",
+                "1. 川菜 — 辣度适中，离公司近\n",
+                "2. 日料\n",
+                "\n",
+                "直接回复「D3285 1」即可（附备注回「D3285 1 备注」；自定义回「D3285 其他 内容」）。"
+            )
+        );
+        assert!(
+            !zh_rendered.contains("wechat_preview_1230"),
+            "{zh_rendered}"
+        );
+
+        let zh_combined = combine_baka_message_text_and_choices(
+            3285,
+            "我整理了备选方案，你看看选哪个：",
+            Some(&zh_single),
+            None,
+        );
+        assert!(
+            zh_combined.starts_with(
+                "我整理了备选方案，你看看选哪个：\n\n---\n\n【请选择 · D3285 · 单选】"
+            ),
+            "{zh_combined}"
+        );
+
+        let mut zh_multi = zh_single.clone();
+        zh_multi.mode = BakaChoiceMode::Multi;
+        zh_multi.allow_other = false;
+        let zh_multi_rendered = format_baka_choice_prompt_plain_text(3285, &zh_multi, None);
+        assert!(
+            zh_multi_rendered.starts_with("【请选择 · D3285 · 多选】"),
+            "{zh_multi_rendered}"
+        );
+        assert!(
+            zh_multi_rendered.ends_with("直接回复「D3285 1,2」即可。"),
+            "{zh_multi_rendered}"
+        );
+
+        // Explicit locale preference takes precedence over CJK heuristic.
+        let forced_zh = format_baka_choice_prompt_plain_text(12, &single, Some(Language::ZH_CN));
+        assert!(
+            forced_zh.starts_with("【请选择 · D12 · 单选】\nDeploy to production?"),
+            "{forced_zh}"
+        );
+        let forced_en = format_baka_choice_prompt_plain_text(3285, &zh_single, Some(Language::EN));
+        assert!(
+            forced_en.starts_with("[Choice · D3285 · Single choice]\n明天中午想吃什么？"),
+            "{forced_en}"
+        );
+
+        // Japanese Kana and Korean Hangul are not misclassified as Chinese when locale is Auto.
+        let ja_prompt = BakaChoicePrompt {
+            id: "ja_deploy".into(),
+            prompt: "本番にデプロイしますか？".into(),
+            mode: BakaChoiceMode::Single,
+            options: vec![BakaChoiceOption {
+                id: "yes".into(),
+                label: "はい".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+        };
+        let ja_rendered = format_baka_choice_prompt_plain_text(9, &ja_prompt, None);
+        assert!(
+            ja_rendered.starts_with("[Choice · D9 · Single choice]"),
+            "{ja_rendered}"
+        );
+
+        // Localized IM invalid & already-resolved messages.
+        assert_eq!(
+            format_baka_choice_im_invalid(3285, &zh_single, None),
+            "未识别到有效选项（D3285，可选 1-2）。请回复「D3285 1」、「D3285 1 备注」或「D3285 其他 内容」。"
+        );
+        assert_eq!(
+            format_baka_choice_im_invalid(12, &single_no_other, None),
+            r#"Invalid choice for D12 (1-2). Reply "D12 1" to choose."#
+        );
+        let zh_res = BakaChoiceResolution {
+            selected_option_ids: vec!["sichuan".into()],
+            selected_labels: vec!["川菜".into()],
+            note: Some("少辣".into()),
+            resolved_at: 1_700_000_000_002,
+            message_id: Some("msg-zh".into()),
+            turn_id: None,
+            dismissed_by: None,
+        };
+        assert_eq!(
+            format_baka_choice_im_already_resolved(3285, &zh_single, &zh_res, None),
+            "选择项 D3285 已完成（川菜；备注：少辣）。"
+        );
+        let zh_dismissed = BakaChoiceResolution {
+            selected_option_ids: vec![],
+            selected_labels: vec![],
+            note: Some("已过期".into()),
+            resolved_at: 1_700_000_000_003,
+            message_id: None,
+            turn_id: None,
+            dismissed_by: Some(BakaChoiceDismissActor::System),
+        };
+        assert_eq!(
+            format_baka_choice_im_already_resolved(3285, &zh_single, &zh_dismissed, None),
+            "选择项 D3285 已关闭（已过期）。"
+        );
     }
 
     #[test]
@@ -2500,12 +2911,40 @@ mod tests {
                 note: None,
             }
         );
-        // Explicit `other <note>` triggers note-only settlement when allow_other=true.
+        // Explicit `other <note>` / `其他 <note>` / `其它 <note>` trigger note-only settlement when allow_other=true.
         assert_eq!(
             parse_baka_choice_im_selection(&single, "other 自定义方案"),
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec![],
                 note: Some("自定义方案".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "其他 我想吃火锅"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("我想吃火锅".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "其他：我想吃火锅"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("我想吃火锅".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "其它 明天再定"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("明天再定".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1，下午三点后再发"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("下午三点后再发".into()),
             }
         );
         // Ordinary chat text (even on an allow_other=true card!) MUST NOT be hijacked.
@@ -2514,11 +2953,31 @@ mod tests {
             BakaChoiceImSelection::NotAChoiceReply
         );
         assert_eq!(
+            parse_baka_choice_im_selection(&single, "其他人怎么看"),
+            BakaChoiceImSelection::NotAChoiceReply
+        );
+        assert_eq!(
             parse_baka_choice_im_selection(&single, "1,2"),
             BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
+            parse_baka_choice_im_selection(&single, "1，2"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1、2"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
             parse_baka_choice_im_selection(&single, "other"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "其他"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1,"),
             BakaChoiceImSelection::InvalidSyntax
         );
 
@@ -2536,7 +2995,35 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_baka_choice_im_selection(&multi, "1，2"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
             parse_baka_choice_im_selection(&multi, "1、2"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi, "1, 2"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi, "1 2"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi, "staging, prod"),
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into(), "prod".into()],
                 note: None,
@@ -2551,12 +3038,44 @@ mod tests {
             BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
+            parse_baka_choice_im_selection(&multi, "1, 99"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
             parse_baka_choice_im_selection(&multi, "other nope"),
+            BakaChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi, "其他 不行"),
             BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
             parse_baka_choice_im_selection(&multi, "怎么画柱状图"),
             BakaChoiceImSelection::NotAChoiceReply
+        );
+
+        let mut multi_with_other = multi.clone();
+        multi_with_other.allow_other = true;
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1，2 优先跑"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("优先跑".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1、 2 先做这两个"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("先做这两个".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1, 2 watch p99"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("watch p99".into()),
+            }
         );
     }
 
