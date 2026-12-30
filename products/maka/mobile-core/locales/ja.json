@@ -1374,5 +1374,8 @@
   "Could not display this interface.": "この画面を表示できませんでした。",
   "Rendering interface…": "インターフェースを描画しています…",
   "Scheduled": "予約済み",
-  "Check runtime snapshot": "実行状態スナップショットを確認"
+  "Check runtime snapshot": "実行状態スナップショットを確認",
+  "Mute notifications": "通知をミュート",
+  "Muted": "ミュート中",
+  "{count} unread": "{count} 件の未読"
 }

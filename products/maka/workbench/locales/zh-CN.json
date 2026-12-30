@@ -5414,6 +5414,8 @@
   "No default Agent": "无默认 Agent",
   "Remove as default Agent": "取消默认 Agent",
   "Set as default Agent": "设为默认 Agent",
+  "Mute notifications": "消息免打扰",
+  "Unmute notifications": "恢复消息提醒",
   "Page not found: {title}": "未找到页面：{title}",
   "Multiple pages match {target}": "多个页面匹配 {target}",
   "{count} matches": "{count} 个匹配",

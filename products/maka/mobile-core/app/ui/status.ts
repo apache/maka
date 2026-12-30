@@ -24,6 +24,7 @@ export const status = {
   error: { color: 'destructive', glyph: 'warning' },
   offline: { color: 'offline', glyph: undefined },
   unread: { color: 'primary', glyph: undefined },
+  roomUnread: { color: 'glass-destructive', glyph: undefined },
 } as const;
 
 export type StatusKind = keyof typeof status;

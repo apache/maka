@@ -923,6 +923,16 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+        // Verify migration 0125 notification mute default and live continuation.
+        assert!(!rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), true))
+            .await
+            .unwrap();
+        assert!(rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), false))
+            .await
+            .unwrap();
+        assert!(!rooms.state(room).await.unwrap().muted);
 
         let compat_remote_root = "bb".repeat(32);
         data.write(
@@ -2117,6 +2127,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     baka_memory_tables, 2,
                     "Baka Memory v2 tables missing after v114 upgrade in {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&126) {
+                let inconsistent: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions s
+                         WHERE EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=s.owner AND r.session=s.session)
+                           AND s.unread_count <> (
+                               SELECT COUNT(*) FROM agent_room_messages m
+                               LEFT JOIN agent_catalog_controls k
+                                 ON k.owner=m.owner AND k.session=m.session
+                               WHERE m.owner=s.owner AND m.session=s.session
+                                 AND m.sequence > COALESCE(k.read_through,0)
+                                 AND m.deleted_at IS NULL
+                                 AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+                           )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v126 Room unread projection mismatch in {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&72) {
@@ -7369,6 +7402,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&126));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

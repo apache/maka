@@ -1374,5 +1374,8 @@
   "Could not display this interface.": "界面暂时无法显示。",
   "Rendering interface…": "正在生成界面…",
   "Scheduled": "定时消息",
-  "Check runtime snapshot": "查看运行态快照"
+  "Check runtime snapshot": "查看运行态快照",
+  "Mute notifications": "消息免打扰",
+  "Muted": "已静音",
+  "{count} unread": "{count} 条未读"
 }

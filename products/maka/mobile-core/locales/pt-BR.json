@@ -1374,5 +1374,8 @@
   "Could not display this interface.": "Não foi possível exibir esta interface.",
   "Rendering interface…": "Renderizando interface…",
   "Scheduled": "Agendado",
-  "Check runtime snapshot": "Consultar snapshot de execução"
+  "Check runtime snapshot": "Consultar snapshot de execução",
+  "Mute notifications": "Silenciar notificações",
+  "Muted": "Mudo",
+  "{count} unread": "{count} não lidas"
 }

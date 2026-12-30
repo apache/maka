@@ -77,6 +77,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const rooms = signal<
     {
       id: string;
+      viewing(sessionId: string): boolean;
       flush(): Promise<void>;
       deliverPrompt(action: Parameters<typeof views.deliverPrompt>[0]): boolean;
     }[]
@@ -99,7 +100,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }),
       ...rooms().map((room) => room.id),
     ],
-    sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
+    sideViewing: (id) =>
+      sides().some((pane) => pane.viewing(id)) || rooms().some((room) => room.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
     fileDropTarget: (sessionId) => owner(sessionId)?.fileDropTarget() ?? null,
     chatDropTargets: () =>
@@ -188,6 +190,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     let composer: RoomComposerHandle | null = null;
     const pane = {
       id,
+      viewing: (sessionId: string) =>
+        sessionId === id && (shell.paneVisible?.() ?? shell.visible()) && foreground(),
       flush: () => composer?.flush() ?? Promise.resolve(),
       flushForLeave: () => composer?.flushForLeave() ?? Promise.resolve(),
       deliverPrompt: (action: Parameters<typeof views.deliverPrompt>[0]) =>

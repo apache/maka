@@ -137,6 +137,8 @@ pub enum Position {
 #[serde(rename_all = "camelCase")]
 pub struct ReadState {
     pub has_unread: bool,
+    #[serde(default)]
+    pub unread_count: u64,
     pub last_read_message_id: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +178,7 @@ pub struct Record {
     pub room_activity: RoomParticipantActivity,
     pub room_agents: Option<u32>,
     pub room_revision: Option<u64>,
+    pub muted: bool,
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,

@@ -1374,5 +1374,8 @@
   "Could not display this interface.": "這個互動介面暫時無法顯示。",
   "Rendering interface…": "正在產生介面…",
   "Scheduled": "定時訊息",
-  "Check runtime snapshot": "查看執行態快照"
+  "Check runtime snapshot": "查看執行態快照",
+  "Mute notifications": "訊息免打擾",
+  "Muted": "已靜音",
+  "{count} unread": "{count} 則未讀"
 }

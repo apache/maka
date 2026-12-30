@@ -318,6 +318,20 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::SetMuted { muted } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can mute Room notifications".into());
+                }
+                let statement = room.set_muted_statement(input.session_id, muted);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |muted| {
+                            map(RoomManageResult::MutedUpdated { muted })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
             RoomManageAction::SetDefaultResponder { member_session_id } => {
                 if scope.identity.agent().is_some() {
                     return Err("Only the Room owner can change its default responder".into());

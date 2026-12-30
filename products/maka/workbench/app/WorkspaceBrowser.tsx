@@ -532,7 +532,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       if (!session.archived && session.hasUnread) ids.add(session.id);
     }
     for (const session of unreadSummary().sessions) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
+      if (session.kind !== 'room' && !session.archived && session.hasUnread) ids.add(session.id);
     }
     const fleet = props.fleet;
     if (fleet) {
@@ -2643,7 +2643,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     const groupUnread = () =>
                       hasLocalSurface()
                         ? projectUnreadSessions(group(), [
-                            ...unreadSummary().sessions,
+                            ...unreadSummary().sessions.filter(
+                              (session) => session.kind !== 'room',
+                            ),
                             ...sessionsById().values(),
                           ])
                         : [];
@@ -3379,7 +3381,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             const logicalUnreadTargets = () => {
                               const logical = group().logicalGroup;
                               const localCandidates = [
-                                ...unreadSummary().sessions,
+                                ...unreadSummary().sessions.filter(
+                                  (session) => session.kind !== 'room',
+                                ),
                                 ...sessionsById().values(),
                               ];
                               if (!logical) {

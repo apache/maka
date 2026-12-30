@@ -493,6 +493,14 @@
       "plugins/agent/state/migrations/0124_session_schedule_origin.sql": {
         "version": 124,
         "sha384": "3d1365f89279c0c07b2aa38fbc59a17e6c22da7a0683348530cd00ea8311aae335d9f74053478a09c2cc8a389e6036b0"
+      },
+      "plugins/agent/state/migrations/0125_room_muted.sql": {
+        "version": 125,
+        "sha384": "4eddc41d2c545aa698aea56a520cbb10c51c9af076ce65d4047a29fd580612b5698a71545e5526d5fe5fee50f85d9c36"
+      },
+      "plugins/agent/state/migrations/0126_room_unread_count.sql": {
+        "version": 126,
+        "sha384": "b7566a6f6a5fd68861df140c8a9bea3f470ab50ace2987ae3dbba73e640bf83417a49a46e20727e3805db6f12cd4c9a7"
       }
     },
     "checkpoint-repository": {

@@ -8845,6 +8845,14 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
+   * Number of unread Room messages for Room sessions; zero for other sessions.
+   */
+  unreadCount?: number;
+  /**
+   * Whether notifications for this Room are muted.
+   */
+  muted?: boolean;
+  /**
    * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;

@@ -2769,6 +2769,7 @@ function App(
     sessionId: selected,
     visible: () => workspaceSurface() === 'conversations' && !settingsOpened(),
     paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
+    roomViewing: (id) => activeRooms()?.viewing?.(id) ?? false,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -3502,7 +3503,6 @@ function App(
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
             ).query('agent', 'list', {
-              kind: 'agent' as const,
               filter: 'active_or_unread' as const,
               rootsOnly: false,
               includeArchived: false,

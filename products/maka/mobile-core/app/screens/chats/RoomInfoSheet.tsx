@@ -193,6 +193,15 @@ export function RoomInfoSheet(props: {
     )
       await ctrl.changeRoom({ kind: 'set_topic', topic: value.trim() });
   };
+  const toggleMuted = async (checked: boolean) => {
+    if (disabled()) return;
+    issue.set('');
+    try {
+      await ctrl.changeRoom({ kind: 'set_muted', muted: checked });
+    } catch (cause) {
+      report(cause);
+    }
+  };
   const renameOwner = async () => {
     const connection = generation();
     if (disabled()) return;
@@ -414,6 +423,14 @@ export function RoomInfoSheet(props: {
                 <Text style={{ ...type.body, color: token('foreground'), padding: 16 }}>
                   {room().topic || tr('None')}
                 </Text>
+              </InsetGroup>
+              <InsetGroup variant="glass" elevated>
+                <SettingSwitch
+                  title={tr('Mute notifications')}
+                  checked={room().muted === true}
+                  disabled={disabled()}
+                  change={(checked) => void toggleMuted(checked)}
+                />
               </InsetGroup>
               <If when={room().pinned.length}>
                 <InsetGroup variant="glass" elevated header={tr('Pinned messages')}>

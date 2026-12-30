@@ -2511,6 +2511,223 @@ async fn mark_read_without_message_id_commits_current_durable_tail_atomically() 
 }
 
 #[tokio::test]
+async fn room_unread_count_excludes_own_and_deleted_messages_and_tracks_mute() {
+    use maka_agent_facts::room::{RoomActor, RoomAuthor};
+    use maka_agent_state::room::{Post, RoomStore};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let catalog = SessionCatalog::new(data.clone(), owner, "s_".into()).unwrap();
+    create_session(&root, "s_room", "Room", 1_000, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+
+    let post = |id: &str, author: RoomAuthor, at: i64| Post {
+        session: "s_room".into(),
+        id: id.into(),
+        at: UnixMillis(at),
+        author,
+        content: serde_json::from_value(json!({"text": id})).unwrap(),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    };
+    let active_or_unread = Filter {
+        activity: maka_agent_state::session_catalog::ActivityFilter::ActiveOrUnread,
+        ..root_filter()
+    };
+
+    struct MarkReadTx {
+        catalog: SessionCatalog,
+        session: String,
+        id: maka_agent_facts::durable::FactId,
+        at: UnixMillis,
+        expected_message_id: Option<String>,
+    }
+    impl maka_event_log::writeback::Statement for MarkReadTx {
+        type Value = Option<(maka_agent_state::session_catalog::Record, bool)>;
+        type Output = Self::Value;
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, maka_event_log::StoreError>
+        {
+            let value = self.catalog.mark_read_in_tx(
+                c,
+                &self.session,
+                self.id,
+                self.at,
+                self.expected_message_id.as_deref(),
+            )?;
+            let changed = value.as_ref().is_some_and(|(_, changed)| *changed);
+            Ok(maka_event_log::writeback::Prepared {
+                value,
+                changed,
+                notification: maka_event_log::writeback::Notification::NONE,
+            })
+        }
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    let initial = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(initial.is_room);
+    assert_eq!(initial.read_state.unread_count, 0);
+    assert!(!initial.read_state.has_unread);
+    assert!(!initial.muted);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("own", RoomAuthor::Human, 1_100)))
+        .await
+        .unwrap();
+    let own = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own.read_state.unread_count, 0);
+    assert!(!own.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("scheduled", RoomAuthor::Scheduled, 1_200)))
+        .await
+        .unwrap();
+    data.write(rooms.post_statement(post(
+        "deleted",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-1".into(),
+            display_name: "Guest".into(),
+        },
+        1_300,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "deleted".into(),
+        RoomActor::Human,
+        UnixMillis(1_400),
+    ))
+    .await
+    .unwrap();
+    let unread = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(unread.read_state.unread_count, 1);
+    assert!(unread.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    let (read, changed) = data
+        .write(MarkReadTx {
+            catalog: catalog.clone(),
+            session: "s_room".into(),
+            id: maka_agent_facts::durable::FactId::new(),
+            at: UnixMillis(1_500),
+            expected_message_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed);
+    assert_eq!(read.read_state.unread_count, 0);
+    assert!(!read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    // An own message advances last_sequence without unread_count, so the Room
+    // must leave active_or_unread instead of being stuck by stale cursor math.
+    data.write(rooms.post_statement(post("own-after-read", RoomAuthor::Human, 1_600)))
+        .await
+        .unwrap();
+    let own_after_read = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own_after_read.read_state.unread_count, 0);
+    assert!(!own_after_read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post(
+        "unread-1",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-2".into(),
+            display_name: "Guest".into(),
+        },
+        1_700,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(post("unread-2", RoomAuthor::Scheduled, 1_800)))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .record("s_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_state
+            .unread_count,
+        2
+    );
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "unread-1".into(),
+        RoomActor::Human,
+        UnixMillis(1_900),
+    ))
+    .await
+    .unwrap();
+    let after_delete = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(after_delete.read_state.unread_count, 1);
+    assert!(after_delete.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    catalog.rebuild("s_room".into()).await.unwrap();
+    let rebuilt = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(rebuilt.read_state.unread_count, 1);
+    assert!(rebuilt.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    data.write(rooms.set_muted_statement("s_room".into(), true))
+        .await
+        .unwrap();
+    let muted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(muted.muted);
+    assert!(rooms.state("s_room").await.unwrap().muted);
+
+    data.write(rooms.set_muted_statement("s_room".into(), false))
+        .await
+        .unwrap();
+    let unmuted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(!unmuted.muted);
+    assert!(!rooms.state("s_room").await.unwrap().muted);
+}
+
+#[tokio::test]
 async fn room_guest_member_disambiguation_and_renaming() {
     use maka_agent_facts::room::{RoomAuthor, RoomMember, RoomPosition};
     use maka_agent_state::room::{

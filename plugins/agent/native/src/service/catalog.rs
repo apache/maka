@@ -363,6 +363,8 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         pinned: session.configuration.pinned,
         group_id: record.group_id,
         has_unread: record.read_state.has_unread,
+        unread_count: record.read_state.unread_count,
+        muted: record.muted,
         last_read_message_id: record.read_state.last_read_message_id,
         has_active_children: record.has_active_children,
         room_agents: record.room_agents,
