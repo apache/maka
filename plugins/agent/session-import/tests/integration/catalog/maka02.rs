@@ -163,18 +163,19 @@ fn shown(content: &ExactContent) -> String {
     }
 }
 
-#[tokio::test]
-async fn reads_a_chat_of_0_1_in_every_layout_it_was_stored_in() {
-    let old = OldFolder::new(V0_1);
-    let opened_by_0_2 = "";
-    let without_chunks = "DROP TABLE runtime_legacy_invocation_openings
-ALTER TABLE session_message_chunks RENAME TO chunks";
-    let with_chunks = "ALTER TABLE chunks RENAME TO session_message_chunks
-PRAGMA foreign_keys=OFF
+const IN_CHUNKS: &str = "DROP TABLE runtime_legacy_invocation_openings
+INSERT INTO session_message_payloads SELECT session_id,0,65537,'3e3033d78dae2be35073c961969a2f803d003f048784027b0ff51fa80cce704d' FROM session_messages WHERE sequence=0
 INSERT INTO session_message_chunks SELECT session_id,0,0,CAST(substr(record_json,1,99) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
 INSERT INTO session_message_chunks SELECT session_id,0,1,CAST(substr(record_json,100) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
 UPDATE session_messages SET record_json='{\"$maka\":\"session-message-chunks-v1\"}' WHERE sequence=0";
-    for layout in [opened_by_0_2, without_chunks, with_chunks] {
+
+#[tokio::test]
+async fn reads_a_chat_of_0_1_in_every_layout_it_was_stored_in() {
+    let opened_by_0_2 = "";
+    let without_chunks = "DROP TABLE runtime_legacy_invocation_openings
+DROP TABLE session_message_chunks";
+    for layout in [opened_by_0_2, without_chunks, IN_CHUNKS] {
+        let old = OldFolder::new(V0_1);
         old.execute(layout);
         assert_eq!(
             old.read(CHAT_OF_0_1).await.unwrap(),
@@ -195,6 +196,17 @@ UPDATE session_messages SET record_json='{\"$maka\":\"session-message-chunks-v1\
             "{layout}"
         );
     }
+}
+
+#[tokio::test]
+async fn refuses_a_message_with_a_damaged_chunk() {
+    let old = OldFolder::new(V0_1);
+    old.execute(IN_CHUNKS);
+    old.execute("UPDATE session_message_chunks SET data=CAST(replace(data,'fine','fire') AS BLOB)");
+    assert!(matches!(
+        old.read(CHAT_OF_0_1).await,
+        Err(Error::Invalid("a stored Maka 0.2 message is damaged"))
+    ));
 }
 
 #[tokio::test]
