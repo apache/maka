@@ -79,7 +79,8 @@ import {
 } from './hostPool';
 import { tr } from '../locale';
 import {
-  agentLookupInput,
+  lookupInput,
+  searchConversations,
   catalogWatchGate,
   mergeUnreadRows,
   unreadCatalogReady,
@@ -841,7 +842,7 @@ export async function findRoomAgents(rootId: string, title: string, generation: 
   const page = await hostQuery<AgentSessionPage>(
     'agent',
     'list',
-    agentLookupInput(title),
+    lookupInput('agent', title),
     rootId,
     generation,
   );
@@ -857,7 +858,14 @@ export function roomInviteCandidates(rootId: () => string | undefined) {
       const generation = activeHostInfo(root)?.generation;
       if (generation !== undefined) return { root, generation, title: query().trim() };
     },
-    ({ root, generation, title }) => findRoomAgents(root, title, generation),
+    async ({ root, generation, title }) =>
+      (
+        await searchConversations(
+          (input) => hostQuery<AgentSessionPage>('agent', 'list', { ...input }, root, generation),
+          'agent',
+          title,
+        )
+      ).sessions.filter((session) => session.homeRoom),
   );
   const agents = computed(() => {
     const root = rootId();

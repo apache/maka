@@ -505,6 +505,10 @@
       "plugins/agent/state/migrations/0127_realtime_calls.sql": {
         "version": 127,
         "sha384": "32cd6694287c82b069e2459d13cda109823c0fb2dfcc9b08852d4242c7f2b46842ed1e3694bee67b0d8fa2a3a4c94492"
+      },
+      "plugins/agent/state/migrations/0128_room_plan_members.sql": {
+        "version": 128,
+        "sha384": "e33a05dcc8a2ebb7e6b277adeed08e0dc59b0ab27ae0a1bd4b329c167e4e8eac0b97ed5812ba2314f963754f8f9836de"
       }
     },
     "checkpoint-repository": {

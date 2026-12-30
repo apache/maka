@@ -12904,10 +12904,18 @@ export interface AgentRoomStateOutput_AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentRoomStateOutput_AgentRoomMemberPlan | null;
 }
 export interface AgentRoomStateOutput_AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentRoomStateOutput_AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentRoomStateOutput_AgentRoomMessage {
   id: string;
@@ -13656,10 +13664,18 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentSessionReadOutput_AgentRoomMemberPlan | null;
 }
 export interface AgentSessionReadOutput_AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentSessionReadOutput_AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentSessionReadOutput_AgentTranscriptEntry {
   role: string;

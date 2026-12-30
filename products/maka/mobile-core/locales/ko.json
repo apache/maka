@@ -381,6 +381,7 @@
   "Keep my edit": "내 편집 유지",
   "Language": "언어",
   "Last request": "지난 요청",
+  "Last check {time}": "마지막 확인 {time}",
   "Last synced": "마지막 동기화",
   "Last synced · Read-only": "마지막 동기화 · 읽기 전용",
   "Later messages": "다음 메시지",

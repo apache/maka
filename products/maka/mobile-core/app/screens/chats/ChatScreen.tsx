@@ -200,6 +200,7 @@ import {
   formatInlineMention,
   isHumanRoomMember,
   roomMemberId,
+  roomSeatId,
   roomMentionAt,
   formatGuestAgentName,
   resolveGuestAgentOwner,
@@ -1541,6 +1542,12 @@ export function ChatScreen(
       ctrl.roomParticipants().map((member) => [roomMemberId(member), member]),
     );
     for (const [id, member] of members()) combined.set(id, member);
+    // An earlier check of a plan goes by the name and the picture of the plan's place in the Room.
+    const seats = new Map([...members().values()].map((member) => [roomSeatId(member), member]));
+    for (const [id, member] of combined) {
+      const seat = member.plan && seats.get(roomSeatId(member));
+      if (seat) combined.set(id, { ...member, title: seat.title, avatarId: seat.avatarId });
+    }
     return combined;
   });
   const roomPins = computed(

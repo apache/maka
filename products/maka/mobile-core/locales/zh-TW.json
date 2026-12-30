@@ -381,6 +381,7 @@
   "Keep my edit": "保留我的編輯",
   "Language": "語言",
   "Last request": "上次請求",
+  "Last check {time}": "上次檢查 {time}",
   "Last synced": "上次同步",
   "Last synced · Read-only": "上次同步 · 唯讀",
   "Later messages": "後續訊息",

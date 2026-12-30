@@ -381,6 +381,7 @@
   "Keep my edit": "Оставить мою правку",
   "Language": "Язык",
   "Last request": "Последний запрос",
+  "Last check {time}": "Последняя проверка {time}",
   "Last synced": "Последняя синхронизация",
   "Last synced · Read-only": "При последней синхронизации · Только чтение",
   "Later messages": "Следующие сообщения",

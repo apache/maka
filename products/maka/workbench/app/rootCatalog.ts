@@ -34,7 +34,11 @@ import {
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
-import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import {
+  mergeMountedCatalogHead,
+  rejectsExcludeScheduled,
+  updateMountedCatalogStatus,
+} from './catalogStatus';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
@@ -603,7 +607,7 @@ export function createRootCatalog(
         }
       } catch (reason) {
         // A computer on an earlier version rejects the option; read it without.
-        if (/excludeScheduled|agent_input_invalid/.test(String(reason))) excludeScheduled = false;
+        if (rejectsExcludeScheduled(reason)) excludeScheduled = false;
         // Reconnect with bounded backoff while this Root remains active.
       } finally {
         if (stream && read.bakaWorkerStream === stream) {
@@ -1066,8 +1070,13 @@ export function createRootCatalog(
 
   const recentMentions = async (rootId: string) => {
     const client = rootClient(rootId);
-    const input = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
-    const head = await client.query('agent', 'list', input);
+    const every = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
+    let input: typeof every & { excludeScheduled?: true } = { ...every, excludeScheduled: true };
+    const head = await client.query('agent', 'list', input).catch((reason) => {
+      if (!rejectsExcludeScheduled(reason)) throw reason;
+      input = every;
+      return client.query('agent', 'list', input);
+    });
     if (!head.after) return { sessions: head.sessions, complete: true };
     try {
       const next = await client.query('agent', 'list', {

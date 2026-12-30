@@ -591,6 +591,7 @@ pub(super) fn mark_read(
         }
     };
     append_read_through(c, &owner, session, command, Some(resolved_message_id))?;
+    refresh_room_unread_count(c, &owner, session)?;
     let updated = catalog
         .record_in_tx(c, session)?
         .ok_or(StoreError::SessionNotFound)?;
@@ -667,6 +668,7 @@ fn mark_worker_read_in_tx(
     Ok(true)
 }
 
+// Migration 118 runs this before `agent_catalog_sessions.unread_count` exists (migration 126).
 fn append_read_through(
     c: &Connection,
     owner: &str,
@@ -719,8 +721,7 @@ fn append_read_through(
             serde_json::to_string(&event)?
         ],
     )?;
-    fold_event(c, owner, session, next, &event)?;
-    refresh_room_unread_count(c, owner, session)
+    fold_event(c, owner, session, next, &event)
 }
 
 pub(super) fn refresh_room_unread_count(

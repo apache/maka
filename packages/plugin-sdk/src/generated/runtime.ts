@@ -10261,10 +10261,18 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentRoomMemberPlan | null;
 }
 export interface AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentHistorySearch {
   sessionId: string;
