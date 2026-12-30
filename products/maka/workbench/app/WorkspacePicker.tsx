@@ -52,7 +52,7 @@ import type {
   AgentDirectoryPage,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { C, controlDisabledStyle, shortcut, stateLayer } from './ui';
+import { C, shortcut, stateLayer } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { ownTitleBar } from './chrome';
@@ -83,7 +83,7 @@ type RecursiveSearch = {
   reading: boolean;
   failed: boolean;
 };
-type BrowseAction = { location: number; path: string };
+type BrowseAction = { location: number; identity: string };
 type FolderAction = { location: number; path: string };
 type CandidateEntry = {
   path: unknown;
@@ -168,6 +168,7 @@ export function WorkspacePicker(props: {
     items: readonly AgentDirectory[],
     kind: PickerRow['kind'] = 'folder',
   ): PickerRow[] => items.map((entry) => ({ ...entry, kind }));
+  const rowIdentity = (row: PickerRow) => `${row.name}\0${row.path}`;
   const rootRows = () => {
     const folders = asRows(entries());
     const known = new Set(folders.map((row) => row.path));
@@ -190,7 +191,11 @@ export function WorkspacePicker(props: {
     if (currentDirectory(read) && typeof targetSubscribe() === 'function') {
       const search = recursive();
       if (search && search.location === read.id && search.query === value) {
-        return search.failed ? [] : search.entries;
+        if (search.failed) return [];
+        const rows = new Map<string, PickerRow>();
+        for (const row of search.entries) rows.set(rowIdentity(row), row);
+        for (const row of filterRows(asRows(entries()), needle)) rows.set(rowIdentity(row), row);
+        return [...rows.values()];
       }
       return [];
     }
@@ -226,7 +231,7 @@ export function WorkspacePicker(props: {
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
   const isSelected = (directory: PickerRow) => {
     const row = matches()[index()];
-    return !!row && row.path === directory.path;
+    return !!row && rowIdentity(row) === rowIdentity(directory);
   };
   void (async () => {
     if (typeof host.recentWorkspaces !== 'function') return;
@@ -357,7 +362,8 @@ export function WorkspacePicker(props: {
             const relative = host.pathLabel(entry.path);
             if (!relative || relative.includes('\uFFFD')) continue;
             const full = joinWorkspacePath(directoryPath, relative);
-            rows.set(full, { kind: 'result', name: relative, path: full });
+            const row: PickerRow = { kind: 'result', name: relative, path: full };
+            rows.set(rowIdentity(row), row);
           }
           update({
             location: read.id,
@@ -395,14 +401,13 @@ export function WorkspacePicker(props: {
   const browse = (action: BrowseAction) => {
     const read = location();
     if (!owns(read) || action.location !== read.id) return;
-    const directory = matches().find((entry) => entry.path === action.path);
+    const directory = matches().find((entry) => rowIdentity(entry) === action.identity);
     if (!directory) return;
     if (directory.kind === 'path') {
       navigate(workspacePathTrail(directory.path, hostUsesWindowsPaths()));
       return;
     }
-    if (error()) return;
-    if (!read.trail.length && directory.kind === 'folder') {
+    if (directory.kind === 'folder') {
       navigate([...read.trail, { name: directory.name, path: directory.path }]);
       return;
     }
@@ -427,12 +432,16 @@ export function WorkspacePicker(props: {
   const open = signal(true);
   const remember = (path: string) => {
     if (!path || typeof host.setRecentWorkspace !== 'function') return;
-    void host.setRecentWorkspace(path).then(
-      (value) => {
-        if (alive) recent.set(parseRecentWorkspaces(value));
-      },
-      (reason) => console.warn('Could not remember recent workspace:', reason),
-    );
+    try {
+      void Promise.resolve(host.setRecentWorkspace(path)).then(
+        (value) => {
+          if (alive) recent.set(parseRecentWorkspaces(value));
+        },
+        (reason) => console.warn('Could not remember recent workspace:', reason),
+      );
+    } catch (reason) {
+      console.warn('Could not remember recent workspace:', reason);
+    }
   };
   const choose = (action: FolderAction) => {
     if (!untracked(open)) return;
@@ -496,7 +505,7 @@ export function WorkspacePicker(props: {
   const activate = (read: Location) => {
     if (!untracked(open) || !owns(read)) return;
     const directory = matches()[index()];
-    if (directory) browse({ location: read.id, path: directory.path });
+    if (directory) browse({ location: read.id, identity: rowIdentity(directory) });
   };
   effect(() => {
     if (!loading() && !error() && !query().trim() && matches().length < count()) void load();
@@ -643,7 +652,7 @@ export function WorkspacePicker(props: {
               />
               <List
                 each={matches()}
-                keyExtractor={(entry) => entry.path}
+                keyExtractor={(entry) => rowIdentity(entry)}
                 ref={(node) => {
                   list = node;
                 }}
@@ -692,7 +701,6 @@ export function WorkspacePicker(props: {
               >
                 {(entry) => (
                   <Button
-                    disabled={!!error() && entry().kind !== 'path'}
                     accessibilityLabel={
                       entry().kind === 'folder'
                         ? tr('Browse folder {name}', { name: entry().name })
@@ -702,7 +710,7 @@ export function WorkspacePicker(props: {
                     selected={isSelected(entry())}
                     onPress={inputAction(browse, {
                       location: read.id,
-                      path: entry().path,
+                      identity: rowIdentity(entry()),
                     })}
                     style={{
                       height: 32,
@@ -714,7 +722,6 @@ export function WorkspacePicker(props: {
                       backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
                     focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
-                    disabledStyle={controlDisabledStyle}
                   >
                     <Icon
                       name={
