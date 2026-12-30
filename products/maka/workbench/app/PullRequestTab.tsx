@@ -27,6 +27,7 @@ import { Icon } from './Icon';
 import { LoadingState } from './Loading';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
+import { readingPlace } from './readingPlace';
 import { messageDateTime } from './localDayClock';
 import { pullRequestActivity } from './pullRequestActivity';
 import { settingsValue } from './settingsOperations';
@@ -89,10 +90,14 @@ function reviewStatus(state: string) {
   }
 }
 
+/** What the reader last looked at, kept with the tab while another one shows. */
+export type PullRequestShown = { tab: 'summary' | 'changes' };
+
 export function PullRequestTab(props: {
   sessionId: string;
   repo?: GitHubRepoRef;
   number: number;
+  shown: PullRequestShown;
   reviewStore: ReviewStore;
   canPrompt(): boolean;
   deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
@@ -100,7 +105,11 @@ export function PullRequestTab(props: {
   onTitleResolved?(title: string): void;
 }) {
   const host = useHost();
-  const subTab = signal<'summary' | 'changes'>('summary');
+  const subTab = signal<'summary' | 'changes'>(props.shown.tab);
+  effect(() => {
+    props.shown.tab = subTab();
+  });
+  const place = readingPlace(props.shown, 'summary');
   const detailState = signal<
     | { kind: 'loading' }
     | { kind: 'ready'; result: GitHubPullDetailResult }
@@ -841,7 +850,11 @@ export function PullRequestTab(props: {
               />
             }
           >
-            <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <Scroll
+              contentOffset={place.start()}
+              onScroll={({ offset }) => place.keep(offset)}
+              style={{ flex: 1, minHeight: 0 }}
+            >
               <View
                 style={{
                   width: '100%',

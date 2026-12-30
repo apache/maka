@@ -485,6 +485,7 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   navigation(layout?: RoomNavigationLayout): Element;
   navigationExpanded?(): boolean;
   navigationContentHeight?(): number;
+  navigationUnfolded?(): boolean;
   sides(): readonly { render(): Element }[];
   closeSide(): void;
   preferredSide(): number;

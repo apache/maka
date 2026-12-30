@@ -2032,9 +2032,14 @@ export function Conversation(props: ConversationProps) {
     props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
+  // The turn whose answer just started below its work, for the moment before the work folds.
+  const foldingTurn = signal<string | null>(null);
   const turnExpanded = (turn: TurnPresentation) => {
     const fold = workFold(turn);
-    return fold === 'unavailable' || (turnState(turn.turnKey).expanded() ?? fold === 'open');
+    return (
+      fold === 'unavailable' ||
+      (turnState(turn.turnKey).expanded() ?? (fold === 'open' || foldingTurn() === turn.turnKey))
+    );
   };
   // Showing something in a folded turn opens it; an open turn keeps folding by default.
   const unfoldTurn = (turn: TurnPresentation) => {
@@ -2737,22 +2742,62 @@ export function Conversation(props: ConversationProps) {
     return result;
   }
   const expandedByTurn = new Map<string, boolean>();
+  // A turn folds its work by itself once its answer starts. Work the reader opened, or has
+  // stopped at, stays.
+  const seenRunning = new Set<string>();
+  const keepsWorkOpen = (turn: TurnPresentation, work: { key: string }[]) =>
+    platform.idiom !== 'terminal' &&
+    seenRunning.has(turn.turnKey) &&
+    turnState(turn.turnKey).expanded() === null &&
+    (work.some((entry) => groupStates.get(entry.key)?.open()) ||
+      (historyFollowPaused() && visibleTurns().has(turn.turnKey)));
+  // The answer takes its place below the work first, so that folding moves it up from there.
+  let foldedTurn: string | null = null;
+  let foldTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(foldTimer));
+  const foldsInSight = (turn: TurnPresentation) => {
+    if (
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !turn.active ||
+      turnState(turn.turnKey).expanded() !== null ||
+      foldedTurn === turn.turnKey
+    )
+      return false;
+    foldedTurn = turn.turnKey;
+    foldingTurn.set(turn.turnKey);
+    clearTimeout(foldTimer);
+    foldTimer = setTimeout(() => {
+      animateDisclosure();
+      foldingTurn.set(null);
+    }, 80);
+    return true;
+  };
   effect(() => {
     const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
         activeTurns.add(turn.turnKey);
+        if (turn.active) seenRunning.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
-          for (const entry of section.entries)
-            if (entry.kind === 'process' && entry.turnKey === turn.turnKey)
-              groupStates.get(entry.key)?.open.set(false);
+          const work = section.entries.filter(
+            (entry) => entry.kind === 'process' && entry.turnKey === turn.turnKey,
+          );
+          if (untracked(() => keepsWorkOpen(turn, work))) {
+            unfoldTurn(turn);
+            continue;
+          }
+          if (untracked(() => foldsInSight(turn))) continue;
+          for (const entry of work) groupStates.get(entry.key)?.open.set(false);
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
     }
     for (const key of expandedByTurn.keys()) {
-      if (!activeTurns.has(key)) expandedByTurn.delete(key);
+      if (activeTurns.has(key)) continue;
+      expandedByTurn.delete(key);
+      seenRunning.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -3599,6 +3644,26 @@ export function Conversation(props: ConversationProps) {
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
     list?.scrollToEnd({ animated: animated && !reduceMotion() });
+  };
+  // What the reader opened while the list followed its end. The end stays put until all of it
+  // is closed again, unless they have scrolled since.
+  const opened = new Set<string>();
+  let openedAt = 0;
+  const holdWhileOpen = (key: string, open: boolean) => {
+    const here = historyEnd.offset;
+    if (open) {
+      if (!historyFollowPaused()) {
+        opened.clear();
+        openedAt = here;
+      }
+      if (!historyFollowPaused() || opened.size > 0) opened.add(key);
+      historyFollowPaused.set(true);
+      // Replace the source reading anchor before the opened rows come in.
+      list?.scrollToOffset({ offset: here, animated: false });
+    } else if (opened.delete(key) && opened.size === 0) {
+      if (historyFollowPaused() && Math.abs(here - openedAt) <= historyEndTolerance)
+        resumeHistoryFollowing();
+    }
   };
   const latestActivity = (turnId = runTurn()) =>
     reading() === 'chat'
@@ -10472,10 +10537,8 @@ export function Conversation(props: ConversationProps) {
                 )
               }
               toggle={(open) => {
-                if (open) {
-                  historyFollowPaused.set(true);
-                  list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
-                } else {
+                holdWhileOpen(currentGroup().key, open);
+                if (!open) {
                   for (const turnKey of currentGroup().turnKeys) {
                     if (turnStates.get(turnKey)?.expanded() === true) {
                       turnStates.get(turnKey)?.expanded.set(false);
@@ -10533,10 +10596,9 @@ export function Conversation(props: ConversationProps) {
                       const turnKey = currentItem().turnKey;
                       if (open) {
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10634,11 +10696,9 @@ export function Conversation(props: ConversationProps) {
                       if (open) {
                         // Reopened work starts from its group rows again.
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        // Replace the source reading anchor before the folded rows return.
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10991,6 +11051,7 @@ export function Conversation(props: ConversationProps) {
                     openSession={canOpenWorker() ? openWorker : undefined}
                     senders={senders}
                     userScroll={() => cancelNavigation()}
+                    onOpen={(open) => holdWhileOpen(rowId(), open)}
                     onToolReading={(key) => {
                       if (
                         !alive ||
@@ -11339,6 +11400,7 @@ export function Conversation(props: ConversationProps) {
                     label={label}
                     open={open()}
                     onPress={() => {
+                      holdWhileOpen(current().key, !open());
                       animateDisclosure();
                       rowState(current().key).expanded.set(!open());
                     }}

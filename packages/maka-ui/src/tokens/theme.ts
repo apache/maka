@@ -118,6 +118,9 @@ export const MOTION_TOKENS = {
   spin: 800,
   pulse: 2000,
 
+  weight: { stiffness: 420, damping: 41, mass: 1 },
+  toss: { stiffness: 420, damping: 33, mass: 1 },
+
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
   easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
   easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -166,6 +169,8 @@ export type MotionTokens = {
   shake: number;
   spin: number;
   pulse: number;
+  weight: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  toss: { readonly stiffness: number; readonly damping: number; readonly mass: number };
   ease: string;
   easeCurve: readonly [number, number, number, number];
   easeExit: string;

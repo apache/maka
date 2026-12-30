@@ -29,6 +29,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Props)]
 pub(crate) struct MarkdownFileEditorProps {
     pub initial_value: Prop<String>,
+    #[prop(default)]
+    pub initial_scroll_y: Prop<f64>,
     pub link_color: Prop<Color>,
     pub accessibility_label: Prop<String>,
     pub styles: Prop<RichEditorStyles>,
@@ -41,6 +43,8 @@ pub(crate) struct MarkdownFileEditorProps {
 pub(crate) enum MarkdownFileEditorEvent {
     #[args(value)]
     Change(String),
+    #[args(y)]
+    Scroll(f64),
     Save,
     Find,
 }
@@ -278,7 +282,18 @@ pub(crate) fn MarkdownFileEditor(
         }
     };
     let blur = set_focus.clone();
+    let editor = component_ref::<RichEditor>();
+    let start = props.initial_scroll_y.get_untracked();
+    if start > 0.0 {
+        let editor = editor.clone();
+        effect(move || {
+            if let Some(api) = editor.api::<RichEditorApi>() {
+                api.set_scroll_offset(point(px(0.0), px(start as f32)));
+            }
+        });
+    }
     rich_editor()
+        .component_ref(&editor)
         .editor(session)
         .flex_1()
         .on_focus(move || set_focus(true))
@@ -288,6 +303,11 @@ pub(crate) fn MarkdownFileEditor(
         })
         .accessibility_label(move || Some(props.accessibility_label.get().into()))
         .styles(move || props.styles.get())
+        .on_scroll(move |event: &RichEditorEvent| {
+            if let RichEditorEvent::Scroll(offset, ..) = event {
+                cx.emit(MarkdownFileEditorEvent::Scroll(offset.y.0 as f64));
+            }
+        })
         .on_change(move |_: &_| {
             cx.emit(MarkdownFileEditorEvent::Change(model::source(
                 changed.state().doc(),

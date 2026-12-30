@@ -48,7 +48,8 @@ export function UserMessageBody(props: {
   expanded: Signal<boolean>;
   children: JSX.Element;
   menu?(body: JSX.Element): JSX.Element;
-  onCollapse?(): void;
+  /** The person is about to open or close the whole message. */
+  onToggle?(open: boolean): void;
   /** Override max preview lines (e.g. 7 in Baka main chat) using native `onTextLayout` measurement. */
   maxLines?: number;
   /** Measured maximum bubble outer width (px) derived from the full-width row container. */
@@ -164,8 +165,9 @@ export function UserMessageBody(props: {
           accessibilityLabel={label()}
           accessibilityState={{ expanded: expanded() }}
           onPress={() => {
-            if (expanded()) props.onCollapse?.();
-            props.expanded.update((value) => !value);
+            const open = !expanded();
+            props.onToggle?.(open);
+            props.expanded.set(open);
           }}
           style={{
             ...controlStyle(),

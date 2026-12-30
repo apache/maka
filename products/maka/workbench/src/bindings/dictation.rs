@@ -27,7 +27,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(any(target_os = "macos", windows, test))]
 use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
-    local_asr::{LocalWhisperEngine, inspect_local_asr_readiness, resolve_whisper_asset_paths},
+    local_asr::{
+        LocalWhisperEngine, WhisperAssetPaths, inspect_local_asr_readiness,
+        is_onnx_whisper_model_id, resolve_whisper_asset_paths_for_model,
+        resolve_whisper_asset_paths_for_model_checked, whisper_model_display_label,
+    },
     pipeline::StreamingPipelineConfig,
     silero_vad::VadSelectionPolicy,
     streaming::{AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceSessionConfig},
@@ -173,16 +177,25 @@ struct FileStamp {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 impl FileStamp {
     fn of(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
         Ok(Self {
             path: path.to_path_buf(),
             len: meta.len(),
             modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino,
         })
     }
 }
@@ -198,9 +211,35 @@ struct LocalEngineFingerprint {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+impl LocalEngineFingerprint {
+    fn of(model_id: &str, paths: &WhisperAssetPaths) -> Result<Self, String> {
+        Ok(Self {
+            model_id: model_id.to_owned(),
+            encoder: FileStamp::of(&paths.encoder_path)?,
+            decoder: FileStamp::of(&paths.decoder_path)?,
+            tokens: FileStamp::of(&paths.tokens_path)?,
+            ort_dylib: FileStamp::of(&paths.ort_dylib_path)?,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 struct CachedLocalEngine {
     fingerprint: LocalEngineFingerprint,
     engine: LocalWhisperEngine,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn evict_cache_if_not(cache: &Mutex<Option<CachedLocalEngine>>, keep_model_id: Option<&str>) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|cached| keep_model_id != Some(cached.fingerprint.model_id.as_str()))
+    {
+        *guard = None;
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -241,63 +280,95 @@ fn parse_local_native_request(
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+fn resolve_cached_local_engine_with_verifier<V>(
+    manager: VoiceAssetManager,
+    model_id: &str,
+    cache: &Mutex<Option<CachedLocalEngine>>,
+    mut verify_paths: V,
+) -> Result<(VoiceAssetManager, LocalWhisperEngine), String>
+where
+    V: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
+{
+    if !is_onnx_whisper_model_id(model_id) {
+        return Err(format!("Unsupported local voice model '{model_id}'"));
+    }
+
+    let readiness = inspect_local_asr_readiness(Some(&manager), Some(model_id), false);
+    if !readiness.ready {
+        evict_cache_if_not(cache, None);
+        let model_label = whisper_model_display_label(model_id);
+        let message = match readiness.blocked_reason.as_deref() {
+            Some("local_assets_not_installed") => format!(
+                "Local voice model is not installed. Download {model_label} in Dictation settings."
+            ),
+            Some("local_assets_corrupted") => format!(
+                "Local voice model failed integrity verification. Reinstall {model_label} in Dictation settings."
+            ),
+            Some("local_runtime_missing") => {
+                "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
+                    .to_owned()
+            }
+            _ => readiness
+                .detail
+                .unwrap_or_else(|| "Local voice transcription is not ready".to_owned()),
+        };
+        return Err(message);
+    }
+
+    // Fast path: stat-only metadata check (0 Whisper weight SHA-256 reads) against the resident cache.
+    let fast_paths = resolve_whisper_asset_paths_for_model_checked(&manager, model_id, false)
+        .map_err(|err| err.to_string())?;
+    let fast_fingerprint = LocalEngineFingerprint::of(model_id, &fast_paths)?;
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.fingerprint == fast_fingerprint
+        {
+            return Ok((manager, cached.engine.clone()));
+        }
+    }
+
+    // Cold load or file change: run full SHA-256 verification exactly once (outside the lock)
+    // and hand the verified paths directly to the worker so it never re-hashes on first decode.
+    let verified_paths = match verify_paths(&manager, model_id) {
+        Ok(paths) => paths,
+        Err(err) => {
+            evict_cache_if_not(cache, None);
+            return Err(err);
+        }
+    };
+    let verified_fingerprint = LocalEngineFingerprint::of(model_id, &verified_paths)?;
+
+    let engine = LocalWhisperEngine::from_verified_paths(model_id.to_owned(), verified_paths);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(CachedLocalEngine {
+        fingerprint: verified_fingerprint,
+        engine: engine.clone(),
+    });
+    Ok((manager, engine))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
-    if model_id != WHISPER_BASE_INT8_MODEL_ID {
+    if !is_onnx_whisper_model_id(&model_id) {
         return Err(format!("Unsupported local voice model '{model_id}'"));
     }
     tokio::task::spawn_blocking(move || {
         let root_dir = default_voice_assets_dir()
             .ok_or_else(|| "Unable to determine local voice assets directory".to_owned())?;
         let manager = VoiceAssetManager::for_local_reads(root_dir);
-        let readiness = inspect_local_asr_readiness(Some(&manager), Some(&model_id), false);
-        if !readiness.ready {
-            let message = match readiness.blocked_reason.as_deref() {
-                Some("local_assets_not_installed") => {
-                    "Local voice model is not installed. Download Whisper Base in Dictation settings."
-                        .to_owned()
-                }
-                Some("local_assets_corrupted") => {
-                    "Local voice model failed integrity verification. Reinstall Whisper Base in Dictation settings."
-                        .to_owned()
-                }
-                Some("local_runtime_missing") => {
-                    "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
-                        .to_owned()
-                }
-                _ => readiness
-                    .detail
-                    .unwrap_or_else(|| "Local voice transcription is not ready".to_owned()),
-            };
-            return Err(message);
-        }
-
-        let paths = resolve_whisper_asset_paths(&manager)
-            .map_err(|err| err.to_string())?;
-        let fingerprint = LocalEngineFingerprint {
-            model_id: model_id.clone(),
-            encoder: FileStamp::of(&paths.encoder_path)?,
-            decoder: FileStamp::of(&paths.decoder_path)?,
-            tokens: FileStamp::of(&paths.tokens_path)?,
-            ort_dylib: FileStamp::of(&paths.ort_dylib_path)?,
-        };
-
-        let mut cache = local_engine_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.as_ref()
-            && cached.fingerprint == fingerprint
-        {
-            return Ok((manager, cached.engine.clone()));
-        }
-
-        let engine = LocalWhisperEngine::from_asset_manager(manager.clone());
-        *cache = Some(CachedLocalEngine {
-            fingerprint,
-            engine: engine.clone(),
-        });
-        Ok((manager, engine))
+        resolve_cached_local_engine_with_verifier(
+            manager,
+            &model_id,
+            local_engine_cache(),
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
+        )
     })
     .await
     .map_err(|_| "Local voice engine initialization task panicked".to_owned())?
@@ -801,6 +872,7 @@ impl MessageDictation {
                 }
                 Some(pcm_tx)
             } else {
+                evict_cache_if_not(local_engine_cache(), None);
                 None
             };
 
@@ -1352,6 +1424,17 @@ mod tests {
                 language: Some("zh".into()),
             })
         );
+        assert_eq!(
+            parse_local_native_request(Some(&serde_json::json!({
+                "localNative": true,
+                "modelId": "whisper-small-int8",
+                "language": "zh"
+            }))),
+            Some(LocalNativeRequest {
+                model_id: "whisper-small-int8".into(),
+                language: Some("zh".into()),
+            })
+        );
     }
 
     #[test]
@@ -1782,5 +1865,338 @@ mod tests {
             .collect();
         assert!(collected.iter().any(|ev| ev["type"] == "cancelled"));
         assert!(!collected.iter().any(|ev| ev["type"] == "partial"));
+    }
+
+    #[tokio::test]
+    async fn cached_local_engine_hot_hit_skips_sha256_and_file_change_retriggers_single_verification()
+     {
+        use maka_settings_native::dictation::assets::{
+            AssetError, AssetSource, ONNX_RUNTIME_ASSET_ID, StagingWriter, VoiceAssetCatalog,
+            VoiceAssetKind, VoiceAssetSpec, WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+            WHISPER_SMALL_INT8_ENCODER_ASSET_ID, WHISPER_SMALL_INT8_MODEL_ID,
+            WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+        };
+        use maka_settings_native::dictation::local_asr::resolve_whisper_asset_paths_for_model;
+        use maka_settings_native::dictation::streaming::VoiceEngine;
+
+        struct NoopAssetSource;
+        impl AssetSource for NoopAssetSource {
+            fn fetch<'a>(
+                &'a self,
+                _spec: &'a VoiceAssetSpec,
+                _writer: StagingWriter,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<StagingWriter, AssetError>> + Send + 'a,
+                >,
+            > {
+                Box::pin(async { Err(AssetError::DownloadFailed("offline test".into())) })
+            }
+        }
+
+        fn write_asset(
+            root: &Path,
+            id: &str,
+            kind: VoiceAssetKind,
+            rel_path: &str,
+            bytes: &[u8],
+            sha256: &str,
+        ) -> VoiceAssetSpec {
+            let full = root.join(rel_path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+            VoiceAssetSpec {
+                id: id.into(),
+                kind,
+                display_name: format!("Test {id}"),
+                version: "1.0.0".into(),
+                license: "MIT".into(),
+                relative_path: rel_path.into(),
+                download_url: format!("https://example.com/{rel_path}"),
+                sha256: sha256.into(),
+                expected_bytes: bytes.len() as u64,
+                platform: None,
+                archive_extract: None,
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let enc_bytes = b"whisper-small-enc-payload-v1";
+        let dec_bytes = b"whisper-small-dec-payload-v1";
+        let tok_bytes = b"whisper-small-tok-payload-v1";
+        let (ort_bytes, ort_sha): (Vec<u8>, &str) = {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let mut b = vec![0u8; 32];
+                b[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+                b[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+                b[12..16].copy_from_slice(&6u32.to_le_bytes());
+                (
+                    b,
+                    "995e430ee5f995404e3e36bbeb88bd97161e0cc898d6f954ce25950780d9cc5f",
+                )
+            }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            {
+                let mut b = vec![0u8; 32];
+                b[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+                b[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+                b[12..16].copy_from_slice(&6u32.to_le_bytes());
+                (
+                    b,
+                    "da8f6b6f01538de4111c0f3b08bedbd10b1096fb47b77efbc7f1b8ba755998b8",
+                )
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let mut b = vec![0u8; 32];
+                b[0..4].copy_from_slice(b"\x7fELF");
+                b[4] = 2;
+                b[5] = 1;
+                b[16..18].copy_from_slice(&3u16.to_le_bytes());
+                b[18..20].copy_from_slice(&62u16.to_le_bytes());
+                (
+                    b,
+                    "42a84a1e78edfe489382534a9fa4327fba2ae4011171a01bece53c9ade04ac92",
+                )
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let mut b = vec![0u8; 32];
+                b[0..4].copy_from_slice(b"\x7fELF");
+                b[4] = 2;
+                b[5] = 1;
+                b[16..18].copy_from_slice(&3u16.to_le_bytes());
+                b[18..20].copy_from_slice(&183u16.to_le_bytes());
+                (
+                    b,
+                    "ba3db53238281abef7223b86135772b9af326daec73298e304bb1f6eccf3af67",
+                )
+            }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                let mut b = vec![0u8; 128];
+                b[0..2].copy_from_slice(b"MZ");
+                b[60..64].copy_from_slice(&64u32.to_le_bytes());
+                b[64..68].copy_from_slice(b"PE\0\0");
+                b[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+                b[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+                (
+                    b,
+                    "8191fc0d99aa20f6b98728fd935661b98ec082e6b717edb81776bc3d63680d8d",
+                )
+            }
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            {
+                let mut b = vec![0u8; 128];
+                b[0..2].copy_from_slice(b"MZ");
+                b[60..64].copy_from_slice(&64u32.to_le_bytes());
+                b[64..68].copy_from_slice(b"PE\0\0");
+                b[68..70].copy_from_slice(&0xAA64u16.to_le_bytes());
+                b[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+                (
+                    b,
+                    "146dfcc9dde8c692bff925c19d00475c4a85183ed45bd248af0c13de95d9d274",
+                )
+            }
+        };
+
+        let mut catalog = VoiceAssetCatalog::new();
+        catalog
+            .register(write_asset(
+                root.path(),
+                WHISPER_SMALL_INT8_ENCODER_ASSET_ID,
+                VoiceAssetKind::AsrModel,
+                "asr/whisper-small-int8/small-encoder.int8.onnx",
+                enc_bytes,
+                "ef229885ac3b1ac8c9b2dbf2a6eae1510d6f90b2e939ae6f5ee9d9f2055ae6ef",
+            ))
+            .unwrap();
+        catalog
+            .register(write_asset(
+                root.path(),
+                WHISPER_SMALL_INT8_DECODER_ASSET_ID,
+                VoiceAssetKind::AsrModel,
+                "asr/whisper-small-int8/small-decoder.int8.onnx",
+                dec_bytes,
+                "bf0de72d409b4eea6f73b829f1ab8b761254d320613a4d03dbfcc723fc7751d9",
+            ))
+            .unwrap();
+        catalog
+            .register(write_asset(
+                root.path(),
+                WHISPER_SMALL_INT8_TOKENS_ASSET_ID,
+                VoiceAssetKind::AsrModel,
+                "asr/whisper-small-int8/small-tokens.txt",
+                tok_bytes,
+                "66442788d8ec73c54ec06daf5d2839a8411bb7ff170474ba23aa94d44ac3a614",
+            ))
+            .unwrap();
+        catalog
+            .register(write_asset(
+                root.path(),
+                ONNX_RUNTIME_ASSET_ID,
+                VoiceAssetKind::OnnxRuntime,
+                "runtime/onnxruntime-1.22.0/libonnxruntime.dylib",
+                &ort_bytes,
+                ort_sha,
+            ))
+            .unwrap();
+
+        let make_manager = || {
+            VoiceAssetManager::new(
+                root.path().to_path_buf(),
+                catalog.clone(),
+                Arc::new(NoopAssetSource),
+            )
+        };
+
+        let cache = Mutex::new(None);
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verifier = |calls: &Arc<std::sync::atomic::AtomicUsize>| {
+            let calls = Arc::clone(calls);
+            move |mgr: &VoiceAssetManager, id: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                resolve_whisper_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
+            }
+        };
+
+        // 1. Cold start: runs full SHA-256 verification exactly once.
+        let (_, eng1) = resolve_cached_local_engine_with_verifier(
+            make_manager(),
+            WHISPER_SMALL_INT8_MODEL_ID,
+            &cache,
+            verifier(&verify_calls),
+        )
+        .expect("cold resolve succeeds");
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(eng1.engine_id(), WHISPER_SMALL_INT8_MODEL_ID);
+
+        // 2. Hot mic-press hit: unchanged files must NOT re-hash (0 additional verifications).
+        let (_, eng2) = resolve_cached_local_engine_with_verifier(
+            make_manager(),
+            WHISPER_SMALL_INT8_MODEL_ID,
+            &cache,
+            verifier(&verify_calls),
+        )
+        .expect("hot resolve succeeds");
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "hot cache hit must skip SHA-256 verification"
+        );
+        assert_eq!(eng2.engine_id(), WHISPER_SMALL_INT8_MODEL_ID);
+
+        let advance_mtime = |path: &Path, secs: u64| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // 3. Atomic file replacement (same valid content + advanced mtime): triggers exactly 1 re-verify.
+        let dec_path = root
+            .path()
+            .join("asr/whisper-small-int8/small-decoder.int8.onnx");
+        let tmp_dec = root
+            .path()
+            .join("asr/whisper-small-int8/small-decoder.int8.onnx.new");
+        std::fs::write(&tmp_dec, dec_bytes).unwrap();
+        advance_mtime(&tmp_dec, 2);
+        std::fs::rename(&tmp_dec, &dec_path).unwrap();
+
+        let _ = resolve_cached_local_engine_with_verifier(
+            make_manager(),
+            WHISPER_SMALL_INT8_MODEL_ID,
+            &cache,
+            verifier(&verify_calls),
+        )
+        .expect("replaced valid file re-verifies cleanly");
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            2,
+            "file replacement must trigger a single fresh SHA-256 verification"
+        );
+
+        // 4. Same-length tampered file (corrupted bytes + advanced mtime): must fail closed & evict cache.
+        let bad_bytes = b"WHISPER-SMALL-DEC-CORRUPT-XX";
+        assert_eq!(bad_bytes.len(), dec_bytes.len());
+        std::fs::write(&tmp_dec, bad_bytes).unwrap();
+        advance_mtime(&tmp_dec, 4);
+        std::fs::rename(&tmp_dec, &dec_path).unwrap();
+
+        let err = resolve_cached_local_engine_with_verifier(
+            make_manager(),
+            WHISPER_SMALL_INT8_MODEL_ID,
+            &cache,
+            verifier(&verify_calls),
+        )
+        .err()
+        .expect("tampered file must fail SHA-256 verification");
+        assert!(
+            err.contains("SHA-256") || err.contains("checksum") || err.contains("integrity"),
+            "unexpected corruption error: {err}"
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            cache.lock().unwrap().is_none(),
+            "failed verification must evict stale cached engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_cache_if_not_releases_resident_engine_on_model_or_cloud_switch() {
+        use maka_settings_native::dictation::assets::{
+            WHISPER_BASE_INT8_MODEL_ID, WHISPER_SMALL_INT8_MODEL_ID,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let make_stamp = |name: &str| {
+            let p = root.path().join(name);
+            std::fs::write(&p, b"stamp").unwrap();
+            FileStamp::of(&p).unwrap()
+        };
+        let make_entry = |model_id: &str| CachedLocalEngine {
+            fingerprint: LocalEngineFingerprint {
+                model_id: model_id.into(),
+                encoder: make_stamp("enc"),
+                decoder: make_stamp("dec"),
+                tokens: make_stamp("tok"),
+                ort_dylib: make_stamp("ort"),
+            },
+            engine: LocalWhisperEngine::with_worker(LocalAsrWorker::spawn_with_loader(|| {
+                Ok(WhisperTranscriber::with_backend(
+                    ScriptedBackend {
+                        config: WhisperModelConfig::default(),
+                        tokens: VecDeque::from(vec![WHISPER_DEFAULT_EOT]),
+                    },
+                    test_token_table(),
+                ))
+            })),
+        };
+
+        let cache = Mutex::new(Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID)));
+
+        // Staying on whisper-small-int8 keeps the resident engine.
+        evict_cache_if_not(&cache, Some(WHISPER_SMALL_INT8_MODEL_ID));
+        assert!(
+            cache.lock().unwrap().is_some(),
+            "keeping active whisper-small-int8 must retain cached engine"
+        );
+
+        // Switching to whisper-base-int8 immediately evicts whisper-small-int8.
+        evict_cache_if_not(&cache, Some(WHISPER_BASE_INT8_MODEL_ID));
+        assert!(
+            cache.lock().unwrap().is_none(),
+            "switching to whisper-base-int8 must evict cached whisper-small-int8 engine"
+        );
+
+        // Switching to cloud recording (None) immediately evicts any resident engine.
+        *cache.lock().unwrap() = Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID));
+        evict_cache_if_not(&cache, None);
+        assert!(
+            cache.lock().unwrap().is_none(),
+            "switching to cloud dictation must evict cached whisper engine"
+        );
     }
 }

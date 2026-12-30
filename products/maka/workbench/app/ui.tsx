@@ -1037,7 +1037,10 @@ export const composerFieldStyle = (focused = false, standalone = false) => ({
 export const floatingStyle = () => ({
   padding: 4,
   minHeight: 0,
-  maxWidth: Math.max(0, windowSize().width - 16),
+  maxWidth:
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
   borderColor: C.lineSoft,
@@ -1761,7 +1764,8 @@ export function animateDisclosure() {
   if (!reduceMotion())
     LayoutAnimation.configureNext({
       duration: motion.collapse,
-      update: { type: 'bezier', bezier: [...motion.easeCurve] },
+      update: { type: 'spring', ...motion.weight },
+      delete: { type: 'easeOut', property: 'opacity', duration: motion.listExit },
     });
 }
 export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
