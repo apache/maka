@@ -1030,8 +1030,14 @@ export function ChatScreen(
     ctrl.interactionError() !== null;
 
   const goalOpen = signal(false);
+  const workSheetOpen = signal(false);
+  const newDirectTaskOpen = signal(false);
   effect(() => {
-    if (!props.active()) goalOpen.set(false);
+    if (!props.active()) {
+      goalOpen.set(false);
+      workSheetOpen.set(false);
+      newDirectTaskOpen.set(false);
+    }
   });
   // Capture the durable tail once per excursion. Preview deltas are not messages.
   const awaySince = signal<number | null>(null);
@@ -1096,8 +1102,6 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
-  const workSheetOpen = signal(false);
-  const newDirectTaskOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -4045,12 +4049,18 @@ export function ChatScreen(
                   ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
                   : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
               detail: groups.leadItem.title,
+              subtitle: hostName(),
             }
           : undefined;
       if (workPin && groups.needsYou) items.push(workPin);
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
-        items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
+        items.push({
+          id: 'goal',
+          subtitle: subtitleLine(),
+          title: goalStatus(goal.status),
+          detail: goal.objective,
+        });
       }
       if (workPin && !groups.needsYou) items.push(workPin);
       // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
@@ -4070,6 +4080,7 @@ export function ChatScreen(
         if (waiting || working)
           items.push({
             id: 'family',
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Subagents'),
             detail: [
@@ -4082,6 +4093,7 @@ export function ChatScreen(
         for (const [index, child] of running.entries()) {
           items.push({
             id: `child:${child.id}`,
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Running') + ' · ' + formatCount(index + 1) + '/' + formatCount(working),
             detail: child.title,
@@ -4092,6 +4104,7 @@ export function ChatScreen(
       if (sides && sides.length) {
         items.push({
           id: 'sides',
+          subtitle: subtitleLine(),
           zoomSource: sidesSource,
           title: tr('Side questions ({count})', { count: sides.length }),
           detail: sides[0].title,
@@ -5746,11 +5759,6 @@ export function ChatScreen(
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
-                  subtitle={
-                    contextPins().items[contextPage()]?.id === 'baka-work'
-                      ? hostName()
-                      : subtitleLine()
-                  }
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
@@ -6521,7 +6529,7 @@ export function ChatScreen(
             onClose={() => workSheetOpen.set(false)}
           />
         </If>
-        <If when={newDirectTaskOpen() && isBaka() && props.active()}>
+        <If when={newDirectTaskOpen()}>
           <NewChatSheet
             open={newDirectTaskOpen()}
             directTask={{ rootId, sessionId }}

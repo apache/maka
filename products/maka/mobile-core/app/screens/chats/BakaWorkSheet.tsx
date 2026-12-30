@@ -432,9 +432,7 @@ function BakaWorkRow(props: {
       >
         {(member) => (
           <If
-            when={
-              platform.os === 'ios' && memberItems().filter((entry) => !entry.disabled).length > 1
-            }
+            when={platform.os === 'ios' && props.item.members.length > 1}
             else={
               <Button
                 testID={'baka-work-row:' + props.item.id}

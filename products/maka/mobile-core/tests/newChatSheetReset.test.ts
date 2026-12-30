@@ -1035,6 +1035,9 @@ test('direct task creation stays on its Baka host and cancellation or an invalid
   const { NewChatSheet, signal, __mountRoot } = await loadSheet();
   const env = setupEnv(signal);
   env.scope.set('host-c');
+  (globalThis as any).__newChatTest.listHostDirectoryRoots = async () => [
+    { name: '~', path: '/home/a' },
+  ];
   const open = signal(false);
   const created: Array<Record<string, any>> = [];
   const mounted = __mountRoot(() =>
@@ -1071,6 +1074,15 @@ test('direct task creation stays on its Baka host and cancellation or an invalid
 
     open.set(true);
     await flushMicrotasks();
+    const workspace = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Workspace',
+    );
+    const role = findNode(tree, (n) => n.type === 'SettingChoice' && n.props.title === 'Role');
+    assert.ok(workspace && role);
+    workspace.props.onSelect({ id: 'proj:p1' });
+    await flushMicrotasks();
+    role.props.change('coder');
     name.props.onChange({ value: '  Prepare release  ' });
     cancel.props.onPress();
     await flushMicrotasks();
@@ -1093,6 +1105,8 @@ test('direct task creation stays on its Baka host and cancellation or an invalid
     assert.equal(env.createCalls.length, 1);
     assert.equal(env.createCalls[0].rootId, 'host-a');
     assert.equal(env.createCalls[0].kind, 'agent');
+    assert.equal(env.createCalls[0].workspace.projectId, 'p1');
+    assert.equal(env.createCalls[0].role, 'coder');
     assert.equal(env.createCalls[0].title, 'Prepare release');
     assert.equal(env.createCalls[0].automaticTitle, false);
     assert.equal(env.createCalls[0].bakaWorkMode, 'direct');

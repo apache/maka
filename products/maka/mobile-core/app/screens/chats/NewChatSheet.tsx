@@ -183,7 +183,10 @@ export function NewChatSheet(props: {
   }
   const changeRoot = edit(targetRootId, hapticSelection);
   const changeMode = edit(modeIndex, hapticSelection);
-  const changeWorkspace = edit(selectedWorkspaceId, hapticSelection);
+  const changeWorkspace = edit(selectedWorkspaceId, () => {
+    selectedRoleSlug.set('');
+    hapticSelection();
+  });
   const changeRole = edit(selectedRoleSlug);
   const changeMembers = edit(memberIds);
   const changeTitle = edit(title);
@@ -215,16 +218,23 @@ export function NewChatSheet(props: {
       cancelled = true;
     });
     error.set(null);
-    workspaces.set([]);
-    selectedWorkspaceId.set('');
+    if (!props.directTask) {
+      workspaces.set([]);
+      selectedWorkspaceId.set('');
+    }
     loadingWorkspaces.set(true);
     readyGeneration.set(null);
     const current = () => !cancelled && generation === activeHostInfo(rootId)?.generation;
     void workspaceOptions(rootId, current)
       .then((opts) => {
         if (!current()) return;
-        workspaces.set(opts);
-        selectedWorkspaceId.set(opts[0]?.id ?? '');
+        batch(() => {
+          if (!opts.some((option) => option.id === selectedWorkspaceId())) {
+            selectedRoleSlug.set('');
+            selectedWorkspaceId.set(opts[0]?.id ?? '');
+          }
+          workspaces.set(opts);
+        });
         readyGeneration.set(generation);
       })
       .catch((cause) => {
@@ -238,7 +248,7 @@ export function NewChatSheet(props: {
     const rootId = targetRootId();
     const workspace = selectedWorkspace()?.selection;
     roles.set([]);
-    selectedRoleSlug.set('');
+    if (!props.directTask) selectedRoleSlug.set('');
     memberIds.set([]);
     loadingRoles.set(false);
     if (!props.open || !rootId || !workspace) return;
@@ -251,9 +261,11 @@ export function NewChatSheet(props: {
       .query('agent', 'roles', { workspace })
       .then((res) => {
         if (!cancelled) {
-          roles.set(
-            res.roles.filter((row) => !row.overridden && row.availability.kind === 'available'),
+          const available = res.roles.filter(
+            (row) => !row.overridden && row.availability.kind === 'available',
           );
+          if (!available.some((role) => role.slug === selectedRoleSlug())) selectedRoleSlug.set('');
+          roles.set(available);
         }
       })
       .catch((cause) => {
@@ -466,6 +478,33 @@ export function NewChatSheet(props: {
     }
   };
 
+  const titleField = () => (
+    <InsetGroup elevated header={props.directTask ? tr('Task name') : tr('Title (optional)')}>
+      <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+        <Input
+          ref={(ref) => (titleInput = ref)}
+          accessibilityLabel={props.directTask ? tr('Task name') : tr('Conversation title')}
+          disabled={creating() || !!createdRoom()}
+          value={title()}
+          placeholder={
+            props.directTask
+              ? undefined
+              : modeIndex() === 1
+                ? tr('Name this room')
+                : tr('Leave blank for automatic title')
+          }
+          onChange={({ value }) => changeTitle(value)}
+          style={{
+            minHeight: spacing.rowMinHeight,
+            ...type.body,
+            color: token('foreground'),
+            placeholderColor: token('glass-muted'),
+            backgroundColor: 'transparent',
+          }}
+        />
+      </View>
+    </InsetGroup>
+  );
   return (
     <ConversationSheet
       open={props.open}
@@ -571,6 +610,7 @@ export function NewChatSheet(props: {
         </If>
 
         <If when={props.directTask}>
+          {titleField()}
           <InsetGroup elevated header={tr('Target computer')}>
             <GroupRow
               leading={
@@ -626,7 +666,9 @@ export function NewChatSheet(props: {
           >
             <MenuButton
               accessibilityLabel={tr('Workspace')}
-              disabled={workspaces().length < 2 || creating() || !!createdRoom()}
+              disabled={
+                loadingWorkspaces() || workspaces().length < 2 || creating() || !!createdRoom()
+              }
               items={workspaces().map(({ id, label, subtitle }) => ({
                 id,
                 label,
@@ -646,7 +688,7 @@ export function NewChatSheet(props: {
           </If>
         </InsetGroup>
 
-        <If when={modeIndex() === 0}>
+        <If when={modeIndex() === 0 && (!props.directTask || loadingRoles() || roles().length > 0)}>
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
@@ -656,7 +698,7 @@ export function NewChatSheet(props: {
                   ? roles().find((role) => role.slug === selectedRoleSlug())?.name
                   : undefined
               }
-              subtitle={!advanced() ? title().trim() || undefined : undefined}
+              subtitle={!props.directTask && !advanced() ? title().trim() || undefined : undefined}
               disabled={creating()}
               trailing={
                 <Icon
@@ -704,33 +746,7 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
-        <If when={!!props.directTask || modeIndex() === 1 || advanced()}>
-          <InsetGroup elevated header={props.directTask ? tr('Task name') : tr('Title (optional)')}>
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-              <Input
-                ref={(ref) => (titleInput = ref)}
-                accessibilityLabel={props.directTask ? tr('Task name') : tr('Conversation title')}
-                disabled={creating() || !!createdRoom()}
-                value={title()}
-                placeholder={
-                  props.directTask
-                    ? tr('Task name')
-                    : modeIndex() === 1
-                      ? tr('Name this room')
-                      : tr('Leave blank for automatic title')
-                }
-                onChange={({ value }) => changeTitle(value)}
-                style={{
-                  minHeight: spacing.rowMinHeight,
-                  ...type.body,
-                  color: token('foreground'),
-                  placeholderColor: token('glass-muted'),
-                  backgroundColor: 'transparent',
-                }}
-              />
-            </View>
-          </InsetGroup>
-        </If>
+        <If when={!props.directTask && (modeIndex() === 1 || advanced())}>{titleField()}</If>
         <If when={modeIndex() === 1}>
           <SearchField
             placeholder={tr('Search chats')}
