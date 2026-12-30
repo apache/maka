@@ -714,12 +714,43 @@ fn is_option_list_separator(ch: char) -> bool {
     matches!(ch, ',' | '，' | '、')
 }
 
-fn is_option_token_delimiter(ch: char) -> bool {
-    ch.is_whitespace() || is_option_list_separator(ch) || matches!(ch, ':' | '：')
+/// Return the byte offset where the leading option token ends.
+/// Whitespace and list separators (`,`, `，`, `、`) always terminate a token; colons (`:`, `：`)
+/// terminate a token only when not immediately followed by an ASCII or full-width digit, so
+/// time expressions like `2:30` remain intact instead of splitting out option `2`.
+fn find_option_token_end(input: &str) -> usize {
+    let mut iter = input.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch.is_whitespace() || is_option_list_separator(ch) {
+            return idx;
+        }
+        if matches!(ch, ':' | '：') {
+            let next_is_digit = iter
+                .peek()
+                .is_some_and(|&(_, next_ch)| is_ascii_or_fullwidth_digit(next_ch));
+            if !next_is_digit {
+                return idx;
+            }
+        }
+    }
+    input.len()
 }
 
 fn is_other_subcommand(head: &str) -> bool {
     head.eq_ignore_ascii_case("other") || head == "其他" || head == "其它"
+}
+
+fn has_digit_prefix_glued_to_cjk(token: &str) -> bool {
+    let Some(first) = token.chars().next() else {
+        return false;
+    };
+    if !is_ascii_or_fullwidth_digit(first) {
+        return false;
+    }
+    let rest = token.trim_start_matches(is_ascii_or_fullwidth_digit);
+    rest.chars()
+        .next()
+        .is_some_and(|ch| is_cjk_han(ch) || is_japanese_kana_or_korean_hangul(ch))
 }
 
 fn is_malformed_comma_tail_item(prompt: &BakaChoicePrompt, token: &str) -> bool {
@@ -736,7 +767,7 @@ fn is_malformed_comma_tail_item(prompt: &BakaChoicePrompt, token: &str) -> bool 
 }
 
 fn is_malformed_space_selector_token(prompt: &BakaChoicePrompt, token: &str) -> bool {
-    if is_pure_digit_selector(token) {
+    if is_pure_digit_selector(token) || has_digit_prefix_glued_to_cjk(token) {
         return true;
     }
     let stripped = strip_trailing_sentence_punct(token);
@@ -751,7 +782,7 @@ fn is_malformed_space_selector_token(prompt: &BakaChoicePrompt, token: &str) -> 
 ///   optionally followed by a natural-language note when `allow_other` is true;
 /// - Explicit `other <note>` / `其他 <note>` / `其它 <note>` subcommand when no option ID matches;
 /// - Recognizable invalid/malformed selection syntax (e.g. `99`, `1 99`, `1 2` on single mode,
-///   `1，，2`, `1、2。`, `1、２`, `1、2都要`) -> `InvalidSyntax`;
+///   `1 2都要`, `1 99都要`, `1，，2`, `1、2。`, `1、２`, `1、2都要`) -> `InvalidSyntax`;
 /// - Any other ordinary text (e.g. `"怎么画柱状图"`, `"其他人怎么看"`) -> `NotAChoiceReply` so
 ///   normal IM chat is never swallowed.
 pub(in crate::owner) fn parse_baka_choice_im_selection(
@@ -765,9 +796,7 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
 
     // 1. Match explicit option numbers / option IDs first so card-defined IDs such as
     //    `id: "其他"` or `id: "other"` are never shadowed by the free-text note command.
-    let first_end = trimmed
-        .find(is_option_token_delimiter)
-        .unwrap_or(trimmed.len());
+    let first_end = find_option_token_end(trimmed);
     let first_tok = &trimmed[..first_end];
     let first_opt = if first_tok.is_empty() {
         None
@@ -835,9 +864,7 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
             if after_sep.is_empty() {
                 return BakaChoiceImSelection::InvalidSyntax;
             }
-            let next_end = after_sep
-                .find(is_option_token_delimiter)
-                .unwrap_or(after_sep.len());
+            let next_end = find_option_token_end(after_sep);
             let next_tok = &after_sep[..next_end];
             // Consecutive separators (e.g. "1,,2", "1，，2") are always invalid.
             if next_tok.is_empty() {
@@ -860,10 +887,8 @@ pub(in crate::owner) fn parse_baka_choice_im_selection(
             break;
         }
 
-        // Whitespace-separated next token (e.g. "1 2", "1 2 优先跑", "1 99", "1 check metrics").
-        let next_end = after_ws
-            .find(is_option_token_delimiter)
-            .unwrap_or(after_ws.len());
+        // Whitespace-separated next token (e.g. "1 2", "1 2 优先跑", "1 99", "1 2:30 PM", "1 check metrics").
+        let next_end = find_option_token_end(after_ws);
         let next_tok = &after_ws[..next_end];
         if let Some(next_opt) = match_explicit_option_token(prompt, next_tok) {
             if seen.insert(next_opt.id.clone()) {
@@ -3164,6 +3189,8 @@ mod tests {
             "1，2都要",
             "1 2。",
             "1 ２",
+            "1 2都要",
+            "1 99都要",
             "1，prod。",
             "1、下午三点后再发",
         ] {
@@ -3185,6 +3212,44 @@ mod tests {
             BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into(), "prod".into()],
                 note: Some("下午三点后再发".into()),
+            }
+        );
+
+        // Time-like notes (e.g. "2:30 PM") keep the colon intact instead of splitting option 2,
+        // while explicit colon note separators ("1: 2:30 PM", "1：备注", "1 2:备注") still work.
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:30 PM"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("2:30 PM".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1 2:30 PM"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("2:30 PM".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1: 2:30 PM"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("2:30 PM".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&single, "1：备注"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("备注".into()),
+            }
+        );
+        assert_eq!(
+            parse_baka_choice_im_selection(&multi_with_other, "1 2:备注"),
+            BakaChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: Some("备注".into()),
             }
         );
 
