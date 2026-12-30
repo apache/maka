@@ -292,6 +292,7 @@ pub(super) enum CaptureError {
     ModelUnavailable,
     AuthenticationRequired,
     WorkspaceUnavailable,
+    McpTrustRequired,
     RouteChanged,
     Other(String),
 }
@@ -299,6 +300,7 @@ impl From<String> for CaptureError {
     fn from(error: String) -> Self {
         match error.as_str() {
             "agent_workspace_unavailable" => Self::WorkspaceUnavailable,
+            "agent_mcp_trust_required" => Self::McpTrustRequired,
             _ => Self::Other(error),
         }
     }
@@ -314,6 +316,7 @@ impl From<CaptureError> for String {
             CaptureError::ModelUnavailable => "agent_model_unavailable".into(),
             CaptureError::AuthenticationRequired => "agent_authentication_required".into(),
             CaptureError::WorkspaceUnavailable => "agent_workspace_unavailable".into(),
+            CaptureError::McpTrustRequired => "agent_mcp_trust_required".into(),
             CaptureError::RouteChanged => "notification_route_changed".into(),
             CaptureError::Other(error) => error,
         }
@@ -874,11 +877,16 @@ impl Owner {
         .await
         {
             Ok(basis) => basis,
-            Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
+            Err(
+                error @ (CaptureError::ModelUnavailable
+                | CaptureError::WorkspaceUnavailable
+                | CaptureError::McpTrustRequired),
+            ) => {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: match error {
                         CaptureError::WorkspaceUnavailable => SendRejection::WorkspaceUnavailable,
+                        CaptureError::McpTrustRequired => SendRejection::McpTrustRequired,
                         _ => SendRejection::ModelUnavailable,
                     },
                     skills: None,
