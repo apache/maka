@@ -32,17 +32,17 @@ import assert from 'node:assert/strict';
 import {
   allocateSidebarSectionHeights,
   BOARD_WORK_BUCKETS,
+  buildSidebarWorkRows,
   buildWorkListModel,
   canHandOff,
   defaultCollapsedBoardWorkBuckets,
-  defaultCollapsedSidebarWorkBuckets,
+  groupSidebarWork,
   groupWorkItems,
   indexWorkMembers,
   observeBakaStream,
   sameSession,
   selectedBakaRoot,
   shouldOpenBaka,
-  SIDEBAR_WORK_BUCKETS,
   toggleWorkBucket,
   distinctWorkItemPreview,
   workItemPreview,
@@ -147,9 +147,22 @@ test('a computer filter keeps a mixed task intact and never opens its offline tw
   assert.equal(index.managed.size, 2);
   assert.deepEqual([...index.native.get('desk')], ['same']);
   assert.deepEqual([...index.native.get('box')], ['same']);
+  const withArchived = indexWorkMembers({
+    items: [
+      {
+        ...group,
+        members: [
+          ...group.members,
+          { rootId: 'desk', sessionId: 'done-worker', adopted: false, archived: true },
+        ],
+      },
+    ],
+  });
+  assert.equal(withArchived.managed.size, 3);
+  assert.deepEqual([...withArchived.native.get('desk')], ['same']);
 });
 
-test('sidebar and board share the bucket list model without a five-item cap and hold slots stably on hover', () => {
+test('the board lists every bucket without a cap and holds slots stably on hover', () => {
   const first = { id: 'a', bucket: 'needs_you' };
   const middle = { id: 'b', bucket: 'needs_you' };
   const running = { id: 'd', bucket: 'in_progress' };
@@ -157,22 +170,19 @@ test('sidebar and board share the bucket list model without a five-item cap and 
   const initial = groupWorkItems([first, middle, running, done]);
   assert.deepEqual(initial.counts, { needs_you: 2, in_progress: 1, done: 1 });
 
-  const sidebarModel = buildWorkListModel(
-    initial,
-    SIDEBAR_WORK_BUCKETS,
-    defaultCollapsedSidebarWorkBuckets(),
-  );
+  const open = buildWorkListModel(initial, BOARD_WORK_BUCKETS, new Set(['done']));
   assert.deepEqual(
-    sidebarModel.rows.map((row) => row.key),
+    open.rows.map((row) => row.key),
     [
       'header:needs_you',
       'item:needs_you:a',
       'item:needs_you:b',
       'header:in_progress',
       'item:in_progress:d',
+      'header:done',
     ],
   );
-  assert.deepEqual(sidebarModel.stickyHeaderIndices, [0, 3]);
+  assert.deepEqual(open.stickyHeaderIndices, [0, 3, 5]);
 
   const movedFirst = { ...first, bucket: 'in_progress' };
   const incoming = { id: 'f', bucket: 'needs_you' };
@@ -184,10 +194,10 @@ test('sidebar and board share the bucket list model without a five-item cap and 
   assert.deepEqual(held.slots.in_progress, [{ kind: 'item', item: running }]);
   assert.deepEqual(held.counts, { needs_you: 1, in_progress: 2, done: 1 });
 
-  const heldModel = buildWorkListModel(held, SIDEBAR_WORK_BUCKETS, new Set());
+  const heldModel = buildWorkListModel(held, BOARD_WORK_BUCKETS, new Set(['done']));
   assert.deepEqual(
     heldModel.rows.map((row) => row.key),
-    ['header:in_progress', 'item:in_progress:d'],
+    ['header:in_progress', 'item:in_progress:d', 'header:done'],
   );
   const cleared = groupWorkItems([done], held);
   const board = buildWorkListModel(cleared, BOARD_WORK_BUCKETS, defaultCollapsedBoardWorkBuckets());
@@ -196,7 +206,6 @@ test('sidebar and board share the bucket list model without a five-item cap and 
     ['header:done'],
   );
   assert.deepEqual(board.stickyHeaderIndices, [0]);
-  assert.deepEqual(buildWorkListModel(cleared, SIDEBAR_WORK_BUCKETS, new Set()).rows, []);
 
   const released = groupWorkItems([movedFirst, running, incoming, done]);
   assert.deepEqual(
@@ -219,9 +228,54 @@ test('sidebar and board share the bucket list model without a five-item cap and 
   assert.equal(manyHeld.counts.in_progress, 1199);
 
   assert.equal(
-    buildWorkListModel(manyHeld, SIDEBAR_WORK_BUCKETS, new Set()).rows[1].kind,
+    buildWorkListModel(manyHeld, BOARD_WORK_BUCKETS, new Set()).rows[1].kind,
     'placeholder',
   );
+});
+
+test('the sidebar never folds a stopped task and moves no row under the pointer', () => {
+  const ask = (id) => ({ id, bucket: 'needs_you', members: [], openChoices: [{}] });
+  const stopped = (id) => ({
+    id,
+    bucket: 'needs_you',
+    members: [{ waiting: true }],
+    openChoices: [],
+  });
+  const run = (id) => ({ id, bucket: 'in_progress', members: [], openChoices: [] });
+  const keys = (groups, open = []) =>
+    buildSidebarWorkRows(groups, new Set(open)).map((row) => row.key);
+
+  const items = [ask('a'), ask('b'), ...['s1', 's2', 's3', 's4'].map(stopped), run('r1')];
+  const groups = groupSidebarWork(items);
+  assert.deepEqual(keys(groups), [
+    'item:needs_you:s1',
+    'item:needs_you:s2',
+    'item:needs_you:s3',
+    'item:needs_you:s4',
+    'fold:needs_you',
+    'item:in_progress:r1',
+  ]);
+  assert.equal(buildSidebarWorkRows(groups, new Set())[4].count, 2);
+  assert.deepEqual(keys(groups, ['needs_you']).slice(4, 7), [
+    'fold:needs_you',
+    'item:needs_you:a',
+    'item:needs_you:b',
+  ]);
+
+  const later = [stopped('a'), ...items.slice(1), run('r2'), run('r3')];
+  assert.deepEqual(keys(groupSidebarWork(later, groups)), keys(groups));
+  const settled = groupSidebarWork(later);
+  assert.equal(keys(settled)[0], 'item:needs_you:a');
+  assert.deepEqual(keys(settled).slice(-2), ['fold:needs_you', 'fold:in_progress']);
+  assert.deepEqual(keys(settled, ['in_progress']).slice(-4), [
+    'fold:in_progress',
+    'item:in_progress:r1',
+    'item:in_progress:r2',
+    'item:in_progress:r3',
+  ]);
+  const open = (id) => buildSidebarWorkRows(settled, new Set(), (item) => item.id === id);
+  assert.equal(open('r2').at(-1).key, 'item:in_progress:r2');
+  assert.equal(open('b').at(-2).key, 'item:needs_you:b');
 });
 
 test('sidebar section allocator shrinks short sections, preserves chats viewport, and lets tasks fill height when others collapse', () => {
@@ -534,12 +588,8 @@ test('fleet merging respects each root watch even for matching child ids', () =>
   assert.equal(merged.rows.filter((row) => row.ref.sessionId === 'ordinary').length, 2);
 });
 
-test('task board and sidebar bucket defaults and collapse toggles stay independent', () => {
-  assert.deepEqual(SIDEBAR_WORK_BUCKETS, ['needs_you', 'in_progress']);
+test('the task board folds finished work by default and toggles each bucket on its own', () => {
   assert.deepEqual(BOARD_WORK_BUCKETS, ['needs_you', 'in_progress', 'done']);
-
-  const sidebarInitial = defaultCollapsedSidebarWorkBuckets();
-  assert.equal(sidebarInitial.size, 0);
 
   const boardInitial = defaultCollapsedBoardWorkBuckets();
   assert.equal(boardInitial.has('needs_you'), false);

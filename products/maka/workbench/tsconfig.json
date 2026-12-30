@@ -8,7 +8,9 @@
       "nsh": ["./.nsh/types/nsh/index.d.ts"],
       "nsh/*": ["./.nsh/types/nsh/*.d.ts"],
       "*": ["./.nsh/types/*.d.ts"],
-      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"]
+      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"],
+      "@maka-agent/ui": ["../../../packages/maka-ui/src/index.ts"],
+      "@maka-agent/ui/tokens": ["../../../packages/maka-ui/src/tokens/index.ts"]
     }
   },
   "include": [
@@ -27,6 +29,7 @@
     "../../../products/maka/workbench/tests/fixtures/room-switch-perf.tsx",
     "../../../products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "../../../products/maka/workbench/tests/fixtures/room-composer-delivery.tsx",
+    "../../../products/maka/workbench/tests/fixtures/dictation-polish-undo.tsx",
     "../../../products/maka/workbench/tests/fixtures/dictation-settings-page.tsx",
     "../../../products/maka/workbench/tests/fixtures/hold-dictation.tsx",
     "../../../products/maka/workbench/tests/fixtures/inline-dictation.tsx",
@@ -41,6 +44,7 @@
     "../../../products/maka/workbench/tests/fixtures/quick-settings.tsx",
     "../../../products/maka/workbench/tests/fixtures/quick-tool-registry.tsx",
     "../../../products/maka/workbench/tests/fixtures/settings-journal.tsx",
+    "../../../products/maka/workbench/tests/fixtures/frontend-list-parse.tsx",
     "../../../products/maka/workbench/tests/fixtures/terminal-sidebar.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
@@ -59,6 +63,7 @@
     "../../../products/maka/workbench/tests/fixtures/baka-choice-pill.tsx",
     "../../../products/maka/workbench/tests/fixtures/baka-workbench.tsx",
     "../../../products/maka/workbench/tests/fixtures/memory-tool-cards.tsx",
+    "../../../products/maka/workbench/tests/fixtures/runtime-snapshot-tool-cards.tsx",
     "../../../products/maka/workbench/tests/fixtures/composer-todo-bar.tsx",
     "../../../products/maka/workbench/tests/fixtures/baka-root-quick-terminal.tsx",
     "../../../products/maka/workbench/tests/fixtures/panel-toggle-symmetry.tsx",

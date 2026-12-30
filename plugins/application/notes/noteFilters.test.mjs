@@ -46,6 +46,7 @@ import {
   normalizeNoteStatus,
   normalizeNoteTag,
   revealNotesFolderPath,
+  searchPersonalNotes,
   toggleFolderPath,
   prioritySortRank,
   truncateCodePoints,
@@ -139,6 +140,20 @@ test('extractNoteFilterFacets dynamically extracts and orders workflow statuses,
       ['idea-pool', 1],
     ],
   );
+});
+
+test('personal search limits matches, not candidates, without changing their order', () => {
+  const notes = [
+    { title: 'No match', tags: [] },
+    { title: 'Roadmap', tags: ['PLAN'] },
+    { title: 'Later', tags: [], content: 'weekend plans' },
+    { title: 'Planning', tags: [] },
+  ];
+  assert.deepEqual(searchPersonalNotes(notes, ' Plan ', 2), [notes[1], notes[2]]);
+  assert.deepEqual(searchPersonalNotes(notes, 'plan'), notes.slice(1));
+  assert.deepEqual(searchPersonalNotes(notes, 'planning', 2), [notes[3]]);
+  assert.deepEqual(searchPersonalNotes(notes, '  ', 2), notes.slice(0, 2));
+  assert.deepEqual(searchPersonalNotes(notes, 'plan', 0), []);
 });
 
 test('filterAndSortNotes composes query, status, priority, tag, sorting, and clearing without mutating input', () => {
@@ -875,4 +890,12 @@ test('filtered folder collapse state stays isolated from regular folder state an
   );
   assert.deepEqual([...committed.regular], []);
   assert.deepEqual([...committed.filteredCollapsed], []);
+
+  assert.deepEqual(
+    resolveNotesStageRoute(
+      { uri: '  NOTE://projects/roadmap  ' },
+      { workspaceAllowed: true, hasCurrentDoc: false },
+    ),
+    { kind: 'personal-uri', uri: 'NOTE://projects/roadmap' },
+  );
 });

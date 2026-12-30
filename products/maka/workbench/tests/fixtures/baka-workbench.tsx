@@ -19,6 +19,11 @@
 
 import { host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
 import { defaultBakaAppearance, type BakaAppearance } from '../../app/bakaAppearance';
+import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+} from '../../app/bakaWorkerPillsCore';
+import { composerToolbar, type BakaWorkerPillsMode } from '../../app/composerToolbar';
 import { visualState, workbenchAvatar } from '../../app/bakaAvatarState';
 import { BakaCapsule, bakaCapsuleLayout } from '../../app/BakaCapsule';
 import type { WorkspaceBrowserFleet } from '../../app/ComputerFilterPopover';
@@ -206,7 +211,7 @@ function Fixture() {
   });
   nshHost.on('many-tasks', () => {
     const extra: WorkItem[] = [];
-    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 30; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
     for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
     items = [...items, ...extra];
     notify({ sessionId: 'baka-root', items });
@@ -250,11 +255,31 @@ function Fixture() {
     notify({ sessionId: 'baka-root', items });
   });
   const remoteHost = {
+    hasMethod: async (_endpoint: string, method: string) => method !== 'watchBakaWorkItems',
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
-      if (endpoint === 'agent' && method === 'bakaOutbox') return { enabled: false };
+      if (endpoint === 'agent' && method === 'bakaOutbox') return { enabled: true };
       if (endpoint === 'agent' && method === 'observe' && input.sessionId === 'session-notes')
         throw new UiError('This conversation action is no longer current.');
       throw new Error(`Unexpected remote query ${endpoint}.${method}`);
+    },
+    async subscribe(endpoint: string, method: string) {
+      if (endpoint !== 'settings' || method !== 'watchAssistantPreferences')
+        throw new Error(`Unexpected remote subscription ${endpoint}.${method}`);
+      let finish!: (value: null) => void;
+      const closed = new Promise<null>((resolve) => {
+        finish = resolve;
+      });
+      let first = true;
+      return {
+        async next() {
+          if (!first) return closed;
+          first = false;
+          return { revision: 1, bakaAppearance: { ...defaultBakaAppearance, displayName: 'Nova' } };
+        },
+        async close() {
+          finish(null);
+        },
+      };
     },
   } as unknown as Host;
   const reply = (value: unknown) => ({
@@ -268,6 +293,7 @@ function Fixture() {
   let preferences = { revision: 1, bakaAppearance: defaultBakaAppearance };
   let pushPreferences: ((value: typeof preferences | null) => void) | undefined;
   const stubHost = {
+    hasMethod: async () => true,
     rootId: 'local',
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
       if (endpoint === 'agent' && method === 'observe' && input.sessionId === 'session-notes')
@@ -419,10 +445,12 @@ function Fixture() {
 
   const browsing = createBrowsing(stubHost);
   const ensureBakaSession = async () => 'baka-root';
+  const managerRootId = () =>
+    selectedRef()?.sessionId === 'baka-root' ? selectedRef()!.rootId : 'local';
   const workCatalog = createBakaWorkCatalog({
     roots,
     localRootId: 'local',
-    managerRootId: () => 'local',
+    managerRootId,
     computerFilter: () => null,
     ready: () => true,
     resolveHost: async (root) => (root === 'remote' ? remoteHost : stubHost),
@@ -457,7 +485,7 @@ function Fixture() {
     enabled: () => workCatalog.available() === true,
     isBakaSelected: () => selectedRef()?.rootId === 'local' && selected() === work.sessionId(),
     selected: selectedRef,
-    canNewTask: () => true,
+    canNewTask: workCatalog.canManageTasks,
     draftRootId: () => (selection() === taskDraft ? 'local' : null),
     sessionId: () => workCatalog.snapshot()?.sessionId ?? null,
     avatar: () =>
@@ -478,8 +506,11 @@ function Fixture() {
         },
       }),
     newTask: () => select(taskDraft),
+    openTarget(item) {
+      return workMember(item, undefined, (member) => work.online(member.rootId));
+    },
     openItem(item) {
-      const ref = workMember(item, undefined, (member) => work.online(member.rootId));
+      const ref = work.openTarget(item);
       if (ref) void work.openMember(ref);
       else if (!item.members.length) work.openBaka();
     },
@@ -587,6 +618,12 @@ function Fixture() {
   };
   const showCapsule = signal(false);
   nshHost.on('baka-capsule', () => showCapsule.set(true));
+  nshHost.on('worker-pills-mode', (value: unknown) => {
+    const mode = (
+      value === 'when_sidebar_closed' || value === 'always' ? value : 'off'
+    ) as BakaWorkerPillsMode;
+    composerToolbar.chooseBakaWorkerPills(mode);
+  });
   const sidebarVisible = signal(true);
   nshHost.on('sidebar-visible', (value: unknown) => sidebarVisible.set(value === true));
   nshHost.on('status-dot-scenario', () => {
@@ -737,22 +774,26 @@ function Fixture() {
                 />
               }
             >
-              <BakaCapsule
-                layout={bakaCapsuleLayout(work, 'local')}
-                selfSession={{ activity: selfActivity() }}
-                openChoiceCount={0}
-                work={work}
-                rootId="local"
-                fleet={fleet}
-                memory={() => action.set('Opened memory')}
-                restart={async () => {}}
-                chat={{
-                  empty: () => false,
-                  reading,
-                  trajectory: () => reading.set('trajectory'),
-                  backToChat: () => reading.set('chat'),
-                }}
-              />
+              <Each of={[managerRootId()]} key={(id) => id}>
+                {(root) => (
+                  <BakaCapsule
+                    layout={bakaCapsuleLayout(work, root())}
+                    selfSession={{ activity: selfActivity() }}
+                    openChoiceCount={0}
+                    work={work}
+                    rootId={root()}
+                    fleet={fleet}
+                    memory={() => action.set('Opened memory')}
+                    restart={async () => {}}
+                    chat={{
+                      empty: () => false,
+                      reading,
+                      trajectory: () => reading.set('trajectory'),
+                      backToChat: () => reading.set('chat'),
+                    }}
+                  />
+                )}
+              </Each>
             </If>
             <If when={selectedRef() && work.managed(selectedRef()!)}>
               <View testID="record">
@@ -770,7 +811,30 @@ function Fixture() {
                   }}
                 />
               </If>
-              <BakaComposerActions />
+              <BakaComposerActions
+                workerPillsVisible={() =>
+                  shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), expanded())
+                }
+                workerPills={() =>
+                  deriveBakaWorkerPills({
+                    workItems: work.items(),
+                    isOnline: work.online,
+                    resolveTarget: work.openTarget,
+                    managerEnabled: work.enabled(),
+                    localRootId: 'local',
+                  })
+                }
+                workerPillsScopeKey={() => work.managerRootId()}
+                onOpenWorkerPill={(pill, { alt }) => {
+                  if (!pill.canOpen || !pill.workItem) return;
+                  if (alt) {
+                    const beside = work.besideTarget(pill.workItem);
+                    if (beside) work.openBeside(beside);
+                    return;
+                  }
+                  work.openItem(pill.workItem);
+                }}
+              />
             </If>
             <Text>{action()}</Text>
           </View>

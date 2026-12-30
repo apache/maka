@@ -292,6 +292,7 @@ pub(super) enum CaptureError {
     ModelUnavailable,
     AuthenticationRequired,
     WorkspaceUnavailable,
+    McpTrustRequired,
     RouteChanged,
     Other(String),
 }
@@ -299,6 +300,7 @@ impl From<String> for CaptureError {
     fn from(error: String) -> Self {
         match error.as_str() {
             "agent_workspace_unavailable" => Self::WorkspaceUnavailable,
+            "agent_mcp_trust_required" => Self::McpTrustRequired,
             _ => Self::Other(error),
         }
     }
@@ -314,6 +316,7 @@ impl From<CaptureError> for String {
             CaptureError::ModelUnavailable => "agent_model_unavailable".into(),
             CaptureError::AuthenticationRequired => "agent_authentication_required".into(),
             CaptureError::WorkspaceUnavailable => "agent_workspace_unavailable".into(),
+            CaptureError::McpTrustRequired => "agent_mcp_trust_required".into(),
             CaptureError::RouteChanged => "notification_route_changed".into(),
             CaptureError::Other(error) => error,
         }
@@ -335,8 +338,7 @@ pub(super) fn finish_capture(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
-    Excluded,
-    BakaWake,
+    None,
     Queued,
     NewRun,
     Continuation,
@@ -471,26 +473,33 @@ impl Owner {
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
         let baka_memory_eligible = is_baka
-            && !matches!(pins, PinCapture::Excluded)
+            && !matches!(pins, PinCapture::None)
             && snapshot.policy.memory.enabled
             && snapshot.policy.memory.agent_read_enabled;
-        let memory_admission = if pins == PinCapture::Excluded
-            || (pins == PinCapture::BakaWake
-                && (!host_bridge || !baka_memory_eligible || session.configuration.incognito))
-        {
-            maka_agent_facts::memory::MemoryAdmission::Excluded
-        } else if baka_memory_eligible {
-            maka_agent_facts::memory::MemoryAdmission::Enabled
-        } else {
-            maka_agent_facts::memory::MemoryAdmission::Unknown
+        let memory_admission = match pins {
+            PinCapture::None => maka_agent_facts::memory::MemoryAdmission::Unknown,
+            PinCapture::Queued => maka_agent_facts::memory::MemoryAdmission::Disabled,
+            PinCapture::NewRun | PinCapture::Continuation => {
+                if baka_memory_eligible {
+                    maka_agent_facts::memory::MemoryAdmission::Enabled
+                } else {
+                    maka_agent_facts::memory::MemoryAdmission::Unknown
+                }
+            }
         };
         let automatic_memory_epoch = None;
         let core = if is_baka {
-            baka::baka_prompt(
-                language,
-                allowed_tools.as_deref().unwrap_or_default(),
-                input_modalities,
-            )
+            let exposed: Vec<String> = self
+                .select_catalog_tools(
+                    &selected_catalog.tools,
+                    Some(id),
+                    allowed_tools.as_deref(),
+                    None,
+                )
+                .definitions()
+                .map(|definition| definition.name.clone())
+                .collect();
+            baka::baka_prompt(language, &exposed, input_modalities)
         } else {
             baka::ordinary_prompt(
                 language,
@@ -594,6 +603,9 @@ impl Owner {
             return Err("agent_message_invalid".into());
         }
         let mut input = input;
+        if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+            input.delivery = Some(SendDelivery::Queue);
+        }
         input.stage_context = input
             .stage_context
             .and_then(maka_agent_facts::input::StageContextRef::normalize);
@@ -603,6 +615,9 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+                return Err("Room posts cannot deliver worker answers".into());
+            }
             if input.on_complete.is_some()
                 && parent
                     .identity
@@ -740,9 +755,11 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let has_baka_memory_history = self.has_baka_memory_history(&id).await?;
-        let is_baka = self.baka.is(&id);
-        let channel_origin = if origin.is_none() && has_baka_memory_history {
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
+        }
+        let is_baka = self.settings.baka && self.baka.is(&id);
+        let channel_origin = if origin.is_none() && is_baka {
             self.configuration
                 .channel_inbox_origin_for_operation(operation.operation)
                 .await
@@ -751,26 +768,9 @@ impl Owner {
             None
         };
         let from_channel = is_baka && channel_origin.is_some();
-        let is_non_dm_channel = channel_origin.as_ref().is_some_and(|ch| {
-            !super::channels::is_direct_message_target(
-                &ch.channel_kind,
-                &ch.conversation_id,
-                &ch.sender_id,
-                &ch.reply_target,
-            )
-        });
-        let is_room_origin = matches!(
-            origin,
-            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
-        );
-        let memory_isolated = has_baka_memory_history && (is_room_origin || is_non_dm_channel);
-        let delivery = if memory_isolated {
-            SendDelivery::Queue
-        } else if is_baka {
+        let delivery = if is_baka {
             match origin {
-                Some(MessageOrigin::Session { .. }) if self.settings.baka => {
-                    delivery.unwrap_or(SendDelivery::Queue)
-                }
+                Some(MessageOrigin::Session { .. }) => delivery.unwrap_or(SendDelivery::Queue),
                 _ => delivery.unwrap_or(SendDelivery::Steer),
             }
         } else {
@@ -829,13 +829,8 @@ impl Owner {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
         };
-        // A later Run captures its own memory projection. Rooms and non-DM group chats
-        // are hard-isolated from Baka memory even when queued.
-        let queued_eligibility = if !memory_isolated {
-            maka_agent_facts::memory::MemoryAdmission::Disabled
-        } else {
-            maka_agent_facts::memory::MemoryAdmission::Excluded
-        };
+        // A later Run captures its own memory projection at dequeue time.
+        let queued_eligibility = maka_agent_facts::memory::MemoryAdmission::Disabled;
         let mut backend = backend;
         let mut followup = active.as_ref().map(|view| {
             if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
@@ -855,9 +850,7 @@ impl Owner {
                 Followup::Queued(view.run)
             }
         });
-        let pins = if memory_isolated {
-            PinCapture::Excluded
-        } else if active.is_some() {
+        let pins = if active.is_some() {
             PinCapture::Queued
         } else {
             PinCapture::NewRun
@@ -868,11 +861,16 @@ impl Owner {
         .await
         {
             Ok(basis) => basis,
-            Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
+            Err(
+                error @ (CaptureError::ModelUnavailable
+                | CaptureError::WorkspaceUnavailable
+                | CaptureError::McpTrustRequired),
+            ) => {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: match error {
                         CaptureError::WorkspaceUnavailable => SendRejection::WorkspaceUnavailable,
+                        CaptureError::McpTrustRequired => SendRejection::McpTrustRequired,
                         _ => SendRejection::ModelUnavailable,
                     },
                     skills: None,

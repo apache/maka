@@ -21,6 +21,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { HistoryRow } from '../app/state/chat';
 import {
+  firstVisibleReplyKey,
+  outlineBodyKey,
+  outlineTurnIndex,
+} from '../app/screens/chats/readingDrag.ts';
+import {
   groupHistoryTurns,
   workerReceipt,
   detailsKey,
@@ -93,14 +98,28 @@ test('Baka publications follow the last live segment once, without moving reply 
   });
   const turns = groupHistoryTurns(
     [row('before', '1'), row('steer', '1', 'user'), row('after', '1'), imported],
-    new Map([['1', [{ key: 'baka/7/3', text: 'Published' }]]]),
+    new Map([
+      [
+        '1',
+        [
+          {
+            key: 'baka/7/3',
+            part: 'baka/3',
+            text: 'Published',
+            workerTitle: 'Build',
+            replyToMessageId: 'request-1',
+          },
+        ],
+      ],
+    ]),
   );
   assert.deepEqual(
     turns.map(({ key }) => key),
     ['before', 'steer', 'after', 'baka/7/3', 'imported'],
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
-  assert.equal(turns[3].bakaText, 'Published');
+  assert.equal(turns[3].baka?.text, 'Published');
+  assert.equal(turns[3].baka?.replyToMessageId, 'request-1');
 });
 
 test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {
@@ -129,4 +148,21 @@ See [report](${path}), ![preview](${runtime}) and [notes](${local})
   assert.equal(workerReceipt(notice)?.excerpt, 'Disconnected');
   notice.text = 'SessionRead(...)';
   assert.equal(workerReceipt(notice)?.excerpt, undefined);
+});
+
+test('a reply with two headings and a trailing citation resolves its body and turn', () => {
+  const body = row('reply', '1');
+  body.text = '# First\n\nText [link](https://example.org)\n\n## Second\n\nMore text';
+  const original = body.text;
+  const citation = row('source', '1', 'assistant', true);
+  const turns = groupHistoryTurns([body, citation]);
+  const top = firstVisibleReplyKey(turns, [0, 0]);
+  assert.equal(top, 'source');
+  assert.equal(outlineBodyKey(turns[0], top), 'reply');
+  assert.equal(outlineTurnIndex(turns, top!), 0);
+  assert.equal(outlineBodyKey(turns[0], 'another-turn'), undefined);
+  assert.equal(outlineTurnIndex(turns, 'reply'), -1);
+  assert.equal(body.text, original);
+  const multiple = groupHistoryTurns([body, row('extra', '1'), citation])[0];
+  assert.equal(outlineBodyKey(multiple, multiple.key), undefined);
 });

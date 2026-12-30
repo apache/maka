@@ -46,6 +46,7 @@ import {
   canonicalCallForTool,
   groupHasAgentMessages,
   groupLatestToolPresentation,
+  resolvedWorkKinds,
   groupThought,
   resolveActiveGroupTitle,
   shouldSuppressRedundantWorkingGroup,
@@ -95,6 +96,7 @@ import {
   activityPresentation,
   activityTitle,
   rendererTitle,
+  resolveToolPresentation,
   type ToolRendererLookup,
 } from './toolActivityPresentation';
 import { cardFamily, type ToolFamily } from './toolCards';
@@ -210,7 +212,9 @@ function liveStepRow(value: Row | undefined): boolean {
 }
 
 function stepKind(value: Row | undefined): StepKind | undefined {
-  if (value?.tool) return { kind: 'tool', presentation: value.tool.call?.presentation ?? null };
+  if (value?.tool) {
+    return { kind: 'tool', presentation: resolveToolPresentation(value.tool.call) ?? null };
+  }
   if (value?.field === 'thinking') return { kind: 'thought' };
   if (value?.role === 'user' && activityMessage(value.origin)) return { kind: 'message' };
   return undefined;
@@ -1299,45 +1303,45 @@ function ActivityLog(props: {
           }}
           style={{ height: bodyHeight(), marginLeft: platform.idiom === 'terminal' ? 0 : -8 }}
         >
-          {(id) => (
-            <Each of={[id()]} key={(key: string) => key}>
-              {(ownedId) => {
-                const first = props.row(ownedId());
-                if (!first) return <View />;
-                const rowId = ownedId();
-                let ownRow: ViewRef | undefined;
-                cleanup(() => {
-                  if (state.rowNodes.get(rowId) === ownRow) state.rowNodes.delete(rowId);
-                });
-                return (
+          {(ownedId) => {
+            const currentRow = () => props.row(ownedId());
+            const ownRow = signal<ViewRef | null>(null);
+            effect(() => {
+              const node = ownRow();
+              const rowId = ownedId();
+              if (!node) return;
+              state.rowNodes.set(rowId, node);
+              cleanup(() => {
+                if (state.rowNodes.get(rowId) === node) state.rowNodes.delete(rowId);
+              });
+            });
+            return (
+              <If when={currentRow()} else={<View />}>
+                {(row) => (
                   <View
                     ref={(node) => {
-                      ownRow = node;
-                      state.rowNodes.set(rowId, node);
+                      ownRow.set(node);
                     }}
                     style={{
                       paddingBottom: props.group().rowIds.at(-1) === ownedId() ? 0 : memberGap,
                     }}
                     onLayout={({ bounds: frame }) => {
-                      if (
-                        !alive ||
-                        lease !== state.lease ||
-                        !props.group().rowIds.includes(ownedId())
-                      )
+                      const rowId = ownedId();
+                      if (!alive || lease !== state.lease || !props.group().rowIds.includes(rowId))
                         return;
                       const width = props.viewport().width;
-                      const old = state.measured.get(ownedId());
+                      const old = state.measured.get(rowId);
                       if (
                         frame.size.height > 0 &&
                         (!old || old.width !== width || old.height !== frame.size.height)
                       ) {
-                        state.measured.set(ownedId(), { width, height: frame.size.height });
+                        state.measured.set(rowId, { width, height: frame.size.height });
                         measurements.set(measurements() + 1);
                       }
                     }}
                   >
                     <MessageRow
-                      item={() => props.row(ownedId()) ?? first}
+                      item={row}
                       ownerKey={ownedId}
                       viewState={props.rowState(ownedId())}
                       toolMaxHeight={bodyMaxHeight}
@@ -1365,10 +1369,10 @@ function ActivityLog(props: {
                       userScroll={props.userScroll}
                     />
                   </View>
-                );
-              }}
-            </Each>
-          )}
+                )}
+              </If>
+            );
+          }}
         </List>
         <If when={fadeTop()}>
           <ActivityEdgeFade />
@@ -1622,11 +1626,20 @@ export function TurnPanel(props: TurnPanelProps) {
       (desktop && props.liveTools().length > 0),
   );
   const recommendationOpen = signal(false);
+  const groupKey = computed(() => props.group().key);
+  let lastGroupKey = untracked(groupKey);
   let hadSteps = untracked(hasSteps);
   effect(() => {
+    const nextGroupKey = groupKey();
     const nowHasSteps = hasSteps();
+    if (nextGroupKey !== lastGroupKey) {
+      lastGroupKey = nextGroupKey;
+      hadSteps = nowHasSteps;
+      untracked(() => recommendationOpen.set(false));
+      return;
+    }
     if (!hadSteps && nowHasSteps && props.state.open() && props.group().recommendations) {
-      recommendationOpen.set(true);
+      untracked(() => recommendationOpen.set(true));
     }
     hadSteps = nowHasSteps;
   });
@@ -1691,7 +1704,9 @@ export function TurnPanel(props: TurnPanelProps) {
               </If>
             </If>
             <If when={props.group().rowIds.length > 0}>
-              <ActivityLog {...props} />
+              <Each of={[props.group().key]} key={(groupKey) => groupKey}>
+                {() => <ActivityLog {...props} />}
+              </Each>
             </If>
             <If when={desktop}>
               <Each of={props.liveTools()} key={(tool: ToolActivity) => tool.toolUseId}>
@@ -1742,7 +1757,7 @@ function activityVerbs(
   const work = groupWork(group, row);
   const ids = work ? group.rowIds.filter((id) => liveStepRow(row(id))) : group.rowIds;
   const kinds = [
-    ...(work?.kinds ?? []),
+    ...resolvedWorkKinds(work),
     ...ids.flatMap((id) => {
       const kind = stepKind(row(id));
       return kind ? [kind] : [];

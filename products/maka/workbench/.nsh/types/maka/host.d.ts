@@ -495,12 +495,14 @@ export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element)
 
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
+  initialScrollY?: number;
   linkColor: string;
   accessibilityLabel: string;
   styles: RichEditorStyles;
   previewStyles?: TextViewStyles;
   renderDiagram?: (value: string) => JSX.Element;
   onChange?: (event: { value: string }) => void;
+  onScroll?: (event: { y: number }) => void;
   onSave?: () => void;
   onFind?: () => void;
 }
@@ -687,6 +689,7 @@ export declare class ApplicationHost {
   refresh(): Promise<void>;
   /** Whether this Host published the service in its captured catalogue. */
   hasService(endpoint: string): Promise<boolean>;
+  hasMethod(endpoint: string, method: string): Promise<boolean>;
   /** Bind declared UI services locally; the first service call captures its child Host session from the latest observed deployment source. */
   bindUi(source: unknown, instance: unknown, definitionBasis: string): UiScope;
   /** Confirm one generic service operation, retaining its original receipt. */
@@ -789,6 +792,8 @@ export declare class MessageDictation {
   private constructor();
   start(connection?: unknown | null, quickLauncher?: boolean | null): Promise<boolean>;
   level(): Promise<number>;
+  /** Pull the next ordered streaming dictation event (`session_started`, `speech_started`, `partial`, `vad_endpoint`, `endpoint`, `final`, `cancelled`, `failed`), or `null` when this session is non-streaming (cloud batch fallback) or the stream has closed. */
+  nextEvent(): Promise<unknown | null>;
   cancel(): void;
   finish(): Promise<string>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */

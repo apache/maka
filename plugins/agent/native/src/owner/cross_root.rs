@@ -30,6 +30,7 @@ use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_api::contract::cross_root::{
     Action, CompletionDestination, CompletionStatus, CrossRootAttachment, DELIVER, DeliveryRequest,
     ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput, WorkBinding, WorkSnapshot, WorkUpdate,
+    WorkerAnswer, WorkerDelivery, WorkerOutcome,
 };
 use maka_agent_facts::{
     artifact::{
@@ -71,6 +72,7 @@ use uuid::Uuid;
 /// stay within the native streaming window without inventing an arbitrary smaller cap.
 const CROSS_ROOT_ATTACHMENT_BUDGET: u64 = 64 * 1024 * 1024;
 pub(super) const CROSS_ROOT_ATTACHMENT_SLOT: &str = "attachments";
+const MAX_WORKER_ANSWERS: usize = 4;
 
 pub(super) fn validate_id(id: &str) -> Result<(), String> {
     entity_id(id).map_err(|_| format!("Invalid Root or Session ID '{id}'"))
@@ -310,16 +312,37 @@ impl Owner {
                 .await?;
             manifests = sourced.into_iter().map(|(_, manifest)| manifest).collect();
         }
-        if !matches!(input.on_complete, Some(SessionNotifyMode::None))
+        let member = WorkMemberRef {
+            root_id: target.clone(),
+            session_id: input.session_id.clone(),
+        };
+        let mut worker_delivery = None;
+        if matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser)) {
+            let caller = scope
+                .identity
+                .agent()
+                .ok_or("agent_completion_requires_agent_caller")?;
+            let grant = self
+                .worker_delivery_target(caller, &member.qualified_id())
+                .await?;
+            let binding_id = grant.remote_binding.ok_or("baka_remote_watch_missing")?;
+            self.return_route(caller).await?;
+            if self
+                .supports_worker_delivery(&member, &caller.session_id, request.operation)
+                .await?
+            {
+                worker_delivery = Some(WorkerDelivery {
+                    binding_id,
+                    authorization: grant.authorization()?,
+                });
+            } else {
+                // Older peers still publish ordinary managed work updates.
+                input.on_complete = Some(SessionNotifyMode::None);
+            }
+        } else if !matches!(input.on_complete, Some(SessionNotifyMode::None))
             && let Some(caller) = scope.identity.agent()
             && self
-                .manages_remote_worker(
-                    &caller.session_id,
-                    &WorkMemberRef {
-                        root_id: target.clone(),
-                        session_id: input.session_id.clone(),
-                    },
-                )
+                .manages_remote_worker(&caller.session_id, &member)
                 .await?
         {
             input.on_complete = Some(SessionNotifyMode::None);
@@ -332,6 +355,7 @@ impl Owner {
             target_root: target,
             hop_count: self.outgoing_hop(scope).await?,
             action: Action::Send {
+                worker_delivery,
                 input: Box::new(input),
                 caller: scope.identity.agent().cloned(),
                 attachments: manifests,
@@ -799,6 +823,7 @@ impl Owner {
                 session_id,
                 event_id,
             } => resource::read_tool_result(
+                &resource::ArchiveStreams::default(),
                 self.root_writer()?,
                 self.run_owner(),
                 session_id,
@@ -906,22 +931,13 @@ impl Owner {
                 self.receive_work_binding(inbox, manager_session_id, worker_session_id, binding)
                     .await
             }
-            Action::CheckWorkArchive {
-                worker_session_id,
-                archive_id,
-            } => {
-                validate_id(&worker_session_id)?;
-                let current = self
-                    .archive_intent_current(&inbox.source_root, &worker_session_id, archive_id)
-                    .await?;
-                Ok(NativeMutation::Returned(Value::Bool(current)))
-            }
             Action::WorkUpdate { update } => {
                 validate_id(&update.manager_session_id)?;
                 validate_id(&update.snapshot.member.session_id)?;
                 if update.snapshot.member.root_id != inbox.source_root
                     || update.binding_id.is_nil()
                     || update.version == 0
+                    || update.answers.len() > MAX_WORKER_ANSWERS
                     || !self.owns(&update.manager_session_id)
                 {
                     return Err("cross_root_invalid_work_update".into());
@@ -994,6 +1010,7 @@ impl Owner {
                     | RoomAuthor::GuestAgent { .. } => {
                         return Err("cross_root_invalid_room_author".into());
                     }
+                    RoomAuthor::Scheduled => RoomAuthor::Scheduled,
                 };
                 if self
                     .rooms()?
@@ -1061,11 +1078,17 @@ impl Owner {
                 .await
             }
             Action::Send {
+                worker_delivery,
                 input,
                 caller,
                 attachments,
             } => {
                 validate_id(&input.session_id)?;
+                if worker_delivery.is_some()
+                    != matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser))
+                {
+                    return Err("cross_root_invalid_worker_delivery".into());
+                }
                 if input.root_id.is_some() {
                     return Err("A delivered SessionSend must name a Session on this Root".into());
                 }
@@ -1094,6 +1117,9 @@ impl Owner {
                     .await
                     .map_err(|e| e.to_string())?;
                 if is_room {
+                    if worker_delivery.is_some() {
+                        return Err("Room posts cannot deliver worker answers".into());
+                    }
                     let author = match caller {
                         Some(caller) => RoomAuthor::Remote {
                             root_id: inbox.source_root.clone(),
@@ -1125,13 +1151,42 @@ impl Owner {
                             _ => unreachable!("Room post computes its receipt"),
                         });
                 }
-                let destination = caller.as_ref().and_then(|caller| {
-                    (!matches!(input.on_complete, Some(SessionNotifyMode::None))).then(|| {
-                        CompletionDestination::Session {
-                            session_id: caller.session_id.clone(),
-                        }
+                let completion = if let Some(delivery) = worker_delivery {
+                    let source = caller
+                        .as_ref()
+                        .filter(|c| !c.is_automation())
+                        .ok_or("cross_root_invalid_worker_delivery")?;
+                    if !matches!(input.delivery, Some(SendDelivery::Queue))
+                        || delivery.binding_id.is_nil()
+                        || self
+                            .scoped_session(scope, &input.session_id)
+                            .await?
+                            .configuration
+                            .incognito
+                    {
+                        return Err("cross_root_invalid_worker_delivery".into());
+                    }
+                    Some(SendCompletion::Worker(
+                        maka_agent_state::cross_root::WorkTarget {
+                            owner: self.run_owner(),
+                            session: input.session_id.clone(),
+                            root: inbox.source_root.clone(),
+                            manager: source.session_id.clone(),
+                            binding_id: delivery.binding_id,
+                        },
+                    ))
+                } else {
+                    caller.as_ref().and_then(|caller| {
+                        (!matches!(input.on_complete, Some(SessionNotifyMode::None))).then(|| {
+                            SendCompletion::Watch {
+                                destination: CompletionDestination::Session {
+                                    session_id: caller.session_id.clone(),
+                                },
+                                hop_count: hop,
+                            }
+                        })
                     })
-                });
+                };
                 let origin = MessageOrigin::CrossRoot {
                     root_id: inbox.source_root.clone(),
                     session_id: caller.map(|caller| caller.session_id),
@@ -1140,10 +1195,7 @@ impl Owner {
                 self.admit_root_send(
                     to_send(*input),
                     Some(origin),
-                    destination.map(|destination| SendCompletion::Watch {
-                        destination,
-                        hop_count: hop,
-                    }),
+                    completion,
                     prepared_attachments,
                     false,
                     inbox,
@@ -1370,7 +1422,13 @@ impl Owner {
                 mut value,
                 statement,
             } => {
+                let mut worker_delivery = None;
                 let (watch, original) = match completion {
+                    Some(SendCompletion::Worker(target)) => {
+                        value.completion = Some(CompletionRegistration::Registered);
+                        worker_delivery = Some(target);
+                        (None, None)
+                    }
                     Some(SendCompletion::Watch {
                         destination,
                         hop_count,
@@ -1401,6 +1459,7 @@ impl Owner {
                             statement,
                             uploads,
                             room_wake,
+                            worker_delivery,
                             watch,
                             original,
                         })
@@ -1612,7 +1671,7 @@ impl Owner {
         });
     }
 
-    pub(super) async fn dispatch_outbox_entry(
+    async fn dispatch_outbox_entry(
         &self,
         router: &dyn maka_host_runtime::application::RootRouter,
         writer: DataWriter,
@@ -1635,38 +1694,22 @@ impl Owner {
         } else {
             None
         };
-        let archive = action == Some("work_binding")
-            && entry.request["operation"]["action"]["binding"]["kind"] == "archive";
         let attachments = if action == Some("wake") {
             self.wake_outbox_attachments(&entry.request).await
         } else {
             Attachments::new()
         };
-        let call = if archive
-            && !self
-                .archive_intent_current(
-                    &target_root,
-                    entry.request["operation"]["action"]["workerSessionId"]
-                        .as_str()
-                        .ok_or("cross_root_invalid_worker")?,
-                    Uuid::parse_str(&entry.op_id).map_err(|e| e.to_string())?,
-                )
-                .await?
-        {
-            Ok(Value::Null)
-        } else {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return Ok((target_root, false)),
-                result = router.call(
-                    &target_root,
-                    ENDPOINT,
-                    DELIVER,
-                    entry.request,
-                    attachments,
-                    Some(Uuid::new_v4()),
-                ) => result,
-            }
+        let call = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok((target_root, false)),
+            result = router.call(
+                &target_root,
+                ENDPOINT,
+                DELIVER,
+                entry.request,
+                attachments,
+                Some(Uuid::new_v4()),
+            ) => result,
         };
         let dispatch = match call {
             Ok(value) => match next_update {
@@ -1677,7 +1720,7 @@ impl Owner {
                 Some(next) => Dispatch::WorkDelivered { next },
                 None => Dispatch::Settled(value),
             },
-            Err(RootCallError::Rejected(error)) if next_update.is_none() && !archive => {
+            Err(RootCallError::Rejected(error)) if next_update.is_none() => {
                 Dispatch::Settled(serde_json::json!({ "error": error }))
             }
             Err(RootCallError::Unavailable(error) | RootCallError::Rejected(error)) => {
@@ -1980,6 +2023,7 @@ fn to_send(input: SessionSendInput) -> Send {
 }
 
 enum SendCompletion {
+    Worker(maka_agent_state::cross_root::WorkTarget),
     Watch {
         destination: CompletionDestination,
         hop_count: u8,
@@ -2062,6 +2106,7 @@ struct RootSend {
     statement: Box<PreparedAgentSend>,
     uploads: Vec<PreparedUpload>,
     room_wake: bool,
+    worker_delivery: Option<maka_agent_state::cross_root::WorkTarget>,
     watch: Option<Watch>,
     original: Option<OriginalDirectDispatch>,
 }
@@ -2100,6 +2145,9 @@ impl Statement for RootSend {
                 notification: executed.notification,
             }
         };
+        if let Some(target) = &self.worker_delivery {
+            target.watch_answer(db, self.inbox.op_id, &self.value.message_id)?;
+        }
         if let Some(watch) = &self.watch {
             watch.insert(db, &self.owner)?;
         }
@@ -2119,6 +2167,7 @@ impl Statement for RootSend {
     fn isolated_rejection(error: &StoreError) -> bool {
         Inbox::is_conflict(error)
             || OriginalDirectDispatch::is_missing(error)
+            || maka_agent_state::cross_root::WorkTarget::is_rejection(error)
             || PreparedAgentSend::isolated_rejection(error)
     }
 }

@@ -90,6 +90,7 @@ import {
   computeFloatingSideCardWidth,
   createSideCardDragController,
   DEFAULT_SIDEBAR_WIDTH,
+  edgeGive,
   MOBILE_BREAKPOINT,
   PREVIEW_MIN,
   SIDE_CARD_EDGE_INSET,
@@ -902,6 +903,18 @@ export function Workbench(props: {
   const menuSettled = signal(previous === 'menu');
   // NSH reports onResize only on release. Its child gets the live frame throughout the drag.
   const navigationWidth = signal<number | null>(null);
+  // Past its limit the edge still follows the hand a little, and springs back when let go.
+  const give = signal(0);
+  let navigationFrame: ViewRef | undefined;
+  const pullEdge = (by: number) => {
+    if (motionless()) return;
+    if (by === 0) {
+      const settle = { type: 'spring', ...motion.toss } as const;
+      pageFrame?.animateLayout(settle);
+      navigationFrame?.animateLayout(settle);
+    }
+    give.set(edgeGive(by));
+  };
   const presentation = signal(previous);
   const floating = () => presentation() === 'peek';
   const opacity = createAnimatedValue(previous === 'closed' ? 0 : 1);
@@ -996,7 +1009,7 @@ export function Workbench(props: {
             ? motion.overlayExit
             : dockDuration / 2;
     void opacity.timing(opening ? 1 : 0, { duration, easing: curve }).then(({ finished }) => {
-      if (finished && !opening) presentation.set('closed');
+      if (finished && !opening && mode() === 'closed') presentation.set('closed');
     });
   });
   const sidebarPanel = () => (
@@ -1006,6 +1019,7 @@ export function Workbench(props: {
       minSize={sidebarMin()}
       maxSize={Math.max(sidebarMin(), layout().maxSidebar)}
       onResize={({ size }) => props.setSidebarWidth(size)}
+      onOverdrag={({ by }) => pullEdge(by)}
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
       {terminal ? (
@@ -1040,7 +1054,7 @@ export function Workbench(props: {
             direction: contentDirection(),
             margin: inset(),
             marginTop: panelTopInset(),
-            marginStart: browser() ? 0 : inset(),
+            marginStart: browser() ? give() : inset(),
           }}
         >
           <ResizablePanelGroup
@@ -1118,6 +1132,9 @@ export function Workbench(props: {
       </If>
       <If when={presentation() !== 'closed'}>
         <View
+          ref={(node) => {
+            navigationFrame = node;
+          }}
           web={{ element: 'nav' }}
           role="navigation"
           accessibilityLabel={props.navigationLabel ?? tr('Conversations')}
@@ -1146,7 +1163,7 @@ export function Workbench(props: {
             start: isRtlLayout() ? insets().right : insets().left,
             width: isCompactViewport()
               ? usableWidth()
-              : (navigationWidth() ?? layout().navigationWidth),
+              : (navigationWidth() ?? layout().navigationWidth) + give(),
             overflow: 'hidden',
             pointerEvents: mode() === 'closed' ? 'none' : 'auto',
           }}

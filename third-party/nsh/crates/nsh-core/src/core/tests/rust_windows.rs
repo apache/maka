@@ -43,6 +43,37 @@ fn Windows() -> impl IntoElement {
 }
 
 #[test]
+fn window_background_follows_theme_changes_on_embedded_and_detached_roots() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Windows>());
+    let batch = c.commit().unwrap();
+    let inspector = window_commands(&batch)[0].0;
+    for id in [ROOT_ID, inspector] {
+        for color in [Some(Color(0x0b0e_14ff)), Some(Color(0xf0f2_f5ff)), None] {
+            c.apply(Op::Command {
+                id,
+                command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        background_color: Some(color),
+                        ..Default::default()
+                    },
+                )))),
+            })
+            .unwrap();
+            let batch = c.commit().unwrap();
+            assert_eq!(
+                view_style_of(&batch, id).unwrap().background_color,
+                color.unwrap_or(Color::TRANSPARENT)
+            );
+        }
+    }
+}
+
+#[test]
 fn a_window_shown_in_a_commit_gets_its_attributes_first() {
     let mut c = core();
     c.set_environment(crate::element::Environment {

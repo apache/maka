@@ -2129,7 +2129,7 @@ impl AppView {
         let control = self.surface.control();
         let drag = crate::input::BarDrag::press(&bars, mouse, &mut self.tree)?;
         if let Some(control) = control.as_ref() {
-            crate::keyboard::scroll_intent(&self.tree, drag.node, "scroll", control);
+            crate::keyboard::scroll_intent(&self.tree, drag.node, "scroll", None, control);
         }
         self.pointer.cancel(&mut self.tree, control.as_ref());
         self.selection.clear();

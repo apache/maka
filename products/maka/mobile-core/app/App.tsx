@@ -65,7 +65,7 @@ import {
 import { formatCount, tr } from './locale';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
-import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
+import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
@@ -82,6 +82,7 @@ import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
 import { NotesScreen } from './screens/NotesScreen';
+import { AutomationsScreen, type AutomationScope } from './screens/AutomationsScreen';
 import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
@@ -196,6 +197,7 @@ type OnboardingRoute =
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'baka'; rootId?: string }
   | InboxRoute
   | { name: 'list' }
@@ -216,6 +218,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -898,7 +901,7 @@ function MainTabShell() {
     isPairingModalOpen() ||
     codeBlockOpen() ||
     currentDeepLink()?.target === 'session';
-  let visibleRows: (() => Iterable<ScopedSession>) | undefined;
+  const catalogRows = signal<ChatListRows>();
   const openFromCatalog = (item: ScopedSession) =>
     openConversation(item.rootId, item.session.id, item.hostName, item, { fromCatalogRoot: true });
   const newChatSheet = () => (
@@ -924,6 +927,41 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'automations') {
+      const active = () =>
+        activeTab() === tab &&
+        nav.routes().at(-1) === route &&
+        !chatsCovered() &&
+        !currentDeepLink();
+      const openRoom = async (sessionId: string) => {
+        const { rootId } = route.scope;
+        const generation = activeHostInfo(rootId)?.generation;
+        if (!active() || generation === undefined) return;
+        const request = ++openRequest;
+        const current = () =>
+          request === openRequest && active() && activeHostInfo(rootId)?.generation === generation;
+        try {
+          const item = await observeSession(
+            rootId,
+            sessionId,
+            hostById(rootId)?.hostName ?? rootId,
+          );
+          if (!current()) return;
+          if (item.session.kind !== 'room') return showToast(tr('Unavailable'));
+          nav.push({ name: 'chat', item });
+        } catch (cause) {
+          if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+        }
+      };
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={openRoom}
+          onBack={() => nav.pop()}
+        />
+      );
+    }
     if (route.name === 'baka')
       return (
         <BakaHome
@@ -937,6 +975,7 @@ function MainTabShell() {
           chats={() => openRootLink('chats')}
           settings={() => handleTabChange(2)}
           choose={switchComputer}
+          onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
         />
@@ -1042,6 +1081,15 @@ function MainTabShell() {
       return (
         <ChatScreen
           covered={chatsCovered()}
+          onOpenAutomations={(scope) =>
+            nav.push({
+              name: 'automations',
+              scope:
+                scope.sessionId && !scope.room
+                  ? { ...scope, executor: route.item.session.backend?.kind === 'executor' }
+                  : scope,
+            })
+          }
           onNewChat={compose}
           onShowChats={() => openRootLink('chats')}
           bakaHome={
@@ -1050,8 +1098,9 @@ function MainTabShell() {
               : undefined
           }
           onStepChat={(step) => {
-            if (!visibleRows) return;
-            const next = adjacentChat(visibleRows(), route.item.key, step);
+            const rows = catalogRows();
+            if (!rows) return;
+            const next = adjacentChat(rows.visible(), route.item.key, step);
             if (next) openFromCatalog(next);
           }}
           item={route.item}
@@ -1179,9 +1228,9 @@ function MainTabShell() {
         covered={chatsCovered()}
         onNewChat={compose}
         registerRows={(rows) => {
-          visibleRows = rows;
+          catalogRows.set(rows);
           return () => {
-            if (visibleRows === rows) visibleRows = undefined;
+            if (untracked(catalogRows) === rows) catalogRows.set(undefined);
           };
         }}
         onOpenJoinedRoom={(room, computer, generation) => {
@@ -1264,6 +1313,22 @@ function MainTabShell() {
         />
       );
 
+    const active = () =>
+      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={(sessionId) => {
+            const { rootId } = route.scope;
+            openConversation(rootId, sessionId, hostById(rootId)?.hostName ?? rootId, undefined, {
+              stillSelected: active,
+            });
+          }}
+          onBack={() => settingsNav.pop()}
+        />
+      );
     if (route.name === 'notes')
       return (
         <NotesScreen
@@ -1277,6 +1342,9 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
+          onOpenAutomations={(rootId) =>
+            settingsNav.push({ name: 'automations', scope: { rootId } })
+          }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
             settingsNav.push({
@@ -1289,8 +1357,6 @@ function MainTabShell() {
         />
       );
     }
-    const active = () =>
-      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     const back = () => settingsNav.pop();
     if (route.name === 'providers') {
       return (
@@ -1540,13 +1606,17 @@ function MainTabShell() {
 
   if (nativeTabs) {
     const placement = signal<TabAccessoryPlacement>('none');
-    const accessoryVisible = computed(
-      () =>
-        activeTab() !== homeTab &&
-        runningChats().length > 0 &&
-        !keyboardFrame().height &&
-        !isPairingModalOpen(),
-    );
+    const accessoryVisible = computed(() => {
+      if (activeTab() === homeTab || keyboardFrame().height || isPairingModalOpen()) return false;
+      const running = runningChats();
+      if (
+        activeTab() === chatsTab &&
+        running.length === 1 &&
+        catalogRows()?.hasRunning(running[0].key)
+      )
+        return false;
+      return running.length > 0;
+    });
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
         runningOpen.set(false);
@@ -1572,7 +1642,7 @@ function MainTabShell() {
           items={tabItems()}
           selectedIndex={activeTab()}
           tabBarHidden={selectingChats() || activeTab() === homeTab}
-          minimizeBehavior="onScrollDown"
+          minimizeBehavior="never"
           onChange={({ index }) => handleTabChange(index)}
           onReselect={({ index }) => handleTabChange(index)}
           accessory={

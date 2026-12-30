@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   keymap,
+  openUrl,
   platform,
   Scroll,
   signal,
@@ -30,6 +31,7 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import type { RichEditorRef } from 'nsh/base';
 import {
   command,
   createRichEditor,
@@ -60,6 +62,7 @@ import {
   dropdownMotionProps,
   floatingStyle,
   fontWeights,
+  isDark,
   lineWidth,
   radius,
   stateLayer,
@@ -77,7 +80,28 @@ import {
   shiftHunksAfterRevert,
   type NoteDiffHunk,
 } from './noteDiff';
-import { renderNotesBubbleMenu } from './NotesBubbleMenu';
+import {
+  renderNotesBubbleMenu,
+  type ActiveCaretLink,
+  type WikiSuggestionItem,
+} from './NotesBubbleMenu';
+import {
+  buildWikiSuggestionInsertText,
+  computeCollectionBacklinks,
+  createNoteLinkIndex,
+  extractNoteLinks,
+  findExternalLinkInSpans,
+  findInlineNoteLinkAtPos,
+  mergeHostAndLocalBacklinks,
+  noteLinkDecorationSignature,
+  planCreateNoteFromLinkTarget,
+  resolveNoteLinkWithIndex,
+  resolvePersonalUriTarget,
+  scanDocLinks,
+  stableLinkChipKey,
+  type ExternalLinkSpan,
+  type InlineNoteLinkSpan,
+} from './noteLinks';
 import { NotesOutlinePanel } from './NotesOutlinePanel';
 import { NotesReviewBar } from './NotesReviewBar';
 import {
@@ -86,7 +110,6 @@ import {
   extractDocumentTitle,
   extractFrontmatterStatus,
   extractOutline,
-  extractWikiLinks,
   findTextRangesInDoc,
   formatTimestamp,
   hydrateLiveBlocks,
@@ -115,6 +138,10 @@ import {
   currentDaySnapshot,
   useLocalDayClock,
 } from '../../../../products/maka/workbench/app/localDayClock';
+import {
+  readingPlace,
+  type ReadingPlace,
+} from '../../../../products/maka/workbench/app/readingPlace';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
@@ -131,11 +158,13 @@ import {
   NotesDocList,
   NotesFullscreenSidebar,
   type NotesDocListProps,
+  type OutgoingLinkItem,
   type TreeEdit,
 } from './NotesSidebar';
 import { NotesTasksView } from './NotesTasksView';
 import {
   createNotesDocSession,
+  docKeyOf,
   renamedNoteId,
   type LoadedDoc,
   type NotesSessionSnapshot,
@@ -144,7 +173,6 @@ import {
 import {
   formatNoteUri,
   listWorkspaceMarkdownFiles,
-  parseNoteUri,
   updateWorkspaceMarkdownCacheEntry,
   upsertWorkspaceMarkdownEntry,
   VIDEO_ASSET_EXT_RE,
@@ -191,6 +219,29 @@ export function NotesStageView(props: {
     loading: false,
     openError: null,
   });
+  // A note opens where it was last read, also after its tab was left.
+  let editorView: RichEditorRef | undefined;
+  let place: ReadingPlace | null = null;
+  let returning: { x: number; y: number } | undefined;
+  const shownNote = computed(() => {
+    const target = sessionState().doc?.target;
+    return target ? docKeyOf(target) : null;
+  });
+  effect(() => {
+    const note = shownNote();
+    place = note === null ? null : readingPlace(store, note);
+    returning = place?.start();
+  });
+  // The first frames lay out only a part of the note, too short to scroll that far.
+  const returnTo = async (to: { x: number; y: number }) => {
+    for (let frame = 0; frame < 20 && alive && returning === to; frame++) {
+      editorView?.setScrollOffset(to);
+      await new Promise(requestAnimationFrame);
+      const at = await editorView?.scrollOffset();
+      if (at && Math.abs(at.y - to.y) < 1) break;
+    }
+    if (returning === to) returning = undefined;
+  };
   const docMode = computed<'personal' | 'workspace'>(() =>
     sessionState().doc?.target.kind === 'workspace' ? 'workspace' : 'personal',
   );
@@ -270,6 +321,18 @@ export function NotesStageView(props: {
   const slashIndex = signal(0);
   const wikiQuery = signal<string | null>(null);
   const wikiIndex = signal(0);
+  const inlineNoteLinks = signal<readonly InlineNoteLinkSpan[]>([]);
+  const externalLinksInDoc = signal<readonly ExternalLinkSpan[]>([]);
+  const activeCaretLink = signal<ActiveCaretLink | null>(null);
+  const hostBacklinkIds = signal<readonly string[] | null>(null);
+  const expandedAmbiguousKey = signal<string | null>(null);
+  const pendingUriDisambiguation = signal<{
+    target: string;
+    candidates: readonly CollectionDocSummary[];
+  } | null>(null);
+  let lastLinkDecoSignature = '';
+  let backlinksReqSeq = 0;
+  let lastBacklinksTargetId: string | null = null;
 
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
@@ -342,49 +405,101 @@ export function NotesStageView(props: {
   });
 
   const collectionItems = computed<readonly CollectionDocSummary[]>(() => {
-    const personal: CollectionDocSummary[] = store.notes().map((note) => ({
-      key: `note:${note.id}`,
-      scope: 'personal',
-      title: note.title,
-      subtitle: tr('Personal note'),
-      links: note.links,
-      personalId: note.id,
-    }));
+    const personal: CollectionDocSummary[] = store.notes().map((note) => {
+      const slash = note.id.lastIndexOf('/');
+      return {
+        key: `note:${note.id}`,
+        scope: 'personal',
+        title: note.title,
+        subtitle: slash > 0 ? note.id.slice(0, slash) : tr('Personal note'),
+        links: note.links,
+        ...(note.linkRefs !== undefined ? { linkRefs: note.linkRefs } : {}),
+        personalId: note.id,
+      };
+    });
     const ws: CollectionDocSummary[] = workspaceDocs().map((file) => ({
       key: `ws:${file.label}`,
       scope: 'workspace',
       title: file.title,
       subtitle: file.label,
       links: file.links,
+      linkRefs: file.linkRefs,
       workspacePath: file.path,
       workspaceLabel: file.label,
     }));
     return [...ws, ...personal];
   });
 
-  const currentOutgoingLinks = computed<readonly string[]>(() => {
+  const noteLinkIndex = computed(() => createNoteLinkIndex(collectionItems()));
+
+  const backlinksVisible = computed(
+    () => stageProps.active() && (linksPopoverOpen() || (stageProps.fullscreen() && sidebarOpen())),
+  );
+
+  const currentOutgoingLinks = computed<readonly OutgoingLinkItem[]>(() => {
     editorTick();
-    return extractWikiLinks(diskText());
+    const index = noteLinkIndex();
+    const extracted = extractNoteLinks(diskText());
+    const out: OutgoingLinkItem[] = [];
+    const seen = new Set<string>();
+    for (const link of extracted) {
+      const dedupKey = `${link.syntax}:${link.target.toLowerCase()}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const resolution = resolveNoteLinkWithIndex(index, link.target, link.syntax);
+      if (resolution.kind === 'resolved') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: resolution.item.title,
+          subtitle: resolution.item.personalId ?? resolution.item.subtitle,
+          status: 'resolved',
+          resolvedItem: resolution.item,
+        });
+      } else if (resolution.kind === 'ambiguous') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: tr('{count} matches', { count: resolution.candidates.length }),
+          status: 'ambiguous',
+          candidates: resolution.candidates,
+        });
+      } else {
+        const linkKind = link.syntax === 'note_uri' ? 'note-uri' : 'wikilink';
+        const canCreate = planCreateNoteFromLinkTarget(link.target, undefined, linkKind) !== null;
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: canCreate ? tr('Create note') : undefined,
+          status: 'missing',
+          canCreate,
+        });
+      }
+    }
+    return out;
   });
 
   const currentBacklinks = computed<readonly CollectionDocSummary[]>(() => {
-    const title = currentTitle().trim().toLowerCase();
-    const wsLabel = workspaceTarget()?.title?.trim().toLowerCase();
-    const wsStem = wsLabel
-      ?.replace(/\.(md|markdown|mdx)$/i, '')
-      .split('/')
-      .at(-1);
-    if (!title) return [];
-    return collectionItems().filter((item) => {
-      if (docMode() === 'personal' && item.personalId === activePersonalId()) return false;
-      if (docMode() === 'workspace' && item.workspaceLabel === workspaceTarget()?.title) {
-        return false;
-      }
-      return item.links.some((link) => {
-        const l = link.toLowerCase();
-        return l === title || (wsLabel && l === wsLabel) || (wsStem && l === wsStem);
-      });
-    });
+    const items = collectionItems();
+    const index = noteLinkIndex();
+    const mode = docMode();
+    const hostIds = mode === 'personal' ? hostBacklinkIds() : null;
+    const local = computeCollectionBacklinks(
+      {
+        scope: mode,
+        personalId: mode === 'personal' ? activePersonalId() : null,
+        title: currentTitle().trim(),
+        workspaceLabel: mode === 'workspace' ? (workspaceTarget()?.title ?? null) : null,
+      },
+      items,
+      {
+        scopeFilter: hostIds !== null ? 'workspace' : 'all',
+        index,
+      },
+    );
+    return mergeHostAndLocalBacklinks(hostIds, local, items, index);
   });
 
   const filteredSlashItems = computed(() => {
@@ -400,20 +515,31 @@ export function NotesStageView(props: {
     );
   });
 
-  const filteredWikiItems = computed<
-    readonly { title: string; subtitle: string; isNew?: boolean }[]
-  >(() => {
+  const filteredWikiItems = computed<readonly WikiSuggestionItem[]>(() => {
     const raw = (wikiQuery() ?? '').trim();
     const q = raw.toLowerCase();
-    const matches = collectionItems()
+    const matches: WikiSuggestionItem[] = collectionItems()
       .filter(
         (item) =>
-          !q || item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q),
+          !q ||
+          item.title.toLowerCase().includes(q) ||
+          item.subtitle.toLowerCase().includes(q) ||
+          (item.personalId?.toLowerCase().includes(q) ?? false),
       )
       .slice(0, 8)
-      .map((item) => ({ title: item.title, subtitle: item.subtitle }));
+      .map((item) => ({
+        key: item.key,
+        title: item.title,
+        subtitle: item.personalId ?? item.subtitle,
+        scope: item.scope,
+        personalId: item.personalId,
+        workspaceLabel: item.workspaceLabel,
+      }));
     if (raw && !matches.some((m) => m.title.toLowerCase() === q)) {
-      return [...matches, { title: raw, subtitle: tr('Insert link'), isNew: true }];
+      return [
+        ...matches,
+        { key: `new:${raw.toLowerCase()}`, title: raw, subtitle: tr('Insert link'), isNew: true },
+      ];
     }
     return matches;
   });
@@ -600,30 +726,27 @@ export function NotesStageView(props: {
     }
   };
 
-  const runFind = (query: string, jumpToIndex?: number) => {
-    findQuery.set(query);
-    if (!query.trim()) {
-      findMatches.set([]);
-      findIndex.set(0);
-      paintFindDecorations([], 0);
-      return;
-    }
-    const matches = findTextRangesInDoc(editor.getJSON() as RichDocNode, query);
-    findMatches.set(matches);
+  const jumpToMatch = (index: number) => {
+    const matches = findMatches();
     if (matches.length === 0) {
       findIndex.set(0);
       paintFindDecorations([], 0);
       return;
     }
-    const nextIdx =
-      jumpToIndex !== undefined
-        ? ((jumpToIndex % matches.length) + matches.length) % matches.length
-        : Math.min(findIndex(), matches.length - 1);
+    const nextIdx = ((index % matches.length) + matches.length) % matches.length;
     findIndex.set(nextIdx);
     paintFindDecorations(matches, nextIdx);
     const hit = matches[nextIdx]!;
     editor.run(command('setTextSelection', { position: hit }));
     editor.run(command('scrollIntoView'));
+  };
+
+  const runFind = (query: string) => {
+    findQuery.set(query);
+    findMatches.set(
+      query.trim() ? findTextRangesInDoc(editor.getJSON() as RichDocNode, query) : [],
+    );
+    jumpToMatch(0);
   };
 
   const closeFind = () => {
@@ -761,8 +884,8 @@ export function NotesStageView(props: {
     backend: {
       vault: () => store.vault(),
       readPersonal: (id) => store.readNote(id),
-      createPersonal: async (title, content, folder) => {
-        const created = await store.createNote(title, content, folder);
+      createPersonal: async (title, content, folder, explicitId) => {
+        const created = await store.createNote(title, content, folder, explicitId);
         return {
           id: created.id,
           content: created.content ?? content,
@@ -914,6 +1037,9 @@ export function NotesStageView(props: {
           sourceMode.set(false);
           outline.set(extractOutline(settledDoc));
           docStats.set(countDocumentStats(settledDoc));
+          pendingUriDisambiguation.set(null);
+          lastLinkDecoSignature = '';
+          paintNoteLinkDecorations(settledDoc);
           if (findOpen() && findQuery().trim()) {
             const nextMatches = findTextRangesInDoc(settledDoc, findQuery());
             findMatches.set(nextMatches);
@@ -941,6 +1067,18 @@ export function NotesStageView(props: {
           propertiesExpanded.set(false);
           sourceMode.set(false);
           outline.set([]);
+          inlineNoteLinks.set([]);
+          externalLinksInDoc.set([]);
+          activeCaretLink.set(null);
+          expandedAmbiguousKey.set(null);
+          lastBacklinksTargetId = null;
+          hostBacklinkIds.set(null);
+          lastLinkDecoSignature = '';
+          try {
+            editor.setDecorations('notes-links', []);
+          } catch {
+            // Non-fatal during teardown.
+          }
           editorTick.set(editorTick() + 1);
         } finally {
           suppressChange = false;
@@ -1008,11 +1146,15 @@ export function NotesStageView(props: {
     stageMode.set('doc');
     return docSession.openPersonal(id);
   };
-  const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
+  const createNewPersonalNote = async (
+    title = tr('Untitled'),
+    folder?: string,
+    explicitId?: string,
+  ) => {
     modeSwitchSeq += 1;
     switcherOpen.set(false);
     stageMode.set('doc');
-    const ok = await docSession.createPersonal(title, folder);
+    const ok = await docSession.createPersonal(title, folder, explicitId);
     if (ok && alive) {
       editor.focus();
     }
@@ -1126,6 +1268,7 @@ export function NotesStageView(props: {
   const openCollectionItem = (item: CollectionDocSummary) => {
     switcherOpen.set(false);
     linksPopoverOpen.set(false);
+    pendingUriDisambiguation.set(null);
     if (item.scope === 'personal' && item.personalId) {
       void openPersonalNote(item.personalId);
     } else if (
@@ -1143,18 +1286,211 @@ export function NotesStageView(props: {
     }
   };
 
-  const openOrCreateWikiLink = (targetName: string) => {
-    const lower = targetName.trim().toLowerCase();
-    const match = collectionItems().find(
-      (item) =>
-        item.title.toLowerCase() === lower ||
-        (item.workspaceLabel?.toLowerCase().endsWith(`${lower}.md`) ?? false) ||
-        item.workspaceLabel?.toLowerCase() === lower,
-    );
-    if (match) {
-      openCollectionItem(match);
+  const createNoteFromLinkTarget = (
+    target: string,
+    preferredLabel?: string,
+    kind: 'wikilink' | 'note-uri' = 'wikilink',
+  ) => {
+    const plan = planCreateNoteFromLinkTarget(target, preferredLabel, kind);
+    if (!plan) return;
+    void createNewPersonalNote(plan.title, plan.folder, plan.explicitId);
+  };
+
+  const activateInlineNoteLink = (span: InlineNoteLinkSpan) => {
+    const index = untracked(noteLinkIndex);
+    const resolution = resolveNoteLinkWithIndex(index, span.target, span.syntax);
+    if (resolution.kind === 'resolved') {
+      activeCaretLink.set(null);
+      openCollectionItem(resolution.item);
+    } else if (resolution.kind === 'ambiguous') {
+      editor.run(command('setTextSelection', { position: span.from }));
+      editor.focus();
+      activeCaretLink.set({
+        kind: 'note-ambiguous',
+        span,
+        candidates: resolution.candidates,
+      });
     } else {
-      void createNewPersonalNote(targetName.trim());
+      const preferredLabel = span.label !== span.target ? span.label : undefined;
+      const plan = planCreateNoteFromLinkTarget(span.target, preferredLabel, span.kind);
+      if (!plan) {
+        editor.run(command('setTextSelection', { position: span.from }));
+        editor.focus();
+        activeCaretLink.set({ kind: 'note-missing', span, canCreate: false });
+        return;
+      }
+      activeCaretLink.set(null);
+      void createNewPersonalNote(plan.title, plan.folder, plan.explicitId);
+    }
+  };
+
+  const openOutgoingLink = (entry: OutgoingLinkItem) => {
+    if (entry.status === 'resolved' && entry.resolvedItem) {
+      expandedAmbiguousKey.set(null);
+      openCollectionItem(entry.resolvedItem);
+      return;
+    }
+    if (entry.status === 'ambiguous') {
+      expandedAmbiguousKey.set(expandedAmbiguousKey() === entry.key ? null : entry.key);
+      if (!stageProps.fullscreen() && !linksPopoverOpen()) {
+        linksPopoverOpen.set(true);
+      }
+      return;
+    }
+    if (entry.canCreate === false) return;
+    linksPopoverOpen.set(false);
+    expandedAmbiguousKey.set(null);
+    const linkKind = entry.key.startsWith('note_uri:') ? 'note-uri' : 'wikilink';
+    createNoteFromLinkTarget(entry.target, undefined, linkKind);
+  };
+
+  const paintNoteLinkDecorations = (docNode?: RichDocNode) => {
+    try {
+      const doc = docNode ?? (editor.getJSON() as RichDocNode);
+      const scanned = scanDocLinks(doc);
+      const spans = scanned.noteLinks;
+      inlineNoteLinks.set(spans);
+      externalLinksInDoc.set(scanned.externalLinks);
+      const index = untracked(noteLinkIndex);
+      const resolutions = spans.map((span) =>
+        resolveNoteLinkWithIndex(index, span.target, span.syntax),
+      );
+      const canCreateFlags = spans.map((span, idx) =>
+        resolutions[idx]!.kind === 'missing'
+          ? planCreateNoteFromLinkTarget(
+              span.target,
+              span.label !== span.target ? span.label : undefined,
+              span.kind,
+            ) !== null
+          : false,
+      );
+      const stateKeys = resolutions.map((res, idx) =>
+        res.kind === 'resolved'
+          ? `resolved:${res.item.key}`
+          : res.kind === 'ambiguous'
+            ? `ambiguous:${res.candidates.map((c) => c.key).join(',')}`
+            : canCreateFlags[idx]
+              ? 'missing:create'
+              : 'missing:invalid',
+      );
+      const dark = isDark();
+      const accent = C.accentText;
+      const warn = C.warning;
+      const muted = C.muted;
+      const sig = `${dark ? 'd' : 'l'}|${accent}|${warn}|${muted}|${noteLinkDecorationSignature(spans, stateKeys)}`;
+      if (sig === lastLinkDecoSignature) return;
+      lastLinkDecoSignature = sig;
+      if (spans.length === 0) {
+        editor.setDecorations('notes-links', []);
+        return;
+      }
+      const chipBgResolved = stateLayer('selected');
+      const chipBorderResolved = dark ? `${accent}66` : C.line;
+      const chipIconResolved = accent;
+      const chipBgAmbiguous = `${warn}24`;
+      const chipBorderAmbiguous = `${warn}66`;
+      const chipIconAmbiguous = warn;
+      const chipIconMissing = dark ? C.secondary : C.muted;
+      const occurrenceCounts = new Map<string, number>();
+      const decorations = spans.flatMap((span, idx) => {
+        const res = resolutions[idx]!;
+        const stateKey = stateKeys[idx]!;
+        const canCreate = canCreateFlags[idx]!;
+        const occKey = `${span.kind}:${span.target.toLowerCase()}`;
+        const occ = occurrenceCounts.get(occKey) ?? 0;
+        occurrenceCounts.set(occKey, occ + 1);
+        const chipKey = stableLinkChipKey(span, occ, stateKey);
+        const entries: Parameters<typeof editor.setDecorations>[1] = [];
+        if (span.kind === 'wikilink') {
+          const textColor =
+            res.kind === 'resolved' ? accent : res.kind === 'ambiguous' ? warn : muted;
+          entries.push({
+            from: span.from,
+            to: span.to,
+            kind: 'inline',
+            attrs: {
+              style: `color: ${textColor}; text-decoration: underline;`,
+            },
+          });
+        } else if (res.kind !== 'resolved') {
+          const textColor = res.kind === 'ambiguous' ? warn : muted;
+          entries.push({
+            from: span.from,
+            to: span.to,
+            kind: 'inline',
+            attrs: {
+              style: `color: ${textColor};`,
+            },
+          });
+        }
+        const label =
+          res.kind === 'resolved'
+            ? tr('Open linked page {title}', { title: res.item.title })
+            : res.kind === 'ambiguous'
+              ? tr('Multiple pages match {target}', { target: span.target })
+              : tr('Page not found: {title}', { title: span.target });
+        entries.push({
+          from: span.to,
+          kind: 'view',
+          side: 1,
+          spec: { key: chipKey },
+          view: () => (
+            <Button
+              testID={`notes-inline-link-chip-${idx}`}
+              accessibilityLabel={label}
+              tooltip={textTooltip(() => label)}
+              onPress={() => activateInlineNoteLink(span)}
+              style={{
+                height: 16,
+                minWidth: 16,
+                paddingHorizontal: 4,
+                marginLeft: 3,
+                transform: [{ translateY: 2.5 }],
+                borderRadius: radius(4),
+                backgroundColor:
+                  res.kind === 'resolved'
+                    ? chipBgResolved
+                    : res.kind === 'ambiguous'
+                      ? chipBgAmbiguous
+                      : C.card,
+                borderWidth: lineWidth(),
+                borderColor:
+                  res.kind === 'resolved'
+                    ? chipBorderResolved
+                    : res.kind === 'ambiguous'
+                      ? chipBorderAmbiguous
+                      : C.lineSoft,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon
+                name={
+                  res.kind === 'resolved'
+                    ? 'right'
+                    : res.kind === 'ambiguous'
+                      ? 'info'
+                      : canCreate
+                        ? 'plus'
+                        : 'info'
+                }
+                size={10}
+                color={
+                  res.kind === 'resolved'
+                    ? chipIconResolved
+                    : res.kind === 'ambiguous'
+                      ? chipIconAmbiguous
+                      : chipIconMissing
+                }
+              />
+            </Button>
+          ),
+        });
+        return entries;
+      });
+      editor.setDecorations('notes-links', decorations);
+    } catch {
+      // Non-fatal while editor is initializing or tearing down.
     }
   };
 
@@ -1320,8 +1656,21 @@ export function NotesStageView(props: {
     editor.focus();
   };
 
-  const runWikiItem = (item: { title: string; isNew?: boolean }) => {
-    editor.run(replaceSuggestion(`[[${item.title}]] `, 'wikilink'));
+  const runWikiItem = (item: WikiSuggestionItem) => {
+    const token = item.isNew
+      ? `[[${item.title}]]`
+      : buildWikiSuggestionInsertText(
+          {
+            key: item.key,
+            scope: item.scope,
+            title: item.title,
+            personalId: item.personalId,
+            workspaceLabel: item.workspaceLabel,
+          },
+          untracked(collectionItems),
+          untracked(noteLinkIndex),
+        );
+    editor.run(replaceSuggestion(`${token} `, 'wikilink'));
     editor.run(setSuggestionOpen(false, 'wikilink'));
     wikiQuery.set(null);
     editor.focus();
@@ -1850,10 +2199,78 @@ export function NotesStageView(props: {
     }
   };
 
+  const sameCaretLink = (a: ActiveCaretLink | null, b: ActiveCaretLink | null): boolean => {
+    if (a === b) return true;
+    if (!a || !b || a.kind !== b.kind) return false;
+    if (a.span.from !== b.span.from || a.span.to !== b.span.to) return false;
+    if (a.kind === 'external' && b.kind === 'external') {
+      return a.span.href === b.span.href;
+    }
+    if (a.kind === 'note-resolved' && b.kind === 'note-resolved') {
+      return (
+        a.span.target === b.span.target &&
+        a.item.key === b.item.key &&
+        a.item.title === b.item.title
+      );
+    }
+    if (a.kind === 'note-missing' && b.kind === 'note-missing') {
+      return a.span.target === b.span.target && a.canCreate === b.canCreate;
+    }
+    if (a.kind === 'note-ambiguous' && b.kind === 'note-ambiguous') {
+      return (
+        a.span.target === b.span.target &&
+        a.candidates.length === b.candidates.length &&
+        a.candidates.every((c, idx) => c.key === b.candidates[idx]?.key)
+      );
+    }
+    return false;
+  };
+
+  const syncCaretLink = (pos: number, empty: boolean) => {
+    const prev = untracked(activeCaretLink);
+    let next: ActiveCaretLink | null = null;
+    if (empty) {
+      const noteSpan = findInlineNoteLinkAtPos(untracked(inlineNoteLinks), pos);
+      if (noteSpan) {
+        const resolution = resolveNoteLinkWithIndex(
+          untracked(noteLinkIndex),
+          noteSpan.target,
+          noteSpan.syntax,
+        );
+        if (resolution.kind === 'resolved') {
+          next = { kind: 'note-resolved', span: noteSpan, item: resolution.item };
+        } else if (resolution.kind === 'ambiguous') {
+          next = {
+            kind: 'note-ambiguous',
+            span: noteSpan,
+            candidates: resolution.candidates,
+          };
+        } else {
+          const canCreate =
+            planCreateNoteFromLinkTarget(
+              noteSpan.target,
+              noteSpan.label !== noteSpan.target ? noteSpan.label : undefined,
+              noteSpan.kind,
+            ) !== null;
+          next = { kind: 'note-missing', span: noteSpan, canCreate };
+        }
+      } else {
+        const extSpan = findExternalLinkInSpans(untracked(externalLinksInDoc), pos);
+        if (extSpan) {
+          next = { kind: 'external', span: extSpan };
+        }
+      }
+    }
+    if (!sameCaretLink(prev, next)) {
+      activeCaretLink.set(next);
+    }
+  };
+
   const syncSelectionState = () => {
     const { from, empty } = readSelectionBounds(editor.selection);
     selectionNonEmpty.set(!empty);
     selectionTick.set(untracked(selectionTick) + 1);
+    syncCaretLink(from, empty);
     const headings = untracked(outline);
     if (headings.length > 0) {
       let currentPos: number | null = headings[0]!.pos;
@@ -1934,19 +2351,25 @@ export function NotesStageView(props: {
   });
 
   const stopUpdate = editor.on('update', () => {
-    if (suppressChange || docSession.loading || !docSession.current) return;
+    if (suppressChange || !docSession.current) return;
+    const query = untracked(findOpen) ? untracked(findQuery) : '';
+    const searching = query.trim().length > 0;
+    if (docSession.loading && !searching) return;
     const currentDoc = editor.getJSON() as RichDocNode;
-    outline.set(extractOutline(currentDoc));
-    docStats.set(countDocumentStats(currentDoc));
-    editorTick.set(editorTick() + 1);
-    if (untracked(findOpen) && untracked(findQuery).trim()) {
-      const refreshed = findTextRangesInDoc(currentDoc, untracked(findQuery));
+    if (searching) {
+      const refreshed = findTextRangesInDoc(currentDoc, query);
       findMatches.set(refreshed);
       const clamped =
         refreshed.length > 0 ? Math.min(untracked(findIndex), refreshed.length - 1) : 0;
       findIndex.set(clamped);
       paintFindDecorations(refreshed, clamped);
     }
+    // A pending load can leave the current note visible. Keep its matches fresh, but don't save it.
+    if (docSession.loading) return;
+    outline.set(extractOutline(currentDoc));
+    docStats.set(countDocumentStats(currentDoc));
+    paintNoteLinkDecorations(currentDoc);
+    editorTick.set(editorTick() + 1);
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
 
@@ -2009,11 +2432,27 @@ export function NotesStageView(props: {
           stageProps.stage.close();
         }
       } else if (decision.kind === 'personal-uri') {
-        const id = parseNoteUri(decision.uri);
-        void openPersonalNote(id || undefined);
+        const resolved = resolvePersonalUriTarget(decision.uri, untracked(collectionItems));
+        if (resolved.kind === 'personal') {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote(resolved.id);
+        } else if (resolved.kind === 'missing') {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote(resolved.target);
+        } else if (resolved.kind === 'ambiguous') {
+          pendingUriDisambiguation.set({
+            target: decision.uri,
+            candidates: resolved.candidates,
+          });
+        } else {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote();
+        }
       } else if (decision.kind === 'personal-id') {
+        pendingUriDisambiguation.set(null);
         void openPersonalNote(decision.noteId);
       } else if (decision.kind === 'default-personal') {
+        pendingUriDisambiguation.set(null);
         void openPersonalNote();
       }
     });
@@ -2040,6 +2479,60 @@ export function NotesStageView(props: {
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') return;
     tasksSync.onNotesChanged(store.notes());
+  });
+
+  // Sync authoritative Host backlinks index only while a backlinks panel is visible.
+  effect(() => {
+    const visible = backlinksVisible();
+    const mode = docMode();
+    const id = activePersonalId();
+    if (mode !== 'personal' || !id) {
+      backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
+      hostBacklinkIds.set(null);
+      return;
+    }
+    if (id !== lastBacklinksTargetId) {
+      lastBacklinksTargetId = id;
+      hostBacklinkIds.set(null);
+    }
+    if (!visible) {
+      backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
+      hostBacklinkIds.set(null);
+      return;
+    }
+    // Subscribe to personal vault list revisions so edits/moves refresh backlinks live.
+    const _revisions = store
+      .notes()
+      .map((n) => `${n.id}:${n.revision}`)
+      .join('|');
+    void _revisions;
+    const seq = ++backlinksReqSeq;
+    void store
+      .getBacklinks(id)
+      .then((out) => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set((out?.backlinks ?? []).map((entry) => entry.note.id));
+      })
+      .catch(() => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set(null);
+      });
+  });
+
+  // Refresh inline link chips and active caret link bar when the note catalog or theme changes.
+  effect(() => {
+    void collectionItems();
+    void isDark();
+    if (stageMode() !== 'doc' || sourceMode() || !docSession.current) return;
+    paintNoteLinkDecorations();
+    try {
+      const { from, empty } = readSelectionBounds(editor.selection);
+      syncCaretLink(from, empty);
+    } catch {
+      // Editor may not be mounted yet.
+    }
   });
 
   effect(() => {
@@ -2117,6 +2610,33 @@ export function NotesStageView(props: {
       wikiQuery,
       wikiIndex,
       onRunWikiItem: runWikiItem,
+      activeCaretLink,
+      onOpenCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current) return;
+        if (current.kind === 'external') {
+          openUrl(current.span.href);
+          return;
+        }
+        if (current.kind === 'note-resolved') {
+          activeCaretLink.set(null);
+          openCollectionItem(current.item);
+        }
+      },
+      onCreateCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current || current.kind !== 'note-missing' || !current.canCreate) return;
+        activeCaretLink.set(null);
+        createNoteFromLinkTarget(
+          current.span.target,
+          current.span.label !== current.span.target ? current.span.label : undefined,
+          current.span.kind,
+        );
+      },
+      onSelectAmbiguousCandidate: (item) => {
+        activeCaretLink.set(null);
+        openCollectionItem(item);
+      },
       selectionNonEmpty,
       selectionTick,
       linkEditing,
@@ -2426,33 +2946,115 @@ export function NotesStageView(props: {
                   >
                     {tr('Linked Pages')}
                   </Text>
-                  <Each of={currentOutgoingLinks()} key={(t) => t}>
-                    {(target) => (
-                      <Button
-                        accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                        onPress={() => {
-                          linksPopoverOpen.set(false);
-                          openOrCreateWikiLink(target());
-                        }}
-                        style={{
-                          minHeight: 28,
-                          paddingHorizontal: 6,
-                          borderRadius: radius(6),
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Icon name="right" size={11} color={C.accentText} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
+                  <Each of={currentOutgoingLinks()} key={(entry) => entry.key}>
+                    {(entry) => (
+                      <View style={{ gap: 2 }}>
+                        <Button
+                          disabled={entry().status === 'missing' && entry().canCreate === false}
+                          accessibilityLabel={
+                            entry().status === 'missing'
+                              ? entry().canCreate === false
+                                ? tr('Page not found: {title}', { title: entry().displayTitle })
+                                : tr('Create note')
+                              : tr('Open linked page {title}', { title: entry().displayTitle })
+                          }
+                          onPress={() => openOutgoingLink(entry())}
+                          style={{
+                            minHeight: 28,
+                            paddingHorizontal: 6,
+                            paddingVertical: 3,
+                            borderRadius: radius(6),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
                         >
-                          {target()}
-                        </Text>
-                      </Button>
+                          <Icon
+                            name={
+                              entry().status === 'missing'
+                                ? entry().canCreate === false
+                                  ? 'info'
+                                  : 'plus'
+                                : entry().status === 'ambiguous'
+                                  ? 'info'
+                                  : 'right'
+                            }
+                            size={11}
+                            color={
+                              entry().status === 'missing'
+                                ? C.muted
+                                : entry().status === 'ambiguous'
+                                  ? C.warning
+                                  : C.accentText
+                            }
+                          />
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: entry().status === 'missing' ? C.secondary : C.text,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {entry().displayTitle}
+                            </Text>
+                            <If when={Boolean(entry().subtitle)}>
+                              <Text
+                                style={[
+                                  { ...captionTextStyle, color: C.muted },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {entry().subtitle}
+                              </Text>
+                            </If>
+                          </View>
+                        </Button>
+                        <If
+                          when={
+                            entry().status === 'ambiguous' &&
+                            expandedAmbiguousKey() === entry().key &&
+                            (entry().candidates?.length ?? 0) > 0
+                          }
+                        >
+                          <View style={{ paddingLeft: 18, gap: 2 }}>
+                            <Each of={entry().candidates ?? []} key={(c) => c.key}>
+                              {(candidate) => (
+                                <Button
+                                  accessibilityLabel={tr('Open linked page {title}', {
+                                    title: candidate().title,
+                                  })}
+                                  onPress={() => {
+                                    expandedAmbiguousKey.set(null);
+                                    openCollectionItem(candidate());
+                                  }}
+                                  style={{
+                                    minHeight: 24,
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 2,
+                                    borderRadius: radius(6),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Icon name="note" size={10} color={C.accentText} />
+                                  <Text
+                                    style={[
+                                      { ...captionTextStyle, color: C.secondary, flex: 1 },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {candidate().personalId ?? candidate().subtitle}
+                                  </Text>
+                                </Button>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                      </View>
                     )}
                   </Each>
                 </View>
@@ -2481,6 +3083,7 @@ export function NotesStageView(props: {
                         style={{
                           minHeight: 28,
                           paddingHorizontal: 6,
+                          paddingVertical: 3,
                           borderRadius: radius(6),
                           flexDirection: 'row',
                           alignItems: 'center',
@@ -2488,14 +3091,26 @@ export function NotesStageView(props: {
                         }}
                       >
                         <Icon name="back" size={11} color={C.muted} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {item().title}
-                        </Text>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={[
+                              { ...captionTextStyle, color: C.text },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {item().title}
+                          </Text>
+                          <If when={Boolean(item().personalId ?? item().subtitle)}>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.muted },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().personalId ?? item().subtitle}
+                            </Text>
+                          </If>
+                        </View>
                       </Button>
                     )}
                   </Each>
@@ -2943,8 +3558,13 @@ export function NotesStageView(props: {
             outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
             outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
             backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}
+            expandedAmbiguousKey={expandedAmbiguousKey}
             onJumpToHeading={jumpToHeading}
-            onOpenWikiLink={openOrCreateWikiLink}
+            onOpenOutgoingLink={openOutgoingLink}
+            onSelectAmbiguousCandidate={(item) => {
+              expandedAmbiguousKey.set(null);
+              openCollectionItem(item);
+            }}
             onOpenBacklink={openCollectionItem}
           />
         </If>
@@ -2970,6 +3590,89 @@ export function NotesStageView(props: {
             display: stageMode() === 'doc' ? 'flex' : 'none',
           }}
         >
+          <If when={pendingUriDisambiguation() !== null}>
+            <View
+              testID="notes-uri-disambiguation-banner"
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                gap: 8,
+                backgroundColor: C.card,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.line,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Icon name="info" size={14} color={C.warning} />
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: C.text,
+                      fontWeight: fontWeights.medium,
+                      flex: 1,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {tr('Multiple pages match {target}', {
+                    target: pendingUriDisambiguation()?.target ?? '',
+                  })}
+                </Text>
+                <Button
+                  accessibilityLabel={tr('Dismiss')}
+                  onPress={() => pendingUriDisambiguation.set(null)}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="close" size={12} color={C.muted} />
+                </Button>
+              </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                <Each of={pendingUriDisambiguation()?.candidates ?? []} key={(c) => c.key}>
+                  {(candidate) => (
+                    <Button
+                      accessibilityLabel={tr('Open linked page {title}', {
+                        title: candidate().title,
+                      })}
+                      onPress={() => openCollectionItem(candidate())}
+                      style={{
+                        minHeight: 28,
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: radius(6),
+                        backgroundColor: stateLayer('selected'),
+                        borderWidth: lineWidth(),
+                        borderColor: C.line,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <Icon name="note" size={12} color={C.accentText} />
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.text,
+                          fontWeight: fontWeights.medium,
+                        }}
+                      >
+                        {candidate().title}
+                      </Text>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {candidate().personalId ?? candidate().subtitle}
+                      </Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
           <If when={sessionState().doc !== null}>
             <If
               when={docMode() === 'personal' || docMeta().hasAnyProp || propertiesExpanded()}
@@ -3301,8 +4004,8 @@ export function NotesStageView(props: {
               <Icon name="search" size={13} color={C.muted} />
               <Input
                 value={findQuery()}
-                onChange={({ value }) => runFind(value, 0)}
-                onSubmit={() => runFind(findQuery(), findIndex() + 1)}
+                onChange={({ value }) => runFind(value)}
+                onSubmit={() => jumpToMatch(findIndex() + 1)}
                 placeholder={tr('Find in note…')}
                 autoFocus
                 style={{
@@ -3326,7 +4029,7 @@ export function NotesStageView(props: {
               <Button
                 accessibilityLabel={tr('Previous match')}
                 disabled={findMatches().length === 0}
-                onPress={() => runFind(findQuery(), findIndex() - 1)}
+                onPress={() => jumpToMatch(findIndex() - 1)}
                 style={{
                   width: 22,
                   height: 22,
@@ -3340,7 +4043,7 @@ export function NotesStageView(props: {
               <Button
                 accessibilityLabel={tr('Next match')}
                 disabled={findMatches().length === 0}
-                onPress={() => runFind(findQuery(), findIndex() + 1)}
+                onPress={() => jumpToMatch(findIndex() + 1)}
                 style={{
                   width: 22,
                   height: 22,
@@ -3474,6 +4177,16 @@ export function NotesStageView(props: {
           </If>
 
           <RichEditor
+            ref={(node) => {
+              editorView = node;
+            }}
+            onLayout={({ bounds }) => {
+              // The editor has no size until its note is loaded, and cannot scroll before.
+              if (returning && bounds.size.height > 0) void returnTo(returning);
+            }}
+            onScroll={({ offset }) => {
+              if (alive && !returning) place?.keep(offset);
+            }}
             editor={editor}
             placeholder={tr('Write something, type / for live blocks, or [[ to link a page…')}
             bubbleMenu={activeBubbleMenu()}

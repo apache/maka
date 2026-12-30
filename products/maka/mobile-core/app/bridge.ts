@@ -30,6 +30,7 @@ export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
   pairingId?: string;
+  paired: boolean;
   serverBinding?: string | null;
   rootId: string;
   hostName: string;

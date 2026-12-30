@@ -3040,6 +3040,10 @@ export type AgentScheduleRead =
       cursor?: string | null;
       expectedRevision?: number | null;
       sessionId?: string | null;
+      /**
+       * When true, list Room message schedules instead of ordinary automations.
+       */
+      room?: boolean | null;
     }
   | {
       kind: 'get';
@@ -3080,6 +3084,14 @@ export type AgentScheduledEffect =
       selectedTools?: {
         [k: string]: DiscoveryToolGroup | undefined;
       } | null;
+    }
+  | {
+      kind: 'room_message';
+      roomId: string;
+      /**
+       * Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+       */
+      mentions?: string[];
     };
 export type AutomationDelivery = 'steering' | 'followup';
 export type DiscoveryWorkerTools = 'read_only' | 'session';
@@ -4050,7 +4062,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {
@@ -4756,6 +4768,7 @@ export type RoomDelivery =
 export type AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';
@@ -5134,6 +5147,9 @@ export type AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliveryPage =
   | {
@@ -5382,17 +5398,22 @@ export type AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -7786,6 +7807,13 @@ export interface DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: DictationPolishPolicy;
+}
+export interface DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -8637,6 +8665,7 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  room?: boolean;
   sessionTitle?: string | null;
   homeRoomTitle?: string | null;
   homeRoomSessionId?: string | null;

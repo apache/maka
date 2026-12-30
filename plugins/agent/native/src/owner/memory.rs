@@ -154,16 +154,6 @@ impl Owner {
         self.settings.baka && self.baka.is(session_id)
     }
 
-    /// Whether `session_id` currently is or historically carried Baka memory context
-    /// (active Baka, a restored former Baka, or a fork/revision inheriting Baka history).
-    pub(super) async fn has_baka_memory_history(&self, session_id: &str) -> Result<bool, String> {
-        if !self.settings.baka {
-            return Ok(false);
-        }
-        self.baka.load().await.map_err(|error| error.to_string())?;
-        self.inherits_baka_history(session_id).await
-    }
-
     pub(super) async fn memory_policy_with_epoch(&self) -> Result<(bool, bool, u64), String> {
         let (snapshot, epoch) = self
             .configuration
@@ -307,11 +297,6 @@ impl Owner {
             if !self.is_baka_memory_session(&execution.session_id) {
                 return Err(failed("Baka memory is unavailable to non-Baka sessions"));
             }
-            if self.is_run_memory_excluded(execution.run_id).await? {
-                return Err(failed(
-                    "Baka memory is unavailable in Rooms and non-DM group chats",
-                ));
-            }
             if !self.memory_read_enabled().await? {
                 return Err(failed("Baka memory reading is disabled"));
             }
@@ -338,7 +323,6 @@ impl Owner {
     ) -> Result<Option<MemoryRecord>, String> {
         if let Some(execution) = scope.identity.agent()
             && (!self.is_baka_memory_session(&execution.session_id)
-                || self.is_run_memory_excluded(execution.run_id).await?
                 || !self.memory_read_enabled().await?)
         {
             return Err(failed("Baka memory reading is unavailable"));
@@ -429,12 +413,74 @@ impl Owner {
         }
     }
 
-    pub(super) async fn is_run_memory_excluded(
+    async fn require_manage_memory_access<'a>(
         &self,
-        run_id: maka_agent_facts::durable::RunId,
-    ) -> Result<bool, String> {
-        let frontier = self.durable.frontier(run_id).await.map_err(failed)?;
-        Ok(frontier.spec.memory_admission == MemoryAdmission::Excluded)
+        scope: &'a Scope,
+    ) -> Result<&'a maka_agent_facts::durable::ExecutionIdentity, String> {
+        let execution = scope
+            .identity
+            .agent()
+            .ok_or_else(|| failed("ManageMemory is an agent tool exclusive to Baka"))?;
+        if !self.is_baka_memory_session(&execution.session_id) {
+            return Err(failed("ManageMemory is exclusive to Baka"));
+        }
+        Ok(execution)
+    }
+
+    pub(crate) async fn manage_memory_list(
+        &self,
+        input: maka_agent_api::contract::ManageMemoryList,
+        scope: &Scope,
+    ) -> Result<ManageMemoryResult, String> {
+        self.require_manage_memory_access(scope).await?;
+        if !self.memory_read_enabled().await? {
+            return Err(failed("Baka memory reading is disabled"));
+        }
+        let writer = self.store.data_writer().map_err(failed)?;
+        let now_ms = now();
+        let limit = input
+            .limit
+            .map_or(DEFAULT_MANAGE_LIST_LIMIT, |v| v as usize)
+            .clamp(1, MAX_MANAGE_LIST_LIMIT);
+        let page = writer
+            .query(ListMemories {
+                filter: if input.pinned_only {
+                    MemoryFilter::Pinned
+                } else {
+                    MemoryFilter::All
+                },
+                query: input.query,
+                include_expired: false,
+                now_ms,
+                offset: 0,
+                limit,
+            })
+            .await
+            .map_err(failed)?;
+        let counts = writer
+            .query(ReadMemoryCounts { now_ms })
+            .await
+            .map_err(failed)?;
+        let entries = page
+            .entries
+            .into_iter()
+            .map(|r| ManageMemoryListItem {
+                id: short_memory_id(&r.id),
+                content: r.content,
+                pinned: r.pinned,
+                source: r.source,
+                created_at: r.created_at,
+                expires_at: r.expires_at,
+            })
+            .collect();
+        Ok(ManageMemoryResult {
+            ok: true,
+            id: None,
+            pinned: None,
+            expires_at: None,
+            counts: to_contract_counts(counts),
+            entries: Some(entries),
+        })
     }
 
     /// Agent tool `ManageMemory` (Baka-exclusive, blocked in Rooms and non-DM group chats).
@@ -443,71 +489,24 @@ impl Owner {
         input: ManageMemory,
         scope: &Scope,
     ) -> Result<ManageMemoryResult, String> {
-        let execution = scope
-            .identity
-            .agent()
-            .ok_or_else(|| failed("ManageMemory is an agent tool exclusive to Baka"))?;
-        if !self.is_baka_memory_session(&execution.session_id) {
-            return Err(failed("ManageMemory is exclusive to Baka"));
+        if matches!(input.action, ManageMemoryAction::List) {
+            return self
+                .manage_memory_list(
+                    maka_agent_api::contract::ManageMemoryList {
+                        pinned_only: input.pinned_only,
+                        query: input.query,
+                        limit: input.limit,
+                    },
+                    scope,
+                )
+                .await;
         }
-        if self.is_run_memory_excluded(execution.run_id).await? {
-            return Err(failed(
-                "ManageMemory is unavailable in Rooms and non-DM group chats",
-            ));
-        }
-
+        let execution = self.require_manage_memory_access(scope).await?;
         let writer = self.store.data_writer().map_err(failed)?;
         let now_ms = now();
 
         match input.action {
-            ManageMemoryAction::List => {
-                if !self.memory_read_enabled().await? {
-                    return Err(failed("Baka memory reading is disabled"));
-                }
-                let limit = input
-                    .limit
-                    .map_or(DEFAULT_MANAGE_LIST_LIMIT, |v| v as usize)
-                    .clamp(1, MAX_MANAGE_LIST_LIMIT);
-                let page = writer
-                    .query(ListMemories {
-                        filter: if input.pinned_only {
-                            MemoryFilter::Pinned
-                        } else {
-                            MemoryFilter::All
-                        },
-                        query: input.query,
-                        include_expired: false,
-                        now_ms,
-                        offset: 0,
-                        limit,
-                    })
-                    .await
-                    .map_err(failed)?;
-                let counts = writer
-                    .query(ReadMemoryCounts { now_ms })
-                    .await
-                    .map_err(failed)?;
-                let entries = page
-                    .entries
-                    .into_iter()
-                    .map(|r| ManageMemoryListItem {
-                        id: short_memory_id(&r.id),
-                        content: r.content,
-                        pinned: r.pinned,
-                        source: r.source,
-                        created_at: r.created_at,
-                        expires_at: r.expires_at,
-                    })
-                    .collect();
-                Ok(ManageMemoryResult {
-                    ok: true,
-                    id: None,
-                    pinned: None,
-                    expires_at: None,
-                    counts: to_contract_counts(counts),
-                    entries: Some(entries),
-                })
-            }
+            ManageMemoryAction::List => unreachable!("handled above"),
             ManageMemoryAction::Add => {
                 let (read_enabled, write_enabled, _) = self.memory_policy_with_epoch().await?;
                 if !write_enabled {
@@ -1154,149 +1153,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn room_origin_on_baka_and_non_dm_channel_are_hard_isolated() {
-        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let captured_clone = Arc::clone(&captured);
-
-        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
-            let captured = Arc::clone(&captured_clone);
-            async move {
-                captured.lock().await.push(req.raw_body.clone());
-                Some(
-                    TurnPlan::new()
-                        .with_response_id(format!("room-reply-{n}"))
-                        .push_text("Room reply")
-                        .with_usage(Usage::new(20, 8))
-                        .finish(FinishReason::Stop),
-                )
-            }
-        })
-        .await;
-
-        let fx = Boundary::open(mock, true).await;
-        enable_memory(&fx).await;
-        fx.mutate(
-            "changeMemory",
-            json!({
-                "kind": "create",
-                "content": "SUPER_PRIVATE_ROOM_SHOULD_NEVER_SEE",
-                "pinned": true
-            }),
-        )
-        .await;
-
-        let baka = open_baka(&fx).await;
-        // Prime Baka's remembered backend via one normal turn first.
-        let _ = send_and_wait(
-            &fx,
-            &baka,
-            json!({ "message": "warm up baka", "backend": fx.backend() }),
-        )
-        .await;
-        assert!(
-            captured
-                .lock()
-                .await
-                .last()
-                .unwrap()
-                .to_string()
-                .contains("SUPER_PRIVATE_ROOM_SHOULD_NEVER_SEE"),
-            "normal Baka turn should see active memory"
-        );
-        captured.lock().await.clear();
-
-        // Create a Room, add Baka as a member, and mention Baka from the Room.
-        let room = fx
-            .mutate(
-                "create",
-                json!({
-                    "title": "Public Team Room",
-                    "kind": "room",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "workspace": { "kind": "directory", "path": fx.ws_path }
-                }),
-            )
-            .await;
-        assert_eq!(room["kind"], "created", "{room}");
-        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
-        let joined = fx
-            .mutate(
-                "roomManage",
-                json!({
-                    "sessionId": room_id,
-                    "action": { "kind": "add_members", "memberSessionIds": [baka] }
-                }),
-            )
-            .await;
-        assert_eq!(joined["added"], json!([baka]), "{joined}");
-
-        let _posted = fx
-            .mutate(
-                "send",
-                json!({
-                    "sessionId": room_id,
-                    "message": "Hello Baka in public room",
-                    "mentions": [baka]
-                }),
-            )
-            .await;
-        // Wait for the Room-triggered Baka Run to complete.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if !captured.lock().await.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("room wake did not trigger Baka run");
-        fx.wait_idle(&baka).await;
-
-        let reqs = captured.lock().await;
-        let room_req = reqs.last().expect("room wake request");
-        // The Room-triggered Run must have zero ManageMemory tool and zero active memory block for that Run.
-        let room_run_id = fx.query("observe", json!({ "sessionId": baka })).await["latestRunId"]
-            .as_str()
-            .expect("room run id")
-            .to_owned();
-        let loaded_room = fx
-            .query(
-                "loadedMemories",
-                json!({ "sessionId": baka, "runId": room_run_id }),
-            )
-            .await;
-        assert_eq!(
-            loaded_room,
-            json!([]),
-            "Room wake Run must not load Baka memories: {loaded_room}"
-        );
-        assert!(
-            !room_req["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| t["function"]["name"] == "ManageMemory"),
-            "ManageMemory tool must be removed during Room wake on Baka"
-        );
-
-        // Verify non-DM group channel check returns false (isolated) while DM returns true.
-        assert!(!crate::owner::channels::is_direct_message_target(
-            "telegram",
-            "-1001234567890",
-            "42",
-            &json!({ "chatId": "-1001234567890", "chatType": "supergroup" }),
-        ));
-        assert!(crate::owner::channels::is_direct_message_target(
-            "telegram",
-            "42",
-            "42",
-            &json!({ "chatId": "42", "chatType": "private" }),
-        ));
-    }
-
-    #[tokio::test]
     async fn manage_memory_update_delete_and_idle_expiry_refresh_behavior() {
         let tool_results = Arc::new(Mutex::new(Vec::<Value>::new()));
         let tool_results_clone = Arc::clone(&tool_results);
@@ -1404,440 +1260,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn external_executor_conversation_key_isolates_memory_excluded_runs() {
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                "baka_sess",
-                true,
-                MemoryAdmission::Enabled
-            ),
-            "baka_sess"
-        );
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                "baka_sess",
-                true,
-                MemoryAdmission::Excluded
-            ),
-            "baka_sess:memory_excluded"
-        );
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                "ordinary_sess",
-                false,
-                MemoryAdmission::Unknown
-            ),
-            "ordinary_sess"
-        );
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                "ordinary_sess",
-                false,
-                MemoryAdmission::Excluded
-            ),
-            "ordinary_sess"
-        );
-    }
-
-    #[tokio::test]
-    async fn restored_former_baka_and_baka_fork_preserve_room_and_external_memory_isolation() {
-        let mock = mock_ai(Arc::new(Script::default()), |_, _req, n| async move {
-            Some(
-                TurnPlan::new()
-                    .with_response_id(format!("former-baka-{n}"))
-                    .push_text("ok")
-                    .with_usage(Usage::new(10, 4))
-                    .finish(FinishReason::Stop),
-            )
-        })
-        .await;
-
-        let fx = Boundary::open(mock, true).await;
-
-        // 1. Open Baka A, run a turn, then fork it into a branch inheriting Baka history.
-        let baka_a = open_baka(&fx).await;
-        let _ = send_and_wait(
-            &fx,
-            &baka_a,
-            json!({ "message": "seed baka a", "backend": fx.backend() }),
-        )
-        .await;
-        let observed_a = fx.query("observe", json!({ "sessionId": baka_a })).await;
-        let rev_a = observed_a["session"]["revision"].as_u64().unwrap();
-        let baka_fork = fx
-            .mutate(
-                "fork",
-                json!({
-                    "sessionId": baka_a,
-                    "expectedRevision": rev_a,
-                    "position": { "kind": "end" },
-                    "title": "Forked from Baka A",
-                    "labels": [],
-                    "side": false
-                }),
-            )
-            .await["session"]["id"]
-            .as_str()
-            .expect("forked session id")
-            .to_owned();
-
-        // 2. Archive Baka A, open replacement Baka B, then restore Baka A as an ordinary session.
-        let archived_a = fx
-            .mutate(
-                "changeSession",
-                json!({
-                    "sessionId": baka_a,
-                    "expectedRevision": rev_a,
-                    "action": "archive"
-                }),
-            )
-            .await;
-        assert_eq!(archived_a["kind"], "changed", "{archived_a}");
-        let baka_b = open_baka(&fx).await;
-        assert_ne!(baka_b, baka_a);
-        let restored_a = fx
-            .mutate(
-                "changeSession",
-                json!({
-                    "sessionId": baka_a,
-                    "expectedRevision": archived_a["session"]["revision"],
-                    "action": "restore"
-                }),
-            )
-            .await;
-        assert_eq!(restored_a["kind"], "changed", "{restored_a}");
-
-        // 3. Create a pure ordinary session with no Baka history.
-        let ordinary = fx
-            .mutate(
-                "create",
-                json!({
-                    "title": "Pure ordinary session",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "workspace": { "kind": "directory", "path": fx.ws_path }
-                }),
-            )
-            .await["session"]["id"]
-            .as_str()
-            .expect("ordinary session id")
-            .to_owned();
-        let _ = send_and_wait(
-            &fx,
-            &ordinary,
-            json!({ "message": "seed ordinary", "backend": fx.backend() }),
-        )
-        .await;
-
-        // Restored former Baka and Baka fork are no longer active Baka, but still carry Baka history.
-        assert!(!fx.owner.is_baka_memory_session(&baka_a));
-        assert!(!fx.owner.is_baka_memory_session(&baka_fork));
-        assert!(!fx.owner.is_baka_memory_session(&ordinary));
-        let former_has_history = fx
-            .owner
-            .has_baka_memory_history(&baka_a)
-            .await
-            .expect("former baka history");
-        let fork_has_history = fx
-            .owner
-            .has_baka_memory_history(&baka_fork)
-            .await
-            .expect("fork history");
-        let ordinary_has_history = fx
-            .owner
-            .has_baka_memory_history(&ordinary)
-            .await
-            .expect("ordinary history");
-        assert!(former_has_history);
-        assert!(fork_has_history);
-        assert!(!ordinary_has_history);
-
-        // External conversation key splits on Excluded for restored former Baka & fork, not pure ordinary.
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                &baka_a,
-                former_has_history,
-                MemoryAdmission::Excluded,
-            ),
-            format!("{baka_a}:memory_excluded")
-        );
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                &baka_fork,
-                fork_has_history,
-                MemoryAdmission::Excluded,
-            ),
-            format!("{baka_fork}:memory_excluded")
-        );
-        assert_eq!(
-            super::super::driver_executor::external_conversation_key(
-                &ordinary,
-                ordinary_has_history,
-                MemoryAdmission::Excluded,
-            ),
-            ordinary
-        );
-
-        // 4. Mention all three from a Room: restored former Baka and Baka fork must stay
-        //    MemoryAdmission::Excluded (enforcing Queue + external history scrub), while pure
-        //    ordinary stays unisolated.
-        let room_id = fx
-            .mutate(
-                "create",
-                json!({
-                    "title": "Former Baka Isolation Room",
-                    "kind": "room",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "workspace": { "kind": "directory", "path": fx.ws_path }
-                }),
-            )
-            .await["session"]["id"]
-            .as_str()
-            .expect("room id")
-            .to_owned();
-        let joined = fx
-            .mutate(
-                "roomManage",
-                json!({
-                    "sessionId": room_id,
-                    "action": {
-                        "kind": "add_members",
-                        "memberSessionIds": [baka_a, baka_fork, ordinary]
-                    }
-                }),
-            )
-            .await;
-        assert_eq!(
-            joined["added"].as_array().map(Vec::len),
-            Some(3),
-            "{joined}"
-        );
-
-        let mut prev_runs = Vec::new();
-        for session_id in [&baka_a, &baka_fork, &ordinary] {
-            let prev = fx
-                .owner
-                .latest_session_run(session_id)
-                .await
-                .expect("previous run")
-                .map(|view| view.run);
-            prev_runs.push((session_id, prev));
-        }
-
-        let _ = fx
-            .mutate(
-                "send",
-                json!({
-                    "sessionId": room_id,
-                    "message": "check room memory isolation",
-                    "mentions": [baka_a, baka_fork, ordinary]
-                }),
-            )
-            .await;
-        for (session_id, prev_run) in prev_runs {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if let Some(view) = fx
-                        .owner
-                        .latest_session_run(session_id)
-                        .await
-                        .expect("latest run")
-                        && Some(view.run) != prev_run
-                        && view.terminal.is_some()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for room run on {session_id}"));
-            fx.wait_idle(session_id).await;
-        }
-
-        let former_run = fx
-            .owner
-            .latest_session_run(&baka_a)
-            .await
-            .expect("former run")
-            .expect("former run view");
-        let fork_run = fx
-            .owner
-            .latest_session_run(&baka_fork)
-            .await
-            .expect("fork run")
-            .expect("fork run view");
-        let ordinary_run = fx
-            .owner
-            .latest_session_run(&ordinary)
-            .await
-            .expect("ordinary run")
-            .expect("ordinary run view");
-
-        assert_eq!(
-            former_run.spec.memory_admission,
-            MemoryAdmission::Excluded,
-            "restored former Baka must remain MemoryAdmission::Excluded on Room wake"
-        );
-        assert_eq!(
-            fork_run.spec.memory_admission,
-            MemoryAdmission::Excluded,
-            "Baka-history fork must remain MemoryAdmission::Excluded on Room wake"
-        );
-        assert_ne!(
-            ordinary_run.spec.memory_admission,
-            MemoryAdmission::Excluded,
-            "pure ordinary session must not be forced into MemoryAdmission::Excluded on Room wake"
-        );
-    }
-
-    #[tokio::test]
-    async fn continue_run_from_room_isolated_run_preserves_memory_exclusion() {
-        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let captured_clone = Arc::clone(&captured);
-
-        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
-            let captured = Arc::clone(&captured_clone);
-            async move {
-                captured.lock().await.push(req.raw_body.clone());
-                Some(
-                    TurnPlan::new()
-                        .with_response_id(format!("cont-room-{n}"))
-                        .push_text("Room reply")
-                        .with_usage(Usage::new(20, 8))
-                        .finish(FinishReason::Stop),
-                )
-            }
-        })
-        .await;
-
-        let fx = Boundary::open(mock, true).await;
-        enable_memory(&fx).await;
-        fx.mutate(
-            "changeMemory",
-            json!({
-                "kind": "create",
-                "content": "PRIVATE_SHOULD_STAY_EXCLUDED_AFTER_CONTINUE",
-                "pinned": true
-            }),
-        )
-        .await;
-
-        let baka = open_baka(&fx).await;
-        // Prime Baka with one private turn first.
-        let _ = send_and_wait(
-            &fx,
-            &baka,
-            json!({ "message": "warm up", "backend": fx.backend() }),
-        )
-        .await;
-        captured.lock().await.clear();
-
-        // Create Room and wake Baka in the Room so the source Run is MemoryAdmission::Excluded.
-        let room = fx
-            .mutate(
-                "create",
-                json!({
-                    "title": "Continue Isolation Room",
-                    "kind": "room",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "workspace": { "kind": "directory", "path": fx.ws_path }
-                }),
-            )
-            .await;
-        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
-        fx.mutate(
-            "roomManage",
-            json!({
-                "sessionId": room_id,
-                "action": { "kind": "add_members", "memberSessionIds": [baka] }
-            }),
-        )
-        .await;
-        let _ = fx
-            .mutate(
-                "send",
-                json!({
-                    "sessionId": room_id,
-                    "message": "Wake Baka in room",
-                    "mentions": [baka]
-                }),
-            )
-            .await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if !captured.lock().await.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("room wake run");
-        fx.wait_idle(&baka).await;
-
-        let room_run_id = fx.query("observe", json!({ "sessionId": baka })).await["latestRunId"]
-            .as_str()
-            .expect("room run id")
-            .to_owned();
-        let execution = fx
-            .query(
-                "execution",
-                json!({ "sessionId": baka, "runId": room_run_id }),
-            )
-            .await;
-        captured.lock().await.clear();
-
-        // Call continueRun from that Room-isolated Run.
-        let continued = fx
-            .mutate(
-                "continueRun",
-                json!({
-                    "sessionId": baka,
-                    "sourceRunId": room_run_id,
-                    "sourceHighWater": execution["execution"]["highWater"],
-                    "model": fx.backend(),
-                    "thinkingLevel": null
-                }),
-            )
-            .await;
-        assert_eq!(continued["kind"], "started", "{continued}");
-        let cont_run_id = continued["execution"]["runId"]
-            .as_str()
-            .expect("continued runId")
-            .to_owned();
-        fx.wait_idle(&baka).await;
-
-        let loaded = fx
-            .query(
-                "loadedMemories",
-                json!({ "sessionId": baka, "runId": cont_run_id }),
-            )
-            .await;
-        assert_eq!(
-            loaded,
-            json!([]),
-            "continueRun from Room-isolated Run must keep zero loaded memories: {loaded}"
-        );
-        let reqs = captured.lock().await;
-        let cont_req = reqs.last().expect("continued request");
-        assert!(
-            first_memory_block(cont_req).is_none(),
-            "continueRun from Room-isolated Run must not inject active memory block"
-        );
-        assert!(
-            !cont_req["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| t["function"]["name"] == "ManageMemory"),
-            "continueRun from Room-isolated Run must not expose ManageMemory tool"
-        );
-    }
-
     #[tokio::test]
     async fn manage_memory_pinned_cap_error_redacts_existing_entries_when_agent_read_disabled() {
         let tool_errors = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1925,143 +1347,6 @@ mod tests {
                 "agentReadEnabled=false must not leak existing pinned memory text: {err}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn room_isolated_replay_strips_prior_private_manage_memory_calls_and_results() {
-        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let captured_clone = Arc::clone(&captured);
-
-        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
-            let captured = Arc::clone(&captured_clone);
-            async move {
-                captured.lock().await.push(req.raw_body.clone());
-                let last = last_user(&req);
-                if last.contains("list-my-memories") && tools_after_last_user(&req) == 0 {
-                    return tool_call(
-                        format!("mm-list-{n}"),
-                        "ManageMemory",
-                        json!({ "action": "list" }),
-                    );
-                }
-                Some(
-                    TurnPlan::new()
-                        .with_response_id(format!("room-hist-{n}"))
-                        .push_text("Done")
-                        .with_usage(Usage::new(20, 8))
-                        .finish(FinishReason::Stop),
-                )
-            }
-        })
-        .await;
-
-        let fx = Boundary::open(mock, true).await;
-        fx.mutate(
-            "changeMemory",
-            json!({
-                "kind": "create",
-                "content": "PRIVATE_LIST_RESULT_SECRET_TOKEN",
-                "pinned": false
-            }),
-        )
-        .await;
-
-        let baka = open_baka(&fx).await;
-        // Private Baka turn invokes ManageMemory(list), putting the secret into historical tool results.
-        let _ = send_and_wait(
-            &fx,
-            &baka,
-            json!({ "message": "list-my-memories", "backend": fx.backend() }),
-        )
-        .await;
-        assert!(
-            captured
-                .lock()
-                .await
-                .iter()
-                .any(|b| b.to_string().contains("PRIVATE_LIST_RESULT_SECRET_TOKEN")),
-            "private Baka turn should observe ManageMemory(list) result"
-        );
-        captured.lock().await.clear();
-
-        // Now wake Baka from a Room (MemoryAdmission::Excluded): historical ManageMemory
-        // calls and results from the private turn must NOT be replayed into the Room Run.
-        let room = fx
-            .mutate(
-                "create",
-                json!({
-                    "title": "History Scrub Room",
-                    "kind": "room",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "workspace": { "kind": "directory", "path": fx.ws_path }
-                }),
-            )
-            .await;
-        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
-        fx.mutate(
-            "roomManage",
-            json!({
-                "sessionId": room_id,
-                "action": { "kind": "add_members", "memberSessionIds": [baka] }
-            }),
-        )
-        .await;
-        let _ = fx
-            .mutate(
-                "send",
-                json!({
-                    "sessionId": room_id,
-                    "message": "Hello Baka in room after private list",
-                    "mentions": [baka]
-                }),
-            )
-            .await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if !captured.lock().await.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("room wake did not trigger Baka run");
-        fx.wait_idle(&baka).await;
-
-        let reqs = captured.lock().await;
-        for req in reqs.iter() {
-            let serialized = req.to_string();
-            assert!(
-                !serialized.contains("PRIVATE_LIST_RESULT_SECRET_TOKEN"),
-                "Excluded Room Run must not replay prior private ManageMemory results: {serialized}"
-            );
-        }
-
-        // Also verify external canonical history tail omits ManageMemory when exclude_memory_tools=true.
-        let history = fx
-            .owner
-            .durable
-            .session_history(fx.owner.run_owner(), baka.clone());
-        let cut = history.capture().await.expect("capture cut");
-        let stop = tokio_util::sync::CancellationToken::new();
-        let excluded_tail = crate::service::history::readable_context_tail(
-            &history,
-            &cut,
-            None,
-            true,
-            64 * 1024,
-            &stop,
-        )
-        .await
-        .expect("excluded tail");
-        assert!(
-            !excluded_tail
-                .text
-                .contains("PRIVATE_LIST_RESULT_SECRET_TOKEN"),
-            "Excluded external canonical history must omit ManageMemory results: {}",
-            excluded_tail.text
-        );
     }
 
     #[tokio::test]
@@ -2280,5 +1565,408 @@ mod tests {
         let decoded: CompactedContext = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.memory_projection.as_ref(), Some(&proj));
         assert_eq!(decoded.memory_projection.unwrap().loaded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pure_read_queries_and_read_only_tool_actions_create_zero_durable_operations() {
+        use maka_plugin_core::contract::{Interface, MethodMode};
+
+        let agent_contract = maka_agent_api::contract::contract();
+        let Interface::Service { methods } = &agent_contract.interface else {
+            panic!("expected agent service contract");
+        };
+        assert_eq!(methods["roomCore"].mode, MethodMode::Query);
+        assert_eq!(methods["manageMemoryList"].mode, MethodMode::Query);
+        assert_eq!(methods["selectWorkspace"].mode, MethodMode::Query);
+
+        let proc_contract = maka_workspace_api::processes::contract();
+        let Interface::Service {
+            methods: proc_methods,
+        } = &proc_contract.interface
+        else {
+            panic!("expected processes service contract");
+        };
+        assert_eq!(proc_methods["healthStatus"].mode, MethodMode::Query);
+        assert_eq!(proc_methods["health"].mode, MethodMode::Mutation);
+
+        let room_id_slot = Arc::new(Mutex::new(String::new()));
+        let room_id_for_mock = Arc::clone(&room_id_slot);
+        let bg_ref_slot = Arc::new(Mutex::new(String::new()));
+        let bg_ref_for_mock = Arc::clone(&bg_ref_slot);
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let room_id_for_mock = Arc::clone(&room_id_for_mock);
+            let bg_ref_for_mock = Arc::clone(&bg_ref_for_mock);
+            let captured = Arc::clone(&captured_clone);
+            async move {
+                captured.lock().await.push(req.raw_body.clone());
+                let last = last_user(&req);
+                let tools_done = tools_after_last_user(&req);
+                if last.contains("probe-baka-memory-list") && tools_done == 0 {
+                    return tool_call(
+                        format!("mm-list-{n}"),
+                        "ManageMemory",
+                        json!({ "action": "list" }),
+                    );
+                }
+                if last.contains("probe-read-only-tools") {
+                    if tools_done == 0 {
+                        return tool_call(
+                            format!("ar-list-{n}"),
+                            "AgentRole",
+                            json!({ "action": "list" }),
+                        );
+                    }
+                    if tools_done == 1 {
+                        return tool_call(
+                            format!("ar-read-{n}"),
+                            "AgentRole",
+                            json!({ "action": "read", "slug": "nonexistent-role" }),
+                        );
+                    }
+                    if tools_done == 2 {
+                        let room_id = room_id_for_mock.lock().await.clone();
+                        return tool_call(
+                            format!("sm-core-{n}"),
+                            "SessionManage",
+                            json!({
+                                "sessionId": room_id,
+                                "action": { "kind": "room_read_core" }
+                            }),
+                        );
+                    }
+                    if tools_done == 3 {
+                        return tool_call(
+                            format!("sm-blank-{n}"),
+                            "SessionManage",
+                            json!({
+                                "sessionId": "   ",
+                                "action": { "kind": "room_read_core" }
+                            }),
+                        );
+                    }
+                    if tools_done == 4 {
+                        return tool_call(
+                            format!("sh-bg-{n}"),
+                            "Shell",
+                            json!({
+                                "command": "printf 'bg_health_log_ok\n' && sleep 10",
+                                "login": false,
+                                "run_in_background": true
+                            }),
+                        );
+                    }
+                    if tools_done == 5 {
+                        let last_msg = req.messages.last().unwrap();
+                        let parsed: Value =
+                            serde_json::from_str(&last_msg.text).unwrap_or_else(|_| json!({}));
+                        let proc_ref = parsed["value"]["ref"]
+                            .as_str()
+                            .or_else(|| parsed["ref"].as_str())
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "expected background Shell ref in tool result: {}",
+                                    last_msg.text
+                                )
+                            })
+                            .to_owned();
+                        *bg_ref_for_mock.lock().await = proc_ref.clone();
+                        return tool_call(
+                            format!("bg-health-{n}"),
+                            "BackgroundTaskHealth",
+                            json!({
+                                "ref": proc_ref,
+                                "include_logs": true
+                            }),
+                        );
+                    }
+                    if tools_done == 6 {
+                        let proc_ref = bg_ref_for_mock.lock().await.clone();
+                        return tool_call(
+                            format!("bg-stop-{n}"),
+                            "ProcessStop",
+                            json!({ "ref": proc_ref }),
+                        );
+                    }
+                }
+                Some(
+                    TurnPlan::new()
+                        .with_response_id(format!("ro-reply-{n}"))
+                        .push_text("OK")
+                        .with_usage(Usage::new(30, 8))
+                        .finish(FinishReason::Stop),
+                )
+            }
+        })
+        .await;
+
+        let fx =
+            Boundary::open_full(mock, true, "danger_full_access", None, None, true, false).await;
+
+        struct CountOps;
+        impl maka_event_log::connection::Query for CountOps {
+            type Output = (i64, Vec<String>);
+            fn execute(
+                self,
+                c: &rusqlite::Connection,
+            ) -> Result<Self::Output, maka_event_log::StoreError> {
+                let total: i64 =
+                    c.query_row("SELECT COUNT(*) FROM application_operations", [], |r| {
+                        r.get(0)
+                    })?;
+                let mut stmt = c.prepare(
+                    "SELECT json_extract(maka_content_text(request_json, request_encoding), '$.method')
+                     FROM application_operations",
+                )?;
+                let methods = stmt
+                    .query_map([], |r| r.get::<_, Option<String>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                Ok((total, methods))
+            }
+        }
+        let writer = fx.owner.store.data_writer().unwrap();
+
+        let (ops_before_ws, _) = writer.query(CountOps).await.unwrap();
+        let selected = fx
+            .query("selectWorkspace", json!({ "path": fx.ws_path }))
+            .await;
+        assert_eq!(
+            selected["path"].as_str().unwrap(),
+            std::fs::canonicalize(&fx.ws_path)
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let (ops_after_ws, _) = writer.query(CountOps).await.unwrap();
+        assert_eq!(
+            ops_after_ws, ops_before_ws,
+            "selectWorkspace Query must not create durable operations"
+        );
+
+        let created_room = fx
+            .mutate(
+                "create",
+                json!({
+                    "kind": "room",
+                    "title": "Read Core Test Room",
+                    "automaticTitle": false,
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path }
+                }),
+            )
+            .await;
+        let room_id = created_room["session"]["id"].as_str().unwrap().to_owned();
+        *room_id_slot.lock().await = room_id.clone();
+
+        let (ops_before_room_reads, _) = writer.query(CountOps).await.unwrap();
+        let room_state = fx.query("roomState", json!({ "sessionId": room_id })).await;
+        assert_eq!(room_state["layout"]["primary"], "chat", "{room_state}");
+        let room_core = fx.query("roomCore", json!({ "sessionId": room_id })).await;
+        assert_eq!(room_core["layout"]["primary"], "chat", "{room_core}");
+        let (ops_after_room_reads, _) = writer.query(CountOps).await.unwrap();
+        assert_eq!(
+            ops_after_room_reads, ops_before_room_reads,
+            "roomState and roomCore Queries must not create durable operations"
+        );
+
+        let baka_id = open_baka(&fx).await;
+        send_and_wait(
+            &fx,
+            &baka_id,
+            json!({ "message": "probe-baka-memory-list", "backend": fx.backend() }),
+        )
+        .await;
+        let baka_req = serde_json::to_string(captured.lock().await.last().unwrap()).unwrap();
+        assert!(
+            baka_req.contains("counts"),
+            "ManageMemory(list) must return memory counts via query: {baka_req}"
+        );
+
+        let worker_id = fx
+            .create_session_with_tools(
+                "Read-only tool probe",
+                &[
+                    "AgentRole",
+                    "SessionManage",
+                    "Shell",
+                    "BackgroundTaskHealth",
+                    "ProcessStop",
+                ],
+            )
+            .await;
+        send_and_wait(
+            &fx,
+            &worker_id,
+            json!({ "message": "probe-read-only-tools", "backend": fx.backend() }),
+        )
+        .await;
+
+        let reqs = captured.lock().await;
+        let final_req = serde_json::to_string(reqs.last().unwrap()).unwrap();
+        assert!(
+            final_req.contains("layout")
+                && final_req.contains("writableLocations")
+                && final_req.contains("sessionId is required except for join_room")
+                && final_req.contains("not_checked")
+                && final_req.contains("tracked"),
+            "read-only tools must return expected payloads including URL-less BackgroundTaskHealth: {final_req}"
+        );
+        assert!(
+            !final_req.contains("Process service requires its original native call capability"),
+            "URL-less BackgroundTaskHealth must keep its bound native capability: {final_req}"
+        );
+        drop(reqs);
+
+        let (_, op_methods) = writer.query(CountOps).await.unwrap();
+        for forbidden in [
+            "manageMemory",
+            "sessionManage",
+            "roomManage",
+            "agentRole",
+            "health",
+        ] {
+            assert!(
+                !op_methods.iter().any(|m| m == forbidden),
+                "read-only tool call must not create durable operation for {forbidden}, saw: {op_methods:?}"
+            );
+        }
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_mentions_on_baka_retain_personal_memory_without_exclusion() {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let reqs_clone = Arc::clone(&requests);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let reqs = Arc::clone(&reqs_clone);
+            async move {
+                reqs.lock().await.push(req.raw_body.clone());
+                Some(
+                    TurnPlan::new()
+                        .with_response_id(format!("room-mem-{n}"))
+                        .push_text("Room reply with memory")
+                        .with_usage(Usage::new(20, 8))
+                        .finish(FinishReason::Stop),
+                )
+            }
+        })
+        .await;
+
+        let fx = Boundary::open(mock, true).await;
+        enable_memory(&fx).await;
+        fx.mutate(
+            "changeMemory",
+            json!({
+                "kind": "create",
+                "content": "TRUSTED_ROOM_BAKA_MEMORY_TOKEN",
+                "pinned": true
+            }),
+        )
+        .await;
+
+        let baka = open_baka(&fx).await;
+        let room = fx
+            .mutate(
+                "create",
+                json!({
+                    "kind": "room",
+                    "title": "Trusted Team Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path }
+                }),
+            )
+            .await["session"]["id"]
+            .as_str()
+            .expect("room id")
+            .to_owned();
+        let _seed = send_and_wait(
+            &fx,
+            &baka,
+            json!({ "message": "seed baka backend", "backend": fx.backend() }),
+        )
+        .await;
+
+        let room_send = fx
+            .mutate(
+                "send",
+                json!({
+                    "sessionId": room,
+                    "message": "ping baka in room",
+                    "mentions": [baka]
+                }),
+            )
+            .await;
+        assert_eq!(
+            room_send["deliveries"][0]["kind"], "accepted",
+            "{room_send}"
+        );
+        fx.wait_done(&baka, &room_send["deliveries"][0]).await;
+        fx.wait_idle(&baka).await;
+        let baka_run = fx
+            .owner
+            .latest_session_run(&baka)
+            .await
+            .expect("latest run")
+            .expect("baka run");
+        assert_eq!(baka_run.spec.memory_admission, MemoryAdmission::Enabled);
+
+        let recorded = requests.lock().await;
+        assert!(!recorded.is_empty());
+        let last = recorded.last().unwrap();
+        let serialized = last.to_string();
+        assert!(
+            serialized.contains("TRUSTED_ROOM_BAKA_MEMORY_TOKEN"),
+            "trusted Room mention on Baka should retain personal memory: {serialized}"
+        );
+        assert!(
+            last["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| t["function"]["name"] == "ManageMemory"),
+            "ManageMemory tool should remain available to Baka in trusted Rooms"
+        );
+    }
+
+    #[test]
+    fn legacy_excluded_admission_and_allow_baka_memory_deserialize_cleanly() {
+        let excluded: MemoryAdmission =
+            serde_json::from_str("\"excluded\"").expect("legacy excluded must deserialize");
+        assert_eq!(excluded, MemoryAdmission::Disabled);
+
+        for legacy_flag in [true, false] {
+            let legacy_json = json!({
+                "allowBakaMemory": legacy_flag,
+                "language": "en",
+                "target": {
+                    "sessionId": "baka_1",
+                    "workspace": { "path": "/tmp" },
+                    "permissions": {
+                        "access": "workspace_write",
+                        "requestPermissions": false
+                    },
+                    "binding": { "id": "00000000-0000-0000-0000-000000000000", "permissionEpoch": 1 },
+                    "boundaryRevision": 1
+                },
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "sandboxCeiling": null
+            });
+            let parsed: crate::owner::scheduler::ExecutorApproval =
+                serde_json::from_value(legacy_json)
+                    .expect("legacy ExecutorApproval with allowBakaMemory must deserialize");
+            assert_eq!(parsed.target.session_id, "baka_1");
+            let reserialized = serde_json::to_value(&parsed).expect("reserialize");
+            assert!(reserialized.get("allowBakaMemory").is_none());
+        }
     }
 }

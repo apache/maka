@@ -927,7 +927,21 @@ impl ObjectCursor {
             },
         })
     }
-    async fn next_spans_with_key(
+
+    pub(crate) fn short_token(&self, range: Range<u64>) -> io::Result<SourceBytes> {
+        let width = range.end - range.start;
+        if width <= 64
+            && let Some(buffer) = self.reader.buffer.as_ref()
+            && let Some(start) = range.start.checked_sub(self.reader.chunk_start)
+            && let Ok(start) = usize::try_from(start)
+            && let Some(token) =
+                buffer.as_ref()[..self.reader.used].get(start..start + width as usize)
+        {
+            return Ok(SourceBytes::Inline(bytes::Bytes::copy_from_slice(token)));
+        }
+        self.reader.source.slice(range)
+    }
+    pub(crate) async fn next_spans_with_key(
         &mut self,
         text: impl FnMut(&str),
     ) -> io::Result<Option<JsonFieldSpans>> {

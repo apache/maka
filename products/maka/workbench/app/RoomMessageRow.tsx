@@ -73,6 +73,7 @@ import {
   isOwnRoomMessage,
   roomAuthorMember,
   roomInlineSegments,
+  roomStoppableDeliveries,
 } from './roomMessage';
 import { createJumpHighlightValue, motionEnabled, runJumpHighlight } from './roomMotion';
 import {
@@ -138,7 +139,10 @@ export function RoomMessageRow(props: {
   onOpenLink(target: string, restoreFocus: () => boolean): Promise<void>;
   onPreviewImage(image: ImagePreview): void;
   onOpenAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: string | (() => string | undefined);
   onUserScroll(): void;
+  onStop?: (messageId: string) => void;
+  isStopping?: () => boolean;
   /** A message the Host has not posted yet: no actions, and progress in place of the time. */
   sending?: boolean;
   roomTitle?: () => string | undefined;
@@ -240,6 +244,11 @@ export function RoomMessageRow(props: {
     return kind === 'human' || kind === 'guest_human' || kind === 'remote_human';
   };
   const isDeleted = () => Boolean(props.message().deletedAt);
+  const hasStoppableDeliveries = () =>
+    !props.guest &&
+    !isDeleted() &&
+    Boolean(props.onStop) &&
+    roomStoppableDeliveries(props.message().deliveryStates).length > 0;
   const inlineSegments = computed(() =>
     isHuman() ? roomInlineSegments(props.message().content.text) : null,
   );
@@ -362,6 +371,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              galleryOwner={props.galleryOwner}
               virtualized={own() && !ownMarkdownVirtualized() ? false : undefined}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
@@ -502,7 +512,9 @@ export function RoomMessageRow(props: {
             text={() => props.message().content.text}
             expanded={expanded}
             menu={bodyMenu}
-            onCollapse={selection.clear}
+            onToggle={(open) => {
+              if (!open) selection.clear();
+            }}
           >
             {messageBody()}
           </UserMessageBody>
@@ -514,6 +526,7 @@ export function RoomMessageRow(props: {
           through={props.through()}
           roomMessageId={props.guest ? undefined : props.message().id}
           messageKey={props.message().id}
+          galleryOwner={props.galleryOwner}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
           openAttachment={props.onOpenAttachment}
@@ -650,6 +663,18 @@ export function RoomMessageRow(props: {
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit message')}</Text>
           </MenuItem>
+          <If when={hasStoppableDeliveries()}>
+            <MenuItem
+              accessibilityLabel={tr('Stop task')}
+              disabled={props.isStopping?.()}
+              onSelect={() => props.onStop?.(props.message().id)}
+              style={{ ...menuRowStyle(), minWidth: 168 }}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Stop task')}</Text>
+            </MenuItem>
+          </If>
           <MenuItem
             accessibilityLabel={tr('Delete message')}
             onSelect={() => props.onDelete(props.message().id)}
@@ -953,6 +978,12 @@ export function RoomMessageRow(props: {
                           name={props.name}
                           align="left"
                           onOpenAgent={props.onOpenAgent}
+                          onStop={
+                            hasStoppableDeliveries()
+                              ? () => props.onStop?.(props.message().id)
+                              : undefined
+                          }
+                          stopping={props.isStopping?.()}
                         />
                       </View>
                     </View>
@@ -1096,6 +1127,12 @@ export function RoomMessageRow(props: {
                       name={props.name}
                       align="right"
                       onOpenAgent={props.onOpenAgent}
+                      onStop={
+                        hasStoppableDeliveries()
+                          ? () => props.onStop?.(props.message().id)
+                          : undefined
+                      }
+                      stopping={props.isStopping?.()}
                     />
                   </View>
                 </If>

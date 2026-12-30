@@ -25,6 +25,12 @@
 
 import { fencedLineTracker } from '../../../shared/markdownFence.ts';
 import {
+  dedupLinkTargets,
+  extractAllNoteLinks,
+  extractNoteLinks,
+  type ExtractedNoteLink,
+} from './noteLinks.ts';
+import {
   extractFrontmatterStatus,
   joinFrontmatter,
   parseFrontmatterMeta,
@@ -119,21 +125,11 @@ export interface DiffSummary {
   highlights: DiffHighlightRange[];
 }
 
-/** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */
+export { dedupLinkTargets, extractNoteLinks, type ExtractedNoteLink };
+
+/** Extract all unique [[WikiLink]] and [label](note://...) link targets from a Markdown document. */
 export function extractWikiLinks(markdown: string): string[] {
-  const { body } = splitFrontmatter(markdown);
-  const found = new Set<string>();
-  const inFence = fencedLineTracker();
-  for (const line of body.split(/\r?\n/)) {
-    if (inFence(line)) continue;
-    const re = /\[\[([^\]|\r\n]+?)(?:\|[^\]\r\n]+?)?\]\]/g;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(line)) !== null) {
-      const target = match[1].trim();
-      if (target) found.add(target);
-    }
-  }
-  return [...found];
+  return extractAllNoteLinks(markdown);
 }
 
 /** Derive display title from frontmatter title, first heading, or first non-fence text line. */

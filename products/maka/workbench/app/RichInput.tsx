@@ -167,6 +167,7 @@ export function RichInput(props: Props) {
     untracked(() => {
       props.ref?.({
         anchor: node.node,
+        undoableReplace: true,
         focus: () => node.focus(),
         blur: () => node.blur(),
         composing: () => {

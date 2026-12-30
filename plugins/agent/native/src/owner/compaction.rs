@@ -209,7 +209,7 @@ impl Owner {
                 &input.session_id,
                 Some(preference),
                 operation.fingerprint.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 parent,
             )
             .await?;
@@ -326,21 +326,15 @@ impl super::driver::NativeDriver {
         let tools = ContentBlob::json(&selection)?;
         let _ = metadata;
         let writer = self.access.data_writer().map_err(RunError::InvalidInput)?;
-        let (memory, admission_kind) =
-            if view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded {
-                (None, maka_agent_facts::memory::MemoryAdmission::Excluded)
-            } else {
-                let memory = owner
-                    .capture_baka_memory_projection(session, true, true)
-                    .await
-                    .map_err(RunError::InvalidInput)?;
-                let kind = if memory.is_some() {
-                    maka_agent_facts::memory::MemoryAdmission::Enabled
-                } else {
-                    maka_agent_facts::memory::MemoryAdmission::Unknown
-                };
-                (memory, kind)
-            };
+        let memory = owner
+            .capture_baka_memory_projection(session, true, true)
+            .await
+            .map_err(RunError::InvalidInput)?;
+        let admission_kind = if memory.is_some() {
+            maka_agent_facts::memory::MemoryAdmission::Enabled
+        } else {
+            maka_agent_facts::memory::MemoryAdmission::Unknown
+        };
         if let Some(memory) = &memory {
             let system: Option<SystemPrompt> = owner
                 .run_content(view.run, &view.spec.system_prompt)

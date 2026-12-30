@@ -486,6 +486,31 @@ impl Desktop {
         self.control("Focus message composer").await;
     }
 
+    async fn choose_folder(&self, path: &Path) {
+        let (folders, mut requests) = tokio::sync::mpsc::channel(1);
+        self.host.handle("workspace.chooseFolder", move |call| {
+            folders.try_send(call).unwrap();
+        });
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press("Choose another folder…").await;
+        let request = self
+            .wait("native folder picker was not requested", requests.recv())
+            .await
+            .unwrap();
+        assert_eq!(request.data(), &json!({}));
+        assert!(self.controls("Close workspace picker").is_empty());
+        request.resolve(json!(path));
+        self.target_after(None).await;
+    }
+
+    async fn choose_recent_folder(&self, path: &Path) {
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press(&format!("Use folder {}", path.display())).await;
+        self.target_after(None).await;
+    }
+
     async fn attach(&self, path: &Path) {
         let previous = self.platform.text_input_target();
         self.key("u", true);
@@ -577,6 +602,24 @@ impl Desktop {
     async fn press(&self, label: &str) {
         let bounds = self.control(label).await;
         self.press_at(bounds.center());
+    }
+
+    async fn press_panel_control(&self, label: &str) {
+        // Native hit bounds move and clip while the panel slides into view.
+        let mut previous = None;
+        let button = self
+            .until(&format!("{label} did not settle"), || {
+                let [button] = self.controls(label)[..] else {
+                    previous = None;
+                    return None;
+                };
+                (previous.replace(button) == Some(button)
+                    && button.size.width >= button.size.height
+                    && self.draws_in(button))
+                .then_some(button)
+            })
+            .await;
+        self.press_at(button.center());
     }
 
     async fn right_click(&self, label: &str) {
@@ -756,26 +799,13 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     std::fs::create_dir_all(&nested_workspace).unwrap();
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
+    desktop.choose_folder(&workspace).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
     desktop.key("right", false);
     desktop.control("Send message").await;
     desktop.attach(&path).await;
     desktop.control("Send message").await;
-    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
-    desktop.host.handle("workspace.chooseFolder", move |call| {
-        folders.try_send(call).unwrap();
-    });
-    desktop.tab_out_of_composer().await;
-    desktop.press("Choose composer workspace").await;
-    desktop.press("Choose another folder…").await;
-    let request = desktop
-        .wait("native folder picker was not requested", requests.recv())
-        .await
-        .unwrap();
-    assert_eq!(request.data(), &json!({}));
-    assert!(desktop.controls("Close workspace picker").is_empty());
-    request.resolve(json!(nested_workspace));
-    desktop.target_after(None).await;
+    desktop.choose_folder(&nested_workspace).await;
     assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
     desktop.key("right", false);
     desktop.tab_out_of_composer().await;
@@ -854,6 +884,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     assert!(sessions.iter().any(|row| row["id"] == fixture.session));
     assert!(sessions.iter().any(|row| row["id"] == baka));
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("FRESH_AFTER_REOPEN").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -885,6 +916,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
         .await;
     desktop.control("Toggle right panel").await;
     desktop.new_draft().await;
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("SAME_FOLDER_AFTER_SESSION_REMOVAL").await;
     desktop.control("Send message").await;
     let sessions = desktop.sessions().await;
@@ -2260,13 +2292,16 @@ async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    let rows = desktop
+    desktop.control("Baka").await;
+    let (reports, rows) = desktop
         .until("expected both conversations after restart", || {
+            let [reports] = desktop.controls("New conversation in Reports")[..] else {
+                return None;
+            };
             let rows = desktop.controls("Open conversation New conversation");
-            (rows.len() == 2).then_some(rows)
+            (rows.len() == 2).then_some((reports, rows))
         })
         .await;
-    let reports = desktop.control("New conversation in Reports").await;
     let first = rows
         .into_iter()
         .filter(|row| row.center().y > reports.center().y)
@@ -2899,7 +2934,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     // selection itself: the app context menu must open with Quote selection and quote only
     // that selected word (not fall back to the full message on menu-item mouse-down).
     let copy_user = desktop.control("Copy user message").await;
-    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(32.));
+    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(22.));
     for click_count in [1, 2] {
         for input in [
             PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3032,12 +3067,10 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             token_action("Copy user message")
         })
         .await;
-    // Double-click TARGET_TOKEN_WORD on the right half of the token bubble (vertical center
-    // of the text line is 4pt gap + 16pt bubble padding + 12pt half line = 32pt above actions).
     // Re-sample the action row each time because adding a draft quote shifts the transcript.
     let select_token_word = || {
         let copy = token_action("Copy user message").expect("token message copy action");
-        let token_word = point(copy.right() + px(24.), copy.top() - px(32.));
+        let token_word = point(copy.right() + px(24.), copy.top() - px(22.));
         for click_count in [1, 2] {
             for input in [
                 PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3848,6 +3881,9 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
 
     desktop.new_draft().await;
     desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
+    desktop
         .type_text("Review the multi-file engine refactor and fullscreen stage UX")
         .await;
     desktop.submit().await;
@@ -4220,6 +4256,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
             },
         )
         .await;
+    desktop.artifact("unavailable-home-model");
     assert_eq!(
         desktop.client.recent_model().await.unwrap(),
         Some(unavailable)
@@ -4658,12 +4695,24 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
                 1.0,
             )
             .unwrap();
-        desktop.pump();
+        desktop
+            .until("composer should fit the resized viewport", || {
+                let [composer] = desktop.controls("Focus message composer")[..] else {
+                    return None;
+                };
+                (composer.right() <= px(width as f32)).then_some(())
+            })
+            .await;
         let visible_action = || {
             desktop
                 .controls("Table of contents")
                 .into_iter()
-                .find(|bounds| bounds.top() >= px(40.) && bounds.bottom() <= px(450.))
+                .find(|bounds| {
+                    bounds.size.width >= px(24.)
+                        && bounds.top() >= px(40.)
+                        && bounds.bottom() <= px(450.)
+                        && bounds.right() <= px(width as f32)
+                })
         };
         desktop
             .retry(
@@ -4761,9 +4810,8 @@ async fn desktop_groups_folded_baka_turns_around_the_reply() {
         )
         .await;
     desktop.artifact("grouped-baka-turns");
-    // Desktop Baka replies render BakaReplyHeader (22pt) + 6pt gap above the body,
-    // and reserve a 24pt hover action slot directly below the body with 0pt outer padding.
-    assert_eq!(reply.top() - first.bottom(), px(28.));
+    assert_eq!(first.size.height, px(22.));
+    assert_eq!(reply.top() - first.bottom(), px(6.));
     assert_eq!(copy.top() - reply.bottom(), px(0.));
     assert_eq!(background.top() - copy.bottom(), px(0.));
     assert_eq!(desktop.controls("Turn work details").len(), 1);
@@ -5536,17 +5584,10 @@ async fn desktop_baka_panel_guards_unsaved_discovery_navigation() {
         nsh_core::platform::Appearance::Dark,
     )
     .await;
-    app.press("Toggle right panel").await;
-    app.press("Proactive discovery").await;
-    let schedule = app
-        .until("Check schedule did not paint", || {
-            let [button] = app.controls("Check schedule")[..] else {
-                return None;
-            };
-            app.draws_in(button).then_some(button)
-        })
-        .await;
-    app.press_at(schedule.center());
+    app.control("Baka").await;
+    app.press_panel_control("Toggle right panel").await;
+    app.press_panel_control("Proactive discovery").await;
+    app.press_panel_control("Check schedule").await;
     app.press("Fixed interval").await;
     app.press("Open settings").await;
     app.press("Keep editing").await;
@@ -5585,6 +5626,17 @@ async fn desktop_baka_panel_defers_read_until_the_message_is_revealed() {
         .with(bindings.reload())
         .with(maka_workbench::Foreground(receiver));
     let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_until(
+        "Baka chat and composer",
+        super::support::WAIT_TIMEOUT,
+        |screen| {
+            screen.matches("id:baka-capsule").unwrap()
+                && screen
+                    .matches("role:button[Focus message composer]")
+                    .unwrap()
+        },
+    )
+    .unwrap();
     let toggle = "id:baka-panel-toggle";
     app.wait_for(toggle).unwrap();
     app.press(toggle).unwrap();
@@ -5668,7 +5720,7 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     let task = "NSH real Agent, In progress";
     let row = desktop.control(task).await;
-    desktop.press("Toggle right panel").await;
+    desktop.press_panel_control("Toggle right panel").await;
     desktop.press("Expand session browser").await;
     let drawer_row = desktop
         .until("task did not appear in the sidebar drawer", || {
@@ -5695,17 +5747,12 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     desktop
         .press_until("Planning room", "Mention a session")
         .await;
-    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
-    desktop.host.handle("workspace.chooseFolder", move |call| {
-        folders.try_send(call).unwrap()
-    });
     desktop.press("New conversation").await;
-    let picker = desktop
-        .wait("room header did not request a workspace", requests.recv())
-        .await
-        .unwrap();
-    picker.resolve(json!(fixture.directory.path().join("workspace")));
     desktop.control("Choose composer workspace").await;
+    desktop.target_after(None).await;
+    desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
     desktop.control("Focus message composer").await;
     assert!(desktop.controls("Mention a session").is_empty());
     desktop.close().await;
@@ -5735,18 +5782,8 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
 
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     let open_task = || async {
-        desktop.press("Toggle right panel").await;
-        let new_task = desktop
-            .until("New task did not paint", || {
-                let [button] = desktop.controls("New task")[..] else {
-                    return None;
-                };
-                // Native bounds are clipped while the panel slides in from the right.
-                (button.size.width >= button.size.height && desktop.draws_in(button))
-                    .then_some(button)
-            })
-            .await;
-        desktop.press_at(new_task.center());
+        desktop.press_panel_control("Toggle right panel").await;
+        desktop.press_panel_control("New task").await;
         desktop.control("Back to Baka").await;
     };
     open_task().await;
@@ -5781,6 +5818,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
+    "desktop_room_scheduled_messages_panel_and_editor",
+    "desktop_room_default_responder_switches_routes_and_renders",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
@@ -5847,6 +5886,12 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())
+        }
+        "desktop_room_scheduled_messages_panel_and_editor" => {
+            runtime.block_on(rooms::desktop_room_scheduled_messages_panel_and_editor())
+        }
+        "desktop_room_default_responder_switches_routes_and_renders" => {
+            runtime.block_on(rooms::desktop_room_default_responder_switches_routes_and_renders())
         }
         "desktop_settings_page_shell_preserves_state_and_overlays" => {
             runtime.block_on(settings::desktop_settings_page_shell_preserves_state_and_overlays())

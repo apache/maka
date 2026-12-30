@@ -21,6 +21,7 @@ pub mod assets;
 pub mod batch_adapter;
 pub mod local_asr;
 pub mod pipeline;
+pub mod qwen3_asr;
 pub mod silero_vad;
 pub mod streaming;
 mod transcribers;
@@ -33,7 +34,8 @@ pub use transcribers::{
 };
 
 use crate::contract::{
-    DictationChoice, DictationConnection, DictationInput, DictationResolved, DictationStatus,
+    DictationChoice, DictationConnection, DictationInput, DictationPolishTargetSummary,
+    DictationResolved, DictationStatus,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_facts::configuration::policy::{
@@ -771,12 +773,50 @@ pub async fn dictation_status_with_assets(
         };
 
     let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
+    let polish_target = if snapshot.policy.polish.enabled {
+        resolve_polish_target_summary(
+            &snapshot.policy.polish,
+            &snapshot.connections,
+            snapshot.default_target.as_ref(),
+        )
+    } else {
+        None
+    };
     Ok(DictationStatus {
         revision: snapshot.policy_revision,
         policy: snapshot.policy,
         choices,
         resolved,
         local_native,
+        polish_target,
+    })
+}
+
+fn resolve_polish_target_summary(
+    polish: &maka_agent_facts::configuration::policy::DictationPolishPolicy,
+    connections: &[ConnectionCatalogEntry],
+    default_target: Option<&maka_agent_facts::configuration::ConnectionTarget>,
+) -> Option<DictationPolishTargetSummary> {
+    let (connection_id, model_id) = match (&polish.connection_id, &polish.model_id) {
+        (Some(conn_id), Some(model_id)) => (conn_id.as_str(), model_id.as_str()),
+        _ => {
+            let target = default_target?;
+            (target.connection_id.as_str(), target.model_id.as_str())
+        }
+    };
+    let row = connections.iter().find(|item| {
+        item.connection_id == connection_id
+            && item.enabled
+            && item.enabled_model_ids.iter().any(|id| id == model_id)
+    })?;
+    let (audio_destination, endpoint_host) = connection_endpoint_metadata(row);
+    Some(DictationPolishTargetSummary {
+        connection_id: row.connection_id.clone(),
+        connection_name: row.name.clone(),
+        provider_name: row.provider.name.clone(),
+        model_id: model_id.to_owned(),
+        is_loopback: audio_destination == Some(DictationAudioDestination::HostLoopback),
+        endpoint_host,
     })
 }
 
@@ -1712,6 +1752,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1743,6 +1784,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1830,6 +1872,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1855,6 +1898,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1960,6 +2004,7 @@ mod tests {
                     allow_loopback: true,
                     language: Some("zh".into()),
                     prompt: Some("Maka".into()),
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2021,6 +2066,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2092,6 +2138,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2138,6 +2185,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2200,6 +2248,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2991,6 +3040,7 @@ mod tests {
                         allow_loopback: false,
                         language: None,
                         prompt: None,
+                        polish: Default::default(),
                     },
                 )
                 .await
@@ -3056,6 +3106,7 @@ mod tests {
                         allow_loopback: false,
                         language: None,
                         prompt: None,
+                        polish: Default::default(),
                     },
                 )
                 .await
@@ -3097,6 +3148,7 @@ mod tests {
                     allow_loopback: false,
                     language: Some("zh".into()),
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -3155,6 +3207,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -3165,6 +3218,145 @@ mod tests {
         assert!(
             conn_status.local_native.is_none(),
             "connection mode must not trigger local_native runtime inspection"
+        );
+    }
+
+    #[test]
+    fn polish_target_summary_requires_enabled_model_and_uses_snapshot_default_target() {
+        use maka_agent_facts::configuration::policy::DictationPolishPolicy;
+        use maka_agent_facts::configuration::{ConnectionCatalogEntry, ConnectionTarget};
+        use maka_agent_facts::provider::Identity;
+
+        let make_entry = |id: &str, name: &str, base_url: &str, enabled: bool, models: &[&str]| {
+            ConnectionCatalogEntry {
+                connection_id: id.into(),
+                revision: 1,
+                slug: id.into(),
+                name: name.into(),
+                provider: serde_json::from_value::<Identity>(json!({
+                    "scope": "profile",
+                    "packageId": maka_providers::api::ID,
+                    "entryId": maka_providers::api::ID,
+                    "name": "openai",
+                }))
+                .unwrap(),
+                enabled,
+                configuration: serde_json::json!({ "baseUrl": base_url }),
+                enabled_model_ids: models.iter().map(|m| (*m).to_owned()).collect(),
+                models: vec![],
+                model_overrides: None,
+                request_body_overlay: None,
+                model_source: None,
+                models_fetched_at: None,
+                last_test: None,
+            }
+        };
+
+        let cloud = make_entry(
+            "conn-cloud",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            true,
+            &["gpt-4o-mini"],
+        );
+        let loopback = make_entry(
+            "conn-local",
+            "Ollama Local",
+            "http://127.0.0.1:11434/v1",
+            true,
+            &["qwen3:8b"],
+        );
+        let disabled_conn = make_entry(
+            "conn-off",
+            "Disabled",
+            "https://api.openai.com/v1",
+            false,
+            &["gpt-4o-mini"],
+        );
+        let connections = vec![cloud, loopback, disabled_conn];
+
+        // Explicit connection + enabled model -> ready summary.
+        let explicit_ok = resolve_polish_target_summary(
+            &DictationPolishPolicy {
+                enabled: true,
+                connection_id: Some("conn-cloud".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                dictionary_terms: vec![],
+            },
+            &connections,
+            None,
+        )
+        .expect("enabled model must resolve");
+        assert_eq!(explicit_ok.connection_name, "OpenAI");
+        assert_eq!(explicit_ok.model_id, "gpt-4o-mini");
+        assert!(!explicit_ok.is_loopback);
+
+        // Connection enabled, but chosen model disabled -> must return None (matches runtime).
+        assert!(
+            resolve_polish_target_summary(
+                &DictationPolishPolicy {
+                    enabled: true,
+                    connection_id: Some("conn-cloud".into()),
+                    model_id: Some("gpt-4.1-disabled".into()),
+                    dictionary_terms: vec![],
+                },
+                &connections,
+                None,
+            )
+            .is_none()
+        );
+
+        // Disabled connection -> None even if model id is listed.
+        assert!(
+            resolve_polish_target_summary(
+                &DictationPolishPolicy {
+                    enabled: true,
+                    connection_id: Some("conn-off".into()),
+                    model_id: Some("gpt-4o-mini".into()),
+                    dictionary_terms: vec![],
+                },
+                &connections,
+                None,
+            )
+            .is_none()
+        );
+
+        // Default target from the same snapshot resolves loopback cleanly when enabled.
+        let default_loopback = ConnectionTarget {
+            connection_id: "conn-local".into(),
+            model_id: "qwen3:8b".into(),
+        };
+        let resolved_default = resolve_polish_target_summary(
+            &DictationPolishPolicy {
+                enabled: true,
+                connection_id: None,
+                model_id: None,
+                dictionary_terms: vec![],
+            },
+            &connections,
+            Some(&default_loopback),
+        )
+        .expect("enabled default target must resolve");
+        assert_eq!(resolved_default.connection_name, "Ollama Local");
+        assert!(resolved_default.is_loopback);
+
+        // Default target whose model was disabled must also return None.
+        let disabled_default = ConnectionTarget {
+            connection_id: "conn-local".into(),
+            model_id: "qwen3:disabled".into(),
+        };
+        assert!(
+            resolve_polish_target_summary(
+                &DictationPolishPolicy {
+                    enabled: true,
+                    connection_id: None,
+                    model_id: None,
+                    dictionary_terms: vec![],
+                },
+                &connections,
+                Some(&disabled_default),
+            )
+            .is_none()
         );
     }
 }

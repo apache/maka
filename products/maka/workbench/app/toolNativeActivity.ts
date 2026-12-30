@@ -29,6 +29,74 @@ import {
   buildRecallResult,
   type RecallLabels,
 } from './recallToolCore';
+import {
+  formatRuntimeSnapshotSections,
+  parseRuntimeSnapshotResult,
+  type RuntimeSnapshotSectionLabels,
+  type RuntimeSnapshotSummaryLabels,
+} from './runtimeSnapshotCardCore';
+
+export function runtimeSnapshotSummaryLabels(): RuntimeSnapshotSummaryLabels {
+  return {
+    empty: tr('No active items'),
+    needsYou: (count) => tr('runtimeSnapshot.needsYouCount', { count }),
+    inProgress: (count) => tr('runtimeSnapshot.inProgressCount', { count }),
+    done: (count) => tr('runtimeSnapshot.doneCount', { count }),
+    tasks: (count) => tr('runtimeSnapshot.tasksCount', { count }),
+    choices: (count) => tr('runtimeSnapshot.choicesCount', { count }),
+    automations: (count) => tr('runtimeSnapshot.automationsCount', { count }),
+    discovery: (count) => tr('runtimeSnapshot.discoveryCount', { count }),
+    activeGoal: tr('runtimeSnapshot.activeGoalCount'),
+    todos: (count) => tr('runtimeSnapshot.todosCount', { count }),
+  };
+}
+
+export function runtimeSnapshotSectionLabels(): RuntimeSnapshotSectionLabels {
+  return {
+    ...runtimeSnapshotSummaryLabels(),
+    sectionTasks: tr('Tasks'),
+    sectionChoices: tr('Open choices'),
+    sectionAutomations: tr('Automations'),
+    sectionDiscovery: tr('Proactive discovery'),
+    sectionGoal: tr('Goal'),
+    sectionTodos: tr('Checklist'),
+    sectionNote: tr('Details'),
+    statusBlocked: tr('Run blocked'),
+    statusFailed: tr('Failed'),
+    statusProposed: tr('Proposed'),
+    statusNeedsYou: tr('Needs you'),
+    statusInProgress: tr('In progress'),
+    statusDone: tr('Done'),
+    statusActive: tr('Schedule active'),
+    statusPaused: tr('Schedule paused'),
+    statusPendingRun: tr('Pending run'),
+    statusInvestigating: tr('Discovery investigating'),
+    statusDelivering: tr('Delivering'),
+    statusStopping: tr('Stopping'),
+    statusRecentlyDelivered: tr('Recently delivered'),
+    statusRecentlyChecked: tr('Recently checked'),
+    goalArmed: tr('Goal ready'),
+    goalActive: tr('Goal active'),
+    goalPaused: tr('Goal paused'),
+    goalBlocked: tr('Goal blocked'),
+    goalBudgetReached: tr('Goal budget reached'),
+    goalAchieved: tr('Goal achieved'),
+    goalCancelled: tr('Goal cancelled'),
+    goalOmitted: tr('Active goal omitted under snapshot budget'),
+    usageIncomplete: tr('Usage incomplete'),
+    multiSelect: tr('Multiple choice'),
+    options: (count) => tr('runtimeSnapshot.optionsCount', { count }),
+    members: (count) => tr('runtimeSnapshot.membersCount', { count }),
+    iterations: (count) => tr('runtimeSnapshot.iterationsCount', { count }),
+    tokensUsed: (used, budget) => tr('runtimeSnapshot.tokensUsed', { used, budget }),
+    tokensConsumed: (used) => tr('runtimeSnapshot.tokensConsumed', { used }),
+    completedTodos: (count) => tr('runtimeSnapshot.completedTodosCount', { count }),
+    omitted: (count) => tr('runtimeSnapshot.omittedCount', { count }),
+    budgetTruncatedNote: tr('Trimmed to fit snapshot budget'),
+    truncatedNote: tr('Showing top priority items'),
+    formatDuration,
+  };
+}
 
 function section(label: string, text: unknown): ToolSection[] {
   return typeof text === 'string' && text.trim() ? [{ label, text }] : [];
@@ -967,6 +1035,16 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
     icon: 'activity',
     arguments: scheduleArguments,
     result: scheduledResult,
+  },
+  'maka.agent.Builtin@1/GetRuntimeSnapshot': {
+    title: () => tr('Check runtime snapshot'),
+    icon: 'inspector',
+    result: (value) => {
+      const snapshot = parseRuntimeSnapshotResult(value);
+      return snapshot
+        ? formatRuntimeSnapshotSections(snapshot, runtimeSnapshotSectionLabels())
+        : null;
+    },
   },
   'maka.agent.Builtin@1/GroupWork': {
     title: () => tr('Group tasks'),

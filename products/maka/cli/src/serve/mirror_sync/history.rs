@@ -327,7 +327,8 @@ impl Publisher<'_> {
                     | RoomAuthor::GuestHuman { .. } => "user",
                     RoomAuthor::Session { .. }
                     | RoomAuthor::Remote { .. }
-                    | RoomAuthor::GuestAgent { .. } => "assistant",
+                    | RoomAuthor::GuestAgent { .. }
+                    | RoomAuthor::Scheduled => "assistant",
                 };
                 let part = MirrorMessagePart {
                     message: MirrorMessage {

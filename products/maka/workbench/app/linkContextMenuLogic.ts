@@ -18,18 +18,18 @@
  */
 
 import { Buffer } from 'buffer';
-import type { TextViewDocument } from 'nsh/base';
 import { parseMarkdownLink } from './markdownLink.ts';
-import { visitDocumentLinks } from './documentLinks.ts';
 import { isMacOsAppBundlePath, localDesktop, type FileActions } from './fileActions.ts';
 import type { Host } from './host';
 
 export const COPY_LINK_URL_MENU_ID = 'copyLinkUrl';
+export const DISK_LINK_SCHEMES = ['path', 'file'] as const;
 
 export type LinkMenuItemSpec = {
   id: string;
   label: string;
   linkOnly?: boolean;
+  linkSchemes?: string[];
 };
 
 /**
@@ -73,29 +73,41 @@ export function linkFileActions(
   };
 }
 
-// NSH shares one context menu across all links in a TextView and reports the URL only on selection.
-export function markdownFileMenu(
-  host: Host,
-  markdown: string | null | undefined,
-  parse: (text: string) => TextViewDocument,
-  os?: string,
-): 'none' | 'reveal' | 'openAndReveal' {
-  if (!markdown || !/\][(:]|<(?:file:\/\/|a\s)/i.test(markdown)) return 'none';
-  let hasDisk = false;
-  let hasOther = false;
-  let canOpen = Boolean(host.openWorkspaceFile);
-  visitDocumentLinks(parse(markdown), (node) => {
-    if (hasOther || node.type !== 'link' || !isCopyableLinkUrl(node.url)) return;
-    const link = diskLink(node.url, os);
-    if (!link) {
-      hasOther = true;
-      return;
-    }
-    hasDisk = true;
-    if (link.directory) canOpen = false;
+export function textViewDiskFileMenuItems(options: {
+  host: Host | null;
+  idiom: string;
+  sessionId?: string;
+  canOpen?: boolean;
+  streaming?: boolean;
+  openInDefaultAppLabel: string;
+  revealLabel: string;
+}): LinkMenuItemSpec[] {
+  if (
+    !options.host ||
+    !options.sessionId ||
+    options.canOpen === false ||
+    !localDesktop(options.host, options.idiom) ||
+    options.streaming
+  ) {
+    return [];
+  }
+  const linkSchemes = [...DISK_LINK_SCHEMES];
+  const items: LinkMenuItemSpec[] = [];
+  if (options.host.openWorkspaceFile) {
+    items.push({
+      id: 'openInDefaultApp',
+      label: options.openInDefaultAppLabel,
+      linkOnly: true,
+      linkSchemes,
+    });
+  }
+  items.push({
+    id: 'reveal',
+    label: options.revealLabel,
+    linkOnly: true,
+    linkSchemes,
   });
-  if (hasOther || !hasDisk) return 'none';
-  return canOpen ? 'openAndReveal' : 'reveal';
+  return items;
 }
 
 export function buildTextViewLinkMenuItems(options: {
@@ -112,7 +124,14 @@ export function buildTextViewLinkMenuItems(options: {
   }
   if (options.canOpen !== false) {
     items.push({ id: 'openLink', label: options.openLabel });
-    for (const { id, label } of options.fileItems ?? []) items.push({ id, label, linkOnly: true });
+    for (const { id, label, linkSchemes } of options.fileItems ?? []) {
+      items.push({
+        id,
+        label,
+        linkOnly: true,
+        ...(linkSchemes ? { linkSchemes: [...linkSchemes] } : {}),
+      });
+    }
   }
   items.push({ id: COPY_LINK_URL_MENU_ID, label: options.copyLabel, linkOnly: true });
   return items;

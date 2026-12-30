@@ -81,6 +81,7 @@ impl OwnedOverlay {
             },
             MessageRole::User => MessageRecipe::User {
                 is_pinned_memory: false,
+                degradable_media: false,
                 content: Arc::new(PlainUser { text: source }),
                 provider_options: None,
             },
@@ -145,6 +146,7 @@ impl OwnedOverlay {
             },
             MessageRole::User => MessageRecipe::User {
                 is_pinned_memory: self.0.metadata.is_pinned_memory,
+                degradable_media: false,
                 content: Arc::new(PlainUser { text: source }),
                 provider_options: None,
             },

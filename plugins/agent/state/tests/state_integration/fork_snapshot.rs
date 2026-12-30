@@ -473,6 +473,8 @@ fn step_spec(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -886,7 +888,7 @@ async fn cold_archived_session_end_fork_thaws_and_preserves_history() {
 
     let target_history = fx.history(target);
     let target_cut = target_history.capture().await.unwrap();
-    let tree = SourceTree::live(&target_history, &target_cut)
+    let tree = SourceTree::live(&target_history, &target_cut, None)
         .await
         .unwrap();
     let hits = tree
@@ -1602,7 +1604,7 @@ async fn interrupted_cell_fork_allows_settled_cancelled_or_failed_runs_and_block
 
         let target_history = fx.history(&settled_dst);
         let target_cut = target_history.capture().await.unwrap();
-        let tree = SourceTree::live(&target_history, &target_cut)
+        let tree = SourceTree::live(&target_history, &target_cut, None)
             .await
             .unwrap();
         let hits = tree
@@ -1989,7 +1991,9 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
 
     let side_history = fx.history(side);
     let side_cut = side_history.capture().await.unwrap();
-    let tree = SourceTree::live(&side_history, &side_cut).await.unwrap();
+    let tree = SourceTree::live(&side_history, &side_cut, None)
+        .await
+        .unwrap();
     let hits = tree
         .find_page(find_request("Follow-up reply"), stop.clone())
         .await
@@ -2318,7 +2322,7 @@ async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_an
 
     let history = fx.history(src);
     let cut = history.capture().await.unwrap();
-    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let live_tree = SourceTree::live(&history, &cut, None).await.unwrap();
     let live_hits = live_tree
         .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
         .await
@@ -2914,7 +2918,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
                 .await;
             let forked_history = fx.history(&forked);
             let forked_cut = forked_history.capture().await.unwrap();
-            let tree = SourceTree::live(&forked_history, &forked_cut)
+            let tree = SourceTree::live(&forked_history, &forked_cut, None)
                 .await
                 .unwrap();
             let hits = tree

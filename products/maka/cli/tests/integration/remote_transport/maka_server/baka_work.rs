@@ -17,8 +17,9 @@
  * under the License.
  */
 
-use super::{Client, Host, Sandbox, agent_call, command_for_in};
 use crate::baka_watch::{save_connection, wait_completed};
+use crate::host_support::{Host, Sandbox, agent_call, command_for_in};
+use maka_host_runtime::application::host::Client;
 use maka_host_runtime::application::transport::Reply;
 use maka_mock_ai::{
     ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRole, TurnPlan,
@@ -117,6 +118,22 @@ impl Site {
         serde_json::from_value(result["items"].take()).unwrap()
     }
 
+    async fn restart(&mut self, mutate_db: impl FnOnce(&std::path::Path)) {
+        self.host.quit(&mut self.client).await.unwrap();
+        mutate_db(&self.sandbox.root.join("runtime-rust.sqlite"));
+        let command = command_for_in(
+            &crate::maka_executable(),
+            &self.sandbox.home,
+            &self.sandbox.workspace,
+            self.sandbox.directory.path(),
+        );
+        let mut host = Host::spawn_command(command, &self.sandbox.root).unwrap();
+        let (client, socket) = host.ready().await.unwrap();
+        self.host = host;
+        self.client = client;
+        self.socket = socket;
+    }
+
     async fn stop(mut self) {
         self.host.quit(&mut self.client).await.unwrap();
         self.sandbox.directory.close().unwrap();
@@ -125,16 +142,14 @@ impl Site {
 
 const CREATE: &[u8] = br#""kind":"create""#;
 const BIND: &[u8] = br#""kind":"bind""#;
+const ANSWERS: &[u8] = br#""answers":["#;
 const OFFLINE_RESULT: &[u8] = br#""summary":"Offline result""#;
 
 enum Link {
     Normal,
+    DropBeforeAnswer,
     LoseReceiptAfter(&'static [u8]),
     UnbindAndCompletion,
-    HoldArchive(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    ),
 }
 
 enum Exchange {
@@ -192,15 +207,12 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
     )
     .unwrap();
     tokio::spawn(async move {
-        let mut hold = None;
+        let drop_answer = matches!(link, Link::DropBeforeAnswer);
         let (request, mut reverse) = match link {
+            Link::DropBeforeAnswer => (ANSWERS, Exchange::Done),
             Link::Normal => {
                 tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
                 return;
-            }
-            Link::HoldArchive(arrived, release) => {
-                hold = Some((arrived, release));
-                (br#""kind":"archive""#.as_slice(), Exchange::Done)
             }
             Link::LoseReceiptAfter(request) => (request, Exchange::Done),
             Link::UnbindAndCompletion => (
@@ -218,16 +230,10 @@ async fn connect(caller: &Site, peer: &Site, link: Link) -> JoinHandle<()> {
             };
             assert!(!bytes.is_empty(), "link closed before receipt");
             forward.observe(bytes, from_caller);
-            reverse.observe(bytes, !from_caller);
-            if matches!(forward, Exchange::Receipt(_))
-                && let Some((arrived, release)) = hold.take()
-            {
-                arrived.send(()).unwrap();
-                release.await.unwrap();
-                writer.write_all(bytes).await.unwrap();
-                tokio::io::copy_bidirectional(&mut a, &mut b).await.unwrap();
+            if drop_answer && matches!(forward, Exchange::Receipt(_)) {
                 return;
             }
+            reverse.observe(bytes, !from_caller);
             if matches!((&forward, &reverse), (Exchange::Done, Exchange::Done)) {
                 return;
             }
@@ -275,6 +281,7 @@ struct Step {
     name: &'static str,
     input: Value,
     output: Option<String>,
+    deliveries: Option<Value>,
 }
 
 struct Manager<'a> {
@@ -317,17 +324,29 @@ impl<'a> Manager<'a> {
     }
 
     async fn invoke(&self, name: &'static str, input: Value) -> String {
+        self.invoke_with_context(name, input).await.0
+    }
+
+    async fn invoke_with_context(
+        &self,
+        name: &'static str,
+        input: Value,
+    ) -> (String, Option<Value>) {
         let id = uuid::Uuid::new_v4().simple().to_string();
         *self.step.lock().unwrap() = Some(Step {
             id: id.clone(),
             name,
             input,
             output: None,
+            deliveries: None,
         });
         self.site.run(&self.session, &format!("Execute {id}")).await;
         let step = self.step.lock().unwrap().take().unwrap();
-        step.output
-            .unwrap_or_else(|| panic!("missing {name} result"))
+        (
+            step.output
+                .unwrap_or_else(|| panic!("missing {name} result")),
+            step.deliveries,
+        )
     }
 
     async fn request_create(&self, site: &Site, mode: &str) -> String {
@@ -348,6 +367,20 @@ impl<'a> Manager<'a> {
             serde_json::from_str(&raw).unwrap_or_else(|e| panic!("SessionCreate: {e}: {raw}"));
         assert_eq!(created["kind"], "created", "{created}");
         created["session"]["id"].as_str().unwrap().into()
+    }
+
+    async fn publications(&self) -> Vec<Value> {
+        let page = self
+            .site
+            .call("bakaOutbox", json!({"sessionId":self.session}))
+            .await;
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["workerResult"].is_object())
+            .cloned()
+            .collect::<Vec<_>>()
     }
 
     async fn wakes(&self) -> Vec<Value> {
@@ -394,6 +427,24 @@ fn item<'a>(items: &'a [Value], root: &str, session: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {root}/{session}: {items:?}"))
 }
 
+async fn wait_delivered(manager: &Site, worker: &Site, session: &str) {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let board = manager.items().await;
+            if item(&board, worker.root(), session)["bucket"] == "done" {
+                let observed = worker.call("observe", json!({"sessionId": session})).await;
+                assert_eq!(observed["session"]["archived"], false, "{observed}");
+                if observed["session"]["hasUnread"] == false {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("published worker did not settle as done and read");
+}
+
 async fn wait_member(a: &Site, b: &Site, session: &str, ready: impl Fn(&Value) -> bool) {
     let mut watch = a
         .client
@@ -430,6 +481,13 @@ fn reviewed(worker: &Value) -> bool {
     worker["working"] == false && worker["preview"] == "Review completed"
 }
 
+fn worker_list() -> String {
+    format!(
+        "1. README.md\n2. src/main.rs\n\n{}\n\n    end of list",
+        "改".repeat(1800)
+    )
+}
+
 async fn start_mock(script: Arc<Mutex<Option<Step>>>) -> maka_mock_ai::MockAiServer {
     MockAiBuilder::new()
         .control(ControlPlaneConfig {
@@ -447,6 +505,17 @@ async fn start_mock(script: Arc<Mutex<Option<Step>>>) -> maka_mock_ai::MockAiSer
                     .iter()
                     .any(|m| m.role == NormalizedRole::User && m.text.contains(&step.id))
             {
+                if step.deliveries.is_none() {
+                    step.deliveries = request.messages.iter().rev().find_map(|m| {
+                        let raw = m
+                            .text
+                            .split_once("<delivered_worker_answers>\n")?
+                            .1
+                            .split_once("\n</delivered_worker_answers>")?
+                            .0;
+                        serde_json::from_str(raw).ok()
+                    });
+                }
                 if let Some(result) = request.messages.iter().find(|m| {
                     m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some(&step.id)
                 }) {
@@ -471,6 +540,21 @@ async fn start_mock(script: Arc<Mutex<Option<Step>>>) -> maka_mock_ai::MockAiSer
                 .any(|m| m.role == NormalizedRole::User && m.text.contains("Offline review"))
             {
                 return TurnPlan::text("Offline result");
+            }
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User);
+            if last_user.is_some_and(|m| m.text.contains("Fail this lookup")) {
+                return TurnPlan::http_error(maka_mock_ai::HttpErrorSpec::new(
+                    400,
+                    "invalid_request_error",
+                    "failed lookup",
+                ));
+            }
+            if last_user.is_some_and(|m| m.text.contains("Publish the file list")) {
+                return TurnPlan::text(worker_list());
             }
             TurnPlan::text("Review completed")
         })
@@ -706,35 +790,141 @@ async fn archiving_baka_offline_unbinds_remote_work_on_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_handoff_invalidates_an_archive_already_in_flight() {
-    with_sites(async |a, b, manager| {
-        let (arrived, pending) = tokio::sync::oneshot::channel();
-        let (release, resume) = tokio::sync::oneshot::channel();
-        let link = connect(a, b, Link::HoldArchive(arrived, resume)).await;
-        let worker = manager.create(b, "delegated").await;
-        let next = manager.create(b, "delegated").await;
-        b.run(&worker, "first stage").await;
-        pending.await.unwrap();
-        assert_eq!(
-            item(&a.items().await, b.root(), &worker)["bucket"],
-            "in_progress"
-        );
-        a.call(
-            CHANGE,
-            json!({"kind":"set_mode","id":b.uri(&worker),"mode":"direct"}),
-        )
-        .await;
-        release.send(()).unwrap();
+async fn offline_upgraded_archiving_outbox_marks_remote_worker_read_on_reconnect() {
+    let step = Arc::new(Mutex::new(None::<Step>));
+    let mock = start_mock(step.clone()).await;
+    let base_url = mock.base_url();
+    let (mut a, b) = tokio::join!(Site::start(&base_url), Site::start(&base_url));
+    let link = connect(&a, &b, Link::Normal).await;
+    let (manager_id, worker) = {
+        let manager = Manager::open(&a, step).await;
+        let worker = manager.create(&b, "delegated").await;
+        (manager.session, worker)
+    };
 
-        // The per-root outbox delivers this archive after the delayed request.
-        b.run(&next, "second stage").await;
-        wait_member(a, b, &next, |m| m["archived"] == true).await;
-        assert!(!b.archived(&worker).await);
-        assert_eq!(item(&a.items().await, b.root(), &worker)["mode"], "direct");
-        b.run(&worker, "continue by hand").await;
-        disconnect(link, a, b).await;
+    // Disconnect before running the worker so b keeps hasUnread == true and receives no MarkRead yet.
+    disconnect(link, &a, &b).await;
+    b.run(&worker, "run while manager offline").await;
+    let run_id = b.call("sessionRead", json!({"sessionId": worker})).await["run"]["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        b.call("observe", json!({"sessionId": worker})).await["session"]["hasUnread"],
+        true
+    );
+
+    // Simulate pre-v121 #8984 manager state: watch is Archiving(old_op_id) with pending WorkBinding::Archive in outbox.
+    let b_root = b.root().to_owned();
+    let a_root = a.root().to_owned();
+    let worker_uri = b.uri(&worker);
+    a.restart(|db_path| {
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        let watch_row: (String, String) = db
+            .query_row(
+                "SELECT key, value_json FROM plugin_data
+                 WHERE package_id = 'maka.baka' AND scope_id = 'profile'
+                   AND (key = ?1 OR key GLOB '*_' || ?1)",
+                [format!("watch/{worker_uri}")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut watch_val: Value = serde_json::from_str(&watch_row.1).unwrap();
+        let binding_id = watch_val["remote"]["bindingId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old_op_id = uuid::Uuid::new_v4().to_string();
+        watch_val["notified"] = json!(run_id);
+        watch_val["report"] = json!({"archiving": old_op_id});
+        db.execute(
+            "UPDATE plugin_data SET value_json = ?1, revision = revision + 1
+             WHERE package_id = 'maka.baka' AND scope_id = 'profile' AND key = ?2",
+            rusqlite::params![watch_val.to_string(), watch_row.0],
+        )
+        .unwrap();
+        let owner: String = db
+            .query_row("SELECT owner FROM agent_runs LIMIT 1", [], |r| r.get(0))
+            .unwrap_or_else(|_| {
+                let (dep, ns): (String, String) = db
+                    .query_row(
+                        "SELECT deployment, namespace FROM application_operations LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                json!({
+                    "deployment": dep,
+                    "namespace": serde_json::from_str::<Value>(&ns).unwrap()
+                })
+                .to_string()
+            });
+        let legacy_archive_req = json!({
+            "requestDigest": "legacy",
+            "operation": {
+                "opId": old_op_id,
+                "sourceRoot": a_root,
+                "targetRoot": b_root,
+                "hopCount": 0,
+                "action": {
+                    "kind": "work_binding",
+                    "managerSessionId": manager_id,
+                    "workerSessionId": worker,
+                    "binding": {
+                        "kind": "archive",
+                        "bindingId": binding_id,
+                        "run": run_id
+                    }
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO agent_cross_root_outbox(owner, op_id, target_root, request_json, next_attempt)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            rusqlite::params![owner, old_op_id, b_root, legacy_archive_req.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM _sqlx_migrations WHERE version = 121", [])
+                .unwrap(),
+            1
+        );
     })
     .await;
+
+    // Reconnect: rewritten MarkRead outbox entry must deliver to b, clear hasUnread, and keep worker unarchived.
+    let link = connect(&a, &b, Link::Normal).await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let obs = b.call("observe", json!({"sessionId": worker})).await;
+            if obs["session"]["hasUnread"] == false {
+                assert_eq!(obs["session"]["archived"], false, "{obs}");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("rewritten MarkRead delivered on reconnect");
+    let active_or_unread = b
+        .call(
+            "list",
+            json!({"filter": "active_or_unread", "position": {"kind": "start"}}),
+        )
+        .await;
+    assert!(
+        active_or_unread["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != worker),
+        "{active_or_unread}"
+    );
+    assert!(!b.archived(&worker).await);
+    disconnect(link, &a, &b).await;
+    a.stop().await;
+    b.stop().await;
+    mock.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -837,8 +1027,34 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
 
     lose_completion_receipt(b, a).await;
     let link = connect(a, b, Link::Normal).await;
-    wait_member(a, b, &direct, |member| member["archived"] == true).await;
-    assert!(b.archived(&direct).await);
+    loop {
+        if item(&a.items().await, b.root(), &direct)["bucket"] == "done" {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!b.archived(&direct).await);
+    loop {
+        let obs = b.call("observe", json!({"sessionId": direct})).await;
+        if obs["session"]["hasUnread"] == false {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let active_or_unread = b
+        .call(
+            "list",
+            json!({"filter": "active_or_unread", "position": {"kind": "start"}}),
+        )
+        .await;
+    assert!(
+        active_or_unread["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != direct),
+        "settled remote worker must exit active_or_unread on target root: {active_or_unread}"
+    );
     assert_eq!(a.items().await.len(), 3);
     a.call(
         CHANGE,
@@ -889,9 +1105,286 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
     assert_eq!(completed[0]["members"].as_array().unwrap().len(), 4);
     assert_eq!(completed[0]["bucket"], "done", "{completed:?}");
     assert!(!a.archived(&local).await);
-    assert!(b.archived(&direct).await);
+    assert!(!b.archived(&direct).await);
     assert!(!b.archived(&delegated).await);
     assert!(!b.archived(adopted).await);
     assert_eq!(manager.wakes().await, wakes);
+    disconnect(link, a, b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delivery_survives_host_restart_before_the_first_follow_up() {
+    let step = Arc::new(Mutex::new(None::<Step>));
+    let server = start_mock(step.clone()).await;
+    let mut site = Site::start(&server.base_url()).await;
+    let manager = Manager::open(&site, step.clone()).await;
+    let worker = manager.create(&site, "delegated").await;
+    let raw = manager
+        .invoke(
+            "SessionSend",
+            json!({
+                "sessionId":worker,"message":"Publish the file list","onComplete":"deliver_to_user"
+            }),
+        )
+        .await;
+    let sent: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("SessionSend: {e}: {raw}"));
+    assert_eq!(sent["completion"], "registered", "{sent}");
+    wait_completed(&site.client, &worker, &sent["messageId"]).await;
+    let before = timeout(Duration::from_secs(30), async {
+        loop {
+            let results = manager.publications().await;
+            if !results.is_empty() {
+                break results;
+            }
+            sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("local answer not delivered");
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["text"], worker_list());
+    wait_delivered(&site, &site, &worker).await;
+    assert!(manager.wakes().await.is_empty());
+    let session = manager.session;
+    site.restart(|_| {}).await;
+    let manager = Manager::open(&site, step).await;
+    assert_eq!(manager.session, session);
+    let (text, context) = manager
+        .invoke_with_context(
+            "SessionRead",
+            json!({
+                "view":"source","sessionId":session,"messageId":before[0]["messageId"]
+            }),
+        )
+        .await;
+    let page: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("after restart: {e}: {text}"));
+    assert_eq!(page["text"], before[0]["text"]);
+    let context = context.expect("missing delivery on first follow-up after restart");
+    assert_eq!(context.as_array().unwrap().len(), 1);
+    assert_eq!(context[0]["worker"], before[0]["workerResult"]);
+    assert_eq!(
+        context[0]["trace"]["input"]["row"]["through"],
+        context[0]["worker"]["through"]
+    );
+    assert_eq!(manager.publications().await, before);
+    assert!(manager.wakes().await.is_empty());
+    site.stop().await;
+    server.assert_no_panics();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delivery_replays_a_lost_receipt_without_a_second_reply_or_wake() {
+    with_sites(lost_worker_receipt).await;
+}
+
+async fn lost_worker_receipt(a: &Site, b: &Site, manager: Manager<'_>) {
+    let first = connect(a, b, Link::Normal).await;
+    let worker = b.ordinary().await;
+    a.call(
+        CHANGE,
+        json!({"kind":"adopt","rootId":b.root(),"sessionId":worker,"mode":"delegated"}),
+    )
+    .await;
+    disconnect(first, a, b).await;
+    let lost = connect(b, a, Link::LoseReceiptAfter(ANSWERS)).await;
+    let raw = manager
+        .invoke(
+            "SessionSend",
+            json!({
+                "sessionId":worker, "rootId":b.root(),
+                "message":"Publish the file list", "onComplete":"deliver_to_user",
+            }),
+        )
+        .await;
+    let sent: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("SessionSend: {e}: {raw}"));
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    assert_eq!(sent["completion"], "registered", "{sent}");
+    wait_completed(&b.client, &worker, &sent["messageId"]).await;
+    timeout(Duration::from_secs(30), lost)
+        .await
+        .expect("no result receipt")
+        .unwrap();
+    disconnected(a, b).await;
+    let run = b.call("sessionRead", json!({"sessionId":worker})).await["run"]["runId"].clone();
+    assert!(run.is_string());
+    let published = manager.publications().await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    let result = &published[0];
+    assert_eq!(result["text"], worker_list());
+    assert!(result["turnId"].is_string());
+    assert!(result["replyToMessageId"].is_string());
+    assert_eq!(result["workerResult"]["sessionId"], worker);
+    assert_eq!(result["workerResult"]["rootId"], b.root());
+    assert_eq!(result["workerResult"]["runId"], run);
+    assert!(manager.wakes().await.is_empty());
+    let link = connect(a, b, Link::Normal).await;
+    let (raw, deliveries) = manager
+        .invoke_with_context(
+            "SessionSend",
+            json!({
+                "sessionId":worker,"rootId":b.root(),"message":"Now review the draft",
+            }),
+        )
+        .await;
+    let next: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("normal SessionSend: {e}: {raw}"));
+    assert_eq!(next["kind"], "queued", "{next}");
+    wait_completed(&b.client, &worker, &next["messageId"]).await;
+    wait_member(a, b, &worker, reviewed).await;
+    let next_run = b.call("sessionRead", json!({"sessionId":worker})).await["run"]["runId"].clone();
+    assert_ne!(next_run, run);
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let wakes = manager.wakes().await;
+            if !wakes.is_empty() {
+                assert_eq!(wakes.len(), 1, "{wakes:?}");
+                assert_eq!(wakes[0]["runId"], next_run);
+                break;
+            }
+            sleep(Duration::from_millis(70)).await;
+        }
+    })
+    .await
+    .expect("next task missing its default review");
+    let raw = manager
+        .invoke(
+            "SessionRead",
+            json!({
+                "view":"source","sessionId":manager.session,"messageId":result["messageId"]
+            }),
+        )
+        .await;
+    let page: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("read answer: {e}: {raw}"));
+    assert_eq!(page["text"], worker_list());
+    let records = deliveries.expect("delivery record missing from next Baka input");
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["text"], result["text"]);
+    assert_eq!(records[0]["read"]["messageId"], result["messageId"]);
+    assert_eq!(records[0]["worker"]["runId"], run);
+    assert_eq!(records[0]["trace"]["tool"], "Read");
+    let history = manager
+        .invoke("Read", records[0]["trace"]["input"].clone())
+        .await;
+    assert!(
+        history.contains("src/main.rs") && !history.contains("Now review the draft"),
+        "wrong trace: {}",
+        history.chars().take(300).collect::<String>()
+    );
+
+    assert_eq!(manager.publications().await, published);
+    assert_eq!(manager.wakes().await.len(), 1);
+    disconnect(link, a, b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delivery_replays_a_failure_before_a_later_success() {
+    with_sites(async |a, b, manager| {
+        let first = connect(a, b, Link::Normal).await;
+        let worker = manager.create(b, "delegated").await;
+        disconnect(first, a, b).await;
+        let send = async |message: &str| {
+            let raw = manager.invoke("SessionSend", json!({
+                "sessionId":worker, "rootId":b.root(), "message":message, "onComplete":"deliver_to_user",
+            })).await;
+            let sent: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{e}: {raw}"));
+            assert_eq!(sent["completion"], "registered", "{sent}");
+            sent
+        };
+        let dropped = connect(b, a, Link::DropBeforeAnswer).await;
+        send("Fail this lookup").await;
+        dropped.await.unwrap();
+        disconnected(a, b).await;
+        let failed = b.call("sessionRead", json!({"sessionId":worker})).await["run"]["runId"].clone();
+        assert!(failed.is_string());
+        assert!(manager.wakes().await.is_empty());
+        let link = connect(a, b, Link::Normal).await;
+        let second = send("Publish the file list").await;
+        wait_completed(&b.client, &worker, &second["messageId"]).await;
+        loop {
+            let replies = manager.publications().await;
+            let wakes = manager.wakes().await;
+            if !replies.is_empty() && !wakes.is_empty() {
+                assert_eq!(wakes.len(), 1, "{wakes:?}");
+                assert_eq!(wakes[0]["runId"], failed);
+                assert_eq!(replies.len(), 1);
+                assert_eq!(replies[0]["text"], worker_list());
+                assert_ne!(replies[0]["workerResult"]["runId"], failed);
+                break;
+            }
+            sleep(Duration::from_millis(75)).await;
+        }
+        wait_delivered(a, b, &worker).await;
+        assert_eq!(manager.wakes().await.len(), 1);
+        assert_eq!(manager.publications().await.len(), 1);
+        disconnect(link, a, b).await;
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delivery_does_not_survive_a_takeover_during_disconnect() {
+    with_sites(takeover_during_disconnect).await;
+}
+
+async fn takeover_during_disconnect(a: &Site, b: &Site, manager: Manager<'_>) {
+    let link = connect(a, b, Link::Normal).await;
+    let worker = manager.create(b, "delegated").await;
+    disconnect(link, a, b).await;
+    let dropped = connect(b, a, Link::DropBeforeAnswer).await;
+    let sent = manager
+        .invoke(
+            "SessionSend",
+            json!({
+                "sessionId":worker,"rootId":b.root(),
+                "message":"Review the draft","onComplete":"deliver_to_user"
+            }),
+        )
+        .await;
+    let result: Value =
+        serde_json::from_str(&sent).unwrap_or_else(|e| panic!("SessionSend: {e}: {sent}"));
+    assert_eq!(result["completion"], "registered", "{result}");
+    wait_completed(&b.client, &worker, &result["messageId"]).await;
+    timeout(Duration::from_secs(25), dropped)
+        .await
+        .expect("expected worker answer")
+        .unwrap();
+    disconnected(a, b).await;
+    assert!(manager.wakes().await.is_empty());
+    let id = b.uri(&worker);
+    for mode in ["direct", "delegated"] {
+        a.call(CHANGE, json!({"kind":"set_mode","id":id,"mode":mode}))
+            .await;
+    }
+    let link = connect(a, b, Link::Normal).await;
+    wait_member(a, b, &worker, reviewed).await;
+    let run = b.call("sessionRead", json!({"sessionId":worker})).await["run"]["runId"].clone();
+    let wakes = timeout(Duration::from_secs(25), async {
+        loop {
+            let wakes = manager.wakes().await;
+            if !wakes.is_empty() {
+                break wakes;
+            }
+            sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("revoked grant should fall back to review");
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["runId"], run);
+    let page = a
+        .call("bakaOutbox", json!({"sessionId":manager.session}))
+        .await;
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["workerResult"].is_null()),
+        "{page}"
+    );
     disconnect(link, a, b).await;
 }

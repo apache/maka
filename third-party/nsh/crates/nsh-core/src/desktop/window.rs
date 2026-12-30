@@ -541,6 +541,8 @@ attributes! {
     workspaces: Workspaces = "workspaces", plain;
     /// Whether it takes the pointer.
     pointer_events: WindowPointerEvents = "pointerEvents", plain;
+    /// Fill of the native root behind its content. Null restores its own style.
+    background_color: Option<crate::Color> = "backgroundColor", nullable;
     /// Its background is transparent.
     transparent: bool = "transparent", plain;
     /// The system material behind its content.
@@ -582,6 +584,7 @@ impl WindowAttributes {
             taskbar: Some(true),
             workspaces: Some(Workspaces::Current),
             pointer_events: Some(WindowPointerEvents::Auto),
+            background_color: Some(None),
             transparent: Some(false),
             backdrop: Some(Backdrop::None),
             shadow: Some(true),
@@ -1196,6 +1199,13 @@ impl WindowRecord {
             implicit,
             builtin,
         }
+    }
+
+    pub(crate) fn background_color(&self) -> Option<crate::Color> {
+        self.pending
+            .background_color
+            .or(self.sent.background_color)
+            .flatten()
     }
 
     /// Which of its sides follow its content (`sizeToContent`): (width,

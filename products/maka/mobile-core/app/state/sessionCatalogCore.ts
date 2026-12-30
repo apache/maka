@@ -32,7 +32,7 @@ export function catalogInput(
     kind: null,
     filter,
     includeArchived: filter === 'archived',
-    rootsOnly: filter === 'all' && scope.kind === 'all',
+    rootsOnly: (filter === 'all' || filter === 'active_or_unread') && scope.kind === 'all',
     scope,
     titleQuery: '',
     position,
@@ -53,6 +53,86 @@ export function chatTabMembership(
     attention: session.kind === 'agent' && session.activity === 'waiting',
     unread: !hidden && session.hasUnread,
     room: session.kind === 'room',
+  };
+}
+
+// Replace only unread membership for Hosts with a complete filtered window.
+// A scrolled main catalog can still contain the same chat at an older tail.
+export function mergeUnreadRows<
+  T extends { rootId: string; key: string; session: { hasUnread: boolean } },
+>(base: readonly T[], windows: ReadonlyMap<string, readonly T[]>) {
+  const rows = new Map<string, T>();
+  for (const item of base) {
+    if (!item.session.hasUnread || !windows.has(item.rootId)) rows.set(item.key, item);
+  }
+  for (const items of windows.values()) for (const item of items) rows.set(item.key, item);
+  return [...rows.values()];
+}
+
+export function isUnreadProjectSession(session: {
+  hasUnread?: boolean;
+  archived?: boolean;
+  homeRoom?: unknown;
+}) {
+  return Boolean(session.hasUnread && !session.archived && !session.homeRoom);
+}
+
+export function unreadCatalogReady(
+  hosts: readonly ({
+    generation: number;
+    hasAgent: boolean;
+    page?: { generation: number; kind: 'idle' | 'syncing' | 'failed' };
+  } | null)[],
+) {
+  return (
+    hosts.length > 0 &&
+    hosts.every(
+      (host) =>
+        host !== null &&
+        (!host.hasAgent ||
+          (host.page?.kind === 'idle' && host.page.generation === host.generation)),
+    )
+  );
+}
+
+export function readConfirmation(
+  result: ServiceMethods['agent']['markRead']['output'],
+  sessionId: string,
+  messageId: string,
+) {
+  if (result.kind === 'rejected')
+    throw new Error('Host rejected markRead', { cause: result.reason });
+  const { session } = result;
+  return session.id === sessionId && !session.hasUnread && session.lastReadMessageId === messageId;
+}
+
+export function catalogWatchGate<T extends { revision: string }>(deliver: (page: T) => void) {
+  let revision: string | undefined;
+  let pending: T | undefined;
+  let paused = false;
+  return {
+    receive(page: T) {
+      if (revision === page.revision) return;
+      revision = page.revision;
+      if (paused) pending = page;
+      else deliver(page);
+    },
+    complete(revisionValue: string) {
+      revision = revisionValue;
+    },
+    reset() {
+      revision = undefined;
+      pending = undefined;
+    },
+    pause() {
+      paused = true;
+    },
+    resume() {
+      paused = false;
+      const page = pending;
+      pending = undefined;
+      if (page) deliver(page);
+    },
   };
 }
 

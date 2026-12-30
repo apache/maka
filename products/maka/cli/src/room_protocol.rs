@@ -1120,9 +1120,7 @@ impl RoomHome {
             } => {
                 let mut core = rooms.guest_core(peer, &membership_id, request).await;
                 if let Ok(core) = &mut core {
-                    for space in &mut core.layout.spaces {
-                        space.config = serde_json::json!({});
-                    }
+                    maka_agent_state::room::strip_guest_layout(&mut core.layout);
                 }
                 reply(io, core).await
             }
@@ -1216,7 +1214,14 @@ impl RoomHome {
                             result = self.send_attachment(io,(mime_type,bytes),scope,&relative_path) => result,
                         }
                     }
-                    result => reply(io, result).await,
+                    mut result => {
+                        if let Ok(page) = &mut result
+                            && let Some(layout) = &mut page.layout
+                        {
+                            maka_agent_state::room::strip_guest_layout(layout);
+                        }
+                        reply(io, result).await
+                    }
                 }
             }
             Stream::Events { membership_id } => {

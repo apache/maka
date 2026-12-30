@@ -83,7 +83,12 @@ export function resolveDiffSourceKey(target: CurrentDiffTarget): string {
 }
 
 export function currentDiffTargetKey(target: CurrentDiffTarget): string {
-  return `${target.sessionId}::${resolveDiffSourceKey(target)}::${target.path.bytesBase64}`;
+  return JSON.stringify([
+    target.sessionId,
+    target.worktreePath,
+    resolveDiffSourceKey(target),
+    target.path.bytesBase64,
+  ]);
 }
 
 export type DiffState =

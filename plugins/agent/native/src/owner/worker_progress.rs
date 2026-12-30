@@ -49,6 +49,15 @@ impl Registry {
         groups.insert(id.to_owned(), Arc::downgrade(&group));
         group
     }
+    pub(super) fn snapshot(&self, id: &str) -> Rows {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(Weak::upgrade)
+            .map(|group| group.rows.borrow().clone())
+            .unwrap_or_default()
+    }
 }
 
 type Hint = (Kind, String);

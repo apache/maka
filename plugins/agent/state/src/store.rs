@@ -1375,7 +1375,7 @@ impl Store {
         head: Head,
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
-        consume: crate::queue::Consume,
+        consume: impl Into<crate::queue::SteeringAdmission>,
     ) -> Result<Commit, StoreError> {
         if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
             return Err(invalid("foreign driver claim"));
@@ -1390,7 +1390,7 @@ impl Store {
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
-                steering: Some(consume),
+                steering: Some(consume.into()),
                 artifacts: Default::default(),
             })
             .await
@@ -1890,7 +1890,7 @@ struct Append {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     precomputed_facts: Vec<(u64, ContentBlob)>,
-    steering: Option<crate::queue::Consume>,
+    steering: Option<crate::queue::SteeringAdmission>,
     mode: Mode,
     artifacts: crate::artifacts::ArtifactBatch,
 }
@@ -1949,7 +1949,13 @@ impl Statement for Append {
             }
             _ => None,
         };
-        let steering = self.steering.is_some();
+        use crate::queue::SteeringAdmission;
+        let (cut, update) = match &self.steering {
+            Some(SteeringAdmission::Model { cut, update }) => (Some(cut), update.as_ref()),
+            Some(SteeringAdmission::External(update)) => (None, Some(update)),
+            None => (None, None),
+        };
+        let updated = update.map(|update| update.apply(connection)).transpose()?;
         let Prepared {
             value,
             changed,
@@ -1965,8 +1971,11 @@ impl Statement for Append {
                 artifacts: &self.artifacts,
             },
             &self.mode,
-            self.steering.as_ref(),
+            cut,
         )?;
+        if let Some(updated) = updated {
+            notification = notification.combine(updated);
+        }
         if changed {
             let finished = value.facts.iter().any(|fact| {
                 matches!(
@@ -1978,7 +1987,7 @@ impl Statement for Append {
                 notification = notification.with_topic(CommitTopic::RunFinished);
             }
             if finished
-                || steering
+                || cut.is_some()
                 || value
                     .facts
                     .iter()

@@ -142,6 +142,15 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    #[cfg(windows)]
+    // Set once before threads or helpers start: native startup failures must
+    // produce exit status, not a modal dialog that blocks a headless Host.
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
     logging::initialize_extension_browser_trace_if_requested();
     if let Some(exit) = maka_computer_use::extension_browser_host::bootstrap() {
         return exit;
@@ -183,15 +192,6 @@ fn main() -> std::process::ExitCode {
             eprintln!("sandbox network setup: {error}");
         }
         return std::process::ExitCode::FAILURE;
-    }
-    #[cfg(windows)]
-    // Set once before threads or helpers start: native startup failures must
-    // produce exit status, not a modal dialog that blocks a headless Host.
-    unsafe {
-        use windows_sys::Win32::System::Diagnostics::Debug::{
-            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
-        };
-        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref()

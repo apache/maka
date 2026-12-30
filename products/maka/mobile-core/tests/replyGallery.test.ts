@@ -21,7 +21,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { replyAttachment } from '../app/state/replyAttachment.ts';
 import { replyGallery } from '../app/state/replyImages.ts';
-import { collectReplyImages } from '../app/screens/chats/replyGallery.ts';
+import {
+  collectReplyImages,
+  fitReplyImage,
+  replyMarkdownInput,
+} from '../app/screens/chats/replyGallery.ts';
 
 const text = (text: string) => ({ type: 'text' as const, text });
 const link = (url: string, label = url) => ({
@@ -122,4 +126,131 @@ test('artifact aliases merge only within their owning session and select the exa
     replyGallery(sources, resolve('maka://session/third/attachments/photo')!).gallery,
     undefined,
   );
+});
+
+test('replyMarkdownInput reuses the parsed document even when no gallery groups are produced', () => {
+  const body = 'See photo ![preview](photo.png) inline.';
+  const parsed = {
+    blocks: [
+      {
+        type: 'paragraph' as const,
+        content: [
+          text('See photo '),
+          { type: 'image' as const, src: 'photo.png', alt: 'preview' },
+          text(' inline.'),
+        ],
+      },
+    ],
+  };
+  const gallery = collectReplyImages(parsed, (url) =>
+    url.endsWith('.png') ? { kind: 'workspace', path: url } : undefined,
+  );
+  assert.equal(gallery.groups.length, 0);
+  const input = replyMarkdownInput(body, gallery);
+  assert.equal(input.markdown, undefined);
+  assert.equal(input.document, gallery.document);
+
+  const fallback = replyMarkdownInput(body, undefined);
+  assert.equal(fallback.markdown, body);
+  assert.equal(fallback.document, undefined);
+});
+
+test('block photos fit a narrow cell and tall captures shrink without cropping or upscaling', () => {
+  assert.deepEqual(fitReplyImage({ width: 1200, height: 800 }, 138, 380), {
+    width: 138,
+    height: 92,
+  });
+  assert.deepEqual(fitReplyImage({ width: 800, height: 2400 }, 350, 360), {
+    width: 120,
+    height: 360,
+  });
+  assert.deepEqual(fitReplyImage({ width: 80, height: 50 }, 160, 360), { width: 80, height: 50 });
+  assert.equal(fitReplyImage({ width: 0, height: 50 }, 160, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: -1 }, 160, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: 50 }, 0, 360), undefined);
+  assert.equal(fitReplyImage({ width: 80, height: 50 }, 160, -1), undefined);
+});
+
+test('photo groups deduplicate aliases and preserve nested formatted linked images', () => {
+  const image = (src: string) => ({ type: 'image' as const, src, alt: src });
+  const linked = {
+    type: 'paragraph' as const,
+    content: [
+      {
+        type: 'link' as const,
+        url: 'full.png',
+        content: [{ type: 'strong' as const, content: [image('thumb.png')] }],
+      },
+    ],
+  };
+  const { document, groups, sources } = collectReplyImages(
+    {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            image('a.png'),
+            image('./a.png'),
+            image('b.png'),
+            image('c.png'),
+            image('d.png'),
+            image('e.png'),
+          ],
+        },
+        linked,
+        { type: 'paragraph', content: [image('f.png'), image('./f.png')] },
+      ],
+    },
+    (path) => ({ kind: 'workspace', path: path.replace(/^\.\//, '') }),
+    true,
+  );
+  assert.deepEqual(
+    groups.map((group) => group.map((tile) => tile.label)),
+    [['a.png', 'b.png', 'c.png', 'd.png', 'e.png'], ['f.png']],
+  );
+  assert.deepEqual(document.blocks[1], linked);
+  assert.deepEqual(
+    document.blocks.map((block) => block.type),
+    ['custom', 'paragraph', 'custom'],
+  );
+  assert.equal(replyGallery(sources, groups[0][4].source).gallery?.index, 4);
+});
+
+test('iOS groups only adjacent standalone photos, preserving cells, captions and linked images', () => {
+  const image = (src: string) => ({ type: 'image' as const, src, alt: src });
+  const photo = (src: string) => ({ type: 'paragraph' as const, content: [image(src)] });
+  const table = {
+    type: 'table' as const,
+    head: [{ content: [text('Compare')] }],
+    rows: [[{ content: [image('cell.png')] }]],
+  };
+  const linked = {
+    type: 'paragraph' as const,
+    content: [{ type: 'link' as const, url: 'full.png', content: [image('thumbnail.png')] }],
+  };
+  const caption = { type: 'paragraph' as const, content: [text('See '), image('inline.png')] };
+  const single = photo('single.png');
+  const unresolved = photo('remote');
+  const { document, groups, sources } = collectReplyImages(
+    {
+      blocks: [
+        table,
+        photo('a.png'),
+        { type: 'paragraph' as const, content: [image('b.png'), text(' '), image('c.png')] },
+        caption,
+        linked,
+        single,
+        unresolved,
+      ],
+    },
+    (path) => (path.endsWith('.png') ? { kind: 'workspace', path } : undefined),
+    true,
+  );
+  assert.deepEqual(
+    groups.map((group) => group.map((tile) => tile.label)),
+    [['a.png', 'b.png', 'c.png']],
+  );
+  assert.deepEqual(document.blocks.slice(2), [caption, linked, single, unresolved]);
+  assert.deepEqual(document.blocks[0], table);
+  assert.equal(replyGallery(sources, groups[0][1].source).gallery?.index, 2);
 });

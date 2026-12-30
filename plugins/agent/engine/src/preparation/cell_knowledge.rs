@@ -376,7 +376,7 @@ impl OriginalChild<'_> {
             .tree
             .get_or_try_init(|| async {
                 let cut = self.history.capture().await?;
-                let tree = SourceTree::live(self.history, &cut).await?;
+                let tree = SourceTree::live(self.history, &cut, None).await?;
                 Ok::<_, maka_event_log::StoreError>((cut.session, tree))
             })
             .await?;

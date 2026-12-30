@@ -18,13 +18,58 @@
  */
 
 import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
-export async function cargoBuild(args, { cwd, env, command = 'cargo' }) {
-  const child = spawn(command, [...args, '--message-format=json'], {
+export function resolveForgeHome(
+  env = process.env,
+  platform = process.platform,
+  fallback = homedir(),
+) {
+  const configured = env.MAKA_FORGE_HOME || env.FORGE_HOME;
+  if (configured) return resolve(configured);
+  const base = platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE;
+  return join(base || fallback, '.forge');
+}
+
+export function resolveCargo(env = process.env, platform = process.platform) {
+  if (
+    !['1', 'true', 'yes', 'on'].includes(
+      String(env.MAKA_USE_FORGE ?? '')
+        .trim()
+        .toLowerCase(),
+    )
+  ) {
+    return { command: 'cargo', env };
+  }
+  const home = resolveForgeHome(env, platform);
+  const forge = join(home, 'bin', platform === 'win32' ? 'forge.exe' : 'forge');
+  if (!existsSync(forge)) {
+    throw new Error(`MAKA_USE_FORGE requires Forge at ${forge}; run: just setup-forge`);
+  }
+  const nextEnv = { ...env, FORGE_HOME: home };
+  if (!nextEnv.FORGE_THREADS) nextEnv.FORGE_THREADS = '1';
+  if (platform === 'win32' && !nextEnv.FORGE_EXPERIMENTAL_WINDOWS) {
+    nextEnv.FORGE_EXPERIMENTAL_WINDOWS = '1';
+  }
+  if (!nextEnv.RUSTUP_TOOLCHAIN) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(home, 'manifest.json'), 'utf8'));
+      if (manifest.rustc_toolchain) nextEnv.RUSTUP_TOOLCHAIN = manifest.rustc_toolchain;
+    } catch {
+      // Partial installs without a readable manifest use the active toolchain.
+    }
+  }
+  return { command: forge, env: nextEnv };
+}
+
+export async function cargoBuild(args, { cwd, env = process.env, command } = {}) {
+  const resolved = command ? { command, env } : resolveCargo(env);
+  const child = spawn(resolved.command, [...args, '--message-format=json'], {
     cwd,
-    env,
+    env: resolved.env,
     stdio: ['inherit', 'pipe', 'inherit'],
     windowsHide: true,
   });

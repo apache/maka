@@ -28,6 +28,7 @@ use crate::{
     },
     tool_output::{DurableToolProjection, ProjectionPart},
 };
+pub(crate) use encoding::{ProjectionBody, projection_body};
 pub use encoding::{
     encode_projection, outcome_projection, projection_digest, projection_identity_source,
     projection_source,
@@ -102,13 +103,29 @@ pub struct CellStatus {
     pub cell_id: String,
 }
 
+impl CellStatus {
+    pub fn from_tool_output(output: &crate::tool_output::ToolOutput) -> Option<Self> {
+        let crate::tool_output::ToolOutput::Cell(reply) = output else {
+            return None;
+        };
+        Some(Self {
+            state: reply.state.as_str().to_owned(),
+            cell_id: reply.cell.to_string(),
+        })
+    }
+}
+
 /// Extract mandatory Cell status (state, cell_id) from the leading JSON prefix
 /// of a Cell observation without reading or exposing variable result/diagnostic payloads.
 pub(crate) fn extract_cell_status_prefix(prefix: &str) -> Option<CellStatus> {
+    use crate::cells::CellReplyState;
     let rest = prefix.strip_prefix("{\"state\":\"")?;
     let state_end = rest.find('"')?;
     let state = &rest[..state_end];
-    if !matches!(state, "running" | "completed" | "interrupted") {
+    if !matches!(
+        state,
+        CellReplyState::RUNNING | CellReplyState::COMPLETED | CellReplyState::INTERRUPTED
+    ) {
         return None;
     }
     let rest = rest[state_end..].strip_prefix("\",\"cell_id\":\"")?;
@@ -219,8 +236,7 @@ impl ArchivedPlaceholder {
         {
             return Ok(None);
         }
-        let bytes = encode_projection(projection)?;
-        let body = std::str::from_utf8(&bytes).map_err(|_| "invalid archive text")?;
+        let body = encoding::encode_projection_text(projection)?;
         let chars = body.encode_utf16().count();
         if chars <= display_budget_chars {
             return Ok(None);
@@ -230,8 +246,8 @@ impl ArchivedPlaceholder {
             tool_call_id,
             tool_name,
             source_projection_digest: projection_digest(projection)?,
-            body_sha256: hex::encode(Sha256::digest(&bytes)),
-            original_bytes: bytes.len() as u64,
+            body_sha256: hex::encode(Sha256::digest(body.as_bytes())),
+            original_bytes: body.len() as u64,
         };
         identity.validate()?;
         let header = canonical_header(&identity)?;
@@ -244,7 +260,7 @@ impl ArchivedPlaceholder {
         .resolve()
         .map_err(|_| "invalid archive address")?;
         let (page, tail_preview) = request
-            .tool_result_page_with_budget(&identity.tool_name, body, page_budget, tail_budget)
+            .tool_result_page_with_budget(&identity.tool_name, &body, page_budget, tail_budget)
             .map_err(|_| "archive page cannot fit the model response")?;
         let cell_status = match projection {
             DurableToolProjection::Text { text } => extract_cell_status_prefix(text),
@@ -602,4 +618,79 @@ fn bound_mixed_content_parts(
     )?;
     bounded.push(ProjectionPart::Text { text: notice });
     Ok(bounded)
+}
+
+pub enum CompactArchiveBody<'a> {
+    Text(&'a str),
+    Encoded(String),
+}
+
+impl<'a> CompactArchiveBody<'a> {
+    pub fn encode(projection: &'a DurableToolProjection) -> Result<Self, &'static str> {
+        Ok(match projection {
+            DurableToolProjection::Text { text } => Self::Text(text),
+            _ => Self::Encoded(encoding::encode_projection_text(projection)?),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Encoded(text) => text,
+        }
+    }
+}
+
+pub fn prepare_compact_archive<'a>(
+    event_id: &str,
+    tool_name: &'a str,
+    source: CompactArchiveBody<'a>,
+    display_chars: usize,
+    is_error: bool,
+    cell_status: Option<CellStatus>,
+) -> Result<impl Fn(usize) -> Result<String, &'static str> + use<'a>, &'static str> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Compact<'a> {
+        #[serde(flatten)]
+        header: &'a CanonicalHeader<'a>,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cell_status: Option<&'a CellStatus>,
+        page: crate::read::page::CompactPage<'a>,
+    }
+    let original_bytes = match &source {
+        CompactArchiveBody::Text(text) => encoding::encoded_text_len(text)?,
+        CompactArchiveBody::Encoded(text) => text.len() as u64,
+    };
+    let header = canonical_resource_header(
+        tool_name,
+        ToolResultAddress::short_event_ref(event_id)?,
+        original_bytes,
+    );
+    let request = ReadInput {
+        path: header.resource_ref.clone(),
+        offset: None,
+        limit: None,
+    }
+    .resolve()
+    .map_err(|_| "invalid archive address")?;
+    let budget = PageBudget::DisplayBody(display_chars.min(MAX_PAGE_CHARS));
+    Ok(move |max_body_bytes| {
+        let request = request.clone().compact_with_body_bytes(max_body_bytes);
+        let (page, _) = match &source {
+            CompactArchiveBody::Text(text) => request.page_with_page_budget(text, budget, 0),
+            CompactArchiveBody::Encoded(text) => {
+                request.tool_result_page_with_budget(tool_name, text, budget, 0)
+            }
+        }
+        .map_err(|_| "invalid archive page")?;
+        serde_json::to_string(&Compact {
+            header: &header,
+            is_error,
+            cell_status: cell_status.as_ref(),
+            page: crate::read::page::CompactPage(&page),
+        })
+        .map_err(|_| "invalid compact archive")
+    })
 }

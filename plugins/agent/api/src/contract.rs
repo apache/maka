@@ -903,6 +903,7 @@ pub struct Send {
 #[schemars(rename = "AgentOnComplete")]
 pub enum OnComplete {
     NotifyCaller,
+    DeliverToUser,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1179,6 +1180,7 @@ pub enum CompletionRegistration {
 pub enum SendRejection {
     ModelUnavailable,
     WorkspaceUnavailable,
+    McpTrustRequired,
     SkillsUnavailable,
     TurnStopped,
     OriginalOperationUnsettled,
@@ -2113,11 +2115,15 @@ pub struct RoomStateView {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 impl From<maka_agent_facts::room::RoomState> for RoomStateView {
@@ -2125,10 +2131,12 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
         Self {
             session_id: state.session_id,
             topic: state.topic,
+            default_responder: state.default_responder,
             owner_display_name: state.owner_display_name,
             owner_avatar_id: state.owner_avatar_id,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
+            layout: state.layout,
         }
     }
 }
@@ -2184,6 +2192,10 @@ pub enum RoomManageAction {
     },
     SetTopic {
         topic: String,
+    },
+    SetDefaultResponder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
     },
     AddMembers {
         member_session_ids: Vec<String>,
@@ -2252,6 +2264,12 @@ pub enum RoomManageAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
     },
+    StopMessage {
+        #[schemars(length(min = 1))]
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2315,6 +2333,10 @@ pub enum RoomManageResult {
     TopicUpdated {
         topic: String,
     },
+    DefaultResponderUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_responder: Option<String>,
+    },
     MembersAdded {
         added: Vec<String>,
     },
@@ -2360,6 +2382,12 @@ pub enum RoomManageResult {
         local_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
+    },
+    MessageStopped {
+        message: Box<RoomMessage>,
+        retracted: Vec<String>,
+        stopped: Vec<String>,
+        skipped_shared: Vec<String>,
     },
 }
 
@@ -2693,6 +2721,7 @@ pub fn contract() -> Contract {
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
+                ("manageMemoryList".into(), method::<ManageMemoryList, ManageMemoryResult>(MethodMode::Query)),
                 ("manageMemory".into(), method::<ManageMemory, ManageMemoryResult>(MethodMode::Mutation)),
                 ("saveRole".into(), method::<RoleSave, RoleResult>(MethodMode::Mutation)),
                 ("deleteRole".into(), method::<RoleDelete, RoleResult>(MethodMode::Mutation)),
@@ -2755,6 +2784,10 @@ pub fn contract() -> Contract {
                         progress: Some(schemars::schema_for!(SampleDelta).into()),
                         ..method::<SampleInput, SampleOutput>(MethodMode::Mutation)
                     },
+                ),
+                (
+                    "polishDictation".into(),
+                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Mutation),
                 ),
                 (
                     "watchWorkerProgress".into(),
@@ -2893,7 +2926,7 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "selectWorkspace".into(),
-                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Mutation),
+                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Query),
                 ),
                 (
                     "observe".into(),
@@ -2923,6 +2956,10 @@ pub fn contract() -> Contract {
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
+                ),
+                (
+                    "roomCore".into(),
+                    method::<RoomStateRead, maka_agent_facts::room::RoomCore>(MethodMode::Query),
                 ),
                 (
                     "roomSearch".into(),

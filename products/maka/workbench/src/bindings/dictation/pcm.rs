@@ -74,6 +74,12 @@ impl Pcm {
     pub(super) fn full(&self) -> bool {
         self.samples.len() == LIMIT
     }
+    pub(super) fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+    pub(super) fn samples_since(&self, offset: usize) -> &[i16] {
+        self.samples.get(offset..).unwrap_or(&[])
+    }
     pub(super) fn packet(&mut self, frames: usize, bytes: Option<&[u8]>) -> f64 {
         let width = self.sample.width();
         let stride = width * self.channels;

@@ -24,6 +24,8 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  platform,
+  windowSize,
   reduceMotion,
   Image,
   List,
@@ -31,6 +33,7 @@ import {
   signal,
   Text,
   token,
+  untracked,
   View,
   type JSX,
   type ViewRef,
@@ -40,6 +43,8 @@ import {
   MenuButton,
   type MenuButtonItem,
   TextView,
+  type TextViewBlock,
+  type TextViewCustomNode,
   type TextViewHeading,
   type TextViewProps,
   type TextViewRef,
@@ -47,6 +52,9 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { ChatMarkdown } from '../../CodeBlockModal';
+import { SpecSession, splitSpecMarkdown } from '../../../../workbench/app/spec/session';
+import { type createSpecSessions, SpecView, specExtensions } from '../../spec/SpecView';
+import { historyBodyKey, type LivePreviewSnapshot } from '../../streaming';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
 import {
@@ -54,14 +62,19 @@ import {
   type AttachmentPreview,
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
-import { collectReplyImages, type GalleryTile } from './replyGallery';
+import {
+  collectReplyImages,
+  fitReplyImage,
+  replyMarkdownInput,
+  type GalleryTile,
+} from './replyGallery';
+import { standaloneCitation, type CitationLink, type InlineCitation } from './inlineCitations';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
   type DraftLink,
   type DraftQuote,
   type HistoryRow,
-  type SideAnchor,
 } from '../../state/chat';
 import { chatLinkTarget, showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
@@ -76,8 +89,9 @@ import {
   Icon,
 } from '../../ui';
 import { AttachmentMenu } from './AttachmentStrip';
-import { canLocateSentQuote, type SentQuote } from './quoteSelection';
+import { canLocateSentQuote, passageRange, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
+import { replyImageKey } from '../../state/replyImages';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -97,40 +111,70 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { source: ReplyImageSource; name: string; context: TextViewImageContext },
+  props: ReplyImages & {
+    source: ReplyImageSource;
+    name: string;
+    context?: TextViewImageContext;
+    visible?: boolean;
+    initialWidth?: number;
+    strip?: boolean;
+  },
 ) {
-  const loaded = props.inlineImage(() => props.source);
+  const address = props.strip
+    ? computed(() => (props.visible === false ? undefined : props.source))
+    : () => props.source;
+  const loaded = props.inlineImage(address);
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
-  const linked = () => props.context.link != null;
+  const linked = () => props.context?.link != null;
   // Inline attachments are measured without a paragraph width constraint.
   const thumbnail = () =>
-    props.context.flow === 'inline'
+    props.context?.flow === 'inline'
       ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
       : undefined;
-  const frame = () => ({
-    width: thumbnail() ?? size()?.width,
-    height: thumbnail(),
-    maxWidth: '100%' as const,
+  const block = platform.os === 'ios' && props.context?.flow !== 'inline';
+  const available = signal(props.strip ? 104 : (props.initialWidth ?? windowSize().width));
+  const failed = signal<string | undefined>(undefined);
+  const imageUrl = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const frame = computed(() => {
+    const image = size();
+    if (block && imageUrl() && image) {
+      const fitted = fitReplyImage(
+        image,
+        available(),
+        props.strip ? 128 : windowSize().height * 0.45,
+      );
+      if (fitted) return { ...fitted, maxWidth: '100%' as const };
+    }
+    return {
+      width: thumbnail() ?? (!block ? image?.width : undefined),
+      height: thumbnail(),
+      maxWidth: '100%' as const,
+    };
   });
   const displayed = signal<string>();
   const imageDrag = chatDrag(() => {
     const url = displayed();
     if (url && url === loaded()?.url && !linked()) return { image: url };
   });
-  const failed = signal<string | undefined>(undefined);
-  const zoomSource = () =>
-    loaded()?.url && loaded()?.url !== failed() && !linked()
-      ? 'reply-image-' + instance
-      : undefined;
+  const border = () =>
+    block && !props.strip && imageUrl()
+      ? {
+          borderWidth: spacing.hairline,
+          borderColor: token('border'),
+          borderRadius: 12,
+          overflow: 'hidden' as const,
+        }
+      : {};
+  const zoomSource = () => (imageUrl() && !linked() ? 'reply-image-' + instance : undefined);
   const open = () =>
     props.onPreviewImage({
       zoomSource: zoomSource(),
       location: { kind: 'remote', source: props.source },
     });
   const file = () => {
-    const url = loaded()?.url;
-    if (!url || failed() === url) return;
+    const url = imageUrl();
+    if (!url) return;
     const source = props.source;
     if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
     const actions = props.imageActions?.(source.id, url);
@@ -138,17 +182,40 @@ function ReplyImage(
   };
   const content = () => (
     <If
-      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      when={imageUrl()}
       else={
-        <Text
-          style={{
-            ...type.body,
-            color: token('primary'),
-            numberOfLines: thumbnail() ? 1 : undefined,
-          }}
+        <If
+          when={props.strip}
+          else={
+            <Text
+              style={{
+                ...type.body,
+                color: token('primary'),
+                numberOfLines: thumbnail() ? 1 : undefined,
+              }}
+            >
+              {props.name}
+            </Text>
+          }
         >
-          {props.name}
-        </Text>
+          <If
+            when={failed() && failed() === loaded()?.url}
+            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
+          >
+            <Text
+              style={{
+                ...type.caption,
+                color: token('muted-foreground'),
+                textAlign: 'center',
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+                maxWidth: 96,
+              }}
+            >
+              {props.name}
+            </Text>
+          </If>
+        </If>
       }
     >
       {(url) => (
@@ -163,10 +230,13 @@ function ReplyImage(
             failed.set(url());
           }}
           style={{
-            width: '100%',
+            width: block ? frame().width : '100%',
             maxWidth: '100%',
-            height: thumbnail(),
-            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            height: frame().height,
+            aspectRatio:
+              !block && !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            borderRadius: block && !props.strip ? 12 : 0,
+            ...border(),
             objectFit: 'contain',
             pointerEvents: 'none',
           }}
@@ -177,17 +247,71 @@ function ReplyImage(
   return (
     <View
       ref={imageDrag}
+      onLayout={
+        block
+          ? ({ bounds }) => {
+              if (bounds.size.width > 0) available.set(bounds.size.width);
+            }
+          : undefined
+      }
       style={{
+        width: props.strip ? 104 : block ? '100%' : undefined,
+        height: props.strip ? 128 : undefined,
         maxWidth: '100%',
-        alignItems: 'flex-start',
+        alignItems: props.strip ? 'center' : 'flex-start',
+        justifyContent: props.strip ? 'center' : undefined,
+        backgroundColor: props.strip ? token('inline-card') : undefined,
+        borderWidth: props.strip ? spacing.hairline : undefined,
+        borderColor: props.strip ? token('border') : undefined,
+        borderRadius: props.strip ? 12 : undefined,
+        overflow: props.strip ? 'hidden' : undefined,
         pointerEvents: linked() ? 'none' : undefined,
       }}
     >
-      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+      <If
+        when={!linked()}
+        else={
+          <View style={frame()}>
+            {content()}
+            <If
+              when={
+                block &&
+                imageUrl() &&
+                (frame().width ?? 0) >= spacing.rowMinHeight &&
+                (frame().height ?? 0) >= spacing.rowMinHeight
+              }
+            >
+              <View
+                style={{
+                  position: 'absolute',
+                  bottom: 6,
+                  right: 6,
+                  backgroundColor: token('image-viewer-glass'),
+                  width: 26,
+                  height: 26,
+                  borderRadius: 13,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="link" color={token('image-viewer-foreground')} size={14} />
+              </View>
+            </If>
+          </View>
+        }
+      >
         <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
           <Button
             accessibilityLabel={tr('Preview {name}', { name: props.name })}
-            style={{ ...frame(), minHeight: spacing.rowMinHeight, alignItems: 'flex-start' }}
+            style={{
+              ...frame(),
+              width: props.strip ? '100%' : frame().width,
+              height: props.strip ? '100%' : frame().height,
+              minHeight: spacing.rowMinHeight,
+              minWidth: block ? Math.min(available(), spacing.rowMinHeight) : undefined,
+              alignItems: props.strip ? 'center' : 'flex-start',
+              justifyContent: props.strip ? 'center' : undefined,
+            }}
             onPress={open}
           >
             {content()}
@@ -302,29 +426,209 @@ function GalleryThumbnail(props: {
   );
 }
 
+// Use the opening fence's absolute UTF-8 position, not a page-relative slot.
+// Advance incrementally: encoding each prefix would be quadratic on long replies.
+function replySegments(key: string, text: string, offset: number) {
+  let previous = 0;
+  return splitSpecMarkdown(text).map((segment) => {
+    offset += Buffer.byteLength(text.slice(previous, segment.start));
+    previous = segment.start;
+    return { ...segment, key: key + '/' + segment.kind + ':' + offset };
+  });
+}
+
+function collectSpecNodes(blocks: TextViewBlock[], nodes: TextViewCustomNode[]) {
+  for (const block of blocks) {
+    if (block.type === 'custom' && block.name === 'spec') nodes.push(block);
+    else if (block.type === 'list')
+      for (const item of block.items) collectSpecNodes(item.children, nodes);
+    else if ('children' in block && block.children) collectSpecNodes(block.children, nodes);
+  }
+}
+
+function CitationLabel(props: { citation: CitationLink }) {
+  return (
+    <Text
+      style={{
+        ...type.caption,
+        color: token('muted-foreground'),
+        maxWidth: 180,
+        numberOfLines: 1,
+        textOverflow: 'ellipsis',
+      }}
+    >
+      {props.citation.site}
+    </Text>
+  );
+}
+
+function CitationChip(props: {
+  citation: CitationLink;
+  onLink: (url: string) => void;
+  standalone?: boolean;
+}) {
+  const pill = () => ({
+    backgroundColor: token('surface-muted'),
+    borderRadius: spacing.pillRadius,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  });
+  if (props.standalone) {
+    return (
+      <Button
+        role="link"
+        accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+        onPress={() => props.onLink(props.citation.url)}
+        class="active:opacity-60"
+        style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+      >
+        <View style={pill()}>
+          <CitationLabel citation={props.citation} />
+        </View>
+      </Button>
+    );
+  }
+  return (
+    <Button
+      role="link"
+      accessibilityLabel={`${props.citation.title} · ${props.citation.site}`}
+      onPress={() => props.onLink(props.citation.url)}
+      hitSlop={{ top: 2, bottom: 2 }}
+      class="active:opacity-60"
+      style={{ ...pill(), verticalAlign: 'middle', alignSelf: 'flex-start', marginHorizontal: 2 }}
+    >
+      <CitationLabel citation={props.citation} />
+    </Button>
+  );
+}
+
+export function replyExtensions(extensions: TextViewProps['extensions']) {
+  if (!specExtensions) return extensions;
+  return extensions?.length ? [...specExtensions, ...extensions] : specExtensions;
+}
+
+export type PassageFocus =
+  | { kind: 'draft'; id: number }
+  | { kind: 'history'; sourceKey: string; text: string };
+
+export type Passage = {
+  id: string;
+  title: string;
+  text: string;
+  active: boolean;
+  reveal?: PassageFocus;
+  press?: () => void;
+};
+
+function passageStyles() {
+  return {
+    mark: {
+      backgroundColor: token('primary-tint'),
+      borderRadius: 3,
+      textDecorationStyle: 'dashed' as const,
+      textDecorationColor: token('glass-accent'),
+      textDecorationThickness: 1.5,
+    },
+    activeMark: {
+      color: token('foreground'),
+      backgroundColor: token('glass-action-pressed-bg'),
+      borderRadius: 3,
+      textDecorationStyle: 'solid' as const,
+      textDecorationColor: token('glass-accent'),
+      textDecorationThickness: 2,
+    },
+  };
+}
+
 export function ReplyMarkdown(
-  props: TextViewProps & {
+  props: Omit<TextViewProps, 'ref' | 'marks' | 'onMarkPress'> & {
     body: string;
+    passages?: Passage[];
+    onView?: (view: TextViewRef) => void;
+    sessions: ReturnType<typeof createSpecSessions>;
+    part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
+    citations?: readonly InlineCitation[];
   },
 ) {
+  const extensions = computed(() =>
+    replyExtensions(
+      props.citations?.length
+        ? [
+            ...(props.extensions ?? []),
+            ...(props.citations ?? []).map((citation, index) => ({
+              name: `source-${index}`,
+              afterByte: citation.afterByte,
+            })),
+          ]
+        : props.extensions,
+    ),
+  );
   const resolve = (url: string): ReplyImageSource | undefined => {
-    const artifact = props.media?.artifact(url);
+    if (!props.media) return;
+    const artifact = props.media.artifact(url);
     if (artifact) return artifact;
     const target = chatLinkTarget(url);
     if (typeof target === 'object' && /\.(?:png|jpe?g|gif|webp|avif)$/i.test(target.path))
       return { kind: 'workspace', path: target.path };
   };
-  const candidate = () =>
-    !!props.media &&
-    /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
-  const gallery = computed(() =>
-    candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options), resolve)
-      : undefined,
+  const candidate = computed(
+    () =>
+      !!props.media &&
+      /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body),
   );
+  const parsed = computed(() => {
+    const part = props.part;
+    const historySpec =
+      specExtensions && typeof part === 'string' && /[\x60~]{3,}[ \t]*spec\b/i.test(props.body);
+    const images = candidate() && !props.options?.streaming;
+    if (!images && !historySpec) return;
+    const document = TextView.parse(props.body, props.options, extensions());
+    if (historySpec) {
+      const offset = props.sourceOffset ?? 0;
+      const cards = replySegments(part, props.body, offset).filter((s) => s.kind === 'spec');
+      const nodes: TextViewCustomNode[] = [];
+      collectSpecNodes(document.blocks, nodes);
+      for (const note of document.footnotes ?? []) collectSpecNodes(note.children, nodes);
+      if (
+        nodes.length === cards.length &&
+        cards.every((card, i) => card.source === nodes[i]!.text)
+      ) {
+        for (const [i, node] of nodes.entries()) node.data = cards[i]!.key;
+      } else {
+        // Only NSH understands all container fences. Ask it which opening markers
+        // became cards, without changing the displayed Markdown or its byte ranges.
+        let byte = offset;
+        let last = 0;
+        const indexed = props.body.replace(
+          /(?:\x60{3,}|~{3,})[ \t]*spec(?=\s|$)/gi,
+          (marker, start) => {
+            byte += Buffer.byteLength(props.body.slice(last, start));
+            last = start;
+            return marker + ' ' + byte;
+          },
+        );
+        const positions = TextView.parse(indexed, props.options, specExtensions);
+        const tagged: TextViewCustomNode[] = [];
+        collectSpecNodes(positions.blocks, tagged);
+        for (const note of positions.footnotes ?? []) collectSpecNodes(note.children, tagged);
+        for (const [i, node] of nodes.entries()) {
+          const start = tagged[i]?.attributes?.meta?.split(' ', 1)[0];
+          node.data =
+            start && tagged[i]?.text === node.text
+              ? part + '/spec:' + start
+              : part + '/native:' + offset + ':' + i;
+        }
+      }
+    }
+    const gallery = images
+      ? collectReplyImages(document, resolve, platform.os === 'ios')
+      : undefined;
+    return { document, gallery };
+  });
+  const gallery = () => parsed()?.gallery;
   const open = (source: ReplyImageSource, zoomSource?: string) =>
     props.media!.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
   const link = (url: string) => {
@@ -332,62 +636,232 @@ export function ReplyMarkdown(
     if (source) open(source);
     else props.onLink(url);
   };
-  return (
-    <ChatMarkdown
-      {...props}
-      markdown={gallery()?.groups.length ? undefined : props.body}
-      document={gallery()?.groups.length ? gallery()?.document : undefined}
-      onLinkPress={({ url }) => link(url)}
-      renderImage={
-        candidate()
-          ? (image, context) =>
-              renderReplyImage(image, context, () => resolve(image.src), {
-                ...props.media!,
-                onPreviewImage: (request) => {
-                  const source = resolve(image.src);
-                  if (source) open(source, request.zoomSource);
-                },
-              })
-          : undefined
-      }
-      renderCustom={(node) => {
-        const group = gallery()?.groups[Number(node.attributes?.group)];
-        if (node.name !== 'reply-gallery' || !group) return null;
-        const visible = signal(new Set<number>());
-        return (
-          <List
-            each={group}
-            horizontal
-            estimatedItemSize={104}
-            scrollbar={false}
-            keyboardShouldPersistTaps="handled"
-            style={{
-              flexGrow: 0,
-              height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
-            }}
-            contentStyle={{ gap: 8, paddingVertical: 4 }}
-            onViewableItemsChange={({ viewableItems }) =>
-              visible.set(new Set(viewableItems.map(({ index }) => index)))
-            }
-          >
-            {(tile, index) => (
-              <GalleryThumbnail
-                tile={tile()}
-                visible={visible().has(index())}
-                media={props.media!}
-                open={() => open(tile().source)}
-                onShareFile={props.onShareFile}
+  const renderImage: NonNullable<TextViewProps['renderImage']> = (image, context) =>
+    props.media
+      ? renderReplyImage(image, context, () => resolve(image.src), {
+          ...props.media,
+          onPreviewImage: (request) => {
+            const source = resolve(image.src);
+            if (source) open(source, request.zoomSource);
+          },
+        })
+      : null;
+  const markdown = (body: () => string, wholeReply: () => boolean) => {
+    const markdownInput = computed(() =>
+      replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
+    );
+    const view = signal<TextViewRef>();
+    const hasPassages = computed(() => !!props.passages?.length && wholeReply());
+    const plain = computed(() =>
+      hasPassages()
+        ? TextView.plainText(
+            markdownInput().document ?? TextView.parse(body(), props.options, extensions()),
+          )
+        : '',
+    );
+    const matches = computed(() =>
+      props.passages?.flatMap((passage) => {
+        const range = passageRange(plain(), passage.text);
+        return range ? [{ passage, range }] : [];
+      }),
+    );
+    const matched = signal<readonly string[]>([]);
+    let revealed: PassageFocus | undefined;
+    effect(() => {
+      const focus = matches()?.find(({ passage }) => passage.reveal);
+      const current = view();
+      if (
+        !focus ||
+        !current ||
+        !matched().includes(focus.passage.id) ||
+        revealed === focus.passage.reveal ||
+        reduceMotion()
+      )
+        return;
+      revealed = focus.passage.reveal;
+      current.revealRange(focus.range);
+    });
+    return (
+      <ChatMarkdown
+        {...props}
+        ref={(node) => {
+          view.set(node);
+          props.onView?.(node);
+        }}
+        styles={matches()?.length ? { ...props.styles, ...passageStyles() } : props.styles}
+        marks={matches()?.map(({ passage }) => ({
+          id: passage.id,
+          title: passage.title,
+          quotes: [passage.text],
+          active: passage.active,
+        }))}
+        onMarksMatch={matches()?.length ? ({ ids }) => matched.set(ids) : undefined}
+        onMarkPress={
+          matches()?.length
+            ? ({ id }) =>
+                matches()
+                  ?.find(({ passage }) => passage.id === id)
+                  ?.passage.press?.()
+            : undefined
+        }
+        extensions={extensions()}
+        markdown={markdownInput().markdown}
+        document={markdownInput().document}
+        onLinkPress={({ url }) => link(url)}
+        renderImage={candidate() ? renderImage : undefined}
+        renderCustom={(node) => {
+          if (node.name.startsWith('source-')) {
+            const index = Number(node.name.slice(7));
+            return (
+              <If when={props.citations?.[index]}>
+                {(citation) => <CitationChip citation={citation()} onLink={props.onLink} />}
+              </If>
+            );
+          }
+          if (node.name === 'spec')
+            return (
+              <SpecView
+                session={
+                  typeof node.data === 'string' ? props.sessions(node.data) : new SpecSession()
+                }
+                source={node.text ?? ''}
+                streaming={!!props.options?.streaming}
+                onLink={link}
+                renderImage={props.media ? renderImage : undefined}
               />
-            )}
-          </List>
-        );
-      }}
-    />
+            );
+          const group = gallery()?.groups[Number(node.attributes?.group)];
+          if (!group || (node.name !== 'reply-gallery' && node.name !== 'reply-photos'))
+            return null;
+          if (node.name === 'reply-photos' && group.length <= 4) {
+            return (
+              <View
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns:
+                    group.length === 1
+                      ? 'repeat(1, minmax(0, 1fr))'
+                      : group.length === 3
+                        ? 'repeat(3, minmax(0, 1fr))'
+                        : 'repeat(2, minmax(0, 1fr))',
+                  gap: 4,
+                  width: '100%',
+                  maxWidth: 392,
+                }}
+              >
+                <Each of={group} key={(tile) => replyImageKey(tile.source)}>
+                  {(tile) => (
+                    <ReplyImage
+                      source={tile().source}
+                      name={tile().label || tr('Original image')}
+                      initialWidth={
+                        Math.min(windowSize().width, 392) /
+                        (group.length === 1 ? 1 : group.length === 3 ? 3 : 2)
+                      }
+                      inlineImage={props.media!.inlineImage}
+                      imageActions={props.media!.imageActions}
+                      onPreviewImage={(request) => open(tile().source, request.zoomSource)}
+                    />
+                  )}
+                </Each>
+              </View>
+            );
+          }
+          const visible = signal(new Set<number>());
+          return (
+            <List
+              each={group}
+              keyExtractor={
+                node.name === 'reply-photos' ? (tile) => replyImageKey(tile.source) : undefined
+              }
+              horizontal
+              estimatedItemSize={104}
+              scrollbar={false}
+              keyboardShouldPersistTaps="handled"
+              style={{
+                flexGrow: 0,
+                height:
+                  node.name === 'reply-photos'
+                    ? 136
+                    : 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
+              }}
+              contentStyle={{ gap: 8, paddingVertical: 4 }}
+              onViewableItemsChange={({ viewableItems }) =>
+                visible.set(new Set(viewableItems.map(({ index }) => index)))
+              }
+            >
+              {(tile, index) =>
+                node.name === 'reply-photos' ? (
+                  <View style={{ width: 104 }}>
+                    <Each of={[tile()]} key={(item) => replyImageKey(item.source)}>
+                      {(item) => (
+                        <ReplyImage
+                          source={item().source}
+                          name={item().label || tr('Original image')}
+                          visible={visible().has(index())}
+                          strip
+                          inlineImage={props.media!.inlineImage}
+                          imageActions={props.media!.imageActions}
+                          onPreviewImage={(request) => open(item().source, request.zoomSource)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                ) : (
+                  <GalleryThumbnail
+                    tile={tile()}
+                    visible={visible().has(index())}
+                    media={props.media!}
+                    open={() => open(tile().source)}
+                    onShareFile={props.onShareFile}
+                  />
+                )
+              }
+            </List>
+          );
+        }}
+      />
+    );
+  };
+  if (typeof props.part === 'string' || !specExtensions)
+    return markdown(
+      () => props.body,
+      () => true,
+    );
+
+  const parts = computed(() => {
+    const live = props.part;
+    if (typeof live === 'string') return [];
+    return live.flatMap(({ key, text, offset }) => replySegments(key, text, offset));
+  });
+  return (
+    <View style={{ gap: 12 }}>
+      <Each of={parts()} key={(part) => part.key}>
+        {(part) => {
+          const current = part();
+          if (current.kind === 'markdown') {
+            return markdown(
+              () => (part() as typeof current).text,
+              () => parts().length === 1,
+            );
+          }
+          const card = () => part() as typeof current;
+          return (
+            <SpecView
+              session={props.sessions(current.key)}
+              source={card().source}
+              streaming={!!props.options?.streaming && !card().closed}
+              onLink={link}
+              renderImage={props.media ? renderImage : undefined}
+            />
+          );
+        }}
+      </Each>
+    </View>
   );
 }
 
 export type ReplyOutline = {
-  key: string;
   view: TextViewRef;
   headings: readonly TextViewHeading[];
 };
@@ -395,10 +869,13 @@ export type ReplyOutline = {
 export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
+  sessions: ReturnType<typeof createSpecSessions>;
   publishOutline?: (outline: ReplyOutline) => () => void;
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
+  passages?: Passage[];
+  citations?: readonly InlineCitation[];
   media?: ReplyMedia;
   share?: ReplyShare;
   selecting?: boolean;
@@ -409,42 +886,129 @@ export function MessageBody(props: {
   onComment?: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
-  const selection = signal<{ key: string; body: string; text: string } | null>(null);
-  const selectedExcerpt = () => {
-    const selected = selection();
-    return selected?.key === props.row.key &&
-      selected.body === props.row.text &&
-      isQuotable(props.row)
-      ? selected.text
-      : '';
-  };
-  let area: ViewRef | undefined;
+  const source = computed(() =>
+    platform.os === 'ios' && props.row.first.sourceCitation
+      ? standaloneCitation(props.row, () => TextView.parse(props.row.text))
+      : undefined,
+  );
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const document = signal<TextViewRef>();
   const outline = signal<TextViewHeading[]>();
+  const rowKey = computed(() => props.row.key);
+  let lastRowKey = untracked(rowKey);
   effect(() => {
+    const nextKey = rowKey();
+    if (nextKey === lastRowKey) return;
+    lastRowKey = nextKey;
+    untracked(() => outline.set(undefined));
+  });
+  effect(() => {
+    if (props.row.first.role === 'user') return;
     const parsed = outline();
     const view = document();
     if (!parsed || !view || sourceId()) return;
-    return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
+    return props.publishOutline?.({ view, headings: parsed });
   });
+  return (
+    <QuoteSelectionArea
+      row={props.row}
+      quotable={isQuotable(props.row)}
+      selecting={props.selecting}
+      details={props.details}
+      onSelectMessages={props.onSelectMessages}
+      share={props.share && isFinalBody(props.row) ? props.share : undefined}
+      canQuote={props.canQuote}
+      onQuote={(text) => props.onQuote(props.row, text)}
+      onComment={props.onComment ? (text) => props.onComment?.(props.row, text) : undefined}
+      onAskSide={props.onAskSide ? (text) => !!props.onAskSide?.(props.row, text) : undefined}
+    >
+      <If
+        when={props.row.first.role === 'user'}
+        else={
+          <If
+            when={source()}
+            else={
+              <ReplyMarkdown
+                sessions={props.sessions}
+                part={historyBodyKey(props.row.first)}
+                codeBlockActions={props.selecting ? [] : undefined}
+                onView={document.set}
+                passages={
+                  props.passages &&
+                  props.row.first.role === 'assistant' &&
+                  !props.row.first.sourceCitation &&
+                  isCompleteHistoryRow(props.row)
+                    ? props.passages
+                    : undefined
+                }
+                onHeadingsChange={({ headings }) =>
+                  outline.set(headings.length >= 2 ? headings : undefined)
+                }
+                body={props.row.text}
+                citations={props.citations}
+                media={props.media}
+                sourceId={sourceId()}
+                sourceOffset={props.row.first.offset}
+                styles={{
+                  paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                }}
+                onShareFile={props.onShareFile}
+                onLink={props.onLink}
+              />
+            }
+          >
+            {(citation) => <CitationChip citation={citation()} onLink={props.onLink} standalone />}
+          </If>
+        }
+      >
+        <UserText
+          text={props.row.text}
+          source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
+          onLink={props.onLink}
+        />
+      </If>
+    </QuoteSelectionArea>
+  );
+}
+
+export function QuoteSelectionArea(props: {
+  row: Pick<HistoryRow, 'key' | 'text'>;
+  quotable: boolean;
+  selecting?: boolean;
+  details?: MessageDetailsAction;
+  onSelectMessages?: () => void;
+  share?: ReplyShare;
+  canQuote: boolean;
+  onQuote: (text: string) => void;
+  onComment?: (text: string) => void;
+  onAskSide?: (text: string) => boolean;
+  children: JSX.Element;
+}) {
+  const selection = signal<{ key: string; body: string; text: string } | null>(null);
+  const selectedExcerpt = () => {
+    const selected = selection();
+    return selected?.key === props.row.key && selected.body === props.row.text && props.quotable
+      ? selected.text
+      : '';
+  };
+  let area: ViewRef | undefined;
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
-  const showMenu = computed(() => !props.selecting && isQuotable(props.row));
+  const showMenu = computed(() => !props.selecting && props.quotable);
   const quoteEnabled = computed(() => props.canQuote);
   const canComment = computed(() => !!props.onComment);
   const detailsLabel = computed(() => props.details?.label);
   const canSelectMessages = computed(() => !!props.onSelectMessages);
-  const canShare = computed(() => !!props.share && isFinalBody(props.row));
+  const canShare = computed(() => !!props.share);
   const canAskSide = computed(() => !!props.onAskSide);
   const quoteSelection = () => {
     const text = selectedExcerpt();
-    if (text && !props.selecting && props.canQuote) props.onQuote(props.row, text);
+    if (text && !props.selecting && props.canQuote) props.onQuote(text);
   };
 
   const askSide = () => {
     const text = trimHostWhitespace(selectedExcerpt());
-    if (text && props.onAskSide?.(props.row, text)) {
+    if (text && props.onAskSide?.(text)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -482,7 +1046,7 @@ export function MessageBody(props: {
                           if (!text) return;
                           selection.set(null);
                           area?.clearSelection();
-                          props.onComment?.(props.row, text);
+                          props.onComment?.(text);
                         },
                       },
                     ]
@@ -532,33 +1096,7 @@ export function MessageBody(props: {
             : undefined
         }
       >
-        <If
-          when={props.row.first.role === 'user'}
-          else={
-            <ReplyMarkdown
-              codeBlockActions={props.selecting ? [] : undefined}
-              ref={(view) => document.set(view)}
-              onHeadingsChange={({ headings }) =>
-                outline.set(headings.length >= 2 ? headings : undefined)
-              }
-              body={props.row.text}
-              media={props.media}
-              sourceId={sourceId()}
-              sourceOffset={props.row.first.offset}
-              styles={{
-                paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-              }}
-              onShareFile={props.onShareFile}
-              onLink={props.onLink}
-            />
-          }
-        >
-          <UserText
-            text={props.row.text}
-            source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
-            onLink={props.onLink}
-          />
-        </If>
+        {props.children}
       </View>
       <If when={!props.selecting && selectedExcerpt()}>
         <Button
@@ -609,6 +1147,12 @@ export function createReplyActions(
     sources().length > 0 &&
     !limitReached() &&
     (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
+  const canCopy = () => {
+    const { bodies, folded } = turn();
+    return (
+      bodies.length > 0 && (folded !== undefined ? canLoad() : bodies.every(isCompleteHistoryRow))
+    );
+  };
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
       const { bodies, folded } = turn();
@@ -630,7 +1174,7 @@ export function createReplyActions(
         );
     });
   };
-  return { sources, canQuote, withReply, quoteReply };
+  return { sources, canQuote, canCopy, withReply, quoteReply };
 }
 
 export function ReplyActions(props: {
@@ -638,6 +1182,8 @@ export function ReplyActions(props: {
   enabled: boolean;
   menuEnabled?: boolean;
   senderInset?: number;
+  bottomMenu?: boolean;
+  preserveMenuSpace?: boolean;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -649,7 +1195,7 @@ export function ReplyActions(props: {
   onAskSide?: () => void;
   fork?: { disabled: boolean; onPress: () => void };
 }) {
-  const { sources, canQuote, withReply, quoteReply } = props.actions;
+  const { sources, canQuote, canCopy, withReply, quoteReply } = props.actions;
   const copy = createTextCopy();
   const copyReply = () =>
     void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
@@ -662,7 +1208,7 @@ export function ReplyActions(props: {
         icon: 'quote.bubble',
         disabled: !canQuote(),
       });
-    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc', disabled: !canCopy() });
     menu.push({ id: 'details', label: props.details.label, icon: 'info.circle' });
     if (props.share)
       menu.push({
@@ -694,102 +1240,108 @@ export function ReplyActions(props: {
     else if (id === 'select-multiple') props.onSelectMessages?.();
   };
   const voiceOver = messageActions(items, select);
-  return (
-    <>
-      <If
-        when={props.menuEnabled ?? props.enabled}
-        else={
-          <View
-            style={{
-              minHeight: spacing.rowMinHeight,
-              paddingLeft: props.senderInset,
-              justifyContent: 'center',
-            }}
-          >
+  const menuEnabled = () => props.menuEnabled ?? props.enabled;
+  const sender = () => (
+    <View
+      accessible
+      accessibilityActions={menuEnabled() ? voiceOver.actions() : undefined}
+      onAccessibilityAction={menuEnabled() ? voiceOver.perform : undefined}
+      style={{
+        minHeight: spacing.rowMinHeight,
+        paddingLeft: props.senderInset,
+        justifyContent: 'center',
+      }}
+    >
+      <Text style={{ ...type.caption, color: token('muted-foreground') }}>{props.sender}</Text>
+    </View>
+  );
+  const toolbar = () => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start' }}>
+      <If when={props.enabled}>
+        <Button
+          accessibilityLabel={tr('Copy reply')}
+          style={replyActionStyle}
+          onPress={copyReply}
+          disabled={!canCopy()}
+          accessibilityActions={props.bottomMenu ? voiceOver.actions() : undefined}
+          onAccessibilityAction={props.bottomMenu ? voiceOver.perform : undefined}
+        >
+          <Icon name="copy" color={token('muted-foreground')} size={18} />
+        </Button>
+        <If when={props.share}>
+          {(share) => (
+            <Button
+              accessibilityLabel={tr('Share or export full reply…')}
+              style={replyActionStyle}
+              onPress={() => void share().onSelect()}
+            >
+              <Icon name="share" color={token('muted-foreground')} size={18} />
+            </Button>
+          )}
+        </If>
+      </If>
+      <MenuButton
+        accessibilityLabel={tr('More')}
+        style={replyActionStyle}
+        activeStyle={{ backgroundColor: token('row-pressed') }}
+        items={props.enabled ? more() : items()}
+        onSelect={select}
+      >
+        <Icon name="more" color={token('muted-foreground')} size={20} />
+      </MenuButton>
+    </View>
+  );
+  // Keep UIKit's long press and drag off selectable text. Limit the hit area to the controls.
+  const menu = (trigger: JSX.Element) => (
+    <View ref={props.drag} style={{ alignSelf: props.bottomMenu ? 'flex-start' : 'stretch' }}>
+      <ContextMenu
+        trigger={trigger}
+        preview={
+          <View style={{ width: 276, padding: 16, gap: 6, backgroundColor: token('surface') }}>
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
               {props.sender}
             </Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {(sources().at(-1) ?? props.bodies.at(-1))?.text.slice(0, 256)}
+            </Text>
           </View>
         }
-      >
-        {/* Keep UIKit's context recognizer off the selectable text. */}
-        <View ref={props.drag}>
-          <ContextMenu
-            trigger={
-              <View
-                accessible
-                accessibilityActions={voiceOver.actions()}
-                onAccessibilityAction={voiceOver.perform}
-                style={{
-                  minHeight: spacing.rowMinHeight,
-                  justifyContent: 'center',
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-              </View>
-            }
-            preview={
-              <View
-                style={{
-                  width: 276,
-                  padding: 16,
-                  gap: 6,
-                  backgroundColor: token('surface'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-                <Text
-                  style={{
-                    ...type.body,
-                    color: token('foreground'),
-                    numberOfLines: 4,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {props.bodies.at(-1)?.text.slice(0, 256)}
-                </Text>
-              </View>
-            }
-            items={items()}
-            onSelect={select}
-          />
-        </View>
+        items={items()}
+        onSelect={select}
+      />
+    </View>
+  );
+  return (
+    <>
+      <If when={!props.bottomMenu}>
+        <If when={menuEnabled()} else={sender()}>
+          {menu(sender())}
+        </If>
       </If>
       {props.children}
-      <If when={props.enabled}>
-        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Button
-            accessibilityLabel={tr('Copy reply')}
-            style={replyActionStyle}
-            onPress={copyReply}
+      <If
+        when={props.bottomMenu && menuEnabled() && props.enabled}
+        else={
+          <If
+            when={props.enabled || (props.bottomMenu && menuEnabled())}
+            else={
+              <If when={props.bottomMenu && props.preserveMenuSpace}>
+                <View style={{ height: spacing.rowMinHeight }} />
+              </If>
+            }
           >
-            <Icon name="copy" color={token('muted-foreground')} size={18} />
-          </Button>
-          <If when={props.share}>
-            {(share) => (
-              <Button
-                accessibilityLabel={tr('Share or export full reply…')}
-                style={replyActionStyle}
-                onPress={() => void share().onSelect()}
-              >
-                <Icon name="share" color={token('muted-foreground')} size={18} />
-              </Button>
-            )}
+            {toolbar()}
           </If>
-          <MenuButton
-            accessibilityLabel={tr('More')}
-            style={replyActionStyle}
-            activeStyle={{ backgroundColor: token('row-pressed') }}
-            items={more()}
-            onSelect={select}
-          >
-            <Icon name="more" color={token('muted-foreground')} size={20} />
-          </MenuButton>
-        </View>
+        }
+      >
+        {menu(toolbar())}
       </If>
     </>
   );
@@ -912,7 +1464,7 @@ export function DraftQuoteStrip(props: {
   onSelect: (id: DraftItem['id']) => void;
   sheet: boolean;
   onShowAll: () => void;
-  onLocate?: (anchor: SideAnchor) => void;
+  onLocate?: (quote: DraftQuote) => void;
   disabled?: boolean;
   requireQuote?: boolean;
   onClearQuotes: () => void;
@@ -939,8 +1491,12 @@ export function DraftQuoteStrip(props: {
     const quote = 'reference' in item ? item : undefined;
     const title = 'reference' in item ? item.reference.label || tr('Quote') : tr('Side Question');
     const text = 'reference' in item ? item.reference.text : item.title;
-    const anchor = quote?.anchor;
-    const jump = () => anchor && props.onLocate;
+    const jump = () =>
+      quote &&
+      props.onLocate &&
+      (quote.anchor ||
+        (platform.os === 'ios' &&
+          (quote.reference.sourceMessageId || quote.reference.sourceTurnId)));
     const preview = () => (
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text
@@ -1007,7 +1563,7 @@ export function DraftQuoteStrip(props: {
             }
             accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
-            onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
+            onPress={() => (jump() ? props.onLocate!(quote!) : props.onShowAll())}
             activeStyle={glassContentPressStyle()}
             style={{
               flex: 1,

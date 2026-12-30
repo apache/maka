@@ -37,6 +37,7 @@ import {
   type Signal,
 } from 'nsh';
 import { BakaPanelToggle } from './BakaPanel';
+import { qualifiedRoomSession } from './roomMessage';
 import { visualState, workbenchAvatar } from './bakaAvatarState';
 import {
   sameSession,
@@ -1505,14 +1506,19 @@ function App(
     let parentKind: 'agent' | 'room' | undefined;
     if (!atParent()) {
       try {
-        parentKind =
-          root === rootId() && session()
-            ? await session()!.kind(parent)
-            : (
-                await rootClient(root).query('agent', 'observe', {
-                  sessionId: parent,
-                })
-              ).session.kind;
+        if (root === rootId() && session()) {
+          parentKind = await session()!.kind(parent);
+        } else if (qualifiedRoomSession(parent)) {
+          parentKind = 'room';
+        } else {
+          const meta = (
+            await rootClient(root).query('agent', 'sessionMetadata', {
+              sessionIds: [parent],
+            })
+          ).sessions[0];
+          if (!meta) throw new Error('agent_session_unavailable');
+          parentKind = meta.kind;
+        }
       } catch (reason) {
         if (!current()) return false;
         if (isUnavailableSession(reason)) {
@@ -1985,8 +1991,17 @@ function App(
           ? 'agent'
           : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
-                .kind);
+            : qualifiedRoomSession(id)
+              ? 'room'
+              : await (async () => {
+                  const meta = (
+                    await rootClient(targetRoot).query('agent', 'sessionMetadata', {
+                      sessionIds: [id],
+                    })
+                  ).sessions[0];
+                  if (!meta) throw new Error('agent_session_unavailable');
+                  return meta.kind;
+                })());
       if (
         !current() ||
         !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
@@ -2577,8 +2592,16 @@ function App(
       });
       return page.sessions;
     },
-    async observeSession(rootId, sessionId) {
-      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    async sessionMetadata(rootId, sessionIds) {
+      if (sessionIds.length === 0) return [];
+      const sessions = [];
+      for (let i = 0; i < sessionIds.length; i += 128) {
+        const page = await rootClient(rootId).query('agent', 'sessionMetadata', {
+          sessionIds: sessionIds.slice(i, i + 128),
+        });
+        sessions.push(...page.sessions);
+      }
+      return sessions;
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);
@@ -2914,20 +2937,32 @@ function App(
     });
   });
   const memberHistory = new Map<string, ScopedSessionRef>();
+  const memberHistoryVersion = signal(0);
   const memberKey = (item: WorkItem) => JSON.stringify([managerRootId(), item.id]);
   effect(() => {
     const snapshot = workCatalog.snapshot();
     if (!snapshot) return;
+    let changed = false;
     for (const [key, ref] of memberHistory) {
       const member = snapshot.managed.get(sessionKey(ref));
-      if (!member || memberKey(member) !== key) memberHistory.delete(key);
+      if (!member || memberKey(member) !== key) {
+        memberHistory.delete(key);
+        changed = true;
+      }
     }
+    if (changed) memberHistoryVersion.set(untracked(memberHistoryVersion) + 1);
   });
   effect(() => {
     const ref = scopedSelection();
     if (ref?.kind !== 'agent') return;
     const item = workCatalog.snapshot()?.managed.get(sessionKey(ref));
-    if (item) memberHistory.set(memberKey(item), ref);
+    if (!item) return;
+    const key = memberKey(item);
+    const previous = memberHistory.get(key);
+    if (!previous || !sameSession(previous, ref)) {
+      memberHistory.set(key, ref);
+      memberHistoryVersion.set(untracked(memberHistoryVersion) + 1);
+    }
   });
   const inTask = () => {
     const ref = scopedSelection();
@@ -2996,7 +3031,11 @@ function App(
     canNewTask() {
       const root = roots().find((r) => r.rootId === taskRoot());
       return (
-        !creationBlocked() && work.enabled() && work.online(taskRoot()) && !!root && canWrite(root)
+        !creationBlocked() &&
+        work.canManageTasks() &&
+        work.online(taskRoot()) &&
+        !!root &&
+        canWrite(root)
       );
     },
     newTask() {
@@ -3011,7 +3050,7 @@ function App(
           !blocked() &&
           generation === navigationGeneration &&
           work.online(execution) &&
-          work.enabled(),
+          work.canManageTasks(),
         { directDraft: true },
       );
     },
@@ -3020,10 +3059,14 @@ function App(
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
       return openSessionOn(ref.rootId, ref.sessionId, { kind: ref.kind });
     },
-    openItem(item) {
-      const ref = workMember(item, memberHistory.get(memberKey(item)), (member) =>
+    openTarget(item) {
+      memberHistoryVersion();
+      return workMember(item, memberHistory.get(memberKey(item)), (member) =>
         work.online(member.rootId),
       );
+    },
+    openItem(item) {
+      const ref = work.openTarget(item);
       if (ref) void work.openMember(ref);
       else if (!item.members.length) work.openBaka();
     },

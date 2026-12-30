@@ -852,235 +852,281 @@ export function RecallSearch(props: {
                   </If>
                 }
               >
-                {(item) => (
-                  <Each of={[item()]} key={(row: Row) => row.id}>
-                    {(value) => {
-                      const row = value();
-                      if (row.kind === 'gap')
-                        return (
-                          <View
-                            style={{
-                              paddingHorizontal: 10,
-                              paddingVertical: 8,
-                            }}
-                          >
-                            <Text style={{ ...captionTextStyle, color: C.warning }}>
-                              {row.reason}
-                            </Text>
-                          </View>
-                        );
-                      const result = row.result;
-                      const subject = searchSubject(result);
-                      const task = 'members' in subject;
-                      const kind = task ? 'task' : subject.kind;
-                      const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
-                      const inheritedTaskTitle = () =>
-                        task && subject.members.some((member) => member.title === subject.title);
-                      const normalizedTitle = (summary: boolean) => {
-                        if (kind === 'agent' || inheritedTaskTitle()) {
-                          const labels = sessionTitleLabels();
-                          return summary
-                            ? sessionTitleSummary(subject.title || '', labels)
-                            : sessionTitleFull(subject.title || '', labels);
-                        }
-                        return subject.title || tr('Untitled');
-                      };
-                      const title = () => normalizedTitle(true);
-                      const fullTitle = () => normalizedTitle(false);
-                      const folder = () => {
-                        if (result.kind === 'task') {
-                          const computer = work!.computerName(result.ref.rootId);
-                          return offline(result)
-                            ? tr('{computer} is offline', { computer })
-                            : computer;
-                        }
-                        const session =
-                          result.kind === 'passage' ? result.passage.session : result.session;
-                        return workspaceFolderName(session.workspace.path);
-                      };
-                      const age = () =>
-                        isValidRelativeTimestamp(subject.updatedAt)
-                          ? formatSidebarRelativeTime(subject.updatedAt, now, tr('now'))
-                          : '';
-                      const active =
-                        row.recent &&
-                        (task
-                          ? subject.bucket === 'in_progress' || subject.bucket === 'needs_you'
-                          : subject.activity === 'working' || subject.activity === 'waiting');
-                      const isSelected = () => index() === row.index;
-                      return (
-                        <Button
-                          accessibilityLabel={
-                            result.kind === 'passage'
-                              ? tr('Open matching passage in {title}', {
-                                  title: title(),
-                                })
-                              : kind === 'agent'
-                                ? tr('Open conversation {title}', {
-                                    title: title(),
-                                  })
-                                : tr('Open {name}', { name: title() })
-                          }
-                          tooltip={textTooltip(() => fullTitle())}
-                          onPress={inputAction(choose, {
-                            id: row.id,
-                            index: row.index,
-                          })}
-                          disabled={opening() || state().kind !== 'ready' || offline(result)}
-                          selected={isSelected()}
-                          style={{
-                            height: rowHeight(row),
-                            minWidth: 0,
-                            flexDirection: 'column',
-                            alignItems: 'stretch',
-                            justifyContent: 'center',
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                            gap: 2,
-                            borderRadius: terminal ? 0 : radius(10),
-                            backgroundColor: isSelected() ? stateLayer('selected') : 'transparent',
-                          }}
-                          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                          activeStyle={quietActiveStyle()}
-                        >
-                          <If when={!row.within}>
-                            <View
-                              style={[
-                                {
-                                  flexDirection: 'row',
-                                  gap: 8,
-                                  alignItems: 'center',
-                                },
-                                { pointerEvents: 'none' },
-                              ]}
-                            >
-                              <Icon
-                                name={
-                                  kind === 'task'
-                                    ? 'inspector'
-                                    : kind === 'room'
-                                      ? 'rooms'
-                                      : 'conversation'
+                {(item) => {
+                  const gapRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? current : null;
+                  };
+                  const resultRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? null : current;
+                  };
+                  return (
+                    <If
+                      when={gapRow()}
+                      else={
+                        <If when={resultRow()}>
+                          {(row) => {
+                            const result = () => row().result;
+                            const subject = () => searchSubject(result());
+                            const kind = () => {
+                              const current = subject();
+                              return 'members' in current ? 'task' : current.kind;
+                            };
+                            const preview = computed(() => {
+                              const current = result();
+                              return current.kind === 'passage' ? excerptRuns(current.passage) : [];
+                            });
+                            const inheritedTaskTitle = () => {
+                              const current = subject();
+                              return (
+                                'members' in current &&
+                                current.members.some((member) => member.title === current.title)
+                              );
+                            };
+                            const normalizedTitle = (summary: boolean) => {
+                              const current = subject();
+                              if (kind() === 'agent' || inheritedTaskTitle()) {
+                                const labels = sessionTitleLabels();
+                                return summary
+                                  ? sessionTitleSummary(current.title || '', labels)
+                                  : sessionTitleFull(current.title || '', labels);
+                              }
+                              return current.title || tr('Untitled');
+                            };
+                            const title = () => normalizedTitle(true);
+                            const fullTitle = () => normalizedTitle(false);
+                            const folder = () => {
+                              const current = result();
+                              if (current.kind === 'task') {
+                                const computer = work!.computerName(current.ref.rootId);
+                                return offline(current)
+                                  ? tr('{computer} is offline', { computer })
+                                  : computer;
+                              }
+                              const session =
+                                current.kind === 'passage'
+                                  ? current.passage.session
+                                  : current.session;
+                              return workspaceFolderName(session.workspace.path);
+                            };
+                            const age = () =>
+                              isValidRelativeTimestamp(subject().updatedAt)
+                                ? formatSidebarRelativeTime(subject().updatedAt, now, tr('now'))
+                                : '';
+                            const active = () => {
+                              const current = subject();
+                              return (
+                                row().recent &&
+                                ('members' in current
+                                  ? current.bucket === 'in_progress' ||
+                                    current.bucket === 'needs_you'
+                                  : current.activity === 'working' ||
+                                    current.activity === 'waiting')
+                              );
+                            };
+                            const archived = () => {
+                              const current = subject();
+                              return !('members' in current) && Boolean(current.archived);
+                            };
+                            const homeRoomTitle = () => {
+                              const current = subject();
+                              return 'members' in current ? null : current.homeRoomTitle;
+                            };
+                            const isSelected = () => index() === row().index;
+                            return (
+                              <Button
+                                accessibilityLabel={
+                                  result().kind === 'passage'
+                                    ? tr('Open matching passage in {title}', {
+                                        title: title(),
+                                      })
+                                    : kind() === 'agent'
+                                      ? tr('Open conversation {title}', {
+                                          title: title(),
+                                        })
+                                      : tr('Open {name}', { name: title() })
                                 }
-                                size={14}
-                                color={active ? C.accent : isSelected() ? C.text : C.muted}
-                              />
-                              <Text
-                                style={[
-                                  {
-                                    fontSize: fontSizes.secondary,
-                                    lineHeight: 18,
-                                    flex: 1,
-                                    minWidth: 0,
-                                    color: C.text,
-                                    fontWeight: fontWeights.medium,
-                                  },
-                                  {
-                                    numberOfLines: 1,
-                                    textOverflow: 'ellipsis',
-                                  },
-                                ]}
+                                tooltip={textTooltip(() => fullTitle())}
+                                onPress={inputAction(choose, {
+                                  id: row().id,
+                                  index: row().index,
+                                })}
+                                disabled={
+                                  opening() || state().kind !== 'ready' || offline(result())
+                                }
+                                selected={isSelected()}
+                                style={{
+                                  height: rowHeight(row()),
+                                  minWidth: 0,
+                                  flexDirection: 'column',
+                                  alignItems: 'stretch',
+                                  justifyContent: 'center',
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  gap: 2,
+                                  borderRadius: terminal ? 0 : radius(10),
+                                  backgroundColor: isSelected()
+                                    ? stateLayer('selected')
+                                    : 'transparent',
+                                }}
+                                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                                activeStyle={quietActiveStyle()}
                               >
-                                {title()}
-                              </Text>
-                              <If when={!task && subject.archived}>
-                                <View
-                                  style={{
-                                    paddingHorizontal: 6,
-                                    paddingVertical: 1,
-                                    borderRadius: radius(PILL),
-                                    backgroundColor: C.card,
-                                    borderWidth: lineWidth(),
-                                    borderColor: C.lineSoft,
-                                  }}
-                                >
-                                  <Text
-                                    style={{
-                                      fontSize: fontSizes.caption,
-                                      lineHeight: 14,
-                                      color: C.muted,
-                                    }}
+                                <If when={!row().within}>
+                                  <View
+                                    style={[
+                                      {
+                                        flexDirection: 'row',
+                                        gap: 8,
+                                        alignItems: 'center',
+                                      },
+                                      { pointerEvents: 'none' },
+                                    ]}
                                   >
-                                    {tr('Archived')}
-                                  </Text>
-                                </View>
-                              </If>
-                              <RoomHomeLabel title={() => (task ? null : subject.homeRoomTitle)} />
-                              <If when={Boolean(folder()) && (task || !subject.homeRoomTitle)}>
-                                <Text
-                                  style={[
-                                    {
-                                      fontSize: fontSizes.small,
-                                      lineHeight: 16,
-                                      color: C.muted,
-                                      maxWidth: 120,
-                                      flexShrink: 0,
-                                    },
-                                    {
-                                      numberOfLines: 1,
-                                      textOverflow: 'ellipsis',
-                                    },
-                                  ]}
-                                >
-                                  {folder()}
-                                </Text>
-                              </If>
-                              <If when={row.recent && Boolean(age())}>
-                                <Text
-                                  style={{
-                                    fontSize: fontSizes.small,
-                                    lineHeight: 16,
-                                    color: C.muted,
-                                    minWidth: 28,
-                                    textAlign: 'right',
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  {age()}
-                                </Text>
-                              </If>
-                            </View>
-                          </If>
-                          <If when={result.kind === 'passage'}>
-                            <Text
-                              style={[
-                                {
-                                  fontSize: fontSizes.small,
-                                  lineHeight: 17,
-                                  color: C.secondary,
-                                  paddingLeft: row.within ? 0 : 22,
-                                },
-                                {
-                                  pointerEvents: 'none',
-                                  numberOfLines: 2,
-                                  textOverflow: 'ellipsis',
-                                },
-                              ]}
-                            >
-                              <Each of={preview}>
-                                {(run) => (
+                                    <Icon
+                                      name={
+                                        kind() === 'task'
+                                          ? 'inspector'
+                                          : kind() === 'room'
+                                            ? 'rooms'
+                                            : 'conversation'
+                                      }
+                                      size={14}
+                                      color={active() ? C.accent : isSelected() ? C.text : C.muted}
+                                    />
+                                    <Text
+                                      style={[
+                                        {
+                                          fontSize: fontSizes.secondary,
+                                          lineHeight: 18,
+                                          flex: 1,
+                                          minWidth: 0,
+                                          color: C.text,
+                                          fontWeight: fontWeights.medium,
+                                        },
+                                        {
+                                          numberOfLines: 1,
+                                          textOverflow: 'ellipsis',
+                                        },
+                                      ]}
+                                    >
+                                      {title()}
+                                    </Text>
+                                    <If when={archived()}>
+                                      <View
+                                        style={{
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 1,
+                                          borderRadius: radius(PILL),
+                                          backgroundColor: C.card,
+                                          borderWidth: lineWidth(),
+                                          borderColor: C.lineSoft,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{
+                                            fontSize: fontSizes.caption,
+                                            lineHeight: 14,
+                                            color: C.muted,
+                                          }}
+                                        >
+                                          {tr('Archived')}
+                                        </Text>
+                                      </View>
+                                    </If>
+                                    <RoomHomeLabel title={homeRoomTitle} />
+                                    <If when={Boolean(folder()) && !homeRoomTitle()}>
+                                      <Text
+                                        style={[
+                                          {
+                                            fontSize: fontSizes.small,
+                                            lineHeight: 16,
+                                            color: C.muted,
+                                            maxWidth: 120,
+                                            flexShrink: 0,
+                                          },
+                                          {
+                                            numberOfLines: 1,
+                                            textOverflow: 'ellipsis',
+                                          },
+                                        ]}
+                                      >
+                                        {folder()}
+                                      </Text>
+                                    </If>
+                                    <If when={row().recent && Boolean(age())}>
+                                      <Text
+                                        style={{
+                                          fontSize: fontSizes.small,
+                                          lineHeight: 16,
+                                          color: C.muted,
+                                          minWidth: 28,
+                                          textAlign: 'right',
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        {age()}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                </If>
+                                <If when={result().kind === 'passage'}>
                                   <Text
-                                    style={
-                                      run().matched
-                                        ? {
-                                            backgroundColor: `${C.accent}33`,
-                                            color: C.text,
-                                            fontWeight: fontWeights.medium,
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 17,
+                                        color: C.secondary,
+                                        paddingLeft: row().within ? 0 : 22,
+                                      },
+                                      {
+                                        pointerEvents: 'none',
+                                        numberOfLines: 2,
+                                        textOverflow: 'ellipsis',
+                                      },
+                                    ]}
+                                  >
+                                    <Each of={preview()} key="index">
+                                      {(run) => (
+                                        <Text
+                                          style={
+                                            run().matched
+                                              ? {
+                                                  backgroundColor: `${C.accent}33`,
+                                                  color: C.text,
+                                                  fontWeight: fontWeights.medium,
+                                                }
+                                              : {}
                                           }
-                                        : {}
-                                    }
-                                  >
-                                    {run().text}
+                                        >
+                                          {run().text}
+                                        </Text>
+                                      )}
+                                    </Each>
                                   </Text>
-                                )}
-                              </Each>
-                            </Text>
-                          </If>
-                        </Button>
-                      );
-                    }}
-                  </Each>
-                )}
+                                </If>
+                              </Button>
+                            );
+                          }}
+                        </If>
+                      }
+                    >
+                      {(gap) => (
+                        <View
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.warning }}>
+                            {gap().reason}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                  );
+                }}
               </List>
             </View>
           </If>

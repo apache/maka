@@ -26,6 +26,8 @@ mod table_pointer;
 mod baka_root_quick_terminal;
 #[path = "workbench_ui/baka_workbench.rs"]
 mod baka_workbench;
+#[path = "workbench_ui/body_image_gallery.rs"]
+mod body_image_gallery;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
 #[path = "workbench_ui/compact_stage_image_preview.rs"]
@@ -36,14 +38,20 @@ mod composer_paste;
 mod composer_selection;
 #[path = "workbench_ui/composer_todo_bar.rs"]
 mod composer_todo_bar;
+#[path = "workbench_ui/cross_root_message_row.rs"]
+mod cross_root_message_row;
 #[path = "workbench_ui/csv_table_viewer.rs"]
 mod csv_table_viewer;
 #[path = "workbench_ui/desktop_restart_menus.rs"]
 mod desktop_restart_menus;
+#[path = "workbench_ui/dictation_polish_undo.rs"]
+mod dictation_polish_undo;
 #[path = "workbench_ui/dictation_settings_page.rs"]
 mod dictation_settings_page;
 #[path = "workbench_ui/docx_document_viewer.rs"]
 mod docx_document_viewer;
+#[path = "workbench_ui/frontend_list_parse.rs"]
+mod frontend_list_parse;
 #[path = "workbench_ui/gpu_canvas_e2e.rs"]
 mod gpu_canvas_e2e;
 #[path = "workbench_ui/hold_dictation.rs"]
@@ -70,6 +78,8 @@ mod pdf_viewer;
 mod permission_settings_copy_path;
 #[path = "workbench_ui/plugin_hot_swap.rs"]
 mod plugin_hot_swap;
+#[path = "workbench_ui/project_mcp_consent.rs"]
+mod project_mcp_consent;
 #[path = "workbench_ui/prompt_dialogs.rs"]
 mod prompt_dialogs;
 #[path = "workbench_ui/quick_launcher_split_layout.rs"]
@@ -84,12 +94,16 @@ mod role_scheduled_tool_cards;
 mod room_composer_delivery;
 #[path = "workbench_ui/room_join.rs"]
 mod room_join;
+#[path = "workbench_ui/room_non_first_page.rs"]
+mod room_non_first_page;
 #[path = "workbench_ui/room_plugin_surface.rs"]
 mod room_plugin_surface;
 #[path = "workbench_ui/room_space_escape.rs"]
 mod room_space_escape;
 #[path = "workbench_ui/room_switch_perf.rs"]
 mod room_switch_perf;
+#[path = "workbench_ui/runtime_snapshot_tool_cards.rs"]
+mod runtime_snapshot_tool_cards;
 #[path = "workbench_ui/session_inspector_changes.rs"]
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]

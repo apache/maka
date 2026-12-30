@@ -327,7 +327,7 @@ async fn commit_executor_run_with_task(
         mcp_revision: None,
         compaction_prompt: None,
         automatic_memory_epoch: None,
-        memory_admission: MemoryAdmission::Excluded,
+        memory_admission: MemoryAdmission::Disabled,
         memory_projection: None,
         work_facts_delta: None,
         system_prompt: empty.reference().clone(),

@@ -419,6 +419,8 @@ impl VoiceSessionConfig {
 pub enum VoiceBackendTier {
     /// Local GPU-accelerated quality tier (e.g. Candle + Qwen3-ASR Metal / optional dynamic CUDA).
     QualityGpu,
+    /// Local CPU quality tier (e.g. Candle + Qwen3-ASR Q8_0 cross-platform CPU fallback).
+    QualityCpu,
     /// Local CPU-optimized fast tier (e.g. ort + Apache-2.0 ONNX ASR).
     FastCpu,
     /// Remote cloud or authorized loopback STT endpoint.
@@ -753,6 +755,22 @@ pub trait VoiceEngine: Send + Sync {
 pub trait VoiceSession: Send {
     /// Current lifecycle state of this session.
     fn state(&self) -> VoiceSessionState;
+
+    /// Explicitly notify the session that an external VAD driver (such as
+    /// `StreamingVoiceCoordinator`) is attached and will invoke `on_speech_started()`
+    /// whenever speech onset is confirmed.
+    ///
+    /// Sessions must not assume `VoiceSessionConfig::vad.is_some()` alone means a caller
+    /// will drive `on_speech_started()`; only after this method is called should a session
+    /// defer speech activation to external `on_speech_started()` notifications.
+    fn set_external_vad_attached(&mut self) {}
+
+    /// Notification from an attached external VAD driver when speech onset is confirmed.
+    fn on_speech_started(&mut self) {}
+
+    /// Optional notification that capture has stopped and remaining queued audio is only
+    /// being drained for finalization (intermediate partial decodes should be skipped).
+    fn set_finishing(&mut self) {}
 
     /// Push a validated 16 kHz mono PCM16 chunk and return any immediate
     /// `Partial` / `Endpoint` events emitted.

@@ -71,6 +71,8 @@ fn step_spec(step: StepId, surface: ContentRef, blob: ContentRef) -> RequestSpec
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -5755,4 +5757,169 @@ async fn room_member_backend_label_formats_every_backend_shape() {
         Some("Codex"),
         "remembered executor backend must label the member"
     );
+}
+
+#[tokio::test]
+async fn catalog_status_blocked_tracks_only_live_runs() {
+    use maka_agent_facts::{
+        durable::{BlockerId, BlockerKind, ExternalTaskId},
+        executor::Selection as ExecutorSelection,
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_monitor", "Monitor", 1_000, None).await;
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::Message {
+        content: "tick".to_owned().into(),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })
+    .unwrap();
+
+    let admit = |at: i64, external: bool| {
+        let mut spec = run_spec(
+            "s_monitor",
+            &owner,
+            input.reference().clone(),
+            empty.reference(),
+        );
+        if external {
+            spec.backend = BackendSpec::Executor {
+                selection: ExecutorSelection {
+                    host_root_id: None,
+                    executor: "external".into(),
+                    settings: Default::default(),
+                },
+                descriptor: empty.reference().clone(),
+            };
+        }
+        let blobs = vec![empty.clone(), input.clone()];
+        let store = store.clone();
+        async move {
+            let admitted = store
+                .admit(Admission::new(spec, UnixMillis(at), blobs))
+                .await
+                .unwrap();
+            (admitted.facts[0].run, admitted.head)
+        }
+    };
+
+    let (failed_run, failed_head) = admit(2_000, true).await;
+    let failed_claim = store.claim(failed_run).await.unwrap();
+    let task = ExternalTaskId::new();
+    let failed_head = store
+        .append(
+            &failed_claim,
+            failed_head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: empty.reference().clone(),
+                        live_workspace: false,
+                    },
+                    UnixMillis(2_050),
+                ),
+                Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(2_060)),
+                Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis(2_070),
+                ),
+                Change::new(
+                    Fact::Blocked {
+                        blocker: BlockerId::new(),
+                        reason: BlockerKind::ExternalTaskUnobservable {
+                            descriptor: empty.reference().clone(),
+                        },
+                    },
+                    UnixMillis(2_100),
+                ),
+            ],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap()
+        .head;
+
+    let live_blocked = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(live_blocked.status.working);
+    assert!(live_blocked.status.blocked);
+
+    store
+        .append(
+            &failed_claim,
+            failed_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some("external task lost".into()),
+                },
+                UnixMillis(2_200),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let after_failed = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_failed.status.working);
+    assert!(
+        !after_failed.status.blocked,
+        "terminated failed run with unresolved blocker must not keep session status.blocked true"
+    );
+    let latest_failed = after_failed.status.latest.unwrap();
+    assert_eq!(latest_failed.run, failed_run);
+    assert_eq!(latest_failed.terminal, Some(Terminal::Failed));
+    assert!(latest_failed.blocked);
+
+    let (healthy_run, _) = admit(3_000, false).await;
+    terminate_run(&store, healthy_run, 3_100).await;
+
+    let after_healthy = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_healthy.status.working);
+    assert!(!after_healthy.status.blocked);
+    let latest_healthy = after_healthy.status.latest.unwrap();
+    assert_eq!(latest_healthy.run, healthy_run);
+    assert_eq!(latest_healthy.terminal, Some(Terminal::Completed));
+    assert!(!latest_healthy.blocked);
+
+    let (waiting_run, waiting_head) = admit(4_000, false).await;
+    let waiting_claim = store.claim(waiting_run).await.unwrap();
+    store
+        .append(
+            &waiting_claim,
+            waiting_head,
+            vec![Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalTaskUnobservable {
+                        descriptor: empty.reference().clone(),
+                    },
+                },
+                UnixMillis(4_100),
+            )],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap();
+
+    let during_live_block = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(during_live_block.status.working);
+    assert!(
+        during_live_block.status.blocked,
+        "live blocked run must still mark session status.blocked true"
+    );
+
+    terminate_run(&store, waiting_run, 4_200).await;
+    let after_resolved = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_resolved.status.working);
+    assert!(!after_resolved.status.blocked);
 }

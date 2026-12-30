@@ -322,12 +322,7 @@ impl Owner {
                         .and_then(crate::executor::Accepted::editing_tools)
                 }),
         )?;
-        let excluded = match (host_capabilities.desktop, host_capabilities.browser) {
-            (true, true) => &[][..],
-            (false, true) => &["Desktop"][..],
-            (true, false) => &["Browser"][..],
-            (false, false) => &["Desktop", "Browser"][..],
-        };
+        let excluded = host_capability_excluded_tools(host_capabilities);
         let catalog = catalog.excluding(excluded);
         let selection = crate::tools::SelectionSnapshot {
             definitions: catalog.definitions().cloned().collect(),

@@ -39,7 +39,7 @@ use maka_host_runtime::application::{
 use maka_plugin_core::work::resources::Resources;
 use maka_plugin_core::{
     composition::InstanceId,
-    contract::text_resource_type,
+    contract::{Interface, text_resource_type},
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
@@ -165,7 +165,6 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             && matches!(
                 method,
                 "updateGlobalInstructions"
-                    | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
                     | "saveRole"
@@ -589,6 +588,13 @@ impl Client {
             .catalogue()
             .describe(endpoint)?
             .clone())
+    }
+
+    pub async fn has_method(&self, endpoint: &str, method: &str) -> bool {
+        let host = self.0.host.lock().await;
+        host.catalogue().describe(endpoint).is_ok_and(|description| {
+            matches!(&description.contract.interface, Interface::Service { methods } if methods.contains_key(method))
+        })
     }
 
     pub async fn is_local_owner(&self) -> bool {
@@ -3188,6 +3194,9 @@ mod tests {
             .unwrap();
         let client = Client::new(host_client, journal, "receipts".into()).unwrap();
 
+        assert!(client.has_method("events", "watch").await);
+        assert!(!client.has_method("events", "other").await);
+        assert!(!client.has_method("missing", "watch").await);
         assert!(client.query("events", "ping", json!({})).await.is_err());
         assert_eq!(
             client.pending_requests().await,

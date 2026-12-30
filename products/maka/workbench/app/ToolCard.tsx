@@ -50,6 +50,7 @@ import {
   manageMemoryKey,
   processFamily,
   providerSearchKey,
+  runtimeSnapshotKey,
   videoViewKey,
   processResourceRef,
   record,
@@ -63,10 +64,12 @@ import {
   activityPresentation,
   activityProjection,
   activityTitle,
+  resolveToolPresentation,
 } from './toolActivityPresentation';
 import { ToolReader } from './ToolReader';
 import { MemoryToolCard } from './MemoryToolCard';
 import { ProviderSearchCard } from './ProviderSearchCard';
+import { RuntimeSnapshotHeaderSummary, RuntimeSnapshotToolCard } from './RuntimeSnapshotToolCard';
 import { VideoViewCard } from './VideoViewCard';
 import { Presence } from 'nsh/base';
 import {
@@ -217,6 +220,7 @@ function reference(tool: HistoryTool, field: 'arguments' | 'result'): ToolSource
         position,
         toolUseId: tool.toolUseId,
         name: tool.call?.name,
+        origin: tool.call?.origin,
         presentation: tool.call ? tool.call.presentation : undefined,
         callPosition: tool.call?.position ?? null,
         resultPosition: tool.result?.position ?? null,
@@ -339,9 +343,10 @@ function Field(props: {
   const plugins = viewRuntimeContext()!;
   const source =
     props.source ?? createToolSource(host, props.reference, props.sessionId, props.through);
-  const family = cardFamily(source.original.presentation);
-  const renderer = () => plugins.renderer(source.original.presentation);
-  const presentation = activityPresentation(source.original.presentation);
+  const resolvedPresentation = resolveToolPresentation(source.original);
+  const family = cardFamily(resolvedPresentation);
+  const renderer = () => plugins.renderer(resolvedPresentation);
+  const presentation = activityPresentation(resolvedPresentation);
   const value = computed(() => (source.format() === 'json' ? source.json() : source.content()));
   const terminalRef = () =>
     props.previewTerminal &&
@@ -599,7 +604,9 @@ export function LiveToolRow(props: { activity(): ToolActivity }) {
     props.activity().phase === 'preparing' ? tr('Preparing tool') : tr('Running tool');
   const title = () => {
     const value = props.activity();
-    return value.source === 'native' && !value.title ? phase() : activityTitle(value);
+    return value.source === 'native' && !value.title && !resolveToolPresentation(value)
+      ? phase()
+      : activityTitle(value);
   };
   return (
     <Disclosure
@@ -645,7 +652,8 @@ export function ToolCard(props: {
   senders?: MessageSenders;
 }) {
   const tool = (): HistoryTool | null => props.row().tool ?? null;
-  const family = () => cardFamily(tool()?.call?.presentation);
+  const resolvedPresentation = () => resolveToolPresentation(tool()?.call);
+  const family = () => cardFamily(resolvedPresentation());
   const externalTarget = () => tool()?.call?.externalTarget;
   const plugins = viewRuntimeContext();
   const icon = () => {
@@ -657,13 +665,13 @@ export function ToolCard(props: {
       case 'search':
         return 'search';
       default:
-        return activityIcon(tool()?.call?.presentation, plugins);
+        return activityIcon(resolvedPresentation(), plugins);
     }
   };
   const title = () => {
     const call = tool()?.call;
     if (call?.presentation === providerSearchKey && props.expanded()) return tr('Search the web');
-    return progress() === 'preparing' && !call?.presentation && !call?.title
+    return progress() === 'preparing' && !resolvedPresentation() && !call?.title
       ? tr('Preparing tool')
       : activityTitle(call, plugins);
   };
@@ -673,7 +681,22 @@ export function ToolCard(props: {
   // returned or failed settlement is taken to show it so arguments are not duplicated.
   const resultShowsCommand = signal<boolean | null>(null);
   const argumentsShown = signal(false);
-  const presentation = () => activityPresentation(tool()?.call?.presentation);
+  const snapshotSummary = signal('');
+  const toolRowIdentity = computed(
+    () => `${props.sessionId}\0${props.ownerKey()}\0${tool()?.toolUseId ?? ''}`,
+  );
+  let lastToolRowIdentity = untracked(toolRowIdentity);
+  effect(() => {
+    const nextIdentity = toolRowIdentity();
+    if (nextIdentity === lastToolRowIdentity) return;
+    lastToolRowIdentity = nextIdentity;
+    untracked(() => {
+      resultShowsCommand.set(null);
+      argumentsShown.set(false);
+      snapshotSummary.set('');
+    });
+  });
+  const presentation = () => activityPresentation(resolvedPresentation());
   const progress = () => {
     const phase = props.progress?.();
     return phase === 'preparing' && tool()?.call?.dispatched ? 'running' : phase;
@@ -688,11 +711,46 @@ export function ToolCard(props: {
     if (!args && !output) return [];
     return [{ args, output, key: JSON.stringify([args?.key ?? null, output?.key ?? null]) }];
   });
+  const runtimeSnapshotFields = computed(() => {
+    const value = tool();
+    if (
+      platform.idiom === 'terminal' ||
+      resolveToolPresentation(value?.call) !== runtimeSnapshotKey
+    ) {
+      return [];
+    }
+    const args = reference(value!, 'arguments');
+    const output = reference(value!, 'result');
+    if (!args && !output) return [];
+    return [{ args, output, key: JSON.stringify([args?.key ?? null, output?.key ?? null]) }];
+  });
+  const isRuntimeSnapshotFailure = (result: HistoryTool['result'] | null | undefined) =>
+    Boolean(
+      result &&
+        (result.isError ||
+          result.settlement === 'failed' ||
+          result.settlement === 'rejected' ||
+          result.settlement === 'unknown'),
+    );
+  const runtimeSnapshotSummaryRefs = computed(() => {
+    const value = tool();
+    if (
+      resolveToolPresentation(value?.call) !== runtimeSnapshotKey ||
+      !value?.result ||
+      isRuntimeSnapshotFailure(value.result)
+    ) {
+      return [];
+    }
+    const ref = reference(value, 'result');
+    return ref ? [ref] : [];
+  });
+  const headerTooltip = () => (snapshotSummary() ? `${title()} · ${snapshotSummary()}` : title());
   const references = () =>
     tool() &&
     !searchFields().length &&
     !videoViewFields().length &&
     !memoryFields().length &&
+    !runtimeSnapshotFields().length &&
     !writeFields().length &&
     !readFields().length
       ? (['arguments', 'result'] as const).flatMap((field) => {
@@ -799,9 +857,9 @@ export function ToolCard(props: {
         label={
           platform.idiom !== 'terminal' && progress() != null
             ? `${tr('Toggle tool {name}', { name: title() })} · ${progressLabel()}`
-            : tr('Toggle tool {name}', { name: title() })
+            : tr('Toggle tool {name}', { name: headerTooltip() })
         }
-        tooltip={title()}
+        tooltip={headerTooltip()}
         icon={icon()}
         open={props.expanded()}
         terminalInset={controlStyle().paddingHorizontal}
@@ -882,19 +940,31 @@ export function ToolCard(props: {
           <If
             when={progress() != null && useToolShimmer()}
             else={
-              <Text
-                style={[
-                  {
-                    ...captionTextStyle,
-                    minWidth: 0,
-                    flexShrink: 1,
-                    color: props.expanded() ? C.text : C.secondary,
-                  },
-                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                ]}
-              >
-                {title()}
-              </Text>
+              <>
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      minWidth: 0,
+                      flexShrink: snapshotSummary() ? 0 : 1,
+                      color: props.expanded() ? C.text : C.secondary,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {title()}
+                </Text>
+                <Each of={runtimeSnapshotSummaryRefs()} key={(value) => value.key}>
+                  {(value) => (
+                    <RuntimeSnapshotHeaderSummary
+                      reference={value()}
+                      sessionId={props.sessionId}
+                      through={props.row().metadataThrough ?? props.through()}
+                      onSummary={(text) => snapshotSummary.set(text)}
+                    />
+                  )}
+                </Each>
+              </>
             }
           >
             <ShimmerText text={title()} style={captionTextStyle} />
@@ -960,6 +1030,21 @@ export function ToolCard(props: {
                   through={props.row().metadataThrough ?? props.through()}
                   original={props.original}
                   isError={!!tool()?.result?.isError}
+                />
+              )}
+            </Each>
+            <Each of={runtimeSnapshotFields()} key={(fields) => fields.key}>
+              {(fields) => (
+                <RuntimeSnapshotToolCard
+                  args={fields().args}
+                  output={fields().output}
+                  sessionId={props.sessionId}
+                  through={props.row().metadataThrough ?? props.through()}
+                  original={props.original}
+                  isError={isRuntimeSnapshotFailure(tool()?.result)}
+                  pendingLabel={() =>
+                    progress() != null ? progressLabel() : fallbackState().label
+                  }
                 />
               )}
             </Each>
@@ -1048,6 +1133,7 @@ export function ToolCard(props: {
                 !readFields().length &&
                 !videoViewFields().length &&
                 !memoryFields().length &&
+                !runtimeSnapshotFields().length &&
                 !references().length &&
                 images().length === 0
               }

@@ -39,7 +39,7 @@ use maka_agent_facts::{
     durable::{RunId, Terminal},
     executor::BackendPreference,
     interaction::{InteractionAnswer, InteractionRequest},
-    language::Language,
+    language::{Language, LanguagePreference},
 };
 use maka_agent_state::{artifacts::SessionScope, queue::MessageResolution};
 use maka_capabilities::call::{Attachments, Identity, immutable_bytes};
@@ -245,6 +245,7 @@ fn send_rejection_label(reason: SendRejection) -> &'static str {
     match reason {
         SendRejection::ModelUnavailable => "model_unavailable",
         SendRejection::WorkspaceUnavailable => "workspace_unavailable",
+        SendRejection::McpTrustRequired => "mcp_trust_required",
         SendRejection::SkillsUnavailable => "skills_unavailable",
         SendRejection::TurnStopped => "turn_stopped",
         SendRejection::OriginalOperationUnsettled => "original_operation_unsettled",
@@ -895,6 +896,10 @@ impl Owner {
         session_id: &str,
         chunk: &BakaMessage,
     ) -> Result<Option<(String, Vec<ChannelAttachmentRef>)>, String> {
+        // These publications are authorized only for the original in-app Baka chat.
+        if chunk.worker_result.is_some() {
+            return Ok(Some((String::new(), vec![])));
+        }
         let caps = ChannelMediaCapabilities::for_kind(&account.channel_kind);
         let mut staged: Vec<ChannelAttachmentRef> = Vec::new();
         let mut degraded_notes = Vec::new();
@@ -1024,10 +1029,16 @@ impl Owner {
             }
         }
         let channel_text = spec_fallback::format_channel_text(&chunk.text);
+        let explicit_language = if chunk.choices.is_some() {
+            self.explicit_channel_language().await
+        } else {
+            None
+        };
         let body = super::baka::combine_baka_message_text_and_choices(
             chunk.sequence,
             &channel_text,
             chunk.choices.as_ref(),
+            explicit_language,
         );
         let text = combine_text_and_notes(&body, &degraded_notes);
         Ok(Some((text, staged)))
@@ -1775,6 +1786,20 @@ impl Owner {
         }
     }
 
+    async fn explicit_channel_language(&self) -> Option<Language> {
+        let preference = match self.configuration.runtime_policy().await {
+            Ok(snapshot) => snapshot
+                .policy
+                .language
+                .unwrap_or_else(|| self.configured_locale.clone()),
+            Err(_) => self.configured_locale.clone(),
+        };
+        match preference {
+            LanguagePreference::Tag(tag) => Some(Language::from(tag.to_builtin())),
+            LanguagePreference::Auto => None,
+        }
+    }
+
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
@@ -2442,16 +2467,21 @@ impl Owner {
                                 }
                                 match parsed {
                                     super::baka::BakaChoiceImSelection::InvalidSyntax => {
+                                        let explicit_language =
+                                            self.explicit_channel_language().await;
                                         let reply_text = if let Some(existing) = &prompt.resolution
                                         {
                                             super::baka::format_baka_choice_im_already_resolved(
                                                 cmd.sequence,
+                                                &prompt,
                                                 existing,
+                                                explicit_language,
                                             )
                                         } else {
                                             super::baka::format_baka_choice_im_invalid(
                                                 cmd.sequence,
                                                 &prompt,
+                                                explicit_language,
                                             )
                                         };
                                         return self
@@ -2567,10 +2597,14 @@ impl Owner {
                                                     ..
                                                 },
                                             ) => {
+                                                let explicit_language =
+                                                    self.explicit_channel_language().await;
                                                 let reply_text =
                                                     super::baka::format_baka_choice_im_already_resolved(
                                                         cmd.sequence,
+                                                        &prompt,
                                                         &resolution,
+                                                        explicit_language,
                                                     );
                                                 return self
                                                     .complete_interactive_inbox(
@@ -2585,10 +2619,14 @@ impl Owner {
                                                 },
                                             )
                                             | Err(BackendError::Terminal(_)) => {
-                                                let reply_text = format!(
-                                                    "Could not submit decision D{} right now. Try again.",
-                                                    cmd.sequence
-                                                );
+                                                let explicit_language =
+                                                    self.explicit_channel_language().await;
+                                                let reply_text =
+                                                    super::baka::format_baka_choice_im_submit_failed(
+                                                        cmd.sequence,
+                                                        &prompt,
+                                                        explicit_language,
+                                                    );
                                                 return self
                                                     .complete_interactive_inbox(
                                                         account, &pending, reply_text,
@@ -3443,6 +3481,50 @@ mod tests {
                                 { "id": "unit", "label": "Unit tests" },
                                 { "id": "e2e", "label": "End-to-end tests" },
                                 { "id": "lint", "label": "Lint & format" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("send inline choice zh single") {
+            return tool_call(
+                format!("send-choice-zh-single-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-zh-single-{n}"),
+                    "messages": [{
+                        "text": "我整理了明天午饭的备选方案，你看看选哪个：",
+                        "choices": {
+                            "id": "wechat_preview_1230",
+                            "prompt": "明天中午想吃什么？",
+                            "mode": "single",
+                            "allowOther": true,
+                            "options": [
+                                { "id": "sichuan", "label": "川菜", "description": "辣度适中，离公司近" },
+                                { "id": "japanese", "label": "日料" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("send inline choice zh multi") {
+            return tool_call(
+                format!("send-choice-zh-multi-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("choice-zh-multi-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "wechat_multi_slug",
+                            "prompt": "需要跑哪些测试套件？",
+                            "mode": "multi",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "unit", "label": "单元测试" },
+                                { "id": "e2e", "label": "端到端测试" },
+                                { "id": "lint", "label": "代码检查" }
                             ]
                         }
                     }]
@@ -6408,26 +6490,26 @@ mod tests {
         let items1 = h.wait_completed(ch, generation, &[seq1]).await;
         assert_eq!(items1.len(), 1);
         let t1 = &items1[0].text;
-        assert!(t1.contains("Deployment checklist is ready."), "{t1}");
         assert!(
-            t1.contains("[Decision D1] How should we roll out v2? (Single choice)"),
+            t1.starts_with("Deployment checklist is ready.\n\n---\n\n[Choice · D1 · Single choice]\nHow should we roll out v2?"),
             "{t1}"
         );
         assert!(
-            t1.contains("1. Canary 10% — Bake for 30 minutes first"),
+            t1.contains("1. Canary 10% - Bake for 30 minutes first"),
             "{t1}"
         );
+        assert!(!t1.contains('\u{2014}'), "{t1}");
         assert!(t1.contains("2. Full rollout"), "{t1}");
         assert!(
             t1.contains(
-                r#"Reply "D1 <number>" (e.g. "D1 1"), "D1 <number> <note>", or "D1 other <note>"."#
+                r#"Reply "D1 1" to choose (add a note like "D1 1 note", or reply "D1 other your reply")."#
             ),
             "{t1}"
         );
         h.ack(ch, generation, items1[0].id, None).await;
         h.ack_feedback(ch, generation, seq1).await;
 
-        // 2. choice-only multi choice (no text, custom id, no descriptions, allowOther=false)
+        // 2. choice-only multi choice (no text, custom id hidden, no descriptions, allowOther=false)
         let seq2 = h
             .accepted(
                 ch,
@@ -6441,18 +6523,140 @@ mod tests {
         assert_eq!(items2.len(), 1);
         let t2 = &items2[0].text;
         assert!(
-            t2.starts_with(
-                "[Decision D2 / qa_targets] Which test suites should run? (Multiple choice)"
-            ),
+            t2.starts_with("[Choice · D2 · Multiple choice]\nWhich test suites should run?"),
             "{t2}"
+        );
+        assert!(
+            !t2.contains("qa_targets"),
+            "internal choice slug must stay hidden on IM channels: {t2}"
         );
         assert!(t2.contains("1. Unit tests"), "{t2}");
         assert!(t2.contains("2. End-to-end tests"), "{t2}");
         assert!(t2.contains("3. Lint & format"), "{t2}");
-        assert!(!t2.contains("—"), "{t2}");
+        assert!(!t2.contains(" - ") && !t2.contains('\u{2014}'), "{t2}");
+        assert!(t2.contains(r#"Reply "D2 1,2" to choose."#), "{t2}");
+        h.ack(ch, generation, items2[0].id, None).await;
+        h.ack_feedback(ch, generation, seq2).await;
+
+        // 3. Chinese WeChat-style single choice hides internal slug, renders natural Chinese copy,
+        //    and accepts Chinese "D3 其他 <note>" replies end-to-end.
+        let seq3 = h
+            .accepted(
+                ch,
+                generation,
+                "im",
+                "send inline choice zh single",
+                "tok-c3",
+            )
+            .await;
+        let items3 = h.wait_completed(ch, generation, &[seq3]).await;
+        assert_eq!(items3.len(), 1);
+        let t3 = &items3[0].text;
         assert!(
-            t2.contains(r#"Reply "D2 <numbers>" (e.g. "D2 1,2")."#),
-            "{t2}"
+            t3.starts_with(
+                "我整理了明天午饭的备选方案，你看看选哪个：\n\n---\n\n【请选择 · D3 · 单选】\n明天中午想吃什么？"
+            ),
+            "{t3}"
+        );
+        assert!(!t3.contains("wechat_preview_1230"), "{t3}");
+        assert!(t3.contains("1. 川菜：辣度适中，离公司近"), "{t3}");
+        assert!(!t3.contains('\u{2014}'), "{t3}");
+        assert!(t3.contains("2. 日料"), "{t3}");
+        assert!(
+            t3.contains(
+                "直接回复「D3 1」即可（附备注回「D3 1 备注」；自定义回「D3 其他 内容」）。"
+            ),
+            "{t3}"
+        );
+        h.ack(ch, generation, items3[0].id, None).await;
+        h.ack_feedback(ch, generation, seq3).await;
+
+        let seq3_reply = h
+            .accepted(ch, generation, "im", "D3 其他 我想吃火锅", "tok-c3-reply")
+            .await;
+        let items3_reply = h.wait_completed(ch, generation, &[seq3_reply]).await;
+        assert!(
+            items3_reply.iter().any(|item| {
+                item.inbox_sequence == Some(seq3_reply)
+                    && item
+                        .text
+                        .contains("recorded: [Decision D3 / wechat_preview_1230]")
+                    && item.text.contains("Note: 我想吃火锅")
+            }),
+            "Chinese 'D3 其他 ...' reply must settle D3: {items3_reply:?}"
+        );
+        for item in &items3_reply {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq3_reply).await;
+
+        // 4. Duplicate reply to resolved Chinese card returns localized Chinese notice.
+        let seq3_dup = h.accepted(ch, generation, "im", "D3 1", "tok-c3-dup").await;
+        let items3_dup = h.wait_completed(ch, generation, &[seq3_dup]).await;
+        assert!(
+            items3_dup.iter().any(|item| {
+                item.inbox_sequence == Some(seq3_dup)
+                    && item.text.contains("选择项 D3 已完成（备注：我想吃火锅）。")
+            }),
+            "expected localized Chinese already-resolved notice: {items3_dup:?}"
+        );
+        for item in &items3_dup {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq3_dup).await;
+
+        // 5. Chinese multi-choice accepts full-width comma "1，2" and returns Chinese invalid hint on out-of-range.
+        let seq4 = h
+            .accepted(
+                ch,
+                generation,
+                "im",
+                "send inline choice zh multi",
+                "tok-c4",
+            )
+            .await;
+        let items4 = h.wait_completed(ch, generation, &[seq4]).await;
+        assert_eq!(items4.len(), 1);
+        let t4 = &items4[0].text;
+        assert!(
+            t4.starts_with("【请选择 · D5 · 多选】\n需要跑哪些测试套件？"),
+            "{t4}"
+        );
+        assert!(!t4.contains("wechat_multi_slug"), "{t4}");
+        assert!(t4.contains("直接回复「D5 1,2」即可。"), "{t4}");
+        h.ack(ch, generation, items4[0].id, None).await;
+        h.ack_feedback(ch, generation, seq4).await;
+
+        let seq4_bad = h
+            .accepted(ch, generation, "im", "D5 99", "tok-c4-bad")
+            .await;
+        let items4_bad = h.wait_completed(ch, generation, &[seq4_bad]).await;
+        assert!(
+            items4_bad.iter().any(|item| {
+                item.inbox_sequence == Some(seq4_bad)
+                    && item
+                        .text
+                        .contains("未识别到有效选项（D5，可选 1-3）。请直接回复「D5 1,2」。")
+            }),
+            "expected localized Chinese invalid-choice hint: {items4_bad:?}"
+        );
+        for item in &items4_bad {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq4_bad).await;
+
+        let seq4_ok = h
+            .accepted(ch, generation, "im", "D5 1，2", "tok-c4-ok")
+            .await;
+        let items4_ok = h.wait_completed(ch, generation, &[seq4_ok]).await;
+        assert!(
+            items4_ok.iter().any(|item| {
+                item.inbox_sequence == Some(seq4_ok)
+                    && item
+                        .text
+                        .contains("Selected: 单元测试 (unit), 端到端测试 (e2e)")
+            }),
+            "full-width comma multi-select must settle D5: {items4_ok:?}"
         );
 
         retire(&host).await;
@@ -6755,21 +6959,21 @@ mod tests {
         );
         assert_eq!(pushed[0].inbox_sequence, None);
         assert!(
-            pushed[0]
-                .text
-                .contains("Worker finished. Promote build to staging? (Single choice)"),
+            pushed[0].text.starts_with(
+                "[Choice · D2 · Single choice]\nWorker finished. Promote build to staging?"
+            ),
             "unexpected proactive choice text: {}",
             pushed[0].text
         );
         assert!(
-            pushed[0].text.contains("/ proactive_deploy]"),
-            "{}",
+            !pushed[0].text.contains("proactive_deploy"),
+            "internal choice slug must stay hidden on proactive channel pushes: {}",
             pushed[0].text
         );
         assert!(pushed[0].text.contains("1. Promote now"));
         assert!(pushed[0].text.contains("2. Hold release"));
         assert!(
-            pushed[0].text.contains(r#"<number>" (e.g. "D"#),
+            pushed[0].text.contains(r#"Reply "D2 1" to choose."#),
             "expected explicit D<seq> reply hint: {}",
             pushed[0].text
         );
@@ -6804,7 +7008,9 @@ mod tests {
         let choice_items = h.wait_completed(ch, generation, &[seq_choice]).await;
         assert_eq!(choice_items.len(), 1);
         assert!(
-            choice_items[0].text.contains("[Decision D1]"),
+            choice_items[0]
+                .text
+                .contains("[Choice · D1 · Single choice]"),
             "{choice_items:?}"
         );
         h.ack(ch, generation, choice_items[0].id, None).await;
@@ -6824,7 +7030,9 @@ mod tests {
         let choice2_items = h.wait_completed(ch, generation, &[seq_choice2]).await;
         assert_eq!(choice2_items.len(), 1);
         assert!(
-            choice2_items[0].text.contains("[Decision D2 / qa_targets]"),
+            choice2_items[0]
+                .text
+                .contains("[Choice · D2 · Multiple choice]"),
             "{choice2_items:?}"
         );
         h.ack(ch, generation, choice2_items[0].id, None).await;
@@ -6947,7 +7155,7 @@ mod tests {
         assert!(
             dup_items.iter().any(|item| {
                 item.inbox_sequence == Some(seq_dup)
-                    && item.text.contains("Decision D1 is already resolved")
+                    && item.text.contains("Choice D1 is already resolved")
             }),
             "{dup_items:?}"
         );
@@ -7181,7 +7389,7 @@ mod tests {
         let card_items = h.wait_completed(ch, generation, &[seq_card]).await;
         assert_eq!(card_items.len(), 1);
         assert!(
-            card_items[0].text.contains("[Decision D1]"),
+            card_items[0].text.contains("[Choice · D1 · Single choice]"),
             "{card_items:?}"
         );
         h.ack(ch, generation, card_items[0].id, None).await;
@@ -7316,7 +7524,7 @@ mod tests {
             .await;
         let card_items = h.wait_completed(ch, generation, &[seq_card]).await;
         assert!(
-            card_items[0].text.contains("[Decision D3]"),
+            card_items[0].text.contains("[Choice · D3 · Single choice]"),
             "{card_items:?}"
         );
         for item in &card_items {
@@ -7681,7 +7889,7 @@ mod tests {
         assert!(
             dup_items.iter().any(|item| {
                 item.inbox_sequence == Some(seq_dup)
-                    && item.text.contains("Decision D1 is already resolved")
+                    && item.text.contains("Choice D1 is already resolved")
             }),
             "new operation_id duplicate must return AlreadyResolved notice: {dup_items:?}"
         );
@@ -8392,6 +8600,7 @@ mod tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 1,
                             message_id: "m-other".into(),
@@ -8412,6 +8621,7 @@ mod tests {
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(BakaMessage {
+                            worker_result: None,
                             discovery: None,
                             sequence: 2,
                             message_id: "m-later".into(),
@@ -9035,8 +9245,12 @@ mod tests {
             "non-spec fenced block must remain verbatim: {channel_text}"
         );
         assert!(
-            channel_text.contains("[Decision D1 / dash_action] Scale worker pool? (Single choice)"),
+            channel_text.contains("[Choice · D1 · Single choice]\nScale worker pool?"),
             "{channel_text}"
+        );
+        assert!(
+            !channel_text.contains("dash_action"),
+            "internal choice slug must stay hidden in channel fallback: {channel_text}"
         );
         h.ack(ch, generation, items[0].id, None).await;
         h.ack_feedback(ch, generation, seq).await;
@@ -9140,6 +9354,7 @@ mod tests {
                 expected_revision: None,
                 data: maka_plugin_core::storage::Data::Present(
                     serde_json::to_value(crate::contract::BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -9327,6 +9542,7 @@ mod tests {
                 expected_revision: None,
                 data: maka_plugin_core::storage::Data::Present(
                     serde_json::to_value(crate::contract::BakaMessage {
+                        worker_result: None,
                         discovery: None,
                         sequence: 1,
                         message_id: "m-1".into(),

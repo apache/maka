@@ -20,128 +20,181 @@
 import { inputAction, Scroll, Text, View } from 'nsh';
 import { InlineCallout } from './Feedback';
 import {
-  Button,
+  ActionButton,
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  layered,
+  fontWeights,
   lineWidth,
   sheetStyle,
-  fontWeights,
+  singleLineText,
 } from './ui';
 import { tr } from './locale';
 import type { ComposerProjectMcp as Owner } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 /**
- * Decision card shown above the composer when a workspace MCP config needs explicit trust.
- * Standalone error/notice states without an active proposal are surfaced via ComposerShelf.
+ * Decision card shown in the approval slot above the composer when a workspace MCP config
+ * needs explicit trust. Standalone error/notice states without an active proposal surface
+ * via ComposerShelf.
  */
 export function ProjectMcp(props: { owner: Owner }) {
   const owner = props.owner;
+  const resuming = () => Boolean(owner.resuming?.());
+  const pendingAction = () =>
+    owner.pendingAction ? owner.pendingAction() : owner.pending() ? 'trust' : null;
   return (
     <Each of={owner.proposal() ? [owner.proposal()!] : []} key={(proposal) => proposal.revision}>
       {(proposal) => (
-        <View
-          style={{
-            padding: 12,
-            gap: 8,
-            marginBottom: 8,
-            ...sheetStyle(12),
-          }}
-        >
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
-            {tr('Trust project MCP configuration?')}
-          </Text>
-          <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
-            {proposal().path}
-          </Text>
-          <Text style={{ ...captionTextStyle, color: C.warning }}>
-            {tr(
-              'These servers run outside the conversation sandbox and can run commands as your user or contact remote services. Once loaded, this session can call their tools.',
-            )}
-          </Text>
-          <Scroll
-            accessibilityLabel={tr('MCP server configuration')}
-            style={{ maxHeight: 192 }}
-            contentStyle={{ gap: 8 }}
-          >
-            <Each of={proposal().servers} key={(server) => server.name}>
-              {(server) => (
-                <View style={{ gap: 4 }}>
-                  <Text style={[{ ...captionTextStyle, color: C.text }, { userSelect: 'text' }]}>
-                    {server().name}: {server().launch}
-                  </Text>
-                  <If when={server().environment.length > 0}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
-                      {tr('Environment variables')}: {server().environment.join(', ')}
-                    </Text>
-                  </If>
-                  <If when={server().headers.length > 0}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
-                      {tr('HTTP headers')}: {server().headers.join(', ')}
-                    </Text>
-                  </If>
-                  <If when={server().readOnlyTools.length > 0}>
-                    <Text style={{ ...captionTextStyle, color: C.warning }}>
-                      {tr('Tools declared read-only')}: {server().readOnlyTools.join(', ')}
-                    </Text>
-                  </If>
-                </View>
-              )}
-            </Each>
-            <If when={proposal().disabled.length > 0}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {tr('Disabled servers')}: {proposal().disabled.join(', ')}
-              </Text>
-            </If>
-          </Scroll>
-          <If when={Boolean(owner.error())}>
-            <InlineCallout tone="danger" surface="chrome" message={owner.error()} />
-          </If>
-          <If when={!owner.error() && Boolean(owner.notice())}>
-            <InlineCallout tone="info" surface="chrome" message={owner.notice()} />
-          </If>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
-            {tr(
-              'Trust is saved for this workspace and configuration. Changes require confirmation again. Your draft has not been sent.',
-            )}
-          </Text>
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Button
-              disabled={owner.pending()}
-              accessibilityLabel={tr('Trust configuration')}
-              onPress={inputAction(owner.trust, proposal().revision)}
+        <View style={{ paddingBottom: 8 }}>
+          <View style={sheetStyle(12)}>
+            <View
               style={{
-                ...controlStyle(),
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                backgroundColor: C.raised,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                paddingHorizontal: 14,
+                paddingTop: 11,
+                paddingBottom: 9,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
               }}
-              surface="filled"
-              fill={C.raised}
-              focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
-              disabledStyle={controlDisabledStyle}
             >
               <Text
-                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText }}
+                style={{
+                  ...bodyTextStyle,
+                  color: C.text,
+                  fontWeight: fontWeights.medium,
+                  flexShrink: 0,
+                }}
               >
-                {owner.pending() ? tr('Saving trust…') : tr('Trust configuration')}
+                {tr('Trust project MCP configuration?')}
               </Text>
-            </Button>
-            <Button
-              disabled={owner.pending()}
-              accessibilityLabel={tr("Don't load")}
-              onPress={inputAction(owner.decline, proposal().revision)}
-              style={controlStyle()}
-              focusStyle={controlFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    color: C.muted,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    textAlign: 'right',
+                  },
+                  singleLineText,
+                  { userSelect: 'text' },
+                ]}
+              >
+                {proposal().path}
+              </Text>
+            </View>
+            <Scroll
+              accessibilityLabel={tr('MCP server configuration')}
+              style={{ maxHeight: 196 }}
+              contentStyle={{ paddingHorizontal: 14, paddingVertical: 10, gap: 8 }}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr("Don't load")}</Text>
-            </Button>
+              <Each of={proposal().servers} key={(server) => server.name}>
+                {(server) => (
+                  <View style={{ gap: 2 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8 }}>
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                            flexShrink: 0,
+                          },
+                          { userSelect: 'text' },
+                        ]}
+                      >
+                        {server().name}
+                      </Text>
+                      <Text
+                        style={[
+                          { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                          { userSelect: 'text' },
+                        ]}
+                      >
+                        {server().launch}
+                      </Text>
+                    </View>
+                    <If when={server().environment.length > 0}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Environment variables')}: {server().environment.join(', ')}
+                      </Text>
+                    </If>
+                    <If when={server().headers.length > 0}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('HTTP headers')}: {server().headers.join(', ')}
+                      </Text>
+                    </If>
+                    <If when={server().readOnlyTools.length > 0}>
+                      <Text style={{ ...captionTextStyle, color: C.warning }}>
+                        {tr('Tools declared read-only')}: {server().readOnlyTools.join(', ')}
+                      </Text>
+                    </If>
+                  </View>
+                )}
+              </Each>
+              <If when={proposal().disabled.length > 0}>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  {tr('Disabled servers')}: {proposal().disabled.join(', ')}
+                </Text>
+              </If>
+            </Scroll>
+            <If when={Boolean(owner.error())}>
+              <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+                <InlineCallout tone="danger" surface="chrome" message={owner.error()} />
+              </View>
+            </If>
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                paddingHorizontal: 14,
+                paddingTop: 9,
+                paddingBottom: 11,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ ...captionTextStyle, color: C.muted, flex: 1, minWidth: 180 }}>
+                {tr(
+                  'Runs outside the sandbox with your user permissions. Saved until this file changes.',
+                )}
+              </Text>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                <ActionButton
+                  tone="default"
+                  fill={C.card}
+                  label={resuming() ? tr('Skip & continue') : tr("Don't load")}
+                  loading={pendingAction() === 'decline'}
+                  disabled={owner.pending() && pendingAction() !== 'decline'}
+                  onPress={inputAction(owner.decline, proposal().revision)}
+                  style={{
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
+                  }}
+                />
+                <ActionButton
+                  tone="primary"
+                  label={resuming() ? tr('Trust & continue') : tr('Trust configuration')}
+                  loading={pendingAction() === 'trust'}
+                  disabled={owner.pending() && pendingAction() !== 'trust'}
+                  onPress={inputAction(owner.trust, proposal().revision)}
+                />
+              </View>
+            </View>
           </View>
         </View>
       )}
