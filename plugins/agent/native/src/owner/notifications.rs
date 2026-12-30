@@ -551,6 +551,30 @@ impl Owner {
         {
             return Ok(Some(original.request));
         }
+        if let Some(MessageOrigin::BakaWorker {
+            session_id,
+            run_id: Some(run),
+        }) = &source.message.origin
+        {
+            use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+            let wake = worker_wake_identity(session_id, *run);
+            let completion = finished_run_identity(session_id, *run);
+            let other = if key == wake {
+                Some(completion)
+            } else if key == completion {
+                Some(wake)
+            } else {
+                None
+            };
+            if let Some(other) = other
+                && queue
+                    .has_effective_entry(session.to_owned(), RequestId(other))
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
+        }
         self.validate_background(basis).await?;
         let current = self.session(session).await?;
         basis.validate_background_target(
