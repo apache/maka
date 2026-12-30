@@ -29,8 +29,7 @@ use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
     local_asr::{
         LocalWhisperEngine, WhisperAssetPaths, inspect_local_asr_readiness,
-        is_onnx_whisper_model_id, local_whisper_cache_epoch,
-        register_local_whisper_cache_invalidator, resolve_whisper_asset_paths_for_model,
+        is_onnx_whisper_model_id, resolve_whisper_asset_paths_for_model,
         resolve_whisper_asset_paths_for_model_checked, whisper_model_display_label,
     },
     pipeline::StreamingPipelineConfig,
@@ -227,7 +226,6 @@ impl LocalEngineFingerprint {
 #[cfg(any(target_os = "macos", windows, test))]
 struct CachedLocalEngine {
     fingerprint: LocalEngineFingerprint,
-    invalidation_epoch: u64,
     engine: LocalWhisperEngine,
 }
 
@@ -247,14 +245,7 @@ fn evict_cache_if_not(cache: &Mutex<Option<CachedLocalEngine>>, keep_model_id: O
 #[cfg(any(target_os = "macos", windows, test))]
 fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
     static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        register_local_whisper_cache_invalidator(Arc::new(|keep_model_id| {
-            if let Some(cache) = CACHE.get() {
-                evict_cache_if_not(cache, keep_model_id);
-            }
-        }));
-        Mutex::new(None)
-    })
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -324,18 +315,16 @@ where
         return Err(message);
     }
 
-    // Fast path: stat-only metadata check (0 SHA-256 disk reads) against the resident cache.
+    // Fast path: stat-only metadata check (0 Whisper weight SHA-256 reads) against the resident cache.
     let fast_paths = resolve_whisper_asset_paths_for_model_checked(&manager, model_id, false)
         .map_err(|err| err.to_string())?;
     let fast_fingerprint = LocalEngineFingerprint::of(model_id, &fast_paths)?;
-    let epoch_before = local_whisper_cache_epoch();
     {
         let guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cached) = guard.as_ref()
             && cached.fingerprint == fast_fingerprint
-            && cached.invalidation_epoch == epoch_before
         {
             return Ok((manager, cached.engine.clone()));
         }
@@ -351,7 +340,6 @@ where
         }
     };
     let verified_fingerprint = LocalEngineFingerprint::of(model_id, &verified_paths)?;
-    let epoch_after = local_whisper_cache_epoch();
 
     let engine = LocalWhisperEngine::from_verified_paths(model_id.to_owned(), verified_paths);
     let mut guard = cache
@@ -359,7 +347,6 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(CachedLocalEngine {
         fingerprint: verified_fingerprint,
-        invalidation_epoch: epoch_after,
         engine: engine.clone(),
     });
     Ok((manager, engine))
@@ -2101,7 +2088,13 @@ mod tests {
         );
         assert_eq!(eng2.engine_id(), WHISPER_SMALL_INT8_MODEL_ID);
 
-        // 3. Atomic file replacement (new inode, same valid content): triggers exactly 1 re-verify.
+        let advance_mtime = |path: &Path, secs: u64| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // 3. Atomic file replacement (same valid content + advanced mtime): triggers exactly 1 re-verify.
         let dec_path = root
             .path()
             .join("asr/whisper-small-int8/small-decoder.int8.onnx");
@@ -2109,6 +2102,7 @@ mod tests {
             .path()
             .join("asr/whisper-small-int8/small-decoder.int8.onnx.new");
         std::fs::write(&tmp_dec, dec_bytes).unwrap();
+        advance_mtime(&tmp_dec, 2);
         std::fs::rename(&tmp_dec, &dec_path).unwrap();
 
         let _ = resolve_cached_local_engine_with_verifier(
@@ -2124,10 +2118,11 @@ mod tests {
             "file replacement must trigger a single fresh SHA-256 verification"
         );
 
-        // 4. Same-length tampered file (corrupted bytes, new inode): must fail closed & evict cache.
+        // 4. Same-length tampered file (corrupted bytes + advanced mtime): must fail closed & evict cache.
         let bad_bytes = b"WHISPER-SMALL-DEC-CORRUPT-XX";
         assert_eq!(bad_bytes.len(), dec_bytes.len());
         std::fs::write(&tmp_dec, bad_bytes).unwrap();
+        advance_mtime(&tmp_dec, 4);
         std::fs::rename(&tmp_dec, &dec_path).unwrap();
 
         let err = resolve_cached_local_engine_with_verifier(
@@ -2150,11 +2145,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_local_engine_reconcile_and_invalidation_hook_evict_workbench_cache() {
+    async fn evict_cache_if_not_releases_resident_engine_on_model_or_cloud_switch() {
         use maka_settings_native::dictation::assets::{
             WHISPER_BASE_INT8_MODEL_ID, WHISPER_SMALL_INT8_MODEL_ID,
         };
-        use maka_settings_native::dictation::local_asr::notify_local_whisper_cache_reconcile;
 
         let root = tempfile::tempdir().unwrap();
         let make_stamp = |name: &str| {
@@ -2170,7 +2164,6 @@ mod tests {
                 tokens: make_stamp("tok"),
                 ort_dylib: make_stamp("ort"),
             },
-            invalidation_epoch: local_whisper_cache_epoch(),
             engine: LocalWhisperEngine::with_worker(LocalAsrWorker::spawn_with_loader(|| {
                 Ok(WhisperTranscriber::with_backend(
                     ScriptedBackend {
@@ -2182,30 +2175,28 @@ mod tests {
             })),
         };
 
-        // Initialize process-global OnceLock cache (which registers the invalidation listener).
-        let global_cache = local_engine_cache();
-        *global_cache.lock().unwrap() = Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID));
+        let cache = Mutex::new(Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID)));
 
         // Staying on whisper-small-int8 keeps the resident engine.
-        notify_local_whisper_cache_reconcile(Some(WHISPER_SMALL_INT8_MODEL_ID));
+        evict_cache_if_not(&cache, Some(WHISPER_SMALL_INT8_MODEL_ID));
         assert!(
-            global_cache.lock().unwrap().is_some(),
+            cache.lock().unwrap().is_some(),
             "keeping active whisper-small-int8 must retain cached engine"
         );
 
         // Switching to whisper-base-int8 immediately evicts whisper-small-int8.
-        notify_local_whisper_cache_reconcile(Some(WHISPER_BASE_INT8_MODEL_ID));
+        evict_cache_if_not(&cache, Some(WHISPER_BASE_INT8_MODEL_ID));
         assert!(
-            global_cache.lock().unwrap().is_none(),
+            cache.lock().unwrap().is_none(),
             "switching to whisper-base-int8 must evict cached whisper-small-int8 engine"
         );
 
-        // Switching to cloud or uninstalling assets (None) immediately evicts any resident engine.
-        *global_cache.lock().unwrap() = Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID));
-        notify_local_whisper_cache_reconcile(None);
+        // Switching to cloud recording (None) immediately evicts any resident engine.
+        *cache.lock().unwrap() = Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID));
+        evict_cache_if_not(&cache, None);
         assert!(
-            global_cache.lock().unwrap().is_none(),
-            "switching to cloud or uninstalling assets must evict cached whisper engine"
+            cache.lock().unwrap().is_none(),
+            "switching to cloud dictation must evict cached whisper engine"
         );
     }
 }

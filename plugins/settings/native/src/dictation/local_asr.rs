@@ -60,8 +60,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -376,46 +375,6 @@ pub fn resolve_whisper_asset_paths(
     assets: &VoiceAssetManager,
 ) -> Result<WhisperAssetPaths, VoiceError> {
     resolve_whisper_asset_paths_for_model(assets, WHISPER_BASE_INT8_MODEL_ID)
-}
-
-type LocalWhisperCacheInvalidator = Arc<dyn Fn(Option<&str>) + Send + Sync>;
-
-static LOCAL_WHISPER_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-fn local_whisper_cache_invalidators() -> &'static Mutex<Vec<LocalWhisperCacheInvalidator>> {
-    static LISTENERS: OnceLock<Mutex<Vec<LocalWhisperCacheInvalidator>>> = OnceLock::new();
-    LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Monotonic invalidation epoch incremented whenever local Whisper assets or
-/// active dictation targets change in this process.
-pub fn local_whisper_cache_epoch() -> u64 {
-    LOCAL_WHISPER_CACHE_EPOCH.load(Ordering::Acquire)
-}
-
-/// Register a process-local cache invalidator invoked when `VoiceAssetsCoordinator`
-/// unloads or reconciles local Whisper engines. `keep_model_id` is `Some(id)` when a
-/// specific ONNX Whisper tier remains active, or `None` to evict all cached engines.
-pub fn register_local_whisper_cache_invalidator(listener: LocalWhisperCacheInvalidator) {
-    let mut guard = local_whisper_cache_invalidators()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.push(listener);
-}
-
-/// Broadcast a cache reconciliation/invalidation event to process-local streaming
-/// Whisper engine caches (such as the Workbench binding's resident engine cache).
-pub fn notify_local_whisper_cache_reconcile(keep_model_id: Option<&str>) {
-    LOCAL_WHISPER_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let listeners: Vec<LocalWhisperCacheInvalidator> = {
-        let guard = local_whisper_cache_invalidators()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.clone()
-    };
-    for listener in listeners {
-        listener(keep_model_id);
-    }
 }
 
 /// Resolve SHA-256-verified local paths for the selected ONNX Whisper model tier
