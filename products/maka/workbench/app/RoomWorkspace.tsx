@@ -891,6 +891,17 @@ export function createRoomWorkspace(options: {
                 space.packageId === restored.packageId && space.spaceId === restored.spaceId,
             ) ?? null)
           : restored;
+      if (spaces === null && restoredSpace) {
+        const options = installedRoomSpaces();
+        if (
+          !options.some(
+            (space) =>
+              space.packageId === restoredSpace.packageId &&
+              space.spaceId === restoredSpace.spaceId,
+          )
+        )
+          installedRoomSpaces.set([...options, restoredSpace]);
+      }
       createTitle.set(draft.title);
       createTopic.set(draft.topic);
       createWorkspace.set(draft.workspace);
