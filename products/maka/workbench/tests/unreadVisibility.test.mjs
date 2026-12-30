@@ -104,6 +104,34 @@ test('collectUnread aligns badge count with non-archived sessions and Baka outbo
   assert.equal(bakaRead.baka, null);
 });
 
+test('muted Rooms keep unread visibility but do not notify or add to the badge count', () => {
+  const sessions = [
+    makeSession('s-room-muted', {
+      hasUnread: true,
+      tailMessageId: 'm-1',
+      unreadCount: 5,
+      muted: true,
+      activity: 'idle',
+    }),
+    makeSession('s-chat', {
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      activity: 'idle',
+    }),
+  ];
+
+  assert.deepEqual(
+    filterNotificationSessions(sessions, null).map((s) => s.id),
+    ['s-chat'],
+  );
+  const summary = collectUnread(sessions, null);
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
+  );
+});
+
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 10 }, (_, index) =>

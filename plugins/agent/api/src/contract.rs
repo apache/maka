@@ -1049,6 +1049,12 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub has_unread: bool,
+    /// Number of unread Room messages for Room sessions; zero for other sessions.
+    #[serde(default)]
+    pub unread_count: u64,
+    /// Whether notifications for this Room are muted.
+    #[serde(default)]
+    pub muted: bool,
     /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
@@ -2119,6 +2125,8 @@ pub struct RoomStateView {
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2133,6 +2141,7 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
             default_responder: state.default_responder,
             owner_display_name: state.owner_display_name,
             owner_avatar_id: state.owner_avatar_id,
+            muted: state.muted,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
             layout: state.layout,
@@ -2195,6 +2204,9 @@ pub enum RoomManageAction {
     SetDefaultResponder {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         member_session_id: Option<String>,
+    },
+    SetMuted {
+        muted: bool,
     },
     AddMembers {
         member_session_ids: Vec<String>,
@@ -2335,6 +2347,9 @@ pub enum RoomManageResult {
     DefaultResponderUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_responder: Option<String>,
+    },
+    MutedUpdated {
+        muted: bool,
     },
     MembersAdded {
         added: Vec<String>,

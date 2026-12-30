@@ -5413,5 +5413,7 @@
   "Default Agent": "Agent padrão",
   "No default Agent": "Nenhum Agent padrão",
   "Remove as default Agent": "Remover como Agent padrão",
-  "Set as default Agent": "Definir como Agent padrão"
+  "Set as default Agent": "Definir como Agent padrão",
+  "Mute notifications": "Silenciar notificações",
+  "Unmute notifications": "Reativar notificações"
 }

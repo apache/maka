@@ -5413,5 +5413,7 @@
   "Default Agent": "기본 Agent",
   "No default Agent": "기본 Agent 없음",
   "Remove as default Agent": "기본 Agent 해제",
-  "Set as default Agent": "기본 Agent로 설정"
+  "Set as default Agent": "기본 Agent로 설정",
+  "Mute notifications": "알림 음소거",
+  "Unmute notifications": "알림 음소거 해제"
 }

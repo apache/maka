@@ -1264,5 +1264,8 @@
   "Could not display this interface.": "Could not display this interface.",
   "Rendering interface…": "Rendering interface…",
   "Scheduled": "Scheduled",
-  "Check runtime snapshot": "Check runtime snapshot"
+  "Check runtime snapshot": "Check runtime snapshot",
+  "Mute notifications": "Mute notifications",
+  "Muted": "Muted",
+  "{count} unread": "{count} unread"
 }

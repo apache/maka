@@ -1264,5 +1264,8 @@
   "Could not display this interface.": "No se pudo mostrar esta interfaz.",
   "Rendering interface…": "Renderizando interfaz…",
   "Scheduled": "Programado",
-  "Check runtime snapshot": "Consultar estado de ejecución"
+  "Check runtime snapshot": "Consultar estado de ejecución",
+  "Mute notifications": "Silenciar notificaciones",
+  "Muted": "Silenciado",
+  "{count} unread": "{count} sin leer"
 }

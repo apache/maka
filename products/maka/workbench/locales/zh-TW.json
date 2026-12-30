@@ -5413,5 +5413,7 @@
   "Default Agent": "預設 Agent",
   "No default Agent": "無預設 Agent",
   "Remove as default Agent": "取消預設 Agent",
-  "Set as default Agent": "設為預設 Agent"
+  "Set as default Agent": "設為預設 Agent",
+  "Mute notifications": "訊息免打擾",
+  "Unmute notifications": "恢復訊息提醒"
 }

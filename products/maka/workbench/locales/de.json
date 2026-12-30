@@ -5413,5 +5413,7 @@
   "Default Agent": "Standard-Agent",
   "No default Agent": "Kein Standard-Agent",
   "Remove as default Agent": "Standard-Agent entfernen",
-  "Set as default Agent": "Als Standard-Agent festlegen"
+  "Set as default Agent": "Als Standard-Agent festlegen",
+  "Mute notifications": "Benachrichtigungen stummschalten",
+  "Unmute notifications": "Benachrichtigungen wieder aktivieren"
 }

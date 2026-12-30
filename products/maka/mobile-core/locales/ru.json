@@ -1264,5 +1264,8 @@
   "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
   "Rendering interface…": "Отрисовка интерфейса…",
   "Scheduled": "Запланировано",
-  "Check runtime snapshot": "Проверить снимок состояния"
+  "Check runtime snapshot": "Проверить снимок состояния",
+  "Mute notifications": "Отключить уведомления",
+  "Muted": "Без звука",
+  "{count} unread": "{count} непрочитанных"
 }

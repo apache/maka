@@ -923,6 +923,16 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+        // Verify migration 0124 notification mute default and live continuation.
+        assert!(!rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), true))
+            .await
+            .unwrap();
+        assert!(rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), false))
+            .await
+            .unwrap();
+        assert!(!rooms.state(room).await.unwrap().muted);
 
         let compat_remote_root = "bb".repeat(32);
         data.write(

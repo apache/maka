@@ -5413,5 +5413,7 @@
   "Default Agent": "Agent по умолчанию",
   "No default Agent": "Нет Agent по умолчанию",
   "Remove as default Agent": "Снять Agent по умолчанию",
-  "Set as default Agent": "Назначить Agent по умолчанию"
+  "Set as default Agent": "Назначить Agent по умолчанию",
+  "Mute notifications": "Отключить уведомления",
+  "Unmute notifications": "Включить уведомления"
 }

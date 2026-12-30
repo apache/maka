@@ -5413,5 +5413,7 @@
   "Default Agent": "デフォルト Agent",
   "No default Agent": "デフォルト Agent なし",
   "Remove as default Agent": "デフォルト Agent を解除",
-  "Set as default Agent": "デフォルト Agent に設定"
+  "Set as default Agent": "デフォルト Agent に設定",
+  "Mute notifications": "通知をミュート",
+  "Unmute notifications": "通知のミュートを解除"
 }

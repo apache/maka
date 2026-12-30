@@ -24,6 +24,8 @@ export type UnreadSessionLike = {
   id: string;
   archived?: boolean;
   hasUnread?: boolean;
+  unreadCount?: number;
+  muted?: boolean;
   tailMessageId?: string | null;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
@@ -45,7 +47,7 @@ export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
   sessions: readonly T[];
   /** Baka outbox cursor when Baka has unread items. */
   baka: { sessionId: string; through: number } | null;
-  /** Total unread count driving both the app badge and sidebar controls. */
+  /** Unmuted unread conversations plus the Baka outbox, driving the app badge. */
   count: number;
 };
 
@@ -76,6 +78,7 @@ export function filterNotificationSessions<
   T extends SessionLineageLike & {
     archived?: boolean;
     pinned?: boolean;
+    muted?: boolean;
     activity?: 'idle' | 'working' | 'waiting';
   },
 >(sessions: readonly T[], bakaSessionId: string | null | undefined): T[] {
@@ -83,7 +86,7 @@ export function filterNotificationSessions<
     ? new Map(sessions.map((session) => [session.id, session.parentSessionId ?? null]))
     : undefined;
   return sessions.filter((session) => {
-    if (session.archived) return false;
+    if (session.archived || session.muted) return false;
     if (isBakaFamilySession(session, bakaSessionId, parents)) return false;
     return (
       session.parentSessionId == null || session.pinned === true || session.activity === 'waiting'
@@ -127,7 +130,7 @@ export function collectUnread<T extends UnreadSessionLike>(
   return {
     sessions: unreadSessions,
     baka: unreadBaka,
-    count: unreadSessions.length + (unreadBaka ? 1 : 0),
+    count: unreadSessions.filter((session) => !session.muted).length + (unreadBaka ? 1 : 0),
   };
 }
 

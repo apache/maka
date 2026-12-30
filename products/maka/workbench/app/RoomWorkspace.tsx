@@ -92,6 +92,7 @@ import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { toast } from './toastStore';
+import { SettingsSwitchControl } from './SettingsPage';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { tr } from './locale';
 import { isObservationCancelled } from './text';
@@ -221,6 +222,19 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
 type RoomManageOutput = Output<'agent', 'roomManage'>;
 const reasonText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
+
+async function setRoomMuted(host: Host, sessionId: string, muted: boolean) {
+  const result = roomResult<RoomManageOutput>(
+    (
+      await host.control('roomManage', {
+        sessionId,
+        action: { kind: 'set_muted', muted },
+      })
+    ).reply,
+  );
+  if (result.kind !== 'muted_updated') throw new Error(result.kind);
+  return result.muted;
+}
 
 const SENDING_PLACEHOLDER: AgentRoomMessage = {
   id: 'sending',
@@ -968,6 +982,10 @@ export function createRoomWorkspace(options: {
     remember([result.session]);
   };
 
+  const markMuted = async (session: AgentSession, muted: boolean) => {
+    await setRoomMuted(host, session.id, muted);
+  };
+
   const remove = async (removal: RoomRemoval) => {
     const session = removing();
     if (!session || createBusy()) return;
@@ -1132,6 +1150,13 @@ export function createRoomWorkspace(options: {
             select={() => void markRead(room).catch(report)}
           />
         </If>
+        <RoomMenuItem
+          label={room.muted ? tr('Unmute notifications') : tr('Mute notifications')}
+          select={() => {
+            options.closeNavigation();
+            void markMuted(room, !room.muted).catch(report);
+          }}
+        />
         {common}
       </>,
     );
@@ -1158,6 +1183,14 @@ export function createRoomWorkspace(options: {
     const glyph = () => {
       const item = room();
       return 'membershipId' in item ? 'globe' : item.pinned ? 'pin' : 'rooms';
+    };
+    const unreadCount = () => {
+      const item = room();
+      return 'unreadCount' in item ? (item.unreadCount ?? 0) : 0;
+    };
+    const muted = () => {
+      const item = room();
+      return 'muted' in item && item.muted === true;
     };
     return (
       <ContextMenu
@@ -1221,14 +1254,46 @@ export function createRoomWorkspace(options: {
             >
               {room().title}
             </Text>
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
-              }}
-            />
+            <If when={muted()}>
+              <Icon name="mute" size={12} color={C.muted} />
+            </If>
+            <If
+              when={!waiting() && unread() && !muted() && unreadCount() > 0}
+              else={
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
+                  }}
+                />
+              }
+            >
+              <View
+                style={{
+                  minWidth: 16,
+                  height: 16,
+                  paddingHorizontal: 4,
+                  borderRadius: 8,
+                  backgroundColor: C.accent,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontSize: 10,
+                    lineHeight: 12,
+                    color: C.onAccent,
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
+                  {unreadCount() > 99 ? '99+' : String(unreadCount())}
+                </Text>
+              </View>
+            </If>
           </View>
         }
       >
@@ -4527,12 +4592,28 @@ function RoomInfo(props: { host: Host; room: RoomRow; close(): void }) {
       .join(' · '),
   );
   const error = signal('');
+  const mutedBusy = signal(false);
+  const muted = () => state()?.muted ?? ('muted' in room ? room.muted === true : false);
   const load = async () => {
     error.set('');
     try {
       state.set(await props.host.query('agent', 'roomState', { sessionId: roomId(room) }));
     } catch (reason) {
       error.set(reasonText(reason));
+    }
+  };
+  const toggleMuted = async () => {
+    if (mutedBusy() || !state()) return;
+    mutedBusy.set(true);
+    error.set('');
+    try {
+      const next = await setRoomMuted(props.host, roomId(room), !muted());
+      const current = state();
+      if (current) state.set({ ...current, muted: next });
+    } catch (reason) {
+      error.set(reasonText(reason));
+    } finally {
+      mutedBusy.set(false);
     }
   };
   void load();
@@ -4562,6 +4643,24 @@ function RoomInfo(props: { host: Host; room: RoomRow; close(): void }) {
       </If>
       <If when={state()?.topic}>
         <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 4 }}>{state()?.topic}</Text>
+      </If>
+      <If when={!('membershipId' in room) && Boolean(state())}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Mute notifications')}</Text>
+          <SettingsSwitchControl
+            accessibilityLabel={tr('Mute notifications')}
+            checked={muted()}
+            disabled={mutedBusy()}
+            onChange={() => void toggleMuted()}
+          />
+        </View>
       </If>
       <If when={members()}>
         <View style={{ gap: 4 }}>

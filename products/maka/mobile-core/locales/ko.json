@@ -1264,5 +1264,8 @@
   "Could not display this interface.": "이 인터페이스를 표시할 수 없습니다.",
   "Rendering interface…": "인터페이스 렌더링 중…",
   "Scheduled": "예약됨",
-  "Check runtime snapshot": "런타임 스냅샷 확인"
+  "Check runtime snapshot": "런타임 스냅샷 확인",
+  "Mute notifications": "알림 음소거",
+  "Muted": "음소거됨",
+  "{count} unread": "{count}개 안 읽음"
 }

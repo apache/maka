@@ -705,6 +705,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -3939,6 +3952,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -5539,6 +5565,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -11074,6 +11113,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -16864,6 +16916,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -17817,6 +17882,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -27949,6 +28027,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -29377,6 +29468,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -31878,6 +31982,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -39139,6 +39256,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -40493,6 +40623,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -42058,6 +42201,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:
@@ -48422,6 +48578,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -52936,6 +53105,20 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'set_muted',
+                      },
+                      muted: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'muted'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'add_members',
                       },
                       memberSessionIds: {
@@ -53443,6 +53626,20 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'muted_updated',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'muted'],
               },
               {
                 type: 'object',
@@ -55885,6 +56082,10 @@ export const contracts: {
               },
               ownerAvatarId: {
                 type: ['string', 'null'],
+              },
+              muted: {
+                type: 'boolean',
+                default: false,
               },
               members: {
                 type: 'array',
@@ -61054,6 +61255,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -63973,6 +64187,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -66817,6 +67044,20 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'muted_updated',
+                      },
+                      muted: {
+                        type: 'boolean',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'muted'],
                   },
                   {
                     type: 'object',
@@ -71701,6 +71942,19 @@ export const contracts: {
                   hasUnread: {
                     type: 'boolean',
                   },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
+                  },
                   hasActiveChildren: {
                     description:
                       'Whether an unarchived descendant conversation is currently working.',
@@ -72701,6 +72955,19 @@ export const contracts: {
                   },
                   hasUnread: {
                     type: 'boolean',
+                  },
+                  unreadCount: {
+                    description:
+                      'Number of unread Room messages for Room sessions; zero for other sessions.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  muted: {
+                    description: 'Whether notifications for this Room are muted.',
+                    type: 'boolean',
+                    default: false,
                   },
                   hasActiveChildren: {
                     description:

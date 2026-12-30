@@ -1264,5 +1264,8 @@
   "Could not display this interface.": "Diese Oberfläche konnte nicht angezeigt werden.",
   "Rendering interface…": "Oberfläche wird gerendert…",
   "Scheduled": "Geplant",
-  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen"
+  "Check runtime snapshot": "Laufzeit-Schnappschuss prüfen",
+  "Mute notifications": "Benachrichtigungen stummschalten",
+  "Muted": "Stumm",
+  "{count} unread": "{count} ungelesen"
 }

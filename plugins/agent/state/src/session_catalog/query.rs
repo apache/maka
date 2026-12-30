@@ -168,7 +168,15 @@ SELECT s.id,s.revision,s.created_at,
  {HOME_ROOM},
  CASE WHEN room.session IS NOT NULL THEN {activity}
       WHEN json_extract(s.configuration,'$.homeRoom') IS NOT NULL AND {ROOM_ISSUE} THEN 2
-      ELSE 0 END
+      ELSE 0 END,
+ CASE WHEN room.session IS NOT NULL THEN
+   (SELECT COUNT(*) FROM agent_room_messages m
+    WHERE m.owner=?1 AND m.session=s.id
+      AND m.sequence>COALESCE(k.read_through,0)
+      AND m.deleted_at IS NULL
+      AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human')
+ ELSE 0 END,
+ CASE WHEN room.session IS NOT NULL THEN room.muted ELSE 0 END
 FROM json_each(?4) AS wanted
 CROSS JOIN session_control s ON s.id=wanted.value
 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
@@ -981,6 +989,8 @@ struct Raw {
     group_id: Option<String>,
     home_room: Option<HomeRoom>,
     room_activity: RoomParticipantActivity,
+    unread_count: i64,
+    muted: bool,
 }
 impl Raw {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -1024,6 +1034,8 @@ impl Raw {
             group_id: r.get(36)?,
             home_room: r.get(37)?,
             room_activity: read_member_activity(r, 38)?,
+            unread_count: r.get(39)?,
+            muted: r.get(40)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -1114,11 +1126,18 @@ impl Raw {
             _ => return Err(invalid("catalog message index incomplete")),
         };
         let room_revision = self.room_revision.map(unsigned_integer).transpose()?;
+        let is_room = room_revision.is_some();
+        let unread_count = if is_room {
+            unsigned_integer(self.unread_count)?
+        } else {
+            0
+        };
         Ok(Record {
-            is_room: room_revision.is_some(),
+            is_room,
             home_room: self.home_room,
             room_activity: self.room_activity,
             room_revision,
+            muted: self.muted,
             has_active_children: self.has_active_children,
             ancestor_ids: Vec::new(),
             parent_title: None,
@@ -1145,7 +1164,12 @@ impl Raw {
                 pending_interaction_since: self.pending_since.map(unsigned_integer).transpose()?,
             },
             read_state: ReadState {
-                has_unread: self.unread || self.late,
+                has_unread: if is_room {
+                    unread_count > 0
+                } else {
+                    self.unread || self.late
+                },
+                unread_count,
                 last_read_message_id: self.read_message,
             },
             last_message,

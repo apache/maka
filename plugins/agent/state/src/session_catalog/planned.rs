@@ -151,6 +151,7 @@ impl PlannedCatalog {
             home_room: None,
             room_activity: RoomParticipantActivity::Idle,
             room_revision: None,
+            muted: false,
             has_active_children: false,
             ancestor_ids: Vec::new(),
             parent_title: None,
@@ -167,6 +168,7 @@ impl PlannedCatalog {
             },
             read_state: ReadState {
                 has_unread: false,
+                unread_count: 0,
                 last_read_message_id: None,
             },
             last_message: None,
