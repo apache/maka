@@ -27,7 +27,10 @@ use nsh_core::{
 
 fn start_maka_ui_fixture() -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sets = vec![nsh_base::registry(), maka_workbench::bindings::ui_registry()];
+    let sets = vec![
+        nsh_base::registry(),
+        maka_workbench::bindings::ui_registry(),
+    ];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: manifest_dir
             .join("tests/fixtures/maka-ui-provider.tsx")
