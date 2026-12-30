@@ -485,14 +485,15 @@ export function createRoomWorkspace(options: {
   const createWorkspaceChanged = signal(false);
   const createSaving = signal(false);
   const createDraft = signal<RoomCreateDraft | null>(null);
-  const refreshInstalledSpaces = async () => {
+  const refreshInstalledSpaces = async (): Promise<
+    { spaces: InstalledRoomSpaceOption[] } | { error: string }
+  > => {
     try {
       const spaces = await loadInstalledRoomSpaces(host);
       if (alive) installedRoomSpaces.set(spaces);
-      return spaces;
+      return { spaces };
     } catch (reason) {
-      if (alive && creating()) error.set(reasonText(reason));
-      return [];
+      return { error: reasonText(reason) };
     }
   };
   const renaming = signal<AgentSession | null>(null);
@@ -871,20 +872,25 @@ export function createRoomWorkspace(options: {
   const newRoom = async () => {
     await createDraftHydration;
     if (!alive) return;
+    const generation = ++navigation;
     options.closeNavigation();
     error.set('');
-    const spaces = await refreshInstalledSpaces();
-    if (!alive) return;
+    const loadedSpaces = await refreshInstalledSpaces();
+    if (!alive || generation !== navigation) return;
+    const spaces = 'spaces' in loadedSpaces ? loadedSpaces.spaces : null;
+    if ('error' in loadedSpaces) error.set(loadedSpaces.error);
     createDirty.set(false);
     createWorkspaceChanged.set(false);
     const draft = createDraft();
     if (draft) {
       const restored = draft.space;
-      const restoredSpace = restored
-        ? (spaces.find(
-            (space) => space.packageId === restored.packageId && space.spaceId === restored.spaceId,
-          ) ?? null)
-        : null;
+      const restoredSpace =
+        restored && spaces
+          ? (spaces.find(
+              (space) =>
+                space.packageId === restored.packageId && space.spaceId === restored.spaceId,
+            ) ?? null)
+          : restored;
       createTitle.set(draft.title);
       createTopic.set(draft.topic);
       createWorkspace.set(draft.workspace);
