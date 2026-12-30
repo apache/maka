@@ -22,6 +22,8 @@ import test from 'node:test';
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
   pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
@@ -170,6 +172,24 @@ test('late worker publications keep their title and exact text on the original t
   assert.equal(visibleBakaRead(7, 'baka', outbox, [rows.get('t1')![0]]), 1);
   assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 1 }, [delivered]), 2);
   assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 2 }, rows.get('t3')!), 3);
+  const tail = { ...publications(2, 101), firstUnreadWorkerSequence: 1, readThrough: 0 };
+  const bottom = bakaRows(7, tail.messages).get('t101')!;
+  assert.equal(visibleBakaRead(7, 'baka', tail, bottom), undefined);
+  assert.equal(missingWorkerSequence(tail), 1);
+  const filled = insertWorkerReply(tail, { ...outbox.messages[0]!, workerResult: result });
+  assert.equal(missingWorkerSequence(filled), undefined);
+  assert.equal(filled.nextBefore, tail.nextBefore);
+  assert.equal(visibleBakaRead(7, 'baka', filled, bottom), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', filled, [rows.get('t1')![0]]), 1);
+  assert.equal(
+    visibleBakaRead(
+      7,
+      'baka',
+      { ...tail, readThrough: 1, firstUnreadWorkerSequence: null },
+      bottom,
+    ),
+    101,
+  );
   const reordered = publications(1, 4);
   reordered.readThrough = 1;
   reordered.messages[2] = { ...reordered.messages[2]!, turnId: 't1', workerResult: result };

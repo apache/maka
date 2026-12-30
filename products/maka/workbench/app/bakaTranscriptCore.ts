@@ -40,6 +40,7 @@ type Query = (
   discoveryLink?: ServiceMethods['agent']['bakaOutbox']['output']['discoveryLink'];
   choiceResolution?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolution'];
   choiceResolutions?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolutions'];
+  firstUnreadWorkerSequence?: number | null;
   nextAfter?: number | null;
   nextBefore?: number | null;
   messages: BakaTranscriptMessage[];
@@ -280,6 +281,7 @@ export function createBakaTranscriptCore(
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let nextBefore: number | null = null;
+  let firstUnreadWorker: number | undefined;
   let earliestAt: number | null = null;
   let tailPagingSupported = true;
   let olderTask: Promise<boolean> | null = null;
@@ -468,6 +470,31 @@ export function createBakaTranscriptCore(
     return { ring, latestChoice, latestChoiceRev: latestChoice?.revision ?? 0 };
   };
 
+  // Load just the missing answer without moving the continuous paging boundary.
+  const syncWorker = async (head: Awaited<ReturnType<Query>>) => {
+    const sequence = head.firstUnreadWorkerSequence ?? undefined;
+    const updated = firstUnreadWorker !== sequence;
+    firstUnreadWorker = sequence;
+    if (
+      sequence &&
+      nextBefore !== null &&
+      sequence < nextBefore &&
+      !Array.from(byTurn.values()).some((list) => list.some((m) => m.sequence === sequence))
+    ) {
+      const single = await host.query('agent', 'bakaOutbox', {
+        sessionId,
+        after: sequence - 1,
+        limit: 1,
+      });
+      if (!alive || !single.isBaka) return;
+      const worker = single.messages[0];
+      if (worker?.sequence !== sequence || !worker.workerResult)
+        throw new Error('Missing worker answer');
+      byTurn = mergeMessages(byTurn, latest, [worker]).turns;
+      changed();
+    } else if (updated) changed();
+  };
+
   // Only the watch loop reads, one page run at a time, so the cursor never races.
   const sync = async (): Promise<void> => {
     if (cursor === 0 && tailPagingSupported) {
@@ -477,6 +504,8 @@ export function createBakaTranscriptCore(
         const link = page.discoveryLink;
         const { latestChoiceRev } = latestChoiceRevisionFrom(page);
         nextBefore = page.nextBefore ?? null;
+        await syncWorker(page);
+        if (!alive) return;
         if (page.messages.length > 0) {
           const merged = mergeMessages(byTurn, latest, page.messages);
           byTurn = merged.turns;
@@ -506,6 +535,8 @@ export function createBakaTranscriptCore(
 
     const head = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBaka) return;
+    await syncWorker(head);
+    if (!alive) return;
     const link = head.discoveryLink;
     const { ring, latestChoice, latestChoiceRev } = latestChoiceRevisionFrom(head);
 
@@ -809,6 +840,7 @@ export function createBakaTranscriptCore(
     forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    firstUnreadWorker: () => firstUnreadWorker,
     hasMoreBefore: () => nextBefore !== null,
     coversBefore: (timestamp: number | null): boolean =>
       outboxStatus === 'ready' && rangeCoveredBefore(timestamp),
@@ -873,7 +905,10 @@ export function nextBakaReadTarget(
   readThrough: number,
   worker: BakaTranscriptMessage | undefined,
   latest: BakaTranscriptMessage | null,
+  firstUnreadWorker?: number,
 ) {
+  // Wait for the authoritative next sequence after a local acknowledgement too.
+  if (firstUnreadWorker != null && worker?.sequence !== firstUnreadWorker) return null;
   if (!worker) return latest;
   if (worker.sequence === readThrough + 1) return worker;
   let previous: BakaTranscriptMessage | undefined;

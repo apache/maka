@@ -375,6 +375,13 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                     data: Data::Present(serde_json::to_value(publication.source.run_id)?),
                 });
             }
+            // Independent of model context consumption. A read cursor can seek
+            // directly to the next worker even when the UI only loaded the tail.
+            mutations.push(Mutation {
+                key: format!("outbox/{}/worker/{:020}", self.session, call.first),
+                expected_revision: None,
+                data: Data::Present(serde_json::json!(call.first)),
+            });
             mutations.push(Mutation {
                 key: format!("{}{}/{:020}", delivery::PENDING, self.session, call.first),
                 expected_revision: None,
@@ -3158,6 +3165,25 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let first_unread_worker_sequence = if let Some(session) = target.as_deref()
+            && read_through < through
+        {
+            let prefix = format!("outbox/{session}/worker/");
+            self.baka
+                .storage
+                .live_scan(Scan {
+                    after: Some(format!("{prefix}{read_through:020}")),
+                    prefix,
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .entries
+                .first()
+                .and_then(|entry| entry.record.data.value()?.as_u64())
+                .filter(|seq| *seq <= through)
+        } else {
+            None
+        };
         let choice_resolutions = if !head.choice_resolutions.is_empty() {
             head.choice_resolutions
         } else {
@@ -3182,6 +3208,7 @@ impl Owner {
             active_session_id,
             is_baka,
             read_through,
+            first_unread_worker_sequence,
             preview,
             through,
             discovery_link: head.discovery_link,

@@ -9998,7 +9998,13 @@ export function Conversation(props: ConversationProps) {
     };
   };
   const bakaReadTarget = computed(() =>
-    nextBakaReadTarget(stableBakaTurns(), bakaReadThrough(), unreadWorker(), baka.latest()),
+    nextBakaReadTarget(
+      stableBakaTurns(),
+      bakaReadThrough(),
+      unreadWorker(),
+      baka.latest(),
+      baka.firstUnreadWorker(),
+    ),
   );
   let bakaReadInFlight = 0;
   let bakaReadFailedThrough = 0;

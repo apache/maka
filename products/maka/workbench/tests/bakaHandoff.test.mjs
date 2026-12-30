@@ -174,3 +174,20 @@ test('reading a delayed worker reply cannot skip a preceding unread reply in a l
   assert.equal(nextBakaReadTarget(turns, 2, nextWorkerReply(turns, 2), tail), worker);
   assert.equal(nextBakaReadTarget(turns, 3, nextWorkerReply(turns, 3), tail), tail);
 });
+
+test('an unloaded worker before the last 100 messages blocks speculative tail reads', () => {
+  const tail = Array.from({ length: 100 }, (_, i) => ({
+    ...mixed,
+    sequence: i + 2,
+    turnId: 'new',
+  }));
+  const turns = new Map([['new', tail]]);
+  const target = (read, first) =>
+    nextBakaReadTarget(turns, read, nextWorkerReply(turns, read), tail.at(-1), first);
+  assert.equal(target(0, 1), null);
+  const worker = { ...mixed, sequence: 1, turnId: 'old', workerResult: { title: 'Build' } };
+  turns.set('old', [worker]);
+  assert.equal(target(0, 1), worker);
+  assert.equal(target(1, 1), null);
+  assert.equal(target(1, undefined), tail.at(-1));
+});

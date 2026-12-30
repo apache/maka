@@ -283,6 +283,8 @@ import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../stat
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
   pendingWorkerReply,
   prependBakaPage,
   visibleBakaRead,
@@ -1236,6 +1238,44 @@ export function ChatScreen(
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
+  });
+  const missingWorker = computed(() => {
+    const page = baka();
+    if (page && page.generation === bakaConnection()) return missingWorkerSequence(page.outbox);
+  });
+  effect(() => {
+    const sequence = missingWorker();
+    const connection = bakaConnection();
+    if (sequence == null || connection == null) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void untracked(() =>
+      hostQuery<BakaOutbox>(
+        'agent',
+        'bakaOutbox',
+        { sessionId, after: sequence - 1, limit: 1 },
+        rootId,
+        connection,
+      ),
+    )
+      .then((single) => {
+        const page = baka();
+        const answer = single.messages[0];
+        if (
+          !current ||
+          page?.generation !== connection ||
+          single.sessionId !== sessionId ||
+          !answer
+        )
+          return;
+        const outbox = insertWorkerReply(page.outbox, answer);
+        if (outbox !== page.outbox) bakaPage.set({ generation: connection, outbox });
+      })
+      .catch((cause) => {
+        if (current) console.warn('Could not load unread worker reply', cause);
+      });
   });
   const bakaCursor = computed(() => {
     const page = baka();

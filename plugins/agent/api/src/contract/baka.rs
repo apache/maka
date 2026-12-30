@@ -318,6 +318,9 @@ pub struct BakaOutbox {
     pub messages: Vec<BakaMessage>,
     /// Durable, monotonic acknowledgement of messages actually shown to the user.
     pub read_through: u64,
+    /// Earliest unread direct answer across all pages, including outside this window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unread_worker_sequence: Option<u64>,
     /// Latest `SendUser` text, bounded for list previews. Never internal model output.
     #[schemars(length(max = 160))]
     pub preview: String,

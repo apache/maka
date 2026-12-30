@@ -60,12 +60,17 @@ function bakaRowKey(generation: number, sequence: number) {
 
 export function pendingWorkerReply(
   generation: number,
-  outbox: Pick<BakaWindow, 'readThrough' | 'messages'>,
+  outbox: Pick<BakaWindow, 'readThrough' | 'messages' | 'firstUnreadWorkerSequence'>,
 ) {
   const pending = outbox.messages.filter(
     (m) => m.sequence > outbox.readThrough && m.workerResult && m.turnId,
   );
   const message = pending[0];
+  if (
+    outbox.firstUnreadWorkerSequence != null &&
+    message?.sequence !== outbox.firstUnreadWorkerSequence
+  )
+    return;
   if (message?.turnId)
     return {
       count: pending.length,
@@ -79,11 +84,12 @@ export function visibleBakaRead(
   generation: number,
   sessionId: string,
   outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'> &
-    Partial<Pick<BakaWindow, 'messages'>>,
+    Partial<Pick<BakaWindow, 'messages' | 'firstUnreadWorkerSequence'>>,
   visible: readonly { key: string }[],
 ) {
   const messages = outbox.messages ?? [];
-  const worker = pendingWorkerReply(generation, { readThrough: outbox.readThrough, messages });
+  const worker = pendingWorkerReply(generation, { ...outbox, messages });
+  if (outbox.firstUnreadWorkerSequence != null && !worker) return;
   const previous =
     worker &&
     messages.findLast(
@@ -104,8 +110,21 @@ export function visibleBakaRead(
 
 export type BakaWindow = Pick<
   BakaOutbox,
-  'sessionId' | 'through' | 'readThrough' | 'messages' | 'nextBefore'
+  'sessionId' | 'through' | 'readThrough' | 'messages' | 'nextBefore' | 'firstUnreadWorkerSequence'
 >;
+
+// A worker may be earlier than the loaded tail. Fetch one answer independently
+// and keep nextBefore anchored to the continuous history window.
+export function missingWorkerSequence(page: BakaWindow) {
+  const seq = page.firstUnreadWorkerSequence;
+  if (seq != null && seq > page.readThrough && !page.messages.some((m) => m.sequence === seq))
+    return seq;
+}
+
+export function insertWorkerReply(page: BakaWindow, answer: Message): BakaWindow {
+  if (!answer.workerResult || answer.sequence !== missingWorkerSequence(page)) return page;
+  return { ...page, messages: [...page.messages, answer].sort((a, b) => a.sequence - b.sequence) };
+}
 
 type HistoryAnchor = Pick<AgentHistoryChunk, 'timestamp' | 'turnId'> & {
   position: Pick<AgentHistoryChunk['position'], 'kind'>;

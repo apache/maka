@@ -112,6 +112,11 @@ async fn worker_delivery_keeps_the_original_answer_across_reactivation_without_w
     assert_eq!(message["replyToMessageId"], sent["messageId"]);
     assert!(message["turnId"].is_string());
     assert_eq!(message["workerResult"]["sessionId"], worker);
+    let head = fx
+        .query("bakaOutbox", json!({"sessionId":baka,"limit":0}))
+        .await;
+    assert_eq!(head["firstUnreadWorkerSequence"], 1);
+    assert_eq!(head["messages"], json!([]));
     let run = fx.query("observe", json!({"sessionId":worker})).await["latestRunId"].clone();
     assert_eq!(message["workerResult"]["runId"], run);
     let origin = &message["workerResult"];
