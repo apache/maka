@@ -5406,5 +5406,8 @@
   "runtimeSnapshot.tokensUsed": "{used} / {budget} トークン",
   "runtimeSnapshot.tokensConsumed": "{used} トークン",
   "runtimeSnapshot.omittedCount": "ほか {count} 件",
-  "Recently checked": "最近確認済み"
+  "Recently checked": "最近確認済み",
+  "When sidebar is hidden": "サイドバー非表示時のみ",
+  "Show tasks above composer": "入力欄の上にタスクを表示",
+  "Show active Baka tasks in a compact row above the composer.": "入力欄の上にアクティブな Baka タスクをコンパクトに表示します。"
 }

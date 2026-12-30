@@ -35,6 +35,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['usage-limits', 'Usage limits', '使用额度'],
     ['role-picker', 'Role selector', '角色选择器 agent role'],
     ['context-usage', 'Context usage', '上下文占用'],
+    [
+      'baka-worker-pills',
+      'Show tasks above composer',
+      'baka tasks pills composer sidebar hidden active 输入框上方 显示任务 侧栏 活跃 任务',
+    ],
     ['appearance-language', 'Appearance & language', '外观 语言'],
     ['appearance', 'Appearance', '外观 亮色 深色'],
     ['theme', 'Theme', '主题 配色'],

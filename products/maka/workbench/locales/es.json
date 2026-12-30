@@ -5406,5 +5406,8 @@
   "runtimeSnapshot.tokensUsed": "{used} / {budget} tokens",
   "runtimeSnapshot.tokensConsumed": "{used} tokens",
   "runtimeSnapshot.omittedCount": "+{count} más",
-  "Recently checked": "Comprobado recientemente"
+  "Recently checked": "Comprobado recientemente",
+  "When sidebar is hidden": "Cuando la barra lateral está oculta",
+  "Show tasks above composer": "Mostrar tareas sobre el cuadro de entrada",
+  "Show active Baka tasks in a compact row above the composer.": "Muestra las tareas activas de Baka en una fila compacta sobre el cuadro de entrada."
 }

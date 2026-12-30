@@ -5406,5 +5406,8 @@
   "runtimeSnapshot.tokensUsed": "{used} / {budget} tokens",
   "runtimeSnapshot.tokensConsumed": "{used} tokens",
   "runtimeSnapshot.omittedCount": "另有 {count} 项",
-  "Recently checked": "最近已检查"
+  "Recently checked": "最近已检查",
+  "When sidebar is hidden": "侧栏隐藏时显示",
+  "Show tasks above composer": "输入框上方显示任务",
+  "Show active Baka tasks in a compact row above the composer.": "在输入框上方紧凑显示活跃的 Baka 任务。"
 }
