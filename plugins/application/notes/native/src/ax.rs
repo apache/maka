@@ -41,14 +41,14 @@ const MAX_SNIPPET_CHARS: usize = 180;
 
 pub(crate) fn normalize_note_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let candidate = if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"note://")
-    {
-        let rest = &trimmed[7..];
-        let without_query = rest.split(['#', '?']).next().unwrap_or(rest);
-        percent_decode(without_query)
-    } else {
-        trimmed.to_owned()
-    };
+    let candidate =
+        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"note://") {
+            let rest = &trimmed[7..];
+            let without_query = rest.split(['#', '?']).next().unwrap_or(rest);
+            percent_decode(without_query)
+        } else {
+            trimmed.to_owned()
+        };
     let cleaned = candidate.trim().trim_matches('/');
     validate_id(cleaned)?;
     Ok(cleaned.to_owned())

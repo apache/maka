@@ -272,4 +272,116 @@ test('planCreateNoteFromLinkTarget preserves explicitId for valid note:// target
     title: 'Forbidden',
   });
   assert.equal(planCreateNoteFromLinkTarget('   '), null);
+
+  // P2-2: Multi-byte UTF-8 total id length must enforce the 512-byte Host ceiling (not UTF-16 code units).
+  const seg40Cjk = '中'.repeat(40);
+  const over512Bytes = `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`;
+  assert.deepEqual(planCreateNoteFromLinkTarget(`note://${over512Bytes}`, 'Too Long', 'note-uri'), {
+    title: 'Too Long',
+  });
+
+  const within512Bytes = `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`;
+  assert.deepEqual(
+    planCreateNoteFromLinkTarget(`note://${within512Bytes}`, 'Within Limit', 'note-uri'),
+    {
+      title: 'Within Limit',
+      folder: `${seg40Cjk}/${seg40Cjk}/${seg40Cjk}`,
+      explicitId: within512Bytes,
+    },
+  );
+});
+
+test('computeCollectionBacklinks preserves link syntax so missing note:// URIs never misattribute as title backlinks', () => {
+  const sourceMarkdown = 'See [Foo](note://MyTitle) and [Valid](note://projects/real-id).';
+  const sourceRefs = extractNoteLinks(sourceMarkdown);
+  const items = [
+    {
+      key: 'personal:projects/title-holder',
+      scope: 'personal',
+      title: 'MyTitle',
+      subtitle: 'projects',
+      personalId: 'projects/title-holder',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:docs/MyTitle.md',
+      scope: 'workspace',
+      title: 'MyTitle',
+      subtitle: 'docs/MyTitle.md',
+      workspaceLabel: 'docs/MyTitle.md',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'personal:projects/real-id',
+      scope: 'personal',
+      title: 'Real Target',
+      subtitle: 'projects',
+      personalId: 'projects/real-id',
+      links: [],
+      linkRefs: [],
+    },
+    {
+      key: 'workspace:notes/source.md',
+      scope: 'workspace',
+      title: 'Source Doc',
+      subtitle: 'notes/source.md',
+      workspaceLabel: 'notes/source.md',
+      links: extractAllNoteLinks(sourceMarkdown),
+      linkRefs: sourceRefs,
+    },
+  ];
+
+  assert.deepEqual(
+    computeCollectionBacklinks(
+      { scope: 'personal', personalId: 'projects/title-holder', title: 'MyTitle' },
+      items,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    computeCollectionBacklinks(
+      { scope: 'workspace', workspaceLabel: 'docs/MyTitle.md', title: 'MyTitle' },
+      items,
+    ),
+    [],
+  );
+
+  assert.deepEqual(
+    computeCollectionBacklinks(
+      { scope: 'personal', personalId: 'projects/real-id', title: 'Real Target' },
+      items,
+    ).map((i) => i.key),
+    ['workspace:notes/source.md'],
+  );
+});
+
+test('extractNoteLinks and scanDocLinks stay linear on unclosed and nested [[ inputs', () => {
+  const unclosed = '[['.repeat(40_000);
+  assert.deepEqual(extractNoteLinks(unclosed), []);
+  assert.deepEqual(
+    scanDocLinks({
+      type: 'doc',
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: unclosed }] }],
+    }).noteLinks,
+    [],
+  );
+
+  const nestedWithValid = `${'[['.repeat(40_000)}valid]] and [Note](note://projects/ok)`;
+  assert.deepEqual(extractNoteLinks(nestedWithValid), [
+    { syntax: 'wikilink', target: 'valid' },
+    { syntax: 'note_uri', target: 'projects/ok' },
+  ]);
+  const scanned = scanDocLinks({
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: `${'[['.repeat(40_000)}valid]]` }],
+      },
+    ],
+  });
+  assert.equal(scanned.noteLinks.length, 1);
+  assert.equal(scanned.noteLinks[0].target, 'valid');
 });

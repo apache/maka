@@ -298,6 +298,7 @@ export function NotesStageView(props: {
   const expandedAmbiguousKey = signal<string | null>(null);
   let lastLinkDecoSignature = '';
   let backlinksReqSeq = 0;
+  let lastBacklinksTargetId: string | null = null;
 
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
@@ -378,6 +379,7 @@ export function NotesStageView(props: {
         title: note.title,
         subtitle: slash > 0 ? note.id.slice(0, slash) : tr('Personal note'),
         links: note.links,
+        ...(note.linkRefs !== undefined ? { linkRefs: note.linkRefs } : {}),
         personalId: note.id,
       };
     });
@@ -387,6 +389,7 @@ export function NotesStageView(props: {
       title: file.title,
       subtitle: file.label,
       links: file.links,
+      linkRefs: file.linkRefs,
       workspacePath: file.path,
       workspaceLabel: file.label,
     }));
@@ -1015,6 +1018,8 @@ export function NotesStageView(props: {
           externalLinksInDoc.set([]);
           activeCaretLink.set(null);
           expandedAmbiguousKey.set(null);
+          lastBacklinksTargetId = null;
+          hostBacklinkIds.set(null);
           lastLinkDecoSignature = '';
           try {
             editor.setDecorations('notes-links', []);
@@ -2348,8 +2353,13 @@ export function NotesStageView(props: {
     void _revisions;
     if (mode !== 'personal' || !id) {
       backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
       hostBacklinkIds.set(null);
       return;
+    }
+    if (id !== lastBacklinksTargetId) {
+      lastBacklinksTargetId = id;
+      hostBacklinkIds.set(null);
     }
     const seq = ++backlinksReqSeq;
     void store

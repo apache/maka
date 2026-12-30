@@ -120,6 +120,32 @@
           "target": "NotInFence"
         }
       ]
+    },
+    {
+      "name": "frontmatter delimiters reject trailing whitespace on opening and closing lines",
+      "markdown": "---   \ntitle: [[KeepOpening]]\n---\n[[KeepBody]]\n",
+      "expectedLinks": ["KeepOpening", "KeepBody"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "KeepOpening"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "KeepBody"
+        }
+      ]
+    },
+    {
+      "name": "frontmatter closing delimiter with trailing whitespace does not close until exact delimiter",
+      "markdown": "---\ntitle: [[InsideFm]]\n---   \n[[StillInsideFm]]\n...\n[[AfterExactClose]]\n",
+      "expectedLinks": ["AfterExactClose"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterExactClose"
+        }
+      ]
     }
   ]
 }

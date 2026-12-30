@@ -40,11 +40,16 @@ import { settingsValue } from '../../../../products/maka/workbench/app/settingsO
 import {
   extractDocumentTitle,
   extractFrontmatterStatus,
-  extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
-import { normalizeNoteUriTarget, type NoteLinkSyntax } from './noteLinks';
+import {
+  dedupLinkTargets,
+  extractNoteLinks,
+  normalizeNoteUriTarget,
+  type ExtractedNoteLink,
+  type NoteLinkSyntax,
+} from './noteLinks';
 import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNote.ts';
 import {
   createNoteTaskIndex,
@@ -68,6 +73,7 @@ export interface PersonalNote {
   priority?: string;
   tags: string[];
   links: string[];
+  linkRefs?: ExtractedNoteLink[];
   revision: string;
   updatedAt: number;
   content?: string;
@@ -79,6 +85,7 @@ export interface CollectionDocSummary {
   title: string;
   subtitle: string;
   links: string[];
+  linkRefs?: readonly ExtractedNoteLink[];
   personalId?: string;
   workspacePath?: WorkspacePath;
   workspaceLabel?: string;
@@ -86,6 +93,7 @@ export interface CollectionDocSummary {
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
   const normalizedStatus = normalizeNoteStatus(s.status);
+  const linkRefs = cachedContent !== undefined ? extractNoteLinks(cachedContent) : undefined;
   return {
     id: s.id,
     title: s.title,
@@ -94,6 +102,7 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
     ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
     links: [...s.links],
+    ...(linkRefs !== undefined ? { linkRefs } : {}),
     revision: s.revision,
     updatedAt: s.updatedAt,
     ...(cachedContent !== undefined ? { content: cachedContent } : {}),
@@ -104,6 +113,7 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
   const meta = parseFrontmatterMeta(doc.content);
   const rawStatus = extractFrontmatterStatus(doc.content);
   const normalizedStatus = normalizeNoteStatus(rawStatus);
+  const linkRefs = extractNoteLinks(doc.content);
   return {
     id: doc.id,
     title: doc.title,
@@ -111,7 +121,8 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
     ...(normalizedStatus ? { status: normalizedStatus } : {}),
     ...(meta.priority ? { priority: meta.priority } : {}),
     tags: meta.tags,
-    links: extractWikiLinks(doc.content),
+    links: dedupLinkTargets(linkRefs),
+    linkRefs,
     revision: doc.revision,
     updatedAt: doc.updatedAt,
     content: doc.content,
@@ -938,6 +949,7 @@ export interface WorkspaceMarkdownFile {
   meta: NoteFrontmatterMeta;
   rawStatus?: string | null;
   links: string[];
+  linkRefs: ExtractedNoteLink[];
 }
 
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
@@ -960,13 +972,15 @@ export function buildWorkspaceMarkdownFile(
   label: string,
   rawContent: string,
 ): WorkspaceMarkdownFile {
+  const linkRefs = extractNoteLinks(rawContent);
   return {
     path,
     label,
     title: extractDocumentTitle(rawContent, titleFromMarkdownPath(label)),
     meta: parseFrontmatterMeta(rawContent),
     rawStatus: normalizeNoteStatus(extractFrontmatterStatus(rawContent)),
-    links: extractWikiLinks(rawContent),
+    links: dedupLinkTargets(linkRefs),
+    linkRefs,
   };
 }
 
@@ -1071,6 +1085,7 @@ async function scanWorkspaceMarkdownFiles(
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
       let rawStatus: string | null = null;
       let links: string[] = [];
+      let linkRefs: ExtractedNoteLink[] = [];
       try {
         const sub = await host.readFile({ sessionId, path });
         try {
@@ -1080,7 +1095,8 @@ async function scanWorkspaceMarkdownFiles(
             title = extractDocumentTitle(raw, title);
             meta = parseFrontmatterMeta(raw);
             rawStatus = normalizeNoteStatus(extractFrontmatterStatus(raw));
-            links = extractWikiLinks(raw);
+            linkRefs = extractNoteLinks(raw);
+            links = dedupLinkTargets(linkRefs);
           }
         } finally {
           await sub.close().catch(() => undefined);
@@ -1088,7 +1104,7 @@ async function scanWorkspaceMarkdownFiles(
       } catch {
         // Keep filename fallback if an individual file is unreadable.
       }
-      results[i] = { path, label, title, meta, rawStatus, links };
+      results[i] = { path, label, title, meta, rawStatus, links, linkRefs };
     }
   };
   await Promise.all(

@@ -293,9 +293,8 @@ impl Handler for Service {
                     encode(output)
                 }
                 "backlinks" => {
-                    let input: BacklinksInput = serde_json::from_value(input).map_err(|e| {
-                        HandlerError::from(format!("notes_backlinks_invalid: {e}"))
-                    })?;
+                    let input: BacklinksInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_backlinks_invalid: {e}")))?;
                     let output = store.backlinks(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
@@ -3203,8 +3202,6 @@ fn extract_title(raw: &str, fallback: &str) -> String {
     first_plain.unwrap_or_else(|| fallback.to_owned())
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3930,7 +3927,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_link_and_backlinks_distinguish_exact_uris_ambiguity_and_refresh_on_mutations() {
+    async fn resolve_link_and_backlinks_distinguish_exact_uris_ambiguity_and_refresh_on_mutations()
+    {
         use maka_notes_api::{NoteLinkMatchKind, NoteLinkSyntax};
 
         let (_guard, store) = test_store();
@@ -3939,10 +3937,13 @@ mod tests {
             .create(CreateInput {
                 id: Some("projects/roadmap".into()),
                 title: Some("Roadmap".into()),
-                content: Some("# Roadmap
+                content: Some(
+                    "# Roadmap
 
 Self link [[Roadmap]] and [[projects/roadmap]]
-".into()),
+"
+                    .into(),
+                ),
             })
             .await
             .unwrap();
@@ -3950,10 +3951,13 @@ Self link [[Roadmap]] and [[projects/roadmap]]
             .create(CreateInput {
                 id: Some("team/spec".into()),
                 title: Some("Shared Title".into()),
-                content: Some("# Shared Title
+                content: Some(
+                    "# Shared Title
 
 See [[projects/roadmap|Q1 Plan]]
-".into()),
+"
+                    .into(),
+                ),
             })
             .await
             .unwrap();
@@ -3961,10 +3965,13 @@ See [[projects/roadmap|Q1 Plan]]
             .create(CreateInput {
                 id: Some("archive/spec".into()),
                 title: Some("Shared Title".into()),
-                content: Some("# Shared Title
+                content: Some(
+                    "# Shared Title
 
 Check [Roadmap](note://projects/roadmap#top)
-".into()),
+"
+                    .into(),
+                ),
             })
             .await
             .unwrap();
@@ -3977,7 +3984,7 @@ Check [Roadmap](note://projects/roadmap#top)
 
 Ambiguous [[Shared Title]] and leaf [[roadmap]] and missing [Missing](note://Shared%20Title)
 "
-                        .into(),
+                    .into(),
                 ),
             })
             .await
@@ -4090,7 +4097,8 @@ Ambiguous [[Shared Title]] and leaf [[roadmap]] and missing [Missing](note://Sha
                 content: "# Shared Title
 
 Link removed
-".into(),
+"
+                .into(),
                 expected_revision: None,
             })
             .await

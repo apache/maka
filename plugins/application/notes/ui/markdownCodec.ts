@@ -24,7 +24,12 @@
  */
 
 import { fencedLineTracker } from '../../../shared/markdownFence.ts';
-import { extractAllNoteLinks } from './noteLinks.ts';
+import {
+  dedupLinkTargets,
+  extractAllNoteLinks,
+  extractNoteLinks,
+  type ExtractedNoteLink,
+} from './noteLinks.ts';
 import {
   extractFrontmatterStatus,
   joinFrontmatter,
@@ -119,6 +124,8 @@ export interface DiffSummary {
   changedBlocks: number;
   highlights: DiffHighlightRange[];
 }
+
+export { dedupLinkTargets, extractNoteLinks, type ExtractedNoteLink };
 
 /** Extract all unique [[WikiLink]] and [label](note://...) link targets from a Markdown document. */
 export function extractWikiLinks(markdown: string): string[] {

@@ -165,11 +165,13 @@ impl LinkIndex {
         for (target_id, sources) in inbound_map {
             let mut records: Vec<InboundLinkRecord> = sources
                 .into_iter()
-                .map(|(source_id, (matched_targets, match_kind))| InboundLinkRecord {
-                    source_id,
-                    matched_targets,
-                    match_kind,
-                })
+                .map(
+                    |(source_id, (matched_targets, match_kind))| InboundLinkRecord {
+                        source_id,
+                        matched_targets,
+                        match_kind,
+                    },
+                )
                 .collect();
             records.sort_by(|a, b| {
                 let a_ts = summaries
@@ -178,8 +180,7 @@ impl LinkIndex {
                 let b_ts = summaries
                     .get(&b.source_id)
                     .map_or(0, |s| s.summary.updated_at);
-                b_ts.cmp(&a_ts)
-                    .then_with(|| a.source_id.cmp(&b.source_id))
+                b_ts.cmp(&a_ts).then_with(|| a.source_id.cmp(&b.source_id))
             });
             index.inbound_by_id.insert(target_id, records);
         }
@@ -205,23 +206,11 @@ impl LinkIndex {
             explicit => explicit,
         };
 
-        let normalized = match effective_syntax {
-            NoteLinkSyntax::NoteUri => {
-                if has_note_scheme {
-                    normalize_note_uri_target(raw_target)
-                } else {
-                    let cleaned = raw_target.trim().trim_matches('/');
-                    (!cleaned.is_empty()).then(|| cleaned.to_owned())
-                }
-            }
-            NoteLinkSyntax::Wikilink | NoteLinkSyntax::Auto => {
-                if has_note_scheme {
-                    normalize_note_uri_target(raw_target)
-                } else {
-                    let cleaned = raw_target.trim().trim_matches('/');
-                    (!cleaned.is_empty()).then(|| cleaned.to_owned())
-                }
-            }
+        let normalized = if has_note_scheme {
+            normalize_note_uri_target(raw_target)
+        } else {
+            let cleaned = raw_target.trim().trim_matches('/');
+            (!cleaned.is_empty()).then(|| cleaned.to_owned())
         };
 
         let Some(normalized) = normalized else {
@@ -600,7 +589,10 @@ fn parse_markdown_link_destination(bytes: &[u8], open_paren: usize) -> Option<(S
         if i >= bytes.len() || bytes[i] != b'>' {
             return None;
         }
-        let dest = std::str::from_utf8(&bytes[start..i]).ok()?.trim().to_owned();
+        let dest = std::str::from_utf8(&bytes[start..i])
+            .ok()?
+            .trim()
+            .to_owned();
         i += 1;
         while i < bytes.len() && bytes[i] != b')' {
             i += 1;
@@ -620,14 +612,20 @@ fn parse_markdown_link_destination(bytes: &[u8], open_paren: usize) -> Option<(S
             }
             b')' => {
                 if depth == 0 {
-                    let dest = std::str::from_utf8(&bytes[start..i]).ok()?.trim().to_owned();
+                    let dest = std::str::from_utf8(&bytes[start..i])
+                        .ok()?
+                        .trim()
+                        .to_owned();
                     return Some((dest, i + 1));
                 }
                 depth -= 1;
                 i += 1;
             }
             b' ' | b'\t' => {
-                let dest = std::str::from_utf8(&bytes[start..i]).ok()?.trim().to_owned();
+                let dest = std::str::from_utf8(&bytes[start..i])
+                    .ok()?
+                    .trim()
+                    .to_owned();
                 let mut end = i;
                 while end < bytes.len() && bytes[end] != b')' {
                     end += 1;
@@ -669,6 +667,8 @@ pub(crate) fn extract_note_links(raw: &str) -> Vec<ExtractedNoteLink> {
             HashMap::new()
         };
         let mut unclosed_backticks = HashSet::new();
+        let mut no_double_close = false;
+        let mut next_double_close: Option<usize> = None;
 
         let mut i = 0usize;
         while i < bytes.len() {
@@ -690,20 +690,38 @@ pub(crate) fn extract_note_links(raw: &str) -> Vec<ExtractedNoteLink> {
                 }
                 b'[' if i + 1 < bytes.len() && bytes[i + 1] == b'[' => {
                     let content_start = i + 2;
-                    if let Some(rel_end) = line[content_start..].find("]]") {
-                        let inner = &line[content_start..content_start + rel_end];
-                        if !inner.contains('[') {
-                            let target = inner.split('|').next().unwrap_or("").trim();
-                            if !target.is_empty()
-                                && seen.insert((NoteLinkSyntax::Wikilink, target.to_lowercase()))
-                            {
-                                out.push(ExtractedNoteLink {
-                                    syntax: NoteLinkSyntax::Wikilink,
-                                    target: target.to_owned(),
-                                });
+                    if !no_double_close {
+                        let close_pos = match next_double_close {
+                            Some(pos) if pos >= content_start => Some(pos),
+                            _ => match line[content_start..].find("]]") {
+                                Some(rel_end) => {
+                                    let abs = content_start + rel_end;
+                                    next_double_close = Some(abs);
+                                    Some(abs)
+                                }
+                                None => {
+                                    no_double_close = true;
+                                    next_double_close = None;
+                                    None
+                                }
+                            },
+                        };
+                        if let Some(close_pos) = close_pos {
+                            let inner = &line[content_start..close_pos];
+                            if !inner.contains('[') {
+                                let target = inner.split('|').next().unwrap_or("").trim();
+                                if !target.is_empty()
+                                    && seen
+                                        .insert((NoteLinkSyntax::Wikilink, target.to_lowercase()))
+                                {
+                                    out.push(ExtractedNoteLink {
+                                        syntax: NoteLinkSyntax::Wikilink,
+                                        target: target.to_owned(),
+                                    });
+                                }
+                                i = close_pos + 2;
+                                continue;
                             }
-                            i = content_start + rel_end + 2;
-                            continue;
                         }
                     }
                     i += 1;
@@ -813,5 +831,29 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn unclosed_and_nested_double_brackets_scan_in_linear_time() {
+        let unclosed = "[[".repeat(40_000);
+        assert!(extract_note_links(&unclosed).is_empty());
+
+        let nested_with_valid = format!(
+            "{}valid]] and [Note](note://projects/ok)",
+            "[[".repeat(40_000)
+        );
+        assert_eq!(
+            extract_note_links(&nested_with_valid),
+            vec![
+                ExtractedNoteLink {
+                    syntax: NoteLinkSyntax::Wikilink,
+                    target: "valid".into(),
+                },
+                ExtractedNoteLink {
+                    syntax: NoteLinkSyntax::NoteUri,
+                    target: "projects/ok".into(),
+                },
+            ]
+        );
     }
 }

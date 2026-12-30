@@ -69,6 +69,7 @@ export interface NoteLinkCandidate {
   readonly title: string;
   readonly subtitle: string;
   readonly links?: readonly string[];
+  readonly linkRefs?: readonly ExtractedNoteLink[];
   readonly personalId?: string;
   readonly workspaceLabel?: string;
 }
@@ -166,10 +167,10 @@ export function normalizeNoteUriTarget(raw: string): string | null {
 function stripFrontmatterBody(markdown: string): string {
   const text = markdown.startsWith('\uFEFF') ? markdown.slice(1) : markdown;
   const lines = text.split(/\r?\n/);
-  if (lines.length === 0 || lines[0]?.trim() !== '---') return text;
+  if (lines.length < 2 || lines[0] !== '---') return text;
   for (let i = 1; i < lines.length; i++) {
-    const t = lines[i]?.trim();
-    if (t === '---' || t === '...') {
+    const line = lines[i];
+    if (line === '---' || line === '...') {
       return lines.slice(i + 1).join('\n');
     }
   }
@@ -320,6 +321,8 @@ export function extractNoteLinks(markdown: string): ExtractedNoteLink[] {
     const hasNote = line.toLowerCase().includes('note://');
     const bracketMatches = hasNote ? matchLineBrackets(line) : null;
     const unclosedBackticks = new Set<number>();
+    let noDoubleClose = false;
+    let nextDoubleClose = -1;
 
     let i = 0;
     while (i < line.length) {
@@ -333,21 +336,26 @@ export function extractNoteLinks(markdown: string): ExtractedNoteLink[] {
         if (after >= 0) i = after;
       } else if (ch === '[' && line[i + 1] === '[') {
         const contentStart = i + 2;
-        const closeIdx = line.indexOf(']]', contentStart);
-        if (closeIdx >= 0) {
-          const inner = line.slice(contentStart, closeIdx);
-          if (!inner.includes('[')) {
-            const pipeIdx = inner.indexOf('|');
-            const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
-            if (target.length > 0) {
-              const dedupKey = `wikilink:${target.toLowerCase()}`;
-              if (!seen.has(dedupKey)) {
-                seen.add(dedupKey);
-                out.push({ syntax: 'wikilink', target });
+        if (!noDoubleClose) {
+          if (nextDoubleClose < contentStart) {
+            nextDoubleClose = line.indexOf(']]', contentStart);
+            if (nextDoubleClose < 0) noDoubleClose = true;
+          }
+          if (nextDoubleClose >= contentStart) {
+            const inner = line.slice(contentStart, nextDoubleClose);
+            if (!inner.includes('[')) {
+              const pipeIdx = inner.indexOf('|');
+              const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+              if (target.length > 0) {
+                const dedupKey = `wikilink:${target.toLowerCase()}`;
+                if (!seen.has(dedupKey)) {
+                  seen.add(dedupKey);
+                  out.push({ syntax: 'wikilink', target });
+                }
               }
+              i = nextDoubleClose + 2;
+              continue;
             }
-            i = closeIdx + 2;
-            continue;
           }
         }
         i++;
@@ -379,10 +387,10 @@ export function extractNoteLinks(markdown: string): ExtractedNoteLink[] {
   return out;
 }
 
-export function extractAllNoteLinks(markdown: string): string[] {
+export function dedupLinkTargets(links: readonly ExtractedNoteLink[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const link of extractNoteLinks(markdown)) {
+  for (const link of links) {
     const key = link.target.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
@@ -390,6 +398,10 @@ export function extractAllNoteLinks(markdown: string): string[] {
     }
   }
   return out;
+}
+
+export function extractAllNoteLinks(markdown: string): string[] {
+  return dedupLinkTargets(extractNoteLinks(markdown));
 }
 
 function isExternalHref(href: string): boolean {
@@ -441,6 +453,8 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
             label: text.trim() || href,
           });
         } else {
+          let noDoubleClose = false;
+          let nextDoubleClose = -1;
           let i = 0;
           while (i < text.length) {
             if (text[i] === '\\') {
@@ -448,26 +462,32 @@ export function scanDocLinks(doc: NoteLinkDocNode | null | undefined): ScannedDo
               continue;
             }
             if (text[i] === '[' && text[i + 1] === '[') {
-              const closeIdx = text.indexOf(']]', i + 2);
-              if (closeIdx >= 0) {
-                const inner = text.slice(i + 2, closeIdx);
-                if (!inner.includes('[')) {
-                  const pipeIdx = inner.indexOf('|');
-                  const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
-                  const alias = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : '';
-                  if (target.length > 0) {
-                    noteLinks.push({
-                      kind: 'wikilink',
-                      syntax: 'wikilink',
-                      from: pos + i,
-                      to: pos + closeIdx + 2,
-                      target,
-                      label: alias || target,
-                      raw: text.slice(i, closeIdx + 2),
-                    });
+              const contentStart = i + 2;
+              if (!noDoubleClose) {
+                if (nextDoubleClose < contentStart) {
+                  nextDoubleClose = text.indexOf(']]', contentStart);
+                  if (nextDoubleClose < 0) noDoubleClose = true;
+                }
+                if (nextDoubleClose >= contentStart) {
+                  const inner = text.slice(contentStart, nextDoubleClose);
+                  if (!inner.includes('[')) {
+                    const pipeIdx = inner.indexOf('|');
+                    const target = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+                    const alias = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : '';
+                    if (target.length > 0) {
+                      noteLinks.push({
+                        kind: 'wikilink',
+                        syntax: 'wikilink',
+                        from: pos + i,
+                        to: pos + nextDoubleClose + 2,
+                        target,
+                        label: alias || target,
+                        raw: text.slice(i, nextDoubleClose + 2),
+                      });
+                    }
+                    i = nextDoubleClose + 2;
+                    continue;
                   }
-                  i = closeIdx + 2;
-                  continue;
                 }
               }
             }
@@ -712,12 +732,16 @@ export function computeCollectionBacklinks<T extends NoteLinkCandidate>(
   const out: T[] = [];
   for (const item of items) {
     if (isSameBacklinkDoc(item, current)) continue;
-    const links = item.links ?? [];
-    if (links.length === 0) continue;
-    const matchesCurrent = links.some((link) => {
-      const resolution = resolveNoteLink(link, items, 'auto');
-      return resolution.kind === 'resolved' && isSameBacklinkDoc(resolution.item, current);
-    });
+    const matchesCurrent =
+      item.linkRefs !== undefined
+        ? item.linkRefs.some((ref) => {
+            const resolution = resolveNoteLink(ref.target, items, ref.syntax);
+            return resolution.kind === 'resolved' && isSameBacklinkDoc(resolution.item, current);
+          })
+        : (item.links ?? []).some((link) => {
+            const resolution = resolveNoteLink(link, items, 'auto');
+            return resolution.kind === 'resolved' && isSameBacklinkDoc(resolution.item, current);
+          });
     if (matchesCurrent) out.push(item);
   }
   return out;
@@ -776,7 +800,7 @@ export function buildWikiSuggestionInsertText(
 const VALID_NOTE_SEGMENT_RE = /^[^\\/:*?"<>|\x00-\x1f]+$/;
 
 function isValidHostNoteId(id: string): boolean {
-  if (!id || id.length > 512 || id.startsWith('/') || id.endsWith('/')) return false;
+  if (!id || utf8ByteLength(id) > 512 || id.startsWith('/') || id.endsWith('/')) return false;
   const segments = id.split('/');
   if (segments.length === 0 || segments.length > 8) return false;
   if (segments.length > 1 && segments[0]!.toLowerCase() === 'assets') return false;
