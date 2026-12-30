@@ -1661,6 +1661,9 @@ async fn remote_answer_page_includes_current_run_but_publishes_in_admission_orde
             })
         }
         fn committed(_: ()) {}
+        fn isolated_rejection(error: &StoreError) -> bool {
+            maka_agent_state::cross_root::is_rejection(error)
+        }
     }
     let temp = tempfile::tempdir().unwrap();
     let (root, store) = open_store(temp.path()).await;
