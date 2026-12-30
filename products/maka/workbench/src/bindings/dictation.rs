@@ -28,13 +28,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
     local_asr::{
-        LocalWhisperEngine, WhisperAssetPaths, inspect_local_asr_readiness,
-        is_onnx_whisper_model_id, resolve_whisper_asset_paths_for_model,
+        LocalAsrBackendKind, LocalAsrRegistry, LocalWhisperEngine, WhisperAssetPaths,
+        inspect_local_asr_readiness, resolve_whisper_asset_paths_for_model,
         resolve_whisper_asset_paths_for_model_checked, whisper_model_display_label,
     },
     pipeline::StreamingPipelineConfig,
+    qwen3_asr::{
+        Qwen3AsrAssetPaths, Qwen3AsrEngine, resolve_qwen3_asset_paths,
+        resolve_qwen3_asset_paths_checked,
+    },
     silero_vad::VadSelectionPolicy,
-    streaming::{AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceSessionConfig},
+    streaming::{
+        AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceEngine, VoiceEngineCapabilities,
+        VoiceSession, VoiceSessionConfig,
+    },
     vad::VadConfig,
 };
 use maka_settings_native::dictation::{
@@ -202,18 +209,27 @@ impl FileStamp {
 
 #[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LocalEngineFingerprint {
-    model_id: String,
-    encoder: FileStamp,
-    decoder: FileStamp,
-    tokens: FileStamp,
-    ort_dylib: FileStamp,
+enum LocalEngineFingerprint {
+    Whisper {
+        model_id: String,
+        encoder: FileStamp,
+        decoder: FileStamp,
+        tokens: FileStamp,
+        ort_dylib: FileStamp,
+    },
+    Qwen3 {
+        model_id: String,
+        config: FileStamp,
+        vocab: FileStamp,
+        merges: FileStamp,
+        q8_gguf: FileStamp,
+    },
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 impl LocalEngineFingerprint {
-    fn of(model_id: &str, paths: &WhisperAssetPaths) -> Result<Self, String> {
-        Ok(Self {
+    fn of_whisper(model_id: &str, paths: &WhisperAssetPaths) -> Result<Self, String> {
+        Ok(Self::Whisper {
             model_id: model_id.to_owned(),
             encoder: FileStamp::of(&paths.encoder_path)?,
             decoder: FileStamp::of(&paths.decoder_path)?,
@@ -221,24 +237,101 @@ impl LocalEngineFingerprint {
             ort_dylib: FileStamp::of(&paths.ort_dylib_path)?,
         })
     }
+
+    fn of_qwen3(model_id: &str, paths: &Qwen3AsrAssetPaths) -> Result<Self, String> {
+        Ok(Self::Qwen3 {
+            model_id: model_id.to_owned(),
+            config: FileStamp::of(&paths.config_path)?,
+            vocab: FileStamp::of(&paths.vocab_path)?,
+            merges: FileStamp::of(&paths.merges_path)?,
+            q8_gguf: FileStamp::of(&paths.q8_gguf_path)?,
+        })
+    }
+
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Whisper { model_id, .. } | Self::Qwen3 { model_id, .. } => model_id.as_str(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone)]
+enum CachedVoiceEngine {
+    OnnxWhisper(LocalWhisperEngine),
+    CandleQwen3(Qwen3AsrEngine),
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl CachedVoiceEngine {
+    fn is_healthy(&self) -> bool {
+        match self {
+            Self::OnnxWhisper(_) => true,
+            Self::CandleQwen3(engine) => engine.is_healthy(),
+        }
+    }
+
+    fn retire_on_evict(&self) {
+        if let Self::CandleQwen3(engine) = self {
+            engine.shutdown();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl VoiceEngine for CachedVoiceEngine {
+    fn engine_id(&self) -> &str {
+        match self {
+            Self::OnnxWhisper(engine) => engine.engine_id(),
+            Self::CandleQwen3(engine) => engine.engine_id(),
+        }
+    }
+
+    fn capabilities(&self) -> VoiceEngineCapabilities {
+        match self {
+            Self::OnnxWhisper(engine) => engine.capabilities(),
+            Self::CandleQwen3(engine) => engine.capabilities(),
+        }
+    }
+
+    fn start_session(
+        &self,
+        config: VoiceSessionConfig,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Box<dyn VoiceSession>, VoiceError>> + Send + '_,
+        >,
+    > {
+        match self {
+            Self::OnnxWhisper(engine) => engine.start_session(config),
+            Self::CandleQwen3(engine) => engine.start_session(config),
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 struct CachedLocalEngine {
     fingerprint: LocalEngineFingerprint,
-    engine: LocalWhisperEngine,
+    engine: CachedVoiceEngine,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 fn evict_cache_if_not(cache: &Mutex<Option<CachedLocalEngine>>, keep_model_id: Option<&str>) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard
-        .as_ref()
-        .is_some_and(|cached| keep_model_id != Some(cached.fingerprint.model_id.as_str()))
-    {
-        *guard = None;
+    let evicted = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cached| keep_model_id != Some(cached.fingerprint.model_id()))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = evicted {
+        entry.engine.retire_on_evict();
     }
 }
 
@@ -280,23 +373,30 @@ fn parse_local_native_request(
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn resolve_cached_local_engine_with_verifier<V>(
+fn resolve_cached_local_engine_with_verifiers<VW, VQ>(
     manager: VoiceAssetManager,
     model_id: &str,
     cache: &Mutex<Option<CachedLocalEngine>>,
-    mut verify_paths: V,
-) -> Result<(VoiceAssetManager, LocalWhisperEngine), String>
+    mut verify_whisper: VW,
+    mut verify_qwen3: VQ,
+) -> Result<(VoiceAssetManager, CachedVoiceEngine), String>
 where
-    V: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
+    VW: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
+    VQ: FnMut(&VoiceAssetManager) -> Result<Qwen3AsrAssetPaths, String>,
 {
-    if !is_onnx_whisper_model_id(model_id) {
+    let registry = LocalAsrRegistry::builtin();
+    let Some(descriptor) = registry.get(model_id) else {
         return Err(format!("Unsupported local voice model '{model_id}'"));
-    }
+    };
+    let backend = descriptor.backend;
+    let model_label = match backend {
+        LocalAsrBackendKind::CandleQwen3 => "Qwen3-ASR 0.6B",
+        LocalAsrBackendKind::OnnxWhisper => whisper_model_display_label(model_id),
+    };
 
     let readiness = inspect_local_asr_readiness(Some(&manager), Some(model_id), false);
     if !readiness.ready {
         evict_cache_if_not(cache, None);
-        let model_label = whisper_model_display_label(model_id);
         let message = match readiness.blocked_reason.as_deref() {
             Some("local_assets_not_installed") => format!(
                 "Local voice model is not installed. Download {model_label} in Dictation settings."
@@ -315,59 +415,132 @@ where
         return Err(message);
     }
 
-    // Fast path: stat-only metadata check (0 Whisper weight SHA-256 reads) against the resident cache.
-    let fast_paths = resolve_whisper_asset_paths_for_model_checked(&manager, model_id, false)
-        .map_err(|err| err.to_string())?;
-    let fast_fingerprint = LocalEngineFingerprint::of(model_id, &fast_paths)?;
-    {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.fingerprint == fast_fingerprint
-        {
-            return Ok((manager, cached.engine.clone()));
+    match backend {
+        LocalAsrBackendKind::OnnxWhisper => {
+            // Fast path: stat-only metadata check (0 Whisper weight SHA-256 reads) against the resident cache.
+            let fast_paths =
+                resolve_whisper_asset_paths_for_model_checked(&manager, model_id, false)
+                    .map_err(|err| err.to_string())?;
+            let fast_fingerprint = LocalEngineFingerprint::of_whisper(model_id, &fast_paths)?;
+            {
+                let guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(cached) = guard.as_ref()
+                    && cached.fingerprint == fast_fingerprint
+                    && cached.engine.is_healthy()
+                {
+                    return Ok((manager, cached.engine.clone()));
+                }
+            }
+
+            // Cold load or file change: run full SHA-256 verification exactly once (outside the lock)
+            // and hand the verified paths directly to the worker so it never re-hashes on first decode.
+            let verified_paths = match verify_whisper(&manager, model_id) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    evict_cache_if_not(cache, None);
+                    return Err(err);
+                }
+            };
+            let verified_fingerprint =
+                LocalEngineFingerprint::of_whisper(model_id, &verified_paths)?;
+
+            let engine = CachedVoiceEngine::OnnxWhisper(LocalWhisperEngine::from_verified_paths(
+                model_id.to_owned(),
+                verified_paths,
+            ));
+            let replaced = {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.replace(CachedLocalEngine {
+                    fingerprint: verified_fingerprint,
+                    engine: engine.clone(),
+                })
+            };
+            if let Some(old) = replaced {
+                old.engine.retire_on_evict();
+            }
+            Ok((manager, engine))
+        }
+        LocalAsrBackendKind::CandleQwen3 => {
+            // Fast path: stat-only metadata check (0 GGUF/tokenizer SHA-256 reads) against resident cache.
+            let fast_paths = resolve_qwen3_asset_paths_checked(&manager, false)
+                .map_err(|err| err.to_string())?;
+            let fast_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &fast_paths)?;
+            {
+                let guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(cached) = guard.as_ref()
+                    && cached.fingerprint == fast_fingerprint
+                    && cached.engine.is_healthy()
+                {
+                    return Ok((manager, cached.engine.clone()));
+                }
+            }
+
+            // Cold load or file change: verify SHA-256 digests once outside the cache lock.
+            let verified_paths = match verify_qwen3(&manager) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    evict_cache_if_not(cache, None);
+                    return Err(err);
+                }
+            };
+            let verified_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &verified_paths)?;
+
+            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::from_paths(verified_paths));
+            let replaced = {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.replace(CachedLocalEngine {
+                    fingerprint: verified_fingerprint,
+                    engine: engine.clone(),
+                })
+            };
+            if let Some(old) = replaced {
+                old.engine.retire_on_evict();
+            }
+            Ok((manager, engine))
         }
     }
+}
 
-    // Cold load or file change: run full SHA-256 verification exactly once (outside the lock)
-    // and hand the verified paths directly to the worker so it never re-hashes on first decode.
-    let verified_paths = match verify_paths(&manager, model_id) {
-        Ok(paths) => paths,
-        Err(err) => {
-            evict_cache_if_not(cache, None);
-            return Err(err);
-        }
-    };
-    let verified_fingerprint = LocalEngineFingerprint::of(model_id, &verified_paths)?;
-
-    let engine = LocalWhisperEngine::from_verified_paths(model_id.to_owned(), verified_paths);
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(CachedLocalEngine {
-        fingerprint: verified_fingerprint,
-        engine: engine.clone(),
-    });
-    Ok((manager, engine))
+#[cfg(test)]
+fn resolve_cached_local_engine_with_verifier<V>(
+    manager: VoiceAssetManager,
+    model_id: &str,
+    cache: &Mutex<Option<CachedLocalEngine>>,
+    verify_paths: V,
+) -> Result<(VoiceAssetManager, CachedVoiceEngine), String>
+where
+    V: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
+{
+    resolve_cached_local_engine_with_verifiers(manager, model_id, cache, verify_paths, |mgr| {
+        resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+    })
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 async fn resolve_cached_local_engine(
     model_id: String,
-) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
-    if !is_onnx_whisper_model_id(&model_id) {
+) -> Result<(VoiceAssetManager, CachedVoiceEngine), String> {
+    if LocalAsrRegistry::builtin().get(&model_id).is_none() {
         return Err(format!("Unsupported local voice model '{model_id}'"));
     }
     tokio::task::spawn_blocking(move || {
         let root_dir = default_voice_assets_dir()
             .ok_or_else(|| "Unable to determine local voice assets directory".to_owned())?;
         let manager = VoiceAssetManager::for_local_reads(root_dir);
-        resolve_cached_local_engine_with_verifier(
+        resolve_cached_local_engine_with_verifiers(
             manager,
             &model_id,
             local_engine_cache(),
             |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
+            |mgr| resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string()),
         )
     })
     .await
@@ -504,6 +677,7 @@ fn vad_backend_label(backend: VadBackendKind) -> &'static str {
 fn voice_tier_label(tier: VoiceBackendTier) -> &'static str {
     match tier {
         VoiceBackendTier::FastCpu => "fast_cpu",
+        VoiceBackendTier::QualityCpu => "quality_cpu",
         VoiceBackendTier::QualityGpu => "quality_gpu",
         VoiceBackendTier::Remote => "remote",
     }
@@ -2157,22 +2331,24 @@ mod tests {
             FileStamp::of(&p).unwrap()
         };
         let make_entry = |model_id: &str| CachedLocalEngine {
-            fingerprint: LocalEngineFingerprint {
+            fingerprint: LocalEngineFingerprint::Whisper {
                 model_id: model_id.into(),
                 encoder: make_stamp("enc"),
                 decoder: make_stamp("dec"),
                 tokens: make_stamp("tok"),
                 ort_dylib: make_stamp("ort"),
             },
-            engine: LocalWhisperEngine::with_worker(LocalAsrWorker::spawn_with_loader(|| {
-                Ok(WhisperTranscriber::with_backend(
-                    ScriptedBackend {
-                        config: WhisperModelConfig::default(),
-                        tokens: VecDeque::from(vec![WHISPER_DEFAULT_EOT]),
-                    },
-                    test_token_table(),
-                ))
-            })),
+            engine: CachedVoiceEngine::OnnxWhisper(LocalWhisperEngine::with_worker(
+                LocalAsrWorker::spawn_with_loader(|| {
+                    Ok(WhisperTranscriber::with_backend(
+                        ScriptedBackend {
+                            config: WhisperModelConfig::default(),
+                            tokens: VecDeque::from(vec![WHISPER_DEFAULT_EOT]),
+                        },
+                        test_token_table(),
+                    ))
+                }),
+            )),
         };
 
         let cache = Mutex::new(Some(make_entry(WHISPER_SMALL_INT8_MODEL_ID)));
@@ -2198,5 +2374,370 @@ mod tests {
             cache.lock().unwrap().is_none(),
             "switching to cloud dictation must evict cached whisper engine"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_cached_local_engine_supports_qwen3_with_filestamp_cache_and_eviction() {
+        use maka_settings_native::dictation::assets::{
+            AssetError, AssetSource, QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+            QWEN3_ASR_0_6B_MERGES_ASSET_ID, QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+            QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH, QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            QWEN3_ASR_0_6B_VOCAB_ASSET_ID, QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID, StagingWriter,
+            VoiceAssetCatalog, VoiceAssetKind, VoiceAssetSpec,
+        };
+
+        struct NoopSource;
+        impl AssetSource for NoopSource {
+            fn fetch<'a>(
+                &'a self,
+                _spec: &'a VoiceAssetSpec,
+                _writer: StagingWriter,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<StagingWriter, AssetError>> + Send + 'a,
+                >,
+            > {
+                Box::pin(async { Err(AssetError::DownloadFailed("offline test".into())) })
+            }
+        }
+
+        fn build_minimal_qwen3_gguf(source_sha: &str, fill_byte: u8) -> Vec<u8> {
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+            buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+            buf.extend_from_slice(&3u64.to_le_bytes()); // kv_count = 3
+            for (k, v) in [
+                ("general.architecture", "qwen3_asr"),
+                ("qwen3_asr.quant_preset", "q8_0"),
+                ("qwen3_asr.source_sha256", source_sha),
+            ] {
+                push_str(&mut buf, k);
+                buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF string type
+                push_str(&mut buf, v);
+            }
+            // Tensor info: thinker.model.embed_tokens.weight [1, 32] Q8_0 (type=8, 34 bytes)
+            push_str(&mut buf, "thinker.model.embed_tokens.weight");
+            buf.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+            buf.extend_from_slice(&1u64.to_le_bytes()); // dim0 = 1
+            buf.extend_from_slice(&32u64.to_le_bytes()); // dim1 = 32
+            buf.extend_from_slice(&8u32.to_le_bytes()); // GGML_TYPE_Q8_0
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+            // Pad to 32-byte alignment, then append 34-byte Q8_0 block.
+            let rem = buf.len() % 32;
+            if rem != 0 {
+                buf.resize(buf.len() + (32 - rem), 0u8);
+            }
+            buf.resize(buf.len() + 34, fill_byte);
+            buf
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let write_file = |rel: &str, bytes: &[u8]| {
+            let p = root.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        };
+
+        // Fixed known payloads + exact SHA-256 digests:
+        // b"{}" -> 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+        // b"\n" -> 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
+        let empty_json = b"{}";
+        let empty_json_sha = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let newline = b"\n";
+        let newline_sha = "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b";
+        let weights_source_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let make_spec = |id: &str, rel: &str, bytes_len: u64, sha: &str| VoiceAssetSpec {
+            id: id.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: id.into(),
+            version: "qwen3-test".into(),
+            license: "Apache-2.0".into(),
+            relative_path: rel.into(),
+            download_url: format!("https://example.com/{rel}"),
+            sha256: sha.into(),
+            expected_bytes: bytes_len,
+            platform: None,
+            archive_extract: None,
+        };
+
+        let mut catalog = VoiceAssetCatalog::new();
+        catalog
+            .register(make_spec(
+                QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+                "asr/qwen3-asr-0.6b/config.json",
+                empty_json.len() as u64,
+                empty_json_sha,
+            ))
+            .unwrap();
+        catalog
+            .register(make_spec(
+                QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
+                "asr/qwen3-asr-0.6b/vocab.json",
+                empty_json.len() as u64,
+                empty_json_sha,
+            ))
+            .unwrap();
+        catalog
+            .register(make_spec(
+                QWEN3_ASR_0_6B_MERGES_ASSET_ID,
+                "asr/qwen3-asr-0.6b/merges.txt",
+                newline.len() as u64,
+                newline_sha,
+            ))
+            .unwrap();
+        catalog
+            .register(make_spec(
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                "asr/qwen3-asr-0.6b/model.safetensors",
+                128,
+                weights_source_sha,
+            ))
+            .unwrap();
+
+        let make_manager = || {
+            VoiceAssetManager::new(
+                root.path().to_path_buf(),
+                catalog.clone(),
+                Arc::new(NoopSource),
+            )
+        };
+        let cache = Mutex::new(None);
+        let qwen_verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let qwen_verifier = |calls: &Arc<std::sync::atomic::AtomicUsize>| {
+            let calls = Arc::clone(calls);
+            move |mgr: &VoiceAssetManager| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+            }
+        };
+
+        // 0. Uninstalled Qwen3 returns an actionable install error.
+        let missing_err = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            qwen_verifier(&qwen_verify_calls),
+        )
+        .err()
+        .expect("uninstalled Qwen3 must fail fast");
+        assert!(missing_err.contains("Qwen3-ASR 0.6B"));
+        assert_eq!(qwen_verify_calls.load(Ordering::SeqCst), 0);
+
+        // Install all 4 Qwen3 files + valid .sha256 sidecar.
+        write_file("asr/qwen3-asr-0.6b/config.json", empty_json);
+        write_file("asr/qwen3-asr-0.6b/vocab.json", empty_json);
+        write_file("asr/qwen3-asr-0.6b/merges.txt", newline);
+        let gguf_v1 = build_minimal_qwen3_gguf(weights_source_sha, 0x11);
+        write_file(QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH, &gguf_v1);
+        // Compute exact GGUF SHA-256 via manager.verify() and write matching sidecar.
+        let gguf_sha_v1 = make_manager()
+            .verify(QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID)
+            .unwrap()
+            .sha256;
+        write_file(
+            QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
+            format!("{gguf_sha_v1}\n").as_bytes(),
+        );
+
+        // 1. Cold start resolves Qwen3 engine and verifies SHA-256 once.
+        let (_, eng1) = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            qwen_verifier(&qwen_verify_calls),
+        )
+        .expect("cold Qwen3 resolve succeeds");
+        assert_eq!(qwen_verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(eng1.engine_id(), QWEN3_ASR_0_6B_Q8_MODEL_ID);
+        assert!(matches!(eng1, CachedVoiceEngine::CandleQwen3(_)));
+
+        // 2. Hot mic-press hit reuses cached Qwen3 engine with 0 re-hashes.
+        let (_, eng2) = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            qwen_verifier(&qwen_verify_calls),
+        )
+        .expect("hot Qwen3 resolve succeeds");
+        assert_eq!(qwen_verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(eng2.engine_id(), QWEN3_ASR_0_6B_Q8_MODEL_ID);
+
+        let advance_mtime = |path: &Path, secs: u64| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // 3. Atomic GGUF replacement triggers exactly 1 fresh SHA-256 verification and retires old worker.
+        let gguf_full = root.path().join(QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        let tmp_gguf = root
+            .path()
+            .join("asr/qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf.new");
+        std::fs::write(&tmp_gguf, &gguf_v1).unwrap();
+        advance_mtime(&tmp_gguf, 2);
+        std::fs::rename(&tmp_gguf, &gguf_full).unwrap();
+
+        let _ = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            qwen_verifier(&qwen_verify_calls),
+        )
+        .expect("replaced valid GGUF re-verifies cleanly");
+        assert_eq!(qwen_verify_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !eng1.is_healthy(),
+            "old cached Qwen3 worker must be shut down on replacement"
+        );
+
+        // 4. Same-length tampered GGUF (sidecar mismatch) fails closed and evicts cache.
+        let gguf_corrupt = build_minimal_qwen3_gguf(weights_source_sha, 0xFF);
+        assert_eq!(gguf_corrupt.len(), gguf_v1.len());
+        std::fs::write(&tmp_gguf, &gguf_corrupt).unwrap();
+        advance_mtime(&tmp_gguf, 4);
+        std::fs::rename(&tmp_gguf, &gguf_full).unwrap();
+
+        let corrupt_err = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_0_6B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            qwen_verifier(&qwen_verify_calls),
+        )
+        .err()
+        .expect("tampered GGUF must fail integrity verification");
+        assert!(corrupt_err.contains("integrity"));
+        assert_eq!(qwen_verify_calls.load(Ordering::SeqCst), 3);
+        assert!(cache.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn qwen3_desktop_streaming_entry_emits_quality_cpu_and_quality_gpu_tiers_end_to_end() {
+        use maka_settings_native::dictation::qwen3_asr::{
+            Qwen3AsrWorker, Qwen3DeviceMode, Qwen3InferenceBackend,
+        };
+
+        struct ScriptedQwen3DesktopBackend;
+        impl Qwen3InferenceBackend for ScriptedQwen3DesktopBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(Some("跨平台".into()))
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(Some("跨平台语音".into()))
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("跨平台语音输入".into())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("跨平台语音输入".into())
+            }
+        }
+
+        for (device_mode, expected_tier) in [
+            (Qwen3DeviceMode::Cpu, "quality_cpu"),
+            (Qwen3DeviceMode::Metal, "quality_gpu"),
+        ] {
+            let worker =
+                Qwen3AsrWorker::spawn_with_loader(move |_cancel| Ok(ScriptedQwen3DesktopBackend));
+            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::with_worker_and_device(
+                worker,
+                device_mode,
+            ));
+
+            let (coordinator, events) = StreamingVoiceCoordinator::start_with_engine(
+                &engine,
+                StreamingPipelineConfig {
+                    session: VoiceSessionConfig {
+                        language_hint: Some("zh".into()),
+                        vad: Some(VadConfig::default()),
+                        ..VoiceSessionConfig::default()
+                    },
+                    vad_policy: VadSelectionPolicy::ForceEnergy,
+                    ..StreamingPipelineConfig::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            let cancelled = CancellationToken::new();
+            let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>(16);
+            let pump = tokio::spawn(run_pcm_pump(
+                pcm_rx,
+                coordinator,
+                cancelled,
+                Arc::new(AtomicBool::new(false)),
+            ));
+
+            pcm_tx.send(vec![3000i16; 4096]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            pcm_tx.send(vec![3000i16; 2048]).await.unwrap();
+            drop(pcm_tx);
+
+            let mut outcome = pump.await.unwrap();
+            assert!(outcome.fatal_error.is_none());
+            assert_eq!(outcome.pushed_samples, 6144);
+
+            let final_ev = outcome.coordinator.finish().await.unwrap();
+            assert_eq!(
+                final_ev,
+                TranscriptEvent::Final {
+                    text: "跨平台语音输入".into(),
+                    refined: false,
+                }
+            );
+
+            let collected: Vec<serde_json::Value> = events
+                .collect_all()
+                .await
+                .into_iter()
+                .map(serialize_stream_event)
+                .collect();
+            assert!(
+                collected.iter().any(|ev| {
+                    ev["type"] == "session_started"
+                        && ev["engineId"] == "qwen3-asr-0.6b-q8"
+                        && ev["tier"] == expected_tier
+                }),
+                "expected session_started with tier={expected_tier}, got {collected:?}"
+            );
+            assert!(collected.iter().any(|ev| ev["type"] == "partial"));
+            assert!(
+                collected
+                    .iter()
+                    .any(|ev| ev["type"] == "final" && ev["text"] == "跨平台语音输入")
+            );
+        }
     }
 }

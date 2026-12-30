@@ -8,7 +8,9 @@
       "nsh": ["./.nsh/types/nsh/index.d.ts"],
       "nsh/*": ["./.nsh/types/nsh/*.d.ts"],
       "*": ["./.nsh/types/*.d.ts"],
-      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"]
+      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"],
+      "@maka-agent/ui": ["../../../packages/maka-ui/src/index.ts"],
+      "@maka-agent/ui/tokens": ["../../../packages/maka-ui/src/tokens/index.ts"]
     }
   },
   "include": [

@@ -88,7 +88,8 @@
     "failed_turn_note_with_reason": "[Host] このターンは失敗し、ここで終了しました：{reason}",
     "delegated_task_needs_attention": "委任したタスク（messageId: {message_id}）は対応が必要で、まだ完了していません。現在の権限の範囲内で {instruction} を確認して対処し、人手での操作が必要な場合はユーザーに依頼してください。タスクを再委任しないでください。完了時には別途通知されます。",
     "delegated_task_ended": "委任したタスク（messageId: {message_id}）がステータス {status} で終了しました。完全な文脈やツール出力が必要な場合は {read_uri} または {session_read} を呼び出してください。{inline_result}",
-    "operation_result_unknown": "操作結果が不明です。現在の状態を確認してから続行してください。"
+    "operation_result_unknown": "操作結果が不明です。現在の状態を確認してから続行してください。",
+    "required_tool_fallback_cue": "直前の応答はツール呼び出しを伴わないプレーンテキストだったため、ユーザーには表示されません。送信するメッセージがある場合はこの会話に適した送信ツール（SendUser や SessionSend など）を使用し、なければ sleep を呼び出してターンを終了してください。"
   },
   "baka": {
     "list_separator": "、",

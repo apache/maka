@@ -105937,6 +105937,16 @@ export const contracts: {
               localAsr: {
                 $ref: '#/$defs/SettingsDictationLocalNativeStatus',
               },
+              qwen3Acceleration: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsQwen3Acceleration',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               assets: {
                 type: 'array',
                 items: {
@@ -106019,6 +106029,10 @@ export const contracts: {
                   'blockedReason',
                   'detail',
                 ],
+              },
+              SettingsQwen3Acceleration: {
+                type: 'string',
+                enum: ['metal', 'cpu'],
               },
               SettingsVoiceAssetItemSummary: {
                 type: 'object',

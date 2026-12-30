@@ -53,6 +53,7 @@ export const productInputs = [
   ...bundledPackages,
   'products/maka/bundle',
   'packages/plugin-sdk',
+  'packages/maka-ui',
   'patches',
   'plugins/shared',
   'scripts/plugins',

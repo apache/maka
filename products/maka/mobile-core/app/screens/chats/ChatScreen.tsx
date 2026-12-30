@@ -323,6 +323,7 @@ import {
   bakaWorkActionMenuItems,
   performBakaWorkAction,
 } from './BakaWorkSheet';
+import { NewChatSheet } from './NewChatSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
@@ -1039,8 +1040,14 @@ export function ChatScreen(
     ctrl.interactionError() !== null;
 
   const goalOpen = signal(false);
+  const workSheetOpen = signal(false);
+  const newDirectTaskOpen = signal(false);
   effect(() => {
-    if (!props.active()) goalOpen.set(false);
+    if (!props.active()) {
+      goalOpen.set(false);
+      workSheetOpen.set(false);
+      newDirectTaskOpen.set(false);
+    }
   });
   // Capture the durable tail once per excursion. Preview deltas are not messages.
   const awaySince = signal<number | null>(null);
@@ -1105,7 +1112,6 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
-  const workSheetOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -1481,6 +1487,7 @@ export function ChatScreen(
   const composerAvailable = () =>
     props.active() &&
     !pendingSheet() &&
+    !newDirectTaskOpen() &&
     !selection.active() &&
     picker() === null &&
     !attachments?.picking() &&
@@ -3694,7 +3701,8 @@ export function ChatScreen(
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
-        ...(isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId))
+        ...(isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
           ? [
               {
                 id: 'baka-work',
@@ -3878,7 +3886,10 @@ export function ChatScreen(
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-baka:')) return void restartBaka(id);
     if (id === 'baka-work') {
-      if (isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId)))
+      if (
+        isBaka() &&
+        (platform.os === 'ios' || workGroups().total > 0 || !!hostBakaWorkError(rootId))
+      )
         workSheetOpen.set(true);
       return;
     }
@@ -4236,8 +4247,8 @@ export function ChatScreen(
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed
-      headerTransparent={useLiquidGlass()}
-      headerBackgroundOnScroll={useLiquidGlass()}
+      headerTransparent={useLiquidGlass() && !props.bakaHome}
+      headerBackgroundOnScroll={useLiquidGlass() && !props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -4265,10 +4276,32 @@ export function ChatScreen(
       const items: ContextPin[] = [];
       let working = 0;
       if (pending || ctrl.forking()) return { items, working };
+      const groups = workGroups();
+      const workPin: ContextPin | undefined =
+        platform.os === 'ios' && isBaka() && groups.activeCount && groups.leadItem
+          ? {
+              id: 'baka-work',
+              title:
+                tr('Tasks') +
+                ' · ' +
+                (groups.needsYou
+                  ? tr('{count} needs you', { count: formatCount(groups.needsYou) })
+                  : tr('{count} in progress', { count: formatCount(groups.inProgress) })),
+              detail: groups.leadItem.title,
+              subtitle: hostName(),
+            }
+          : undefined;
+      if (workPin && groups.needsYou) items.push(workPin);
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
-        items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
+        items.push({
+          id: 'goal',
+          subtitle: subtitleLine(),
+          title: goalStatus(goal.status),
+          detail: goal.objective,
+        });
       }
+      if (workPin && !groups.needsYou) items.push(workPin);
       // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
       const children =
         !props.bakaHome &&
@@ -4286,6 +4319,7 @@ export function ChatScreen(
         if (waiting || working)
           items.push({
             id: 'family',
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Subagents'),
             detail: [
@@ -4298,6 +4332,7 @@ export function ChatScreen(
         for (const [index, child] of running.entries()) {
           items.push({
             id: `child:${child.id}`,
+            subtitle: subtitleLine(),
             zoomSource: familySource,
             title: tr('Running') + ' · ' + formatCount(index + 1) + '/' + formatCount(working),
             detail: child.title,
@@ -4308,6 +4343,7 @@ export function ChatScreen(
       if (sides && sides.length) {
         items.push({
           id: 'sides',
+          subtitle: subtitleLine(),
           zoomSource: sidesSource,
           title: tr('Side questions ({count})', { count: sides.length }),
           detail: sides[0].title,
@@ -4317,8 +4353,10 @@ export function ChatScreen(
     });
     const resolvedPin = computed(() => {
       const id = selectedPin();
-      if (!id?.startsWith('child:')) return id;
+      if (!id) return undefined;
       const { items } = contextPins();
+      if (!id.startsWith('child:'))
+        return id === 'baka-work' && !items.some((pin) => pin.id === id) ? undefined : id;
       if (items.some((pin) => pin.id === id)) return id;
       return items.some((pin) => pin.id === 'family') ? 'family' : undefined;
     });
@@ -4353,6 +4391,8 @@ export function ChatScreen(
       folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
+    const pinnedHome = () =>
+      platform.os === 'ios' && !!props.bakaHome && contextPins().items.length > 0;
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
@@ -5283,7 +5323,7 @@ export function ChatScreen(
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
-      !workGroups().activeCount &&
+      (platform.os === 'ios' || !workGroups().activeCount) &&
       !hasContent() &&
       !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
@@ -5304,7 +5344,11 @@ export function ChatScreen(
       if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
     });
     const showPending = () => !!pendingDirection();
-    const showTasks = () => canShowBakaTasksBar() && !showPending() && workGroups().activeCount > 0;
+    const showTasks = () =>
+      platform.os !== 'ios' &&
+      canShowBakaTasksBar() &&
+      !showPending() &&
+      workGroups().activeCount > 0;
     const pendingLabel = () =>
       tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
     const jumpToPending = () => {
@@ -5989,9 +6033,13 @@ export function ChatScreen(
           <View
             style={{
               position: 'absolute',
-              top: transcriptLayout().overlayTop,
-              left: left(),
-              right: right(),
+              top: 0,
+              left: 0,
+              right: 0,
+              paddingTop: transcriptLayout().overlayTop,
+              paddingLeft: left(),
+              paddingRight: right(),
+              backgroundColor: pinnedHome() ? token('canvas') : undefined,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
@@ -6061,12 +6109,14 @@ export function ChatScreen(
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
-                  subtitle={subtitleLine()}
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
                   onSelect={(id) => selectedPin.set(id)}
-                  onOpen={(id) => selectNavigationAction(id, contextSource(id))}
+                  onOpen={(id) => {
+                    selectedPin.set(id);
+                    selectNavigationAction(id, contextSource(id));
+                  }}
                 />
               </If>
             </View>
@@ -6840,7 +6890,28 @@ export function ChatScreen(
             onReference={(member, title) =>
               referenceTask({ id: member.sessionId, rootId: member.rootId, title })
             }
+            onNewTask={
+              platform.os === 'ios'
+                ? (mode) => {
+                    if (!props.active() || !isBaka() || !hostOnline()) return;
+                    if (mode === 'delegate') {
+                      if (composerAvailable() && !dictation.active() && !composing())
+                        inputRef?.focus();
+                    } else newDirectTaskOpen.set(true);
+                  }
+                : undefined
+            }
             onClose={() => workSheetOpen.set(false)}
+          />
+        </If>
+        <If when={newDirectTaskOpen()}>
+          <NewChatSheet
+            open={newDirectTaskOpen()}
+            directTask={{ rootId, sessionId }}
+            onClose={() => newDirectTaskOpen.set(false)}
+            onCreated={(item) =>
+              props.onFamily?.({ kind: 'member', rootId: item.rootId, id: item.session.id })
+            }
           />
         </If>
         <If when={familyOpen() && familyEnabled()}>

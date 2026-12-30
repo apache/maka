@@ -2720,6 +2720,8 @@ mod readable_context_tail_tests {
                 },
                 summary_repair_of: None,
                 compaction_recovery: None,
+                required_tool_choice: false,
+                required_tool_fallback_of: None,
                 source_capture: dummy.clone(),
                 source_digest: dummy.digest.clone(),
                 effective_source_digest: dummy.digest.clone(),

@@ -1277,7 +1277,9 @@ impl Engine {
                     Action::Prepare(preparation) => {
                         let try_attempt = matches!(
                             preparation,
-                            Preparation::Initial | Preparation::ToolContinuation { .. },
+                            Preparation::Initial
+                                | Preparation::ToolContinuation { .. }
+                                | Preparation::RequiredToolFallback { .. },
                         );
                         live.work.insert(WorkKey::Prepare);
                         let ports = ports.clone();

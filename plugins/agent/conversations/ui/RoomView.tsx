@@ -369,7 +369,16 @@ export function RoomView(props: {
         of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
         key={(viewer) => viewer}
       >
-        {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
+        {(viewer) => {
+          const current = viewer();
+          return (
+            <ImageViewer
+              images={current.gallery ? current.gallery.images : [current.image]}
+              start={current.gallery?.start}
+              close={current.close}
+            />
+          );
+        }}
       </Each>
     </HostProvider>
   );

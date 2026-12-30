@@ -1870,6 +1870,7 @@ export async function createHostSession(params: {
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
+  bakaWorkMode?: ServiceMethods['agent']['create']['input']['bakaWorkMode'];
   role?: string | null;
   homeRoom?: ServiceMethods['agent']['create']['input']['homeRoom'];
   guestAgent?: boolean;
@@ -1888,6 +1889,7 @@ export async function createHostSession(params: {
       roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
       automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
+      ...(params.bakaWorkMode && { bakaWorkMode: params.bakaWorkMode }),
       tools: null,
       title: params.title,
       labels: [],

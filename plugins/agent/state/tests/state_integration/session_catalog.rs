@@ -71,6 +71,8 @@ fn step_spec(step: StepId, surface: ContentRef, blob: ContentRef) -> RequestSpec
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
