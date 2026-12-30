@@ -34,6 +34,7 @@ pub use maka_agent_facts::model::request::RequestCompression;
 pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
+pub mod duplex;
 pub mod image_generation;
 mod network;
 pub mod reasoning;
@@ -757,7 +758,7 @@ impl ModelExecutor {
                         let network = Arc::new(network::Call {
                             transport: network,
                             authorize,
-                            events: events.clone(),
+                            events: Some(events.clone()),
                             cancellation: adapter_cancel.clone(),
                             source: source.clone(),
                         });
