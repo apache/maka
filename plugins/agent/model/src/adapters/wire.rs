@@ -62,6 +62,7 @@ pub(super) fn chat_options(
     let namespace = match kind {
         ProviderKind::OpenaiChatCompletions => "openai",
         ProviderKind::OpenaiCompatible { name } => name,
+        ProviderKind::BuiltinLocal => maka_providers::builtin_local::NAME,
         _ => return Err(ModelError::Adapter("not a Chat Completions codec".into())),
     };
     let mut prompt_options = chat::prompt_options(
@@ -197,7 +198,11 @@ impl WireEncoding {
         })?;
         let projection = if matches!(
             prompt.normalization(),
-            Some(ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. })
+            Some(
+                ProviderKind::OpenaiChatCompletions
+                    | ProviderKind::OpenaiCompatible { .. }
+                    | ProviderKind::BuiltinLocal
+            )
         ) {
             chat_source::Projection::Captured
         } else {

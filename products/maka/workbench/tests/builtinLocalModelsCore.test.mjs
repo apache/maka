@@ -99,6 +99,34 @@ test('extractBuiltinLocalModelViews maps curated models with progress and instal
 
 test('acceleration resolution, byte formatting, and dictation polish matching work cleanly', () => {
   assert.equal(resolveLocalLlmAcceleration(null), 'cpu');
+  // Must not fall back to qwen3Acceleration when localLlmAcceleration is absent.
+  assert.equal(
+    resolveLocalLlmAcceleration({
+      assetsDir: null,
+      totalDiskBytes: 0,
+      installedBytes: 0,
+      stagingBytes: 0,
+      qwen3Acceleration: 'metal',
+      ortRuntime: {
+        state: 'missing',
+        ready: false,
+        loaded: false,
+        source: 'missing',
+        managedAssetId: null,
+        detail: null,
+      },
+      localAsr: {
+        modelId: 'whisper-base-int8',
+        ready: false,
+        assetsReady: false,
+        ortReady: false,
+        blockedReason: null,
+        detail: null,
+      },
+      assets: [],
+    }),
+    'cpu',
+  );
   assert.equal(formatAccelerationLabelKey('metal'), 'Metal GPU');
   assert.equal(formatAccelerationLabelKey('cpu'), 'CPU');
   assert.equal(formatModelBytes(396_705_472), '378 MB');
@@ -137,8 +165,33 @@ test('acceleration resolution, byte formatting, and dictation polish matching wo
     true,
   );
   assert.equal(
+    isActiveBuiltinPolishModel(
+      {
+        enabled: true,
+        connectionId: 'conn-external',
+        modelId: QWEN3_0_6B_Q4KM_ASSET_ID,
+        dictionaryTerms: [],
+      },
+      null,
+      QWEN3_0_6B_Q4KM_ASSET_ID,
+    ),
+    false,
+  );
+  assert.equal(
     isBuiltinLocalConnectionEntry({
       provider: { packageId: 'maka.api', name: 'openai' },
+    }),
+    false,
+  );
+  assert.equal(
+    isBuiltinLocalConnectionEntry({
+      provider: { packageId: 'maka.api', name: BUILTIN_LOCAL_PROVIDER_NAME },
+    }),
+    false,
+  );
+  assert.equal(
+    isBuiltinLocalConnectionEntry({
+      provider: { packageId: BUILTIN_LOCAL_PROVIDER_PACKAGE_ID, name: 'other' },
     }),
     false,
   );

@@ -314,15 +314,25 @@ impl Owner {
             return fallback(&raw_text);
         };
 
-        let is_builtin_local = self
+        let is_builtin_local = match self
             .configuration
             .observe_selected_model(selection.clone())
             .await
-            .ok()
-            .flatten()
-            .is_some_and(|material| {
+        {
+            Ok(Some(material)) => {
                 material.connection.provider.package_id == maka_providers::builtin_local::ID
-            });
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(
+                    stage = "dictation_polish",
+                    cause = "model_observation_failed",
+                    %error,
+                    "Failed to inspect dictation polish model provider; using default polish timeout"
+                );
+                false
+            }
+        };
         let polish_timeout = if is_builtin_local {
             BUILTIN_LOCAL_POLISH_TIMEOUT
         } else {

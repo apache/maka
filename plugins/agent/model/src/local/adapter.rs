@@ -127,7 +127,8 @@ impl Session for LocalSession {
                 .await?;
 
             let (tx, mut rx) = mpsc::channel::<String>(32);
-            let gen_cancel = context.cancellation.clone();
+            let gen_cancel = context.cancellation.child_token();
+            let _gen_cancel_guard = gen_cancel.clone().drop_guard();
             let gen_handle = tokio::task::spawn_blocking(move || {
                 let model = Arc::clone(lease.model());
                 let result =

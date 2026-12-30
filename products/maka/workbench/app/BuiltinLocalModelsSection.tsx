@@ -135,14 +135,28 @@ export function BuiltinLocalModelsSection(props: {
       if (props.onSelectDictationPolish) {
         await props.onSelectDictationPolish(connectionId, modelId);
       } else {
-        await dictation.setPolishModel({ connectionId, modelId });
+        const modelOutcome = await dictation.setPolishModel({ connectionId, modelId });
+        if (!modelOutcome) {
+          localError.set(
+            dictation.error() || tr('Could not set built-in local model for dictation polishing.'),
+          );
+          return;
+        }
         if (!dictation.policy()?.polish?.enabled) {
-          await dictation.setPolishEnabled(true);
+          const enableOutcome = await dictation.setPolishEnabled(true);
+          if (!enableOutcome) {
+            localError.set(
+              dictation.error() ||
+                tr('Could not set built-in local model for dictation polishing.'),
+            );
+            return;
+          }
         }
       }
       props.onModelsChanged?.();
-    } catch {
-      localError.set(tr('Could not set built-in local model for dictation polishing.'));
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : '';
+      localError.set(detail || tr('Could not set built-in local model for dictation polishing.'));
     } finally {
       applyingPolishId.set(null);
     }

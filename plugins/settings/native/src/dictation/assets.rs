@@ -888,7 +888,6 @@ impl VoiceAssetSpec {
         }
     }
 
-    /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
     /// Curated built-in Apache-2.0 Qwen3-0.6B Q4_K_M GGUF model (Fast tier).
     pub fn qwen3_0_6b_q4km() -> Self {
         Self {
@@ -923,6 +922,7 @@ impl VoiceAssetSpec {
         }
     }
 
+    /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
     pub fn onnx_runtime_current_platform() -> Option<Self> {
         AssetPlatform::current().map(Self::onnx_runtime)
     }
@@ -4565,7 +4565,8 @@ mod tests {
         assert!(ids.contains(&QWEN3_1_7B_Q4KM_ASSET_ID));
 
         for spec in &llm_specs {
-            spec.validate().expect("curated LLM spec must pass validation");
+            spec.validate()
+                .expect("curated LLM spec must pass validation");
             assert_eq!(spec.license, "Apache-2.0");
             assert_eq!(spec.kind, VoiceAssetKind::LlmModel);
             assert_eq!(spec.kind.modality(), Some(LocalModelModality::Llm));
@@ -4573,8 +4574,14 @@ mod tests {
         }
 
         // TTS extension point is cleanly represented with zero regressions to ASR
-        assert_eq!(VoiceAssetKind::TtsModel.modality(), Some(LocalModelModality::Tts));
-        assert_eq!(VoiceAssetKind::AsrModel.modality(), Some(LocalModelModality::Asr));
+        assert_eq!(
+            VoiceAssetKind::TtsModel.modality(),
+            Some(LocalModelModality::Tts)
+        );
+        assert_eq!(
+            VoiceAssetKind::AsrModel.modality(),
+            Some(LocalModelModality::Asr)
+        );
         assert_eq!(VoiceAssetKind::VadModel.modality(), None);
         assert!(!catalog.by_modality(LocalModelModality::Asr).is_empty());
 
@@ -4593,8 +4600,14 @@ mod tests {
             maka_network::Policy::default(),
         );
         let usage = manager.disk_usage().unwrap();
-        assert_eq!(usage.modality_bytes.get(&LocalModelModality::Llm), Some(&2048));
-        assert_eq!(usage.modality_bytes.get(&LocalModelModality::Asr), Some(&512));
+        assert_eq!(
+            usage.modality_bytes.get(&LocalModelModality::Llm),
+            Some(&2048)
+        );
+        assert_eq!(
+            usage.modality_bytes.get(&LocalModelModality::Asr),
+            Some(&512)
+        );
         assert_eq!(usage.installed_bytes, 2560);
     }
 }

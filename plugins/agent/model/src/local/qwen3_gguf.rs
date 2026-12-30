@@ -431,18 +431,16 @@ impl LoadedQwen3Model {
             });
         }
 
-        let mut prompt_tokens = self
+        let (encoded_tokens, system_prefix_len) = self
             .tokenizer
-            .encode_chat_prompt(messages, options.disable_thinking);
+            .encode_chat_prompt_with_system_prefix(messages, options.disable_thinking);
         let max_prompt_tokens = self
             .config
             .context_length
             .saturating_sub(options.max_new_tokens.min(self.config.context_length / 2))
             .max(1);
-        if prompt_tokens.len() > max_prompt_tokens {
-            let keep_from = prompt_tokens.len() - max_prompt_tokens;
-            prompt_tokens = prompt_tokens.split_off(keep_from);
-        }
+        let prompt_tokens =
+            truncate_preserving_system_prefix(encoded_tokens, system_prefix_len, max_prompt_tokens);
         let input_tokens = prompt_tokens.len() as u64;
 
         let mut kv_caches: Vec<KvCache> = (0..self.config.num_layers)
@@ -577,14 +575,51 @@ impl LoadedQwen3Model {
     }
 }
 
-fn sample_greedy_with_penalty(
+/// Truncate an overlong prompt to `max_prompt_tokens` while preserving leading
+/// system instructions (e.g. dictation polish rules and custom dictionary terms)
+/// and keeping the most recent user/assistant suffix tokens.
+pub(crate) fn truncate_preserving_system_prefix(
+    tokens: Vec<u32>,
+    system_prefix_len: usize,
+    max_prompt_tokens: usize,
+) -> Vec<u32> {
+    if tokens.len() <= max_prompt_tokens {
+        return tokens;
+    }
+    let max_prompt_tokens = max_prompt_tokens.max(1);
+    let prefix_len = system_prefix_len.min(tokens.len());
+    if prefix_len == 0 {
+        return tokens[tokens.len() - max_prompt_tokens..].to_vec();
+    }
+    // Cap preserved system prefix so at least half the budget remains for the tail
+    // (unless the entire budget is tiny).
+    let max_prefix = if max_prompt_tokens > 1 {
+        (max_prompt_tokens / 2).max(1)
+    } else {
+        1
+    };
+    let kept_prefix = prefix_len.min(max_prefix);
+    let tail_budget = max_prompt_tokens.saturating_sub(kept_prefix);
+    let mut out = Vec::with_capacity(max_prompt_tokens);
+    out.extend_from_slice(&tokens[..kept_prefix]);
+    if tail_budget > 0 {
+        let tail_start = tokens.len().saturating_sub(tail_budget).max(kept_prefix);
+        out.extend_from_slice(&tokens[tail_start..]);
+    }
+    out
+}
+
+pub(crate) fn sample_greedy_with_penalty(
     logits: &Tensor,
     recent_tokens: &[u32],
     repeat_penalty: f32,
 ) -> candle_core::Result<u32> {
     let mut scores = logits.to_vec1::<f32>()?;
     if repeat_penalty > 1.0 && !recent_tokens.is_empty() {
-        for &tok in recent_tokens {
+        let mut unique_recent = recent_tokens.to_vec();
+        unique_recent.sort_unstable();
+        unique_recent.dedup();
+        for tok in unique_recent {
             if let Some(slot) = scores.get_mut(tok as usize) {
                 if *slot > 0.0 {
                     *slot /= repeat_penalty;

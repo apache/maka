@@ -20,10 +20,12 @@
 //! Pure-Rust GPT-2 / Qwen3 byte-level BPE tokenizer loaded directly from GGUF metadata.
 //!
 //! Avoids C/C++ tokenizer bindings so desktop builds remain 100% pure Rust and
-//! ASF Category A compliant.
+//! ASF Category A compliant. Uses a zero-allocation token-ID linked list with a
+//! min-heap merge queue so long unspaced CJK inputs encode in `O(n log n)`.
 
 use candle_core::quantized::gguf_file::{Content, Value as GgufValue};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
@@ -36,8 +38,10 @@ pub struct GgufBpeTokenizer {
     token_to_id: HashMap<String, u32>,
     id_to_bytes: Vec<Option<Vec<u8>>>,
     special_token_ids: HashSet<u32>,
-    merge_ranks: HashMap<(String, String), usize>,
-    byte_to_char: [char; 256],
+    /// Token-ID pair -> `(merge_rank, merged_token_id)` for zero-clone `O(n log n)` BPE.
+    merge_table: HashMap<(u32, u32), (usize, u32)>,
+    /// Direct raw byte (0..=255) -> single-byte vocabulary token ID.
+    byte_token_ids: [Option<u32>; 256],
     eos_token_ids: Vec<u32>,
     im_start_id: Option<u32>,
     im_end_id: Option<u32>,
@@ -100,12 +104,35 @@ impl GgufBpeTokenizer {
             }
         }
 
-        let mut merge_ranks = HashMap::new();
+        let mut byte_token_ids = [None; 256];
+        for (byte_val, slot) in byte_token_ids.iter_mut().enumerate() {
+            let gpt2_piece = byte_to_char[byte_val].to_string();
+            if let Some(&id) = token_to_id.get(&gpt2_piece) {
+                *slot = Some(id);
+            } else if byte_val < 128 {
+                let ascii_piece = (byte_val as u8 as char).to_string();
+                if let Some(&id) = token_to_id.get(&ascii_piece) {
+                    *slot = Some(id);
+                }
+            }
+        }
+
+        let mut merge_table = HashMap::new();
         if let Some(merges) = read_string_array(&content.metadata, "tokenizer.ggml.merges") {
-            merge_ranks.reserve(merges.len());
+            merge_table.reserve(merges.len());
             for (rank, line) in merges.into_iter().enumerate() {
-                if let Some((left, right)) = line.split_once(' ') {
-                    merge_ranks.insert((left.to_owned(), right.to_owned()), rank);
+                if let Some((left, right)) = line.split_once(' ')
+                    && let (Some(&left_id), Some(&right_id)) =
+                        (token_to_id.get(left), token_to_id.get(right))
+                {
+                    let mut merged = String::with_capacity(left.len() + right.len());
+                    merged.push_str(left);
+                    merged.push_str(right);
+                    if let Some(&merged_id) = token_to_id.get(&merged) {
+                        merge_table
+                            .entry((left_id, right_id))
+                            .or_insert((rank, merged_id));
+                    }
                 }
             }
         }
@@ -130,8 +157,8 @@ impl GgufBpeTokenizer {
             token_to_id,
             id_to_bytes,
             special_token_ids,
-            merge_ranks,
-            byte_to_char,
+            merge_table,
+            byte_token_ids,
             eos_token_ids,
             im_start_id,
             im_end_id,
@@ -164,9 +191,18 @@ impl GgufBpeTokenizer {
         out
     }
 
-    /// Encode Qwen3 ChatML prompt tokens.
-    pub fn encode_chat_prompt(&self, messages: &[ChatMessage], disable_thinking: bool) -> Vec<u32> {
+    /// Encode Qwen3 ChatML prompt tokens and return `(tokens, system_prefix_len)`
+    /// where `system_prefix_len` is the number of leading tokens belonging to
+    /// system messages (preserved during overlong prompt truncation).
+    pub fn encode_chat_prompt_with_system_prefix(
+        &self,
+        messages: &[ChatMessage],
+        disable_thinking: bool,
+    ) -> (Vec<u32>, usize) {
         let mut tokens = Vec::new();
+        let mut system_prefix_len = 0usize;
+        let mut in_leading_system = true;
+
         if let (Some(im_start), Some(im_end)) = (self.im_start_id, self.im_end_id) {
             let nl = self.encode("\n");
             for msg in messages {
@@ -176,6 +212,11 @@ impl GgufBpeTokenizer {
                 tokens.extend(self.encode(&msg.content));
                 tokens.push(im_end);
                 tokens.extend(&nl);
+                if in_leading_system && msg.role == "system" {
+                    system_prefix_len = tokens.len();
+                } else {
+                    in_leading_system = false;
+                }
             }
             tokens.push(im_start);
             tokens.extend(self.encode("assistant"));
@@ -194,12 +235,23 @@ impl GgufBpeTokenizer {
                 tokens.extend(self.encode(": "));
                 tokens.extend(self.encode(&msg.content));
                 tokens.extend(self.encode("\n"));
+                if in_leading_system && msg.role == "system" {
+                    system_prefix_len = tokens.len();
+                } else {
+                    in_leading_system = false;
+                }
             }
         }
         if tokens.is_empty() {
             tokens.push(0);
         }
-        tokens
+        (tokens, system_prefix_len)
+    }
+
+    /// Encode Qwen3 ChatML prompt tokens.
+    pub fn encode_chat_prompt(&self, messages: &[ChatMessage], disable_thinking: bool) -> Vec<u32> {
+        self.encode_chat_prompt_with_system_prefix(messages, disable_thinking)
+            .0
     }
 
     /// Decode a single token to raw bytes if non-special.
@@ -224,51 +276,99 @@ impl GgufBpeTokenizer {
     }
 
     fn encode_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
-        let mut symbols: Vec<String> = chunk
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_char[b as usize].to_string())
-            .collect();
+        // Fast path for exact whole-chunk vocabulary match (also covers synthetic
+        // word-level test vocabularies without per-byte entries).
+        if let Some(&id) = self.token_to_id.get(chunk) {
+            out.push(id);
+            return;
+        }
 
-        if !self.merge_ranks.is_empty() && symbols.len() > 1 {
-            loop {
-                let mut best_rank = usize::MAX;
-                let mut best_pos = None;
-                for i in 0..symbols.len().saturating_sub(1) {
-                    if let Some(&rank) = self
-                        .merge_ranks
-                        .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                        && rank < best_rank
-                    {
-                        best_rank = rank;
-                        best_pos = Some(i);
-                    }
+        let raw_bytes = chunk.as_bytes();
+        let mut tokens: Vec<u32> = Vec::with_capacity(raw_bytes.len());
+        for &b in raw_bytes {
+            if let Some(id) = self.byte_token_ids[b as usize] {
+                tokens.push(id);
+            }
+        }
+        if tokens.is_empty() {
+            return;
+        }
+        if self.merge_table.is_empty() || tokens.len() <= 1 {
+            out.extend_from_slice(&tokens);
+            return;
+        }
+
+        // O(n log n) doubly-linked list + min-heap BPE merge with zero String clones.
+        let n = tokens.len();
+        const NONE: usize = usize::MAX;
+        let mut prev = vec![NONE; n];
+        let mut next = vec![NONE; n];
+        let mut alive = vec![true; n];
+        for i in 0..n {
+            if i > 0 {
+                prev[i] = i - 1;
+            }
+            if i + 1 < n {
+                next[i] = i + 1;
+            }
+        }
+
+        // Heap elements: Reverse<(rank, left_idx, left_tok, right_tok)>
+        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::with_capacity(n);
+        for i in 0..(n - 1) {
+            let a = tokens[i];
+            let b = tokens[i + 1];
+            if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
+                heap.push(Reverse((rank, i, a, b)));
+            }
+        }
+
+        while let Some(Reverse((_, left, expected_a, expected_b))) = heap.pop() {
+            if !alive[left] {
+                continue;
+            }
+            let right = next[left];
+            if right == NONE || !alive[right] {
+                continue;
+            }
+            if tokens[left] != expected_a || tokens[right] != expected_b {
+                continue;
+            }
+            let Some(&(_, merged_id)) = self.merge_table.get(&(expected_a, expected_b)) else {
+                continue;
+            };
+
+            tokens[left] = merged_id;
+            alive[right] = false;
+            let after = next[right];
+            next[left] = after;
+            if after != NONE {
+                prev[after] = left;
+            }
+
+            let before = prev[left];
+            if before != NONE && alive[before] {
+                let a = tokens[before];
+                let b = tokens[left];
+                if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
+                    heap.push(Reverse((rank, before, a, b)));
                 }
-                let Some(pos) = best_pos else {
-                    break;
-                };
-                let merged = format!("{}{}", symbols[pos], symbols[pos + 1]);
-                symbols[pos] = merged;
-                symbols.remove(pos + 1);
-                if symbols.len() <= 1 {
-                    break;
+            }
+            if after != NONE && alive[after] {
+                let a = tokens[left];
+                let b = tokens[after];
+                if let Some(&(rank, _)) = self.merge_table.get(&(a, b)) {
+                    heap.push(Reverse((rank, left, a, b)));
                 }
             }
         }
 
-        for sym in symbols {
-            if let Some(&id) = self.token_to_id.get(&sym) {
-                out.push(id);
-            } else {
-                for b in sym.as_bytes() {
-                    let single = self.byte_to_char[*b as usize].to_string();
-                    if let Some(&id) = self.token_to_id.get(&single) {
-                        out.push(id);
-                    } else if let Some(&id) = self.token_to_id.get(&(*b as char).to_string()) {
-                        out.push(id);
-                    }
-                }
+        let mut cursor = 0usize;
+        while cursor != NONE {
+            if alive[cursor] {
+                out.push(tokens[cursor]);
             }
+            cursor = next[cursor];
         }
     }
 }

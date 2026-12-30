@@ -72,13 +72,7 @@ export type BuiltinLocalModelView = {
 export function resolveLocalLlmAcceleration(
   status: VoiceAssetsStatus | null,
 ): LocalLlmAcceleration {
-  if (status?.localLlmAcceleration === 'metal' || status?.localLlmAcceleration === 'cpu') {
-    return status.localLlmAcceleration;
-  }
-  if (status?.qwen3Acceleration === 'metal') {
-    return 'metal';
-  }
-  return 'cpu';
+  return status?.localLlmAcceleration === 'metal' ? 'metal' : 'cpu';
 }
 
 export function formatAccelerationLabelKey(
@@ -154,18 +148,15 @@ export function isActiveBuiltinPolishModel(
   modelId: string,
 ): boolean {
   if (!policy?.enabled || policy.modelId !== modelId) return false;
-  if (!policy.connectionId) return false;
-  if (builtinConnectionId) {
-    return policy.connectionId === builtinConnectionId;
-  }
-  return true;
+  if (!builtinConnectionId || !policy.connectionId) return false;
+  return policy.connectionId === builtinConnectionId;
 }
 
 export function isBuiltinLocalConnectionEntry(entry: {
   provider: { packageId?: string; name?: string };
 }): boolean {
   return (
-    entry.provider.packageId === BUILTIN_LOCAL_PROVIDER_PACKAGE_ID ||
+    entry.provider.packageId === BUILTIN_LOCAL_PROVIDER_PACKAGE_ID &&
     entry.provider.name === BUILTIN_LOCAL_PROVIDER_NAME
   );
 }

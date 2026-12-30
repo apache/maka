@@ -17,8 +17,11 @@
  * under the License.
  */
 
-use super::qwen3_gguf::{GenerationOptions, GenerationStopReason, LoadedQwen3Model};
-use super::tokenizer::{ChatMessage, ThinkBlockFilter, Utf8StreamDecoder};
+use super::qwen3_gguf::{
+    GenerationOptions, GenerationStopReason, LoadedQwen3Model, sample_greedy_with_penalty,
+    truncate_preserving_system_prefix,
+};
+use super::tokenizer::{ChatMessage, GgufBpeTokenizer, ThinkBlockFilter, Utf8StreamDecoder};
 use super::{
     LocalAccelerationMode, LocalModelRuntime, detect_acceleration_mode,
     relative_gguf_path_for_model,
@@ -463,5 +466,201 @@ async fn model_executor_streams_builtin_local_end_to_end_and_supports_cancel_and
         runtime.cached_model_count(),
         0,
         "idle reaper should evict unused built-in local model"
+    );
+}
+
+#[test]
+fn wire_encoding_supports_builtin_local_for_prepare_wire_and_chat_paths() {
+    let provider = ProviderConfig {
+        connection_id: Some(maka_providers::builtin_local::CONNECTION_ID.into()),
+        kind: ProviderKind::BuiltinLocal,
+        adapter: Some(maka_providers::builtin_local::ADAPTER.into()),
+        model: maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID.into(),
+        base_url: maka_providers::builtin_local::BASE_URL.into(),
+        auth: ProviderAuth::RequestHeaders(BTreeMap::new()),
+        remote: None,
+        capabilities: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+        image_input: None,
+        network: Default::default(),
+        headers: BTreeMap::new(),
+        body_overlay: None,
+        request_compression: RequestCompression::None,
+    };
+
+    let encoding = crate::WireEncoding::new(
+        Language::default(),
+        &provider,
+        &json!({ "builtinLocal": { "disableThinking": true } }),
+        &[],
+    )
+    .expect("WireEncoding::new must succeed for ProviderKind::BuiltinLocal");
+    assert_eq!(encoding.format(), prompt::WireFormat::ChatCompletions);
+    assert!(
+        encoding
+            .codec()
+            .contains(maka_providers::builtin_local::NAME),
+        "codec should encode builtin-local namespace: {}",
+        encoding.codec()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_cold_acquire_deduplicates_load_and_unload_prevents_stale_cache_reinsert() {
+    let tmp = TempDirGuard::new("maka-local-singleflight");
+    let model_id = maka_providers::builtin_local::QWEN3_0_6B_MODEL_ID;
+    let rel = relative_gguf_path_for_model(model_id).expect("known builtin model");
+    let gguf_path = tmp.path().join(rel);
+    write_synthetic_qwen3_gguf(&gguf_path);
+
+    // 1. Single-flight deduplication: two concurrent cold acquires load weights only ONCE.
+    let runtime = LocalModelRuntime::with_root_ttl_and_delay(
+        tmp.path(),
+        Duration::from_secs(60),
+        true,
+        Duration::from_millis(60),
+    );
+    let (lease_a, lease_b) = tokio::join!(runtime.acquire(model_id), runtime.acquire(model_id));
+    let lease_a = lease_a.expect("first concurrent acquire");
+    let lease_b = lease_b.expect("second concurrent acquire");
+    assert_eq!(
+        runtime.load_count(),
+        1,
+        "concurrent cold acquires must share one single-flight load"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(lease_a.model(), lease_b.model()),
+        "both leases should share the same loaded model Arc"
+    );
+    drop(lease_a);
+    drop(lease_b);
+
+    // 2. Concurrent unload_model_and_wait during an in-flight cold load must wait
+    //    for the load to finish and prevent stale weights from repopulating cache.
+    runtime.unload_model_and_wait(model_id).await;
+    assert_eq!(runtime.cached_model_count(), 0);
+
+    let rt_load = runtime.clone();
+    let load_task = tokio::spawn(async move { rt_load.acquire(model_id).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Two concurrent unloaders keep ref-counted barrier active until the load settles.
+    let ((), ()) = tokio::join!(
+        runtime.unload_model_and_wait(model_id),
+        runtime.unload_model_and_wait(model_id),
+    );
+
+    let load_res = load_task.await.expect("load task join");
+    assert!(
+        load_res.is_err(),
+        "in-flight load superseded by unload must fail rather than hand out stale weights"
+    );
+    assert_eq!(
+        runtime.cached_model_count(),
+        0,
+        "stale load must never repopulate cache after unload"
+    );
+}
+
+#[test]
+fn repeat_penalty_applies_at_most_once_per_unique_token_and_truncation_keeps_system_prompt() {
+    // Repeat penalty deduplication: token 0 appears 10x in recent_tokens.
+    // With penalty 1.5, score 3.0 -> 3.0 / 1.5 = 2.0 (still beats token 1's 1.8).
+    // If penalty were compounded 10x (1.5^10 = 57.7), token 0 would drop to 0.05 and lose!
+    let logits = candle_core::Tensor::from_vec(vec![3.0f32, 1.8, 0.5], 3, &Device::Cpu).unwrap();
+    let repeated = vec![0u32; 10];
+    let picked = sample_greedy_with_penalty(&logits, &repeated, 1.5).unwrap();
+    assert_eq!(
+        picked, 0,
+        "unique repeat penalty must not compound per occurrence"
+    );
+
+    // System-prompt preserving truncation: keep leading system prefix + newest tail.
+    let tokens: Vec<u32> = (0..20).collect();
+    let truncated = truncate_preserving_system_prefix(tokens, 4, 10);
+    assert_eq!(truncated.len(), 10);
+    assert_eq!(
+        &truncated[..4],
+        &[0, 1, 2, 3],
+        "system prompt prefix preserved"
+    );
+    assert_eq!(
+        &truncated[4..],
+        &[14, 15, 16, 17, 18, 19],
+        "newest tail preserved"
+    );
+}
+
+#[test]
+fn bpe_encode_handles_16k_unspaced_cjk_in_nlogn_and_byte_fallback_without_double_encoding() {
+    // Build a synthetic GGUF with full 256 GPT-2 byte tokens + CJK BPE merges.
+    let (byte_to_char, _) = super::tokenizer::gpt2_byte_unicode_tables();
+    let mut vocab: Vec<String> = (0..256).map(|b| byte_to_char[b].to_string()).collect();
+
+    // Add merged pieces for UTF-8 bytes of "你" (E4 BD A0) and "好" (E5 A5 BD)
+    let ni_01 = format!("{}{}", byte_to_char[0xE4], byte_to_char[0xBD]);
+    let ni_full = format!("{ni_01}{}", byte_to_char[0xA0]);
+    let hao_01 = format!("{}{}", byte_to_char[0xE5], byte_to_char[0xA5]);
+    let hao_full = format!("{hao_01}{}", byte_to_char[0xBD]);
+    let nihao = format!("{ni_full}{hao_full}");
+    vocab.push(ni_01.clone());
+    vocab.push(ni_full.clone());
+    vocab.push(hao_01.clone());
+    vocab.push(hao_full.clone());
+    vocab.push(nihao);
+
+    let merges = vec![
+        format!("{} {}", byte_to_char[0xE4], byte_to_char[0xBD]),
+        format!("{ni_01} {}", byte_to_char[0xA0]),
+        format!("{} {}", byte_to_char[0xE5], byte_to_char[0xA5]),
+        format!("{hao_01} {}", byte_to_char[0xBD]),
+        format!("{ni_full} {hao_full}"),
+    ];
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        "tokenizer.ggml.tokens".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            vocab
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    metadata.insert(
+        "tokenizer.ggml.merges".to_owned(),
+        candle_core::quantized::gguf_file::Value::Array(
+            merges
+                .into_iter()
+                .map(candle_core::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    let content = candle_core::quantized::gguf_file::Content {
+        magic: candle_core::quantized::gguf_file::VersionedMagic::GgufV3,
+        metadata,
+        tensor_infos: std::collections::HashMap::new(),
+        tensor_data_offset: 0,
+    };
+
+    let tok = GgufBpeTokenizer::from_gguf(&content).expect("build BPE tokenizer");
+
+    // 1. Exact round-trip on multi-byte CJK + ASCII space (GPT-2 'Ġ')
+    let sample = "你好 世界";
+    let ids = tok.encode(sample);
+    assert_eq!(tok.decode(&ids, true), sample);
+    // "你好" merged into a single token (id 260)
+    assert_eq!(ids[0], 260);
+
+    // 2. Performance regression guard: 16,000 unspaced CJK characters (48,000 UTF-8 bytes)
+    let long_cjk = "你好".repeat(8_000);
+    let start = std::time::Instant::now();
+    let long_ids = tok.encode(&long_cjk);
+    let elapsed = start.elapsed();
+    assert_eq!(long_ids.len(), 8_000);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "16k unspaced CJK BPE encoding took too long: {elapsed:?}"
     );
 }

@@ -1028,3 +1028,77 @@ async fn summary_compaction_preserves_degradable_media_provenance() {
 
     work_lease.finish();
 }
+
+#[tokio::test]
+async fn builtin_local_prepare_wire_and_request_succeeds_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let ns = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner_root = Arc::new(RootOwner::create(&temp.path().join("root"), &ns).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("builtin-local-wire-test", "fp-local", &json!({}), 1)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(cancel.clone());
+    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let res = resources();
+
+    let mut prov = provider();
+    prov.kind = ProviderKind::BuiltinLocal;
+    prov.adapter = Some("builtin-local".into());
+    prov.model = "qwen3-0.6b-q4km".into();
+    prov.base_url = "http://127.0.0.1/maka-builtin-local".into();
+    prov.auth = ProviderAuth::RequestHeaders(Default::default());
+
+    let opts = json!({ "builtinLocal": { "disableThinking": true } });
+    let settings = PromptSettings {
+        operation: ModelOperation::Inference,
+        codex: None,
+        language: Language::EN,
+        provider: &prov,
+        options: &opts,
+        context_window: Some(32_768),
+        tool_choice: maka_model::ToolChoiceMode::Auto,
+    };
+
+    let mut builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    builder
+        .append(Message::user("hello local wire"))
+        .await
+        .unwrap();
+    let sys = Arc::new(String::from("You are a concise local assistant."));
+    let (mut prepared, _) = prepare_dispatch_prompt(builder, &settings, &cancel, sys)
+        .await
+        .unwrap();
+
+    // Exercises WireEncoding::new -> chat_options -> count_prompt -> prepare_wire for BuiltinLocal.
+    prepare_wire(&settings, &mut prepared, &[], None, &cancel)
+        .await
+        .expect("prepare_wire must succeed for ProviderKind::BuiltinLocal");
+
+    let logical = prepared.model();
+    assert!(
+        logical
+            .wire(maka_model::prompt::WireFormat::ChatCompletions)
+            .is_some(),
+        "BuiltinLocal must populate ChatCompletions wire projection"
+    );
+
+    prepared.close().await.unwrap();
+    work_lease.finish();
+}
