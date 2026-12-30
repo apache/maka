@@ -24,12 +24,14 @@ import { transformSync } from 'esbuild';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const SCAN_DIRS = [
+  'packages/maka-ui/src',
   'products/maka/workbench/app',
   'products/maka/web-nsh',
   'products/maka/mobile-core/app',
   'plugins',
 ];
 const ALLOWED = new Set([
+  'packages/maka-ui/src/components/Button.tsx',
   'products/maka/workbench/app/ui.tsx',
   'products/maka/mobile-core/app/ui/Button.tsx',
   // Cross-shell shared components receive theme tokens from either workbench or ios-shell.
@@ -102,7 +104,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       [
         "Direct `Button` imports from `nsh/base` bypass Maka's default interaction feedback:",
         ...violations.map((file) => `  - ${file}`),
-        'Import `Button` (or `ActionButton`) from `products/maka/workbench/app/ui.tsx` (or `products/maka/mobile-core/app/ui` on mobile).',
+        'Import `Button` from `@maka-agent/ui` (or `products/maka/workbench/app/ui.tsx` / `products/maka/mobile-core/app/ui`).',
       ].join('\n'),
     );
     process.exit(1);

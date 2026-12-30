@@ -538,12 +538,90 @@ export interface UiThemeColors {
   readonly floatingRaised: string;
 }
 
+export type UiSurfaceLevel =
+  | 'canvas'
+  | 'panel'
+  | 'group'
+  | 'sheet'
+  | 'inline'
+  | 'floating'
+  | 'modal';
+
+export interface UiSurfaceRecipe {
+  readonly level: UiSurfaceLevel;
+  readonly background: string;
+  readonly border: string;
+  readonly borderWidth: number;
+  readonly elevation: 0 | 1 | 2 | 3;
+  readonly boxShadow: string | null;
+  readonly topHighlight: string | null;
+  readonly foregrounds: {
+    readonly text: string;
+    readonly secondary: string;
+    readonly muted: string;
+    readonly accentText: string;
+  };
+  readonly states: {
+    readonly rest: string;
+    readonly quiet: string;
+    readonly hover: string;
+    readonly selected: string;
+    readonly press: string;
+  };
+  readonly filledStates: {
+    readonly rest: string;
+    readonly hover: string;
+    readonly press: string;
+  };
+}
+
+/**
+ * Structural snapshot of the active `ResolvedTheme` from `@maka-agent/ui/tokens`.
+ * Provided reactively by the active UI root through `UiContext.ui.theme.resolved()`.
+ */
+export interface UiResolvedTheme {
+  readonly isCustomLook: boolean;
+  readonly appearance: 'light' | 'dark';
+  readonly dark: boolean;
+  readonly terminal: boolean;
+  readonly highContrast: boolean;
+  readonly reducedMotion: boolean;
+  readonly uiScale: number;
+  readonly fontWeight: number;
+  readonly fontFamily: string | undefined;
+  readonly colors: Readonly<Record<string, string>>;
+  readonly surfaces: Readonly<Record<UiSurfaceLevel, UiSurfaceRecipe>>;
+  readonly states: {
+    readonly quiet: string;
+    readonly hover: string;
+    readonly selected: string;
+    readonly press: string;
+    readonly focusRing: string;
+  };
+  readonly typography: {
+    readonly fontSizes: Readonly<Record<string, number>>;
+    readonly baseFontWeight: number;
+    readonly letterSpacing: number;
+  };
+  readonly geometry: {
+    readonly elevation: 'flat' | 'lifted' | 'own';
+    readonly controlRadius: number;
+    readonly modalRadius: number;
+    readonly lineWidth: number;
+  };
+}
+
 export interface UiTheme {
   isDark(): boolean;
   /** Semantic palette tokens whose property getters react to appearance and theme changes. */
   readonly colors: UiThemeColors;
   radius(n: number): number;
   lineWidth(): number;
+  /**
+   * Reactive accessor returning the active `ResolvedTheme` snapshot from the host UI root.
+   * Structurally compatible with `ResolvedTheme` in `@maka-agent/ui/tokens`.
+   */
+  resolved?(): UiResolvedTheme;
 }
 
 export interface UiToastOptions {
@@ -559,10 +637,47 @@ export interface UiIconProps {
   readonly filled?: boolean;
 }
 
+/**
+ * Host-provided overlay coordination so independently bundled plugins share toast queues,
+ * modal escape/focus stacking, and hover-peek sidebar holds with the active UI root.
+ */
+export interface UiOverlays<Element = unknown> {
+  toast(input: UiToastOptions): void;
+  /** Reactive check for whether any modal dialog/sheet is currently open in the UI root. */
+  hasOpenModal?(insideDialog?: boolean): boolean;
+  /** Registers an open modal surface with the UI root; returns a release callback. */
+  trackModalSurface?(): () => void;
+  /** Keeps a floating hover-peek sidebar open while a popup or menu is open; returns a release callback. */
+  holdHoverSidebar?(): () => void;
+  /** Optional host-level overlay portal wrapper supplied by the UI root. */
+  renderOverlay?(content: () => Element): Element;
+}
+
+/**
+ * Host-provided reactive environment and accessibility context shared with UI plugins.
+ */
+export interface UiSharedContext {
+  readonly locale?: () => string;
+  readonly isRtl?: () => boolean;
+  readonly highContrast?: () => boolean;
+  readonly reducedMotion?: () => boolean;
+  readonly uiScale?: () => number;
+  readonly isTouchIdiom?: () => boolean;
+}
+
+/**
+ * Runtime UI contract provided by the active UI root via `UiContext.ui`.
+ * Pairs with the build-time `@maka-agent/ui` package so independently bundled first-party
+ * and third-party plugins share active theme resolution, icons, overlays, and root context.
+ */
 export interface UiToolkit<Element = unknown> {
+  /** Runtime contract version for capability negotiation. */
+  readonly contractVersion?: 1;
   readonly theme: UiTheme;
   icon(name: string, props?: UiIconProps): Element;
   toast(input: UiToastOptions): void;
+  readonly overlays?: UiOverlays<Element>;
+  readonly shared?: UiSharedContext;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {

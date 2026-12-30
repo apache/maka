@@ -1,0 +1,238 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
+import { resolveTheme, type ResolvedTheme } from '../tokens/index.ts';
+import {
+  createUiThemeAdapter,
+  MAKA_UI_FALLBACK_RUNTIMES_KEY,
+  MAKA_UI_RUNTIME_CONTEXTS_KEY,
+  resolveSharedContextSlot,
+  resolveThemeFromUiTheme,
+  UI_RUNTIME_CONTRACT_VERSION,
+  type UiRuntimeContract,
+  type UiRuntimeIconProps,
+  type UiRuntimeOverlays,
+  type UiRuntimeSharedContext,
+} from './contract.ts';
+
+type RuntimeContext = Context<UiRuntimeContract<JSX.Element> | null>;
+
+function globalSymbols(): Record<symbol, unknown> {
+  return globalThis as unknown as Record<symbol, unknown>;
+}
+
+/**
+ * Returns the single isolate-shared NSH `Context` for the active `UiRuntimeContract`.
+ * Keyed by NSH's `context` factory in a `WeakMap` so independently bundled plugins resolve
+ * the UI root's provider without leaking across HMR or separate app instances.
+ */
+export function getSharedUiRuntimeContext(): RuntimeContext {
+  return resolveSharedContextSlot(globalSymbols(), MAKA_UI_RUNTIME_CONTEXTS_KEY, context, () =>
+    context<UiRuntimeContract<JSX.Element> | null>(null),
+  );
+}
+
+type FallbackRegistry = {
+  current: UiRuntimeContract<JSX.Element> | null;
+};
+
+function getFallbackRegistry(): FallbackRegistry {
+  return resolveSharedContextSlot(globalSymbols(), MAKA_UI_FALLBACK_RUNTIMES_KEY, context, () => ({
+    current: null,
+  }));
+}
+
+/**
+ * Registers the active UI root's runtime contract as the isolate fallback for detached
+ * portals/overlays rendered outside a nested `MakaUiProvider`. Returns a disposer.
+ */
+export function registerHostUiRuntime(runtime: UiRuntimeContract<JSX.Element>): () => void {
+  const registry = getFallbackRegistry();
+  const previous = registry.current;
+  registry.current = runtime;
+  return () => {
+    if (registry.current === runtime) {
+      registry.current = previous;
+    }
+  };
+}
+
+const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
+  check: '✓',
+  close: '×',
+  search: '⌕',
+  chevronDown: '▾',
+  down: '▾',
+  right: '▸',
+  info: 'ℹ',
+  warning: '⚠',
+  error: '!',
+  danger: '!',
+  loader: '◌',
+  globe: '◉',
+};
+
+function renderFallbackIcon(name: string, props?: UiRuntimeIconProps): JSX.Element {
+  const glyph = FALLBACK_GLYPHS[name] ?? '•';
+  const size = props?.size ?? 14;
+  const color = typeof props?.color === 'function' ? props.color() : props?.color;
+  return (
+    <Text
+      accessibilityElementsHidden
+      style={{
+        fontSize: size,
+        lineHeight: size,
+        ...(color ? { color } : {}),
+      }}
+    >
+      {glyph}
+    </Text>
+  );
+}
+
+let cachedDefaultRuntime: UiRuntimeContract<JSX.Element> | null = null;
+
+function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
+  if (cachedDefaultRuntime) return cachedDefaultRuntime;
+  const resolved = (): ResolvedTheme =>
+    resolveTheme({
+      look: null,
+      environment: {
+        systemColorScheme: colorScheme() === 'dark' ? 'dark' : 'light',
+        os: platform.os,
+        idiom: platform.idiom,
+      },
+      accessibility: {
+        reducedMotion: reduceMotion(),
+      },
+    });
+  const toast = () => {};
+  cachedDefaultRuntime = {
+    contractVersion: UI_RUNTIME_CONTRACT_VERSION,
+    theme: createUiThemeAdapter(resolved),
+    icon: renderFallbackIcon,
+    toast,
+    overlays: {
+      toast,
+      hasOpenModal: () => false,
+      trackModalSurface: () => () => {},
+      holdHoverSidebar: () => () => {},
+    },
+    shared: {
+      locale: () => 'en',
+      isRtl: () => false,
+      highContrast: () => resolved().highContrast,
+      reducedMotion: () => reduceMotion(),
+      uiScale: () => resolved().uiScale,
+      isTouchIdiom: () => platform.idiom === 'phone' || platform.idiom === 'pad',
+    },
+  };
+  return cachedDefaultRuntime;
+}
+
+/**
+ * Provides the active `UiRuntimeContract` (`UiContext.ui`) to all descendant `@maka-agent/ui`
+ * components, including independently bundled first-party and third-party plugin subtrees.
+ */
+export function MakaUiProvider(props: {
+  runtime: UiRuntimeContract<JSX.Element>;
+  children: JSX.Element;
+}): JSX.Element {
+  const Provider = getSharedUiRuntimeContext().Provider;
+  return <Provider value={props.runtime}>{props.children}</Provider>;
+}
+
+/**
+ * Returns the active `UiRuntimeContract` from the nearest `MakaUiProvider`, falling back to
+ * the host-registered UI root runtime or a pure NSH-driven standalone theme runtime.
+ */
+export function useUiRuntime(): UiRuntimeContract<JSX.Element> {
+  const ctx = getSharedUiRuntimeContext();
+  return ctx() ?? getFallbackRegistry().current ?? createStandaloneFallbackRuntime();
+}
+
+/**
+ * Returns the active `ResolvedTheme` snapshot from the current UI root.
+ * Reads reactive signals inside `theme.resolved()` so components re-render automatically on
+ * appearance, Look, contrast, or motion updates.
+ */
+export function useResolvedTheme(): ResolvedTheme {
+  const runtime = useUiRuntime();
+  return resolveThemeFromUiTheme(
+    runtime.theme,
+    {
+      systemColorScheme: colorScheme() === 'dark' ? 'dark' : 'light',
+      os: platform.os,
+      idiom: platform.idiom,
+    },
+    {
+      highContrast: runtime.shared?.highContrast?.(),
+      reducedMotion: runtime.shared?.reducedMotion?.() ?? reduceMotion(),
+      uiScale: runtime.shared?.uiScale?.(),
+    },
+  );
+}
+
+/**
+ * Returns the host-coordinated overlay contract (toasts, modal stack tracking, hover-peek holds).
+ */
+export function useUiOverlays(): Required<
+  Pick<
+    UiRuntimeOverlays<JSX.Element>,
+    'toast' | 'hasOpenModal' | 'trackModalSurface' | 'holdHoverSidebar'
+  >
+> &
+  Pick<UiRuntimeOverlays<JSX.Element>, 'renderOverlay'> {
+  const runtime = useUiRuntime();
+  const overlays = runtime.overlays;
+  return {
+    toast: (input) => (overlays?.toast ? overlays.toast(input) : runtime.toast(input)),
+    hasOpenModal: (insideDialog) => overlays?.hasOpenModal?.(insideDialog) ?? false,
+    trackModalSurface: () => overlays?.trackModalSurface?.() ?? (() => {}),
+    holdHoverSidebar: () => overlays?.holdHoverSidebar?.() ?? (() => {}),
+    renderOverlay: overlays?.renderOverlay,
+  };
+}
+
+/**
+ * Renders a host-provided icon through `UiContext.ui.icon()`, falling back gracefully when no
+ * host icon registry is mounted.
+ */
+export function useUiIcon(name: string, props?: UiRuntimeIconProps): JSX.Element {
+  const runtime = useUiRuntime();
+  return runtime.icon(name, props);
+}
+
+/**
+ * Returns reactive shared root environment helpers from `UiContext.ui.shared`.
+ */
+export function useUiShared(): Required<UiRuntimeSharedContext> {
+  const runtime = useUiRuntime();
+  const shared = runtime.shared;
+  return {
+    locale: () => shared?.locale?.() ?? 'en',
+    isRtl: () => shared?.isRtl?.() ?? false,
+    highContrast: () => shared?.highContrast?.() ?? useResolvedTheme().highContrast,
+    reducedMotion: () => shared?.reducedMotion?.() ?? reduceMotion(),
+    uiScale: () => shared?.uiScale?.() ?? useResolvedTheme().uiScale,
+    isTouchIdiom: () =>
+      shared?.isTouchIdiom?.() ?? (platform.idiom === 'phone' || platform.idiom === 'pad'),
+  };
+}

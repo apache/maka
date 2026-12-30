@@ -18,6 +18,7 @@
  */
 
 import { ErrorBoundary, signal, untracked, View, type JSX, type Signal } from 'nsh';
+import { MakaUiProvider, type UiRuntimeContract } from '@maka-agent/ui';
 import { RegionEmptyError, type RegionFeedbackAction } from '../Feedback';
 import { PaneSkeleton } from '../Loading';
 import { tr } from '../locale';
@@ -214,63 +215,81 @@ function RuntimeView(props: ViewProps) {
         {(value) => {
           const implementation = value();
           const context = plugins.contextFor(entry);
+          const wrapUi = (element: JSX.Element): JSX.Element =>
+            context.ui ? (
+              <MakaUiProvider runtime={context.ui as UiRuntimeContract<JSX.Element>}>
+                {element}
+              </MakaUiProvider>
+            ) : (
+              element
+            );
           if (implementation.kind === 'tool_renderer') {
             const tool = () => props.input.tool!;
-            return implementation.render({
-              context,
-              get field() {
-                return tool().field;
-              },
-              get value() {
-                return tool().value;
-              },
-              get sessionId() {
-                return tool().sessionId;
-              },
-              get through() {
-                return tool().through;
-              },
-              get tool() {
-                return tool().tool;
-              },
-              userScroll: () => tool().userScroll(),
-            });
+            return wrapUi(
+              implementation.render({
+                context,
+                get field() {
+                  return tool().field;
+                },
+                get value() {
+                  return tool().value;
+                },
+                get sessionId() {
+                  return tool().sessionId;
+                },
+                get through() {
+                  return tool().through;
+                },
+                get tool() {
+                  return tool().tool;
+                },
+                userScroll: () => tool().userScroll(),
+              }),
+            );
           }
           if (implementation.kind === 'command') return null;
           if (implementation.kind === 'root') {
-            return implementation.render({
-              context,
-              runtime: plugins.runtime,
-            });
+            return wrapUi(
+              implementation.render({
+                context,
+                runtime: plugins.runtime,
+              }),
+            );
           }
           if (implementation.kind === 'view') {
-            return implementation.render({
-              context,
-              runtime: plugins.runtime,
-              get input() {
-                return props.input.input;
-              },
-            });
+            return wrapUi(
+              implementation.render({
+                context,
+                runtime: plugins.runtime,
+                get input() {
+                  return props.input.input;
+                },
+              }),
+            );
           }
           if (implementation.kind === 'stage') {
             const stageProps = props.input.stage;
             if (!stageProps) throw new Error('Stage view props are missing.');
-            return implementation.render({
+            return wrapUi(
+              implementation.render({
+                context,
+                runtime: plugins.runtime,
+                ...stageProps,
+              }),
+            );
+          }
+          return wrapUi(
+            implementation.render({
               context,
               runtime: plugins.runtime,
-              ...stageProps,
-            });
-          }
-          return implementation.render({
-            context,
-            runtime: plugins.runtime,
-            get sessionId() {
-              return props.input.sessionId;
-            },
-            get input() {
-              return props.input.input;
-            },
-          });
+              get sessionId() {
+                return props.input.sessionId;
+              },
+              get input() {
+                return props.input.input;
+              },
+            }),
+          );
         }}
       </Each>
     </ErrorBoundary>

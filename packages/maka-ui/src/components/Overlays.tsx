@@ -1,0 +1,298 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, effect, signal, split, Text, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  Menu as BaseMenu,
+  MenuItem as BaseMenuItem,
+  MenuSeparator as BaseMenuSeparator,
+  Popover as BasePopover,
+  type MenuItemProps as BaseMenuItemProps,
+  type MenuProps as BaseMenuProps,
+  type MenuSeparatorProps as BaseMenuSeparatorProps,
+  type PopoverProps as BasePopoverProps,
+} from 'nsh/base';
+import { resolveCornerRadius, withAlpha } from '../tokens/index.ts';
+import { useResolvedTheme, useUiIcon, useUiOverlays } from '../runtime/context.tsx';
+
+export type PopoverProps = BasePopoverProps;
+
+/**
+ * Layer 3 popover built on `nsh/base` `Popover`.
+ * Styled from `theme.surfaces.floating` and automatically holds a floating hover-peek
+ * sidebar open via `UiContext.ui.overlays.holdHoverSidebar()`.
+ */
+export function Popover(props: PopoverProps): JSX.Element {
+  const [own, rest] = split(props, ['popupStyle', 'onOpenChange']);
+  const theme = () => useResolvedTheme();
+  const overlays = useUiOverlays();
+  const internalOpen = signal(Boolean(rest.defaultOpen));
+  const isOpen = () => (rest.open !== undefined && rest.open !== null ? rest.open : internalOpen());
+
+  effect(() => {
+    if (!isOpen()) return;
+    const release = overlays.holdHoverSidebar();
+    cleanup(release);
+  });
+
+  const popupBaseStyle = (): ViewStyle => {
+    const t = theme();
+    const floating = t.surfaces.floating;
+    return {
+      backgroundColor: floating.background,
+      borderColor: floating.border,
+      borderWidth: floating.borderWidth,
+      borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'floating' }),
+      padding: 8,
+      ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
+    };
+  };
+
+  const motionProps = () => {
+    const t = theme();
+    if (t.terminal || t.reducedMotion) return {};
+    return {
+      popupStartingStyle: { opacity: 0, scale: t.motion.scaleDropdownIn },
+      popupEndingStyle: { opacity: 0, scale: t.motion.scaleDropdownOut },
+    };
+  };
+
+  return (
+    <BasePopover
+      {...motionProps()}
+      {...rest}
+      popupStyle={[popupBaseStyle(), own.popupStyle]}
+      onOpenChange={(event) => {
+        internalOpen.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+export type MenuProps = BaseMenuProps;
+
+/**
+ * Layer 3 adaptive menu built directly on `nsh/base` `Menu` (`presentation="auto"` by default:
+ * anchored popup on desktop/regular tablets, bottom sheet on compact/phones without platform
+ * branching). Coordinates hover-peek sidebar holds via `UiContext.ui.overlays`.
+ */
+export function Menu(props: MenuProps): JSX.Element {
+  const [own, rest] = split(props, ['popupStyle', 'backdropStyle', 'onOpenChange']);
+  const theme = () => useResolvedTheme();
+  const overlays = useUiOverlays();
+  const internalOpen = signal(Boolean(rest.defaultOpen));
+  const isOpen = () => (rest.open !== undefined && rest.open !== null ? rest.open : internalOpen());
+
+  effect(() => {
+    if (!isOpen()) return;
+    const release = overlays.holdHoverSidebar();
+    cleanup(release);
+  });
+
+  const popupBaseStyle = (): ViewStyle => {
+    const t = theme();
+    const floating = t.surfaces.floating;
+    return {
+      backgroundColor: floating.background,
+      borderColor: floating.border,
+      borderWidth: floating.borderWidth,
+      borderRadius: t.terminal ? 0 : resolveCornerRadius(t.look, { kind: 'floating' }),
+      padding: 4,
+      ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
+    };
+  };
+
+  const motionProps = () => {
+    const t = theme();
+    if (t.terminal || t.reducedMotion) return {};
+    return {
+      popupStartingStyle: { opacity: 0, scale: t.motion.scaleDropdownIn },
+      popupEndingStyle: { opacity: 0, scale: t.motion.scaleDropdownOut },
+    };
+  };
+
+  return (
+    <BaseMenu
+      presentation="auto"
+      {...motionProps()}
+      {...rest}
+      backdropStyle={[{ backgroundColor: theme().colors.scrim }, own.backdropStyle]}
+      popupStyle={[popupBaseStyle(), own.popupStyle]}
+      onOpenChange={(event) => {
+        internalOpen.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+export type MenuItemProps = Omit<BaseMenuItemProps, 'children'> & {
+  label?: string;
+  detail?: string;
+  icon?: string;
+  shortcut?: string;
+  children?: JSX.Element;
+};
+
+/** Styled menu row supporting icons, shortcuts, checkmarks, and destructive tone. */
+export function MenuItem(props: MenuItemProps): JSX.Element {
+  const [own, rest] = split(props, [
+    'label',
+    'detail',
+    'icon',
+    'shortcut',
+    'children',
+    'style',
+    'hoverStyle',
+    'activeStyle',
+    'focusVisibleStyle',
+    'accessibilityLabel',
+  ]);
+  const theme = () => useResolvedTheme();
+  const isDanger = () => Boolean(rest.destructive);
+
+  const labelColor = () => {
+    const c = theme().colors;
+    if (rest.disabled) return c.muted;
+    return isDanger() ? c.danger : c.text;
+  };
+
+  return (
+    <BaseMenuItem
+      {...rest}
+      accessibilityLabel={own.accessibilityLabel ?? own.label ?? undefined}
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          minHeight: theme().terminal ? 22 : 28,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderRadius: theme().terminal ? 0 : resolveCornerRadius(theme().look, { kind: 'row' }),
+          ...(rest.disabled && !theme().terminal ? { opacity: 0.45 } : {}),
+        },
+        own.style,
+      ]}
+      hoverStyle={
+        own.hoverStyle ?? {
+          backgroundColor:
+            isDanger() && !theme().terminal
+              ? withAlpha(theme().colors.danger, theme().dark ? 0.16 : 0.1)
+              : theme().states.hover,
+        }
+      }
+      activeStyle={
+        own.activeStyle ?? {
+          backgroundColor:
+            isDanger() && !theme().terminal
+              ? withAlpha(theme().colors.danger, theme().dark ? 0.24 : 0.16)
+              : theme().states.press,
+        }
+      }
+      focusVisibleStyle={
+        own.focusVisibleStyle ??
+        (theme().terminal
+          ? { backgroundColor: theme().colors.pressed }
+          : {
+              outlineWidth: 2,
+              outlineStyle: 'solid',
+              outlineColor: isDanger() ? theme().colors.danger : theme().states.focusRing,
+              outlineOffset: -2,
+            })
+      }
+    >
+      {own.children !== undefined ? (
+        own.children
+      ) : (
+        <>
+          <If when={Boolean(own.icon)}>
+            {useUiIcon(own.icon!, {
+              size: 14,
+              color: () => (isDanger() ? theme().colors.danger : theme().colors.secondary),
+            })}
+          </If>
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <If when={own.label !== undefined}>
+              <Text
+                style={{
+                  fontSize: theme().typography.fontSizes.secondary,
+                  lineHeight: 18,
+                  color: labelColor(),
+                  numberOfLines: 1,
+                }}
+              >
+                {own.label}
+              </Text>
+            </If>
+            <If when={Boolean(own.detail)}>
+              <Text
+                style={{
+                  fontSize: theme().typography.fontSizes.small,
+                  lineHeight: 16,
+                  color: theme().colors.muted,
+                  numberOfLines: 1,
+                }}
+              >
+                {own.detail}
+              </Text>
+            </If>
+          </View>
+          <If when={Boolean(own.shortcut)}>
+            <Text
+              style={{
+                fontSize: theme().typography.fontSizes.caption,
+                lineHeight: 14,
+                color: theme().colors.muted,
+              }}
+            >
+              {own.shortcut}
+            </Text>
+          </If>
+          <If when={rest.checked === true}>
+            {useUiIcon('check', { size: 13, color: () => theme().colors.accentText })}
+          </If>
+        </>
+      )}
+    </BaseMenuItem>
+  );
+}
+
+export type MenuSeparatorProps = BaseMenuSeparatorProps;
+
+/** Hairline separator inside a `Menu`. */
+export function MenuSeparator(props: MenuSeparatorProps): JSX.Element {
+  const [own, rest] = split(props, ['style']);
+  const theme = () => useResolvedTheme();
+  return (
+    <BaseMenuSeparator
+      {...rest}
+      style={[
+        {
+          height: theme().geometry.lineWidth,
+          marginVertical: 4,
+          marginHorizontal: 4,
+          backgroundColor: theme().colors.lineSoft,
+        },
+        own.style,
+      ]}
+    />
+  );
+}

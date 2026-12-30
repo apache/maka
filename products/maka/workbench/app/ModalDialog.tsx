@@ -181,12 +181,20 @@ export function WindowDialog(
   );
 }
 
-function MountedDialog(props: DialogProps) {
+/** Registers an open modal surface in the window's modal counter; returns an idempotent disposer. */
+export function trackOpenModalSurface(): () => void {
   const modals = openModalSurfaces();
   modals.set(untracked(modals) + 1);
-  cleanup(() => {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
     modals.set(Math.max(0, untracked(modals) - 1));
-  });
+  };
+}
+
+function MountedDialog(props: DialogProps) {
+  cleanup(trackOpenModalSurface());
   return <Dialog {...props} />;
 }
 
