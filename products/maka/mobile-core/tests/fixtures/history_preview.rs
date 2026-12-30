@@ -338,8 +338,11 @@ fn newer_gallery_with_changed_digest_downloads_the_authorized_bytes() {
     assert!(reads.try_recv().is_err());
 }
 
-#[test]
-fn menu_preview_uses_the_current_fence_after_native_dismissal() {
+fn menu_fixture() -> (
+    nsh_testing::Headless,
+    std::sync::mpsc::Receiver<nsh_engine::HostCall>,
+    nsh_core::NodeId,
+) {
     use nsh_core::{MountItem, NodeId, platform::CONTEXT_MENU_COMPONENT};
     use std::sync::{Arc, Mutex};
 
@@ -359,17 +362,36 @@ fn menu_preview_uses_the_current_fence_after_native_dismissal() {
         }
     });
     app.wait_for("role:button[Show]").unwrap();
+
+    let id = menu.lock().unwrap().expect("native context menu mounted");
+    (app, reads, id)
+}
+
+// UIKit's ContextMenu is a zero-size native component, not a hit-testable view.
+fn menu_event(app: &mut nsh_testing::Headless, id: nsh_core::NodeId, name: &str, data: Value) {
+    app.engine().control().dispatch_event(
+        id,
+        nsh_core::EventKind::NativeEvent,
+        nsh_core::EventPayload::Native {
+            name: name.into(),
+            data,
+        },
+    );
+    app.settle();
+}
+
+#[test]
+fn menu_preview_uses_the_current_fence_after_native_dismissal() {
+    let (mut app, reads, menu) = menu_fixture();
     app.press("role:button[Show]").unwrap();
     let old = reads.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_request(old.data(), 20, 0);
-    let menu_id = menu.lock().unwrap().expect("native context menu mounted");
-    let selector = format!("view:{menu_id}");
-    app.native_event(&selector, "open", json!(null)).unwrap();
+
+    menu_event(&mut app, menu, "open", json!("touch"));
     app.send_host_event("test.advance", json!(null)).unwrap();
     app.wait_for("text:fence 21").unwrap();
-    app.native_event(&selector, "close", json!(null)).unwrap();
-    app.native_event(&selector, "select", json!("open"))
-        .unwrap();
+    menu_event(&mut app, menu, "close", json!(null));
+    menu_event(&mut app, menu, "select", json!("open"));
     let current = reads.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_request(current.data(), 21, 0);
     current.resolve(json!({"value":{"kind":"missing"}}));
@@ -406,28 +428,8 @@ fn loaded_history_is_not_exposed_if_the_new_fence_fails_revalidation() {
 
 #[test]
 fn menu_share_requires_the_current_fence_and_survives_a_fence_bump() {
-    use nsh_core::{MountItem, NodeId, platform::CONTEXT_MENU_COMPONENT};
-    use std::{
-        sync::{Arc, Mutex},
-        time::Instant,
-    };
-
-    let host = HostChannel::new();
-    let (send, reads) = std::sync::mpsc::channel();
-    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
-    let mut app = super::preview_fixture_platform("tests/historyPreview.tsx", host, true);
-    let menu = Arc::new(Mutex::new(None::<NodeId>));
-    let observed = menu.clone();
-    app.observe(move |_, batch| {
-        for item in &batch.items {
-            if let MountItem::Component { id, name } = item {
-                if &**name == CONTEXT_MENU_COMPONENT {
-                    *observed.lock().unwrap() = Some(*id);
-                }
-            }
-        }
-    });
-    app.wait_for("role:button[Show]").unwrap();
+    let (mut app, reads, menu) = menu_fixture();
+    app.call_fake("nsh-extra/share", "hold", &[]).unwrap();
     let png = image();
     app.press("role:button[Show]").unwrap();
     let first = reads.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -437,18 +439,14 @@ fn menu_share_requires_the_current_fence_and_survives_a_fence_bump() {
     assert_request(second.data(), 20, 32768);
     second.resolve(page(20, 32768, &png));
     app.wait_for("text:inline ready").unwrap();
-    let selector = format!(
-        "view:{}",
-        menu.lock().unwrap().expect("native context menu mounted")
-    );
-    app.native_event(&selector, "open", json!(null)).unwrap();
+
+    menu_event(&mut app, menu, "open", json!("touch"));
     app.send_host_event("test.advance", json!(null)).unwrap();
     app.wait_for("text:fence 21").unwrap();
     let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_request(probe.data(), 21, 0);
-    app.native_event(&selector, "close", json!(null)).unwrap();
-    app.native_event(&selector, "select", json!("share"))
-        .unwrap();
+    menu_event(&mut app, menu, "close", json!(null));
+    menu_event(&mut app, menu, "select", json!("share"));
     app.wait(Duration::from_millis(100)).unwrap();
     assert_eq!(
         app.call_fake("nsh-extra/share", "shares", &[]).unwrap(),
@@ -457,23 +455,27 @@ fn menu_share_requires_the_current_fence_and_survives_a_fence_bump() {
     probe.resolve(page(21, 0, &png));
     app.wait_for("text:inline ready").unwrap();
 
-    app.native_event(&selector, "open", json!(null)).unwrap();
+    menu_event(&mut app, menu, "open", json!("touch"));
     app.send_host_event("test.advance", json!(null)).unwrap();
     app.wait_for("text:fence 22").unwrap();
     let probe = reads.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_request(probe.data(), 22, 0);
     probe.resolve(page(22, 0, &png));
     app.wait_for("text:inline ready").unwrap();
-    app.native_event(&selector, "close", json!(null)).unwrap();
-    app.native_event(&selector, "select", json!("share"))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    menu_event(&mut app, menu, "close", json!(null));
+    menu_event(&mut app, menu, "select", json!("share"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let shares = app.call_fake("nsh-extra/share", "shares", &[]).unwrap();
         if shares.as_array().unwrap().len() == 1 {
+            let file = shares[0]["files"][0].as_str().unwrap();
+            assert_eq!(std::fs::read(file).unwrap(), png);
             break;
         }
-        assert!(Instant::now() < deadline, "share not presented: {shares}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "share not presented: {shares}"
+        );
         app.wait(Duration::from_millis(10)).unwrap();
     }
     assert!(reads.try_recv().is_err());

@@ -108,7 +108,7 @@ mount(() => {
         items={[info]}
         source={source}
         onPreview={{
-          open,
+          open: (info, source) => void preview.open({ info, location: { kind: 'remote', source } }),
           cachedUrl: preview.cachedUrl,
           duration: preview.duration,
         }}
