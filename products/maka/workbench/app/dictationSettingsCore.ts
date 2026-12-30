@@ -42,6 +42,17 @@ export type DictationRecordingTarget =
   | { localNative: true; modelId: string; language?: string };
 
 export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
+export const WHISPER_BASE_BUNDLE_IDS = [
+  'whisper-base-int8-encoder',
+  'whisper-base-int8-decoder',
+  'whisper-base-int8-tokens',
+] as const;
+export const WHISPER_SMALL_LOCAL_VOICE_MODEL_ID = 'whisper-small-int8';
+export const WHISPER_SMALL_BUNDLE_IDS = [
+  'whisper-small-int8-encoder',
+  'whisper-small-int8-decoder',
+  'whisper-small-int8-tokens',
+] as const;
 export const QWEN3_ASR_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-0.6b-q8';
 export const QWEN3_ASR_BUNDLE_IDS = [
   'qwen3-asr-0.6b-config',
@@ -291,6 +302,13 @@ export function selectedLocalVoiceModelId(target?: DictationTarget | null): stri
     return normalizeOptionalText(target.modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
   }
   return DEFAULT_LOCAL_VOICE_MODEL_ID;
+}
+
+export function isOnnxWhisperModelId(modelId?: string | null): boolean {
+  const normalized = normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
+  return (
+    normalized === DEFAULT_LOCAL_VOICE_MODEL_ID || normalized === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+  );
 }
 
 export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {

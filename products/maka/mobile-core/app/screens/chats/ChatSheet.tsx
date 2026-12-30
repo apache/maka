@@ -97,6 +97,7 @@ export function ConversationSheet(props: {
   busy?: boolean;
   open?: boolean;
   formAction?: { title: string; testID?: string; onPress: () => void };
+  formTrailing?: JSX.Element;
   confirm?: {
     title: string;
     accessibilityLabel: string;
@@ -183,7 +184,7 @@ export function ConversationSheet(props: {
             {props.title}
           </Text>
           <View style={{ alignItems: 'flex-end' }}>
-            <If when={props.confirm}>
+            <If when={props.confirm} else={props.formTrailing}>
               <ActionButton
                 title={props.confirm!.title}
                 accessibilityLabel={props.confirm!.accessibilityLabel}

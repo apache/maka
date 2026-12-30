@@ -5420,5 +5420,10 @@
   "Set as default Agent": "Establecer como Agent predeterminado",
   "Page not found: {title}": "Página no encontrada: {title}",
   "Multiple pages match {target}": "Varias páginas coinciden con {target}",
-  "{count} matches": "{count} coincidencias"
+  "{count} matches": "{count} coincidencias",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · Calidad equilibrada)",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "Reconocimiento sin conexión por CPU multiplataforma de alta calidad equilibrada mediante ONNX Runtime, mejor para habla mixta en chino e inglés.",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "Reconocimiento multilingüe local de alta calidad equilibrada (~358 MB).",
+  "Balanced high-quality multilingual on-device recognition": "Reconocimiento multilingüe local de alta calidad equilibrada"
 }

@@ -75,7 +75,6 @@ import {
   type DraftLink,
   type DraftQuote,
   type HistoryRow,
-  type SideAnchor,
 } from '../../state/chat';
 import { chatLinkTarget, showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
@@ -90,7 +89,7 @@ import {
   Icon,
 } from '../../ui';
 import { AttachmentMenu } from './AttachmentStrip';
-import { canLocateSentQuote, type SentQuote } from './quoteSelection';
+import { canLocateSentQuote, passageRange, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
 import { replyImageKey } from '../../state/replyImages';
 import { messageActions } from './messageActions';
@@ -508,9 +507,44 @@ export function replyExtensions(extensions: TextViewProps['extensions']) {
   return extensions?.length ? [...specExtensions, ...extensions] : specExtensions;
 }
 
+export type PassageFocus =
+  | { kind: 'draft'; id: number }
+  | { kind: 'history'; sourceKey: string; text: string };
+
+export type Passage = {
+  id: string;
+  title: string;
+  text: string;
+  active: boolean;
+  reveal?: PassageFocus;
+  press?: () => void;
+};
+
+function passageStyles() {
+  return {
+    mark: {
+      backgroundColor: token('primary-tint'),
+      borderRadius: 3,
+      textDecorationStyle: 'dashed' as const,
+      textDecorationColor: token('glass-accent'),
+      textDecorationThickness: 1.5,
+    },
+    activeMark: {
+      color: token('foreground'),
+      backgroundColor: token('glass-action-pressed-bg'),
+      borderRadius: 3,
+      textDecorationStyle: 'solid' as const,
+      textDecorationColor: token('glass-accent'),
+      textDecorationThickness: 2,
+    },
+  };
+}
+
 export function ReplyMarkdown(
-  props: TextViewProps & {
+  props: Omit<TextViewProps, 'ref' | 'marks' | 'onMarkPress'> & {
     body: string;
+    passages?: Passage[];
+    onView?: (view: TextViewRef) => void;
     sessions: ReturnType<typeof createSpecSessions>;
     part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
@@ -616,9 +650,60 @@ export function ReplyMarkdown(
     const markdownInput = computed(() =>
       replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
     );
+    const view = signal<TextViewRef>();
+    const hasPassages = computed(() => !!props.passages?.length && wholeReply());
+    const plain = computed(() =>
+      hasPassages()
+        ? TextView.plainText(
+            markdownInput().document ?? TextView.parse(body(), props.options, extensions()),
+          )
+        : '',
+    );
+    const matches = computed(() =>
+      props.passages?.flatMap((passage) => {
+        const range = passageRange(plain(), passage.text);
+        return range ? [{ passage, range }] : [];
+      }),
+    );
+    const matched = signal<readonly string[]>([]);
+    let revealed: PassageFocus | undefined;
+    effect(() => {
+      const focus = matches()?.find(({ passage }) => passage.reveal);
+      const current = view();
+      if (
+        !focus ||
+        !current ||
+        !matched().includes(focus.passage.id) ||
+        revealed === focus.passage.reveal ||
+        reduceMotion()
+      )
+        return;
+      revealed = focus.passage.reveal;
+      current.revealRange(focus.range);
+    });
     return (
       <ChatMarkdown
         {...props}
+        ref={(node) => {
+          view.set(node);
+          props.onView?.(node);
+        }}
+        styles={matches()?.length ? { ...props.styles, ...passageStyles() } : props.styles}
+        marks={matches()?.map(({ passage }) => ({
+          id: passage.id,
+          title: passage.title,
+          quotes: [passage.text],
+          active: passage.active,
+        }))}
+        onMarksMatch={matches()?.length ? ({ ids }) => matched.set(ids) : undefined}
+        onMarkPress={
+          matches()?.length
+            ? ({ id }) =>
+                matches()
+                  ?.find(({ passage }) => passage.id === id)
+                  ?.passage.press?.()
+            : undefined
+        }
         extensions={extensions()}
         markdown={markdownInput().markdown}
         document={markdownInput().document}
@@ -789,6 +874,7 @@ export function MessageBody(props: {
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
+  passages?: Passage[];
   citations?: readonly InlineCitation[];
   media?: ReplyMedia;
   share?: ReplyShare;
@@ -805,16 +891,6 @@ export function MessageBody(props: {
       ? standaloneCitation(props.row, () => TextView.parse(props.row.text))
       : undefined,
   );
-  const selection = signal<{ key: string; body: string; text: string } | null>(null);
-  const selectedExcerpt = () => {
-    const selected = selection();
-    return selected?.key === props.row.key &&
-      selected.body === props.row.text &&
-      isQuotable(props.row)
-      ? selected.text
-      : '';
-  };
-  let area: ViewRef | undefined;
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const document = signal<TextViewRef>();
@@ -834,22 +910,105 @@ export function MessageBody(props: {
     if (!parsed || !view || sourceId()) return;
     return props.publishOutline?.({ view, headings: parsed });
   });
+  return (
+    <QuoteSelectionArea
+      row={props.row}
+      quotable={isQuotable(props.row)}
+      selecting={props.selecting}
+      details={props.details}
+      onSelectMessages={props.onSelectMessages}
+      share={props.share && isFinalBody(props.row) ? props.share : undefined}
+      canQuote={props.canQuote}
+      onQuote={(text) => props.onQuote(props.row, text)}
+      onComment={props.onComment ? (text) => props.onComment?.(props.row, text) : undefined}
+      onAskSide={props.onAskSide ? (text) => !!props.onAskSide?.(props.row, text) : undefined}
+    >
+      <If
+        when={props.row.first.role === 'user'}
+        else={
+          <If
+            when={source()}
+            else={
+              <ReplyMarkdown
+                sessions={props.sessions}
+                part={historyBodyKey(props.row.first)}
+                codeBlockActions={props.selecting ? [] : undefined}
+                onView={document.set}
+                passages={
+                  props.passages &&
+                  props.row.first.role === 'assistant' &&
+                  !props.row.first.sourceCitation &&
+                  isCompleteHistoryRow(props.row)
+                    ? props.passages
+                    : undefined
+                }
+                onHeadingsChange={({ headings }) =>
+                  outline.set(headings.length >= 2 ? headings : undefined)
+                }
+                body={props.row.text}
+                citations={props.citations}
+                media={props.media}
+                sourceId={sourceId()}
+                sourceOffset={props.row.first.offset}
+                styles={{
+                  paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                }}
+                onShareFile={props.onShareFile}
+                onLink={props.onLink}
+              />
+            }
+          >
+            {(citation) => <CitationChip citation={citation()} onLink={props.onLink} standalone />}
+          </If>
+        }
+      >
+        <UserText
+          text={props.row.text}
+          source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
+          onLink={props.onLink}
+        />
+      </If>
+    </QuoteSelectionArea>
+  );
+}
+
+export function QuoteSelectionArea(props: {
+  row: Pick<HistoryRow, 'key' | 'text'>;
+  quotable: boolean;
+  selecting?: boolean;
+  details?: MessageDetailsAction;
+  onSelectMessages?: () => void;
+  share?: ReplyShare;
+  canQuote: boolean;
+  onQuote: (text: string) => void;
+  onComment?: (text: string) => void;
+  onAskSide?: (text: string) => boolean;
+  children: JSX.Element;
+}) {
+  const selection = signal<{ key: string; body: string; text: string } | null>(null);
+  const selectedExcerpt = () => {
+    const selected = selection();
+    return selected?.key === props.row.key && selected.body === props.row.text && props.quotable
+      ? selected.text
+      : '';
+  };
+  let area: ViewRef | undefined;
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
-  const showMenu = computed(() => !props.selecting && isQuotable(props.row));
+  const showMenu = computed(() => !props.selecting && props.quotable);
   const quoteEnabled = computed(() => props.canQuote);
   const canComment = computed(() => !!props.onComment);
   const detailsLabel = computed(() => props.details?.label);
   const canSelectMessages = computed(() => !!props.onSelectMessages);
-  const canShare = computed(() => !!props.share && isFinalBody(props.row));
+  const canShare = computed(() => !!props.share);
   const canAskSide = computed(() => !!props.onAskSide);
   const quoteSelection = () => {
     const text = selectedExcerpt();
-    if (text && !props.selecting && props.canQuote) props.onQuote(props.row, text);
+    if (text && !props.selecting && props.canQuote) props.onQuote(text);
   };
 
   const askSide = () => {
     const text = trimHostWhitespace(selectedExcerpt());
-    if (text && props.onAskSide?.(props.row, text)) {
+    if (text && props.onAskSide?.(text)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -887,7 +1046,7 @@ export function MessageBody(props: {
                           if (!text) return;
                           selection.set(null);
                           area?.clearSelection();
-                          props.onComment?.(props.row, text);
+                          props.onComment?.(text);
                         },
                       },
                     ]
@@ -937,45 +1096,7 @@ export function MessageBody(props: {
             : undefined
         }
       >
-        <If
-          when={props.row.first.role === 'user'}
-          else={
-            <If
-              when={source()}
-              else={
-                <ReplyMarkdown
-                  sessions={props.sessions}
-                  part={historyBodyKey(props.row.first)}
-                  codeBlockActions={props.selecting ? [] : undefined}
-                  ref={(view) => document.set(view)}
-                  onHeadingsChange={({ headings }) =>
-                    outline.set(headings.length >= 2 ? headings : undefined)
-                  }
-                  body={props.row.text}
-                  citations={props.citations}
-                  media={props.media}
-                  sourceId={sourceId()}
-                  sourceOffset={props.row.first.offset}
-                  styles={{
-                    paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-                  }}
-                  onShareFile={props.onShareFile}
-                  onLink={props.onLink}
-                />
-              }
-            >
-              {(citation) => (
-                <CitationChip citation={citation()} onLink={props.onLink} standalone />
-              )}
-            </If>
-          }
-        >
-          <UserText
-            text={props.row.text}
-            source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
-            onLink={props.onLink}
-          />
-        </If>
+        {props.children}
       </View>
       <If when={!props.selecting && selectedExcerpt()}>
         <Button
@@ -1343,7 +1464,7 @@ export function DraftQuoteStrip(props: {
   onSelect: (id: DraftItem['id']) => void;
   sheet: boolean;
   onShowAll: () => void;
-  onLocate?: (anchor: SideAnchor) => void;
+  onLocate?: (quote: DraftQuote) => void;
   disabled?: boolean;
   requireQuote?: boolean;
   onClearQuotes: () => void;
@@ -1370,8 +1491,12 @@ export function DraftQuoteStrip(props: {
     const quote = 'reference' in item ? item : undefined;
     const title = 'reference' in item ? item.reference.label || tr('Quote') : tr('Side Question');
     const text = 'reference' in item ? item.reference.text : item.title;
-    const anchor = quote?.anchor;
-    const jump = () => anchor && props.onLocate;
+    const jump = () =>
+      quote &&
+      props.onLocate &&
+      (quote.anchor ||
+        (platform.os === 'ios' &&
+          (quote.reference.sourceMessageId || quote.reference.sourceTurnId)));
     const preview = () => (
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text
@@ -1438,7 +1563,7 @@ export function DraftQuoteStrip(props: {
             }
             accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
-            onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
+            onPress={() => (jump() ? props.onLocate!(quote!) : props.onShowAll())}
             activeStyle={glassContentPressStyle()}
             style={{
               flex: 1,

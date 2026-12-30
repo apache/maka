@@ -5420,5 +5420,10 @@
   "Set as default Agent": "기본 Agent로 설정",
   "Page not found: {title}": "페이지를 찾을 수 없음: {title}",
   "Multiple pages match {target}": "{target}과(와) 일치하는 페이지가 여러 개 있습니다",
-  "{count} matches": "{count}개 일치"
+  "{count} matches": "{count}개 일치",
+  "Whisper Small (CPU · Balanced quality)": "Whisper Small (CPU · 균형 고품질)",
+  "Balanced high-quality cross-platform CPU offline recognition via ONNX Runtime, better for Chinese and English mixed speech.": "ONNX Runtime 기반 크로스 플랫폼 균형 고품질 CPU 오프라인 음성 인식. 중국어·영어 혼용 발화에 더 정확합니다.",
+  "Whisper Small (INT8 · MIT)": "Whisper Small (INT8 · MIT)",
+  "Balanced high-quality multilingual on-device recognition (~358 MB).": "균형 고품질 다국어 온디바이스 음성 인식(약 358 MB).",
+  "Balanced high-quality multilingual on-device recognition": "균형 고품질 다국어 온디바이스 음성 인식"
 }
