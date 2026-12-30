@@ -76,3 +76,21 @@ export function firstVisibleReplyKey(
     if (turns[i].role === 'assistant') return turns[i].key;
   }
 }
+
+export function outlineBodyKey(
+  turn: { key: string; bodies: readonly { key: string; first: { sourceCitation?: boolean } }[] },
+  topReplyKey: string | undefined,
+) {
+  if (turn.key !== topReplyKey) return;
+  let body: string | undefined;
+  for (const row of turn.bodies) {
+    if (row.first.sourceCitation) continue;
+    if (body !== undefined) return;
+    body = row.key;
+  }
+  return body;
+}
+
+export function outlineTurnIndex(turns: readonly { key: string }[], key: string) {
+  return turns.findIndex((turn) => turn.key === key);
+}

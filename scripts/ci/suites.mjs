@@ -164,6 +164,7 @@ export const suites = {
           'products/maka/workbench/app/agentLoader.ts',
           'products/maka/workbench/app/bakaChoicesCore.ts',
           'products/maka/workbench/app/bakaTranscriptCore.ts',
+          'products/maka/workbench/app/citationOffsets.ts',
           'products/maka/workbench/app/composerCommands.ts',
           'products/maka/workbench/app/composerUsageSummary.ts',
           'products/maka/workbench/app/duration.ts',
