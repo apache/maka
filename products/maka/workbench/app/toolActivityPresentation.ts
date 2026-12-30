@@ -21,6 +21,7 @@ import type { DisplayText } from '../../../../packages/plugin-sdk/src/index.js';
 import { isIconName, type Icon } from './Icon';
 import { displayText, tr } from './locale';
 import { scriptReply } from './scriptReply';
+import { resolveToolPresentation } from './runtimeSnapshotCardCore';
 import {
   cardFamily,
   providerSearchKey,
@@ -28,6 +29,7 @@ import {
   type ToolProjection,
   type ToolSection,
 } from './toolCards';
+export { resolveToolPresentation };
 import { sessionToolPresentations } from './toolSessionActivity';
 import { deploymentToolPresentations } from './toolDeploymentActivity';
 import { nativeToolPresentations } from './toolNativeActivity';
@@ -114,22 +116,25 @@ export function activityTitle(
     | {
         title?: DisplayText | null;
         name?: string;
+        origin?: string | null;
+        source?: string | null;
         presentation?: string | null;
       }
     | null
     | undefined,
   plugins?: ToolRendererLookup | null,
 ): string {
-  if (tool?.presentation === providerSearchKey)
-    return [tr('Search the web'), tool.title && displayText(tool.title)]
+  const presentation = resolveToolPresentation(tool);
+  if (presentation === providerSearchKey)
+    return [tr('Search the web'), tool?.title && displayText(tool.title)]
       .filter(Boolean)
       .join(' · ');
   if (tool?.title) return displayText(tool.title);
-  const declaredTitle = rendererDeclaration(tool?.presentation, plugins)?.title;
+  const declaredTitle = rendererDeclaration(presentation, plugins)?.title;
   if (declaredTitle) return displayText(declaredTitle);
-  const descriptor = activityPresentation(tool?.presentation);
+  const descriptor = activityPresentation(presentation);
   if (descriptor) return descriptor.title();
-  const family = cardFamily(tool?.presentation);
+  const family = cardFamily(presentation);
   return family ? tr(workspaceTitles[family][0]) : (tool?.name ?? tr('Tool'));
 }
 

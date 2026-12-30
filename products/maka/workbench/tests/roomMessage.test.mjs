@@ -25,6 +25,7 @@ import {
   applyRoomWatchUpdate,
   buildRoomMentionChoices,
   canHydrateRoomTailFromCache,
+  effectiveRoomDeliveryTargets,
   estimateRoomHistoryPageChars,
   shouldOpenRoomAtUnread,
   extractInlineMentionIds,
@@ -43,6 +44,7 @@ import {
   normalizeRestoredRoomDraft,
   planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
+  roomDefaultResponderCandidates,
   roomInlineSegments,
   roomOwnerLabel,
   roomStoppableDeliveries,
@@ -758,4 +760,86 @@ test('applyRoomWatchUpdate calibrates metadata when initial revision is unset ev
   assert.equal(okBehind, true);
   assert.deepEqual(appendArgs, { refreshExisting: true, targetThrough: 12 });
   assert.deepEqual(behind, { through: 12, revision: 5 });
+});
+
+test('roomDefaultResponderCandidates excludes humans, unavailable, archived, and self room', () => {
+  const members = [
+    { sessionId: 'human', title: 'Owner', activity: 'idle', workspacePath: '' },
+    { sessionId: 'guest_human_m1', title: 'Guest', activity: 'idle', workspacePath: '' },
+    { sessionId: 'room_1', title: 'Self', activity: 'idle', workspacePath: '' },
+    { sessionId: 'agent_1', title: 'Local Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'remote_1',
+      rootId: REMOTE_ROOT,
+      title: 'Remote Bot',
+      activity: 'idle',
+      workspacePath: '',
+    },
+    { sessionId: 'guest_agent_m1', title: 'Guest Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'agent_archived',
+      title: 'Archived Bot',
+      activity: 'idle',
+      workspacePath: '',
+      archived: true,
+    },
+    {
+      sessionId: 'agent_gone',
+      title: 'Deleted Bot',
+      activity: 'idle',
+      workspacePath: '',
+      unavailable: true,
+    },
+  ];
+  const candidates = roomDefaultResponderCandidates(members, 'room_1');
+  assert.deepEqual(
+    candidates.map((m) =>
+      m.rootId ? `maka://root/${m.rootId}/session/${m.sessionId}` : m.sessionId,
+    ),
+    ['agent_1', REMOTE_SESSION, 'guest_agent_m1'],
+  );
+});
+
+test('effectiveRoomDeliveryTargets applies default responder only when no mentions or reply target exist', () => {
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_1'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: ['agent_2'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_2'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      inlineRoles: ['reviewer'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: 'msg_1',
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: null,
+    }),
+    [],
+  );
 });

@@ -41,6 +41,8 @@ import {
   upsertDraftQuote,
   confirmAfterProjectMcp,
   mergeRestoredIntoHeldDraft,
+  sendRequiresProjectMcpCheck,
+  shouldProbeProjectMcpOnAuthorityWait,
   reloadedDraftQuotes,
   restoredDraftQuotes,
   sendReceiptFailure,
@@ -919,7 +921,12 @@ export function Conversation(props: ConversationProps) {
   };
   const permissions = createSessionPermissions(host, sessionId, props.control);
   const goal = createSessionGoal(host, sessionId, props.control, permissions, () => goalBackend());
-  const projectMcp = createProjectMcp(host, sessionId, props.control);
+  const projectMcp = createProjectMcp(host, sessionId, props.control, {
+    resuming: () => {
+      const state = execution()?.state;
+      return state?.kind === 'waiting' && state.authorityUnavailable === true;
+    },
+  });
   let lastMcpProbeKey = '';
   effect(() => {
     const current = permissions.snapshot();
@@ -933,7 +940,33 @@ export function Conversation(props: ConversationProps) {
     const key = `${current.workspace.path}\0${current.workspace.worktree ?? ''}\0${current.permissions.access}`;
     if (key === lastMcpProbeKey) return;
     lastMcpProbeKey = key;
-    void projectMcp.check().catch(() => {});
+    void projectMcp.check().catch((reason) => {
+      if (!alive) return;
+      if (lastMcpProbeKey === key) lastMcpProbeKey = '';
+      report(reason, 'Could not load project MCP servers.');
+    });
+  });
+  let lastMcpAuthorityWaitKey = '';
+  effect(() => {
+    const current = permissions.snapshot();
+    const shouldProbe = shouldProbeProjectMcpOnAuthorityWait({
+      state: execution()?.state,
+      workspaceUnavailable: workspaceUnavailable(),
+      isBaka: props.bakaSession?.() === sessionId,
+      access: current?.permissions.access,
+    });
+    if (!shouldProbe) {
+      lastMcpAuthorityWaitKey = '';
+      return;
+    }
+    const key = `${latestRunId() ?? ''}\0${current?.workspace.path ?? ''}\0${current?.workspace.worktree ?? ''}`;
+    if (key === lastMcpAuthorityWaitKey) return;
+    lastMcpAuthorityWaitKey = key;
+    void projectMcp.check().catch((reason) => {
+      if (!alive) return;
+      if (lastMcpAuthorityWaitKey === key) lastMcpAuthorityWaitKey = '';
+      report(reason, 'Could not load project MCP servers.');
+    });
   });
   const runTurn = signal<string | null>(null);
   const lastCompletedTurn = signal<string | null>(null);
@@ -6412,10 +6445,15 @@ export function Conversation(props: ConversationProps) {
     if (
       outcome?.kind === 'returned' &&
       outcome.result.kind === 'success' &&
-      outcome.result.value?.kind === 'rejected' &&
-      outcome.result.value.reason === 'workspace_unavailable'
-    )
-      void refreshWorkspace().catch(report);
+      outcome.result.value?.kind === 'rejected'
+    ) {
+      if (outcome.result.value.reason === 'workspace_unavailable')
+        void refreshWorkspace().catch(report);
+      else if (outcome.result.value.reason === 'mcp_trust_required')
+        void projectMcp.check().catch((reason) => {
+          report(reason, 'Could not load project MCP servers.');
+        });
+    }
     const accepted = acceptedSend(reply, sessionId);
     if (!accepted) return;
     if (
@@ -6549,7 +6587,12 @@ export function Conversation(props: ConversationProps) {
     activeSends.set(new Map(activeSends()).set(id, frozen));
     try {
       let sent;
-      if (frozen.selection.backend?.kind === 'model') {
+      if (
+        sendRequiresProjectMcpCheck(frozen.selection, {
+          isBaka: props.bakaSession?.() === sessionId,
+          readOnly: permissions.snapshot()?.permissions.access === 'read_only',
+        })
+      ) {
         const result = await confirmAfterProjectMcp(
           projectMcp.check,
           async () => {
@@ -6581,6 +6624,11 @@ export function Conversation(props: ConversationProps) {
           ),
         );
         void refreshWorkspace().catch(report);
+      } else if (alive && errorMessage(reason) === 'agent_mcp_trust_required') {
+        sendError(id, new UiError('Approve workspace connections, then retry this message.'));
+        void projectMcp.check().catch((probeError) => {
+          report(probeError, 'Could not load project MCP servers.');
+        });
       } else {
         sendError(id, reason);
       }
@@ -7530,7 +7578,12 @@ export function Conversation(props: ConversationProps) {
   const executionWaitMessage = computed(() => {
     if (!connected()) return '';
     const state = execution()?.state;
-    if (state?.kind === 'waiting' && state.authorityUnavailable && !interactions().entries.length)
+    if (
+      state?.kind === 'waiting' &&
+      state.authorityUnavailable &&
+      !interactions().entries.length &&
+      !projectMcp.proposal()
+    )
       return tr('Waiting for access to be restored');
     return '';
   });

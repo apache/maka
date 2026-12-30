@@ -144,6 +144,7 @@ impl CaptureError {
             Self::RouteChanged => Ok(MODEL_ROUTE_CHANGED),
             Self::AuthenticationRequired => Ok("agent_authentication_required"),
             Self::WorkspaceUnavailable => Ok("agent_workspace_unavailable"),
+            Self::McpTrustRequired => Ok("agent_mcp_trust_required"),
             Self::Other(error) => Err(error),
         }
     }
@@ -1077,7 +1078,7 @@ impl Owner {
                     job.approval.thinking_level,
                 )),
                 job.request.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 native.scope(),
             )
             .await;
@@ -1150,7 +1151,6 @@ impl Owner {
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
-                None,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {

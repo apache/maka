@@ -1918,7 +1918,6 @@ impl Owner {
             basis.allowed_tools.as_deref(),
             editing,
             basis.model.is_some(),
-            basis.memory_admission,
         ))
     }
     fn select_run_tools(
@@ -1928,16 +1927,13 @@ impl Owner {
         allowed_tools: Option<&[String]>,
         editing: Option<maka_agent_facts::execution::EditingTools>,
         is_model: bool,
-        memory_admission: maka_agent_facts::memory::MemoryAdmission,
     ) -> crate::tools::Declarations {
         let selected = self.select_catalog_tools(catalog, Some(session), allowed_tools, editing);
         let mut excluded = Vec::new();
         if !is_model {
             excluded.push(compaction::TOOL);
         }
-        if !self.is_baka_memory_session(session)
-            || memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
-        {
+        if !self.is_baka_memory_session(session) {
             excluded.extend(self.baka_memory_tool_names());
         }
         if excluded.is_empty() {

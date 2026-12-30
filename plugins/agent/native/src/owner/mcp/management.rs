@@ -170,26 +170,9 @@ impl Owner {
                 .and_then(|assistant| assistant.home.as_ref())
                 .map(PathBuf::from),
         );
-        tokio::task::spawn_blocking(move || {
-            Ok(LocationId::ALL
-                .into_iter()
-                .filter_map(|id| {
-                    let (root, path) =
-                        if matches!(id, LocationId::ProjectMaka | LocationId::ProjectAgents) {
-                            project.as_ref()?
-                        } else {
-                            home.as_ref()?
-                        };
-                    Some(Location {
-                        id,
-                        root: root.clone(),
-                        path: path.join(id.configuration_directory()),
-                    })
-                })
-                .collect())
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        tokio::task::spawn_blocking(move || Ok(resolve_mcp_locations(project, home)))
+            .await
+            .map_err(|error| error.to_string())?
     }
     pub(crate) async fn mcp_configurations(
         self: &Arc<Self>,
@@ -416,5 +399,77 @@ impl Owner {
             })
         })
         .await
+    }
+}
+
+fn resolve_mcp_locations(
+    project: Option<(Arc<Dir>, PathBuf)>,
+    home: Option<(Arc<Dir>, PathBuf)>,
+) -> Vec<Location> {
+    let project = project.filter(|(_, path)| {
+        !crate::mcp::Projects::is_home_workspace(
+            path,
+            home.as_ref().map(|(_, home_path)| home_path.as_path()),
+        )
+    });
+    LocationId::ALL
+        .into_iter()
+        .filter_map(|id| {
+            let (root, path) = if matches!(id, LocationId::ProjectMaka | LocationId::ProjectAgents)
+            {
+                project.as_ref()?
+            } else {
+                home.as_ref()?
+            };
+            Some(Location {
+                id,
+                root: root.clone(),
+                path: path.join(id.configuration_directory()),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_locations_omits_project_scopes_when_workspace_is_home() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let child = home.join("repo");
+        std::fs::create_dir_all(&child).expect("create child workspace");
+        let home_canonical = std::fs::canonicalize(&home).expect("canonical home");
+        let child_canonical = std::fs::canonicalize(&child).expect("canonical child");
+
+        let open = |path: &Path| {
+            Arc::new(
+                Dir::open_ambient_dir(path, cap_std::ambient_authority())
+                    .expect("open ambient dir"),
+            )
+        };
+
+        let same_as_home = resolve_mcp_locations(
+            Some((open(&home_canonical), home_canonical.clone())),
+            Some((open(&home), home.clone())),
+        );
+        let ids: Vec<_> = same_as_home.iter().map(|loc| loc.id).collect();
+        assert_eq!(ids, vec![LocationId::UserMaka, LocationId::UserAgents]);
+
+        let sub_workspace = resolve_mcp_locations(
+            Some((open(&child_canonical), child_canonical)),
+            Some((open(&home), home)),
+        );
+        let sub_ids: Vec<_> = sub_workspace.iter().map(|loc| loc.id).collect();
+        assert_eq!(
+            sub_ids,
+            vec![
+                LocationId::ProjectMaka,
+                LocationId::ProjectAgents,
+                LocationId::UserMaka,
+                LocationId::UserAgents,
+            ]
+        );
     }
 }

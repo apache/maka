@@ -452,6 +452,8 @@ pub struct RoomState {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,

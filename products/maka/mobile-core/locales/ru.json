@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "Одобрите подключения рабочей области, затем повторите отправку этого сообщения.",
   "Switch to {name}": "Переключиться на {name}",
   "Enter fullscreen": "На весь экран",
   "Exit fullscreen": "Выйти из полноэкранного режима",
@@ -1262,5 +1263,6 @@
   "Hide spec source": "Скрыть исходник спецификации",
   "Could not display this interface.": "Не удалось отобразить этот интерфейс.",
   "Rendering interface…": "Отрисовка интерфейса…",
-  "Scheduled": "Запланировано"
+  "Scheduled": "Запланировано",
+  "Check runtime snapshot": "Проверить снимок состояния"
 }

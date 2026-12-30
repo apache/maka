@@ -1,4 +1,5 @@
 {
+  "Approve workspace connections, then retry this message.": "워크스페이스 연결을 승인한 다음 이 메시지를 다시 시도하세요.",
   "Switch to {name}": "{name}(으)로 전환",
   "Enter fullscreen": "전체 화면",
   "Exit fullscreen": "전체 화면 종료",
@@ -1262,5 +1263,6 @@
   "Hide spec source": "스펙 소스 숨기기",
   "Could not display this interface.": "이 인터페이스를 표시할 수 없습니다.",
   "Rendering interface…": "인터페이스 렌더링 중…",
-  "Scheduled": "예약됨"
+  "Scheduled": "예약됨",
+  "Check runtime snapshot": "런타임 스냅샷 확인"
 }

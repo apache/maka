@@ -1147,6 +1147,8 @@ fn collapsed_baka_shows_one_reminder_and_no_task_strip() {
     let task = WAITING;
     let reminder = "role:button[Needs you]";
     app.wait_for(task).unwrap();
+    app.send_host_event("worker-pills-mode", serde_json::json!("off"))
+        .unwrap();
     assert!(!app.screen().matches(reminder).unwrap());
     assert!(!app.screen().matches("text:/^Record for/").unwrap());
 
@@ -1762,4 +1764,84 @@ fn task_board_and_pending_badge_toggle_symmetry() {
     app.wait_for("id:board >> role:button[New task]").unwrap();
     app.wait_for(close_board).unwrap();
     assert!(app.screen().selected(close_board).unwrap());
+}
+
+#[test]
+fn worker_pills_respect_default_when_sidebar_closed_always_and_off_modes() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+
+    let reminder = "role:button[Needs you]";
+
+    // Default mode is when_sidebar_closed: hidden while sidebar is open, appears when sidebar closes.
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Deploy staging, Needs you]")
+        .unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    assert!(!app.screen().matches(reminder).unwrap());
+
+    // Switching to off while sidebar stays hidden removes pills and restores the plain reminder.
+    app.send_host_event("worker-pills-mode", serde_json::json!("off"))
+        .unwrap();
+    app.wait_for_gone("id:baka-worker-pills", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(reminder).unwrap();
+
+    // Reopen sidebar and switch to when_sidebar_closed: pills stay hidden while sidebar is open.
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event(
+        "worker-pills-mode",
+        serde_json::json!("when_sidebar_closed"),
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+
+    // Collapsed state stays a compact single row (strictly <= expanded height), and overflow
+    // expansion is height-bounded in a Scroll container when many tasks exist.
+    app.send_host_event("worker-pills-mode", serde_json::json!("always"))
+        .unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.send_host_event("many-tasks", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-worker-pills-toggle").unwrap();
+    let collapsed_bounds = app
+        .screen()
+        .layout("id:baka-worker-pills")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        collapsed_bounds.size.height <= px(30.0),
+        "collapsed worker pills strip must stay single-row height-bounded, got {:?}",
+        collapsed_bounds.size.height
+    );
+    app.press("id:baka-worker-pills-toggle").unwrap();
+    let expanded_bounds = app
+        .screen()
+        .layout("id:baka-worker-pills")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        expanded_bounds.size.height <= px(102.0),
+        "expanded worker pills container must stay height-bounded, got {:?}",
+        expanded_bounds.size.height
+    );
+    assert!(
+        collapsed_bounds.size.height <= expanded_bounds.size.height,
+        "collapsed height ({:?}) must never exceed expanded height ({:?})",
+        collapsed_bounds.size.height,
+        expanded_bounds.size.height
+    );
+
+    // Clicking an active pill opens its worker via work.openItem().
+    app.press("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    app.wait_for("id:record >> text:Record for Release notes")
+        .unwrap();
 }

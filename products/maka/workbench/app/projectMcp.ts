@@ -29,9 +29,16 @@ type AgentMcpDeclineResult = ServiceMethods['agent']['declineProjectMcp']['outpu
 
 type Configuration = Extract<AgentMcpView, { kind: 'configuration' }>;
 export type ProjectMcp = ReturnType<typeof createProjectMcp>;
-export function createProjectMcp(host: Host, sessionId: string, control: Control) {
+export function createProjectMcp(
+  host: Host,
+  sessionId: string,
+  control: Control,
+  options?: { resuming?: () => boolean },
+) {
   const proposal = signal<Configuration | null>(null);
-  const pending = signal(false);
+  const pendingAction = signal<'trust' | 'decline' | null>(null);
+  const pending = () => pendingAction() !== null;
+  const resuming = () => Boolean(options?.resuming?.());
   const error = createText();
   const notice = createTransientText();
   let alive = true;
@@ -62,7 +69,8 @@ export function createProjectMcp(host: Host, sessionId: string, control: Control
   };
   const trust = async (revision: string) => {
     if (!alive || pending() || proposal()?.revision !== revision) return;
-    pending.set(true);
+    const wasResuming = resuming();
+    pendingAction.set('trust');
     error.set('');
     try {
       const result: AgentMcpTrustResult = await control('trustProjectMcp', { sessionId, revision });
@@ -75,17 +83,18 @@ export function createProjectMcp(host: Host, sessionId: string, control: Control
         ++serial;
         latestCheck = null;
         proposal.set(null);
-        notice.set(message('Project MCP configuration trusted. Send your draft when ready.'));
+        notice.set(wasResuming ? '' : message('Project MCP configuration trusted.'));
       }
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not load project MCP servers.'));
     } finally {
-      if (alive) pending.set(false);
+      if (alive) pendingAction.set(null);
     }
   };
   const decline = async (revision: string) => {
     if (!alive || pending() || proposal()?.revision !== revision) return;
-    pending.set(true);
+    const wasResuming = resuming();
+    pendingAction.set('decline');
     error.set('');
     try {
       const result: AgentMcpDeclineResult = await control('declineProjectMcp', {
@@ -101,17 +110,21 @@ export function createProjectMcp(host: Host, sessionId: string, control: Control
         ++serial;
         latestCheck = null;
         proposal.set(null);
-        notice.set(message('Project MCP configuration skipped for this workspace.'));
+        notice.set(
+          wasResuming ? '' : message('Project MCP configuration skipped for this workspace.'),
+        );
       }
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not load project MCP servers.'));
     } finally {
-      if (alive) pending.set(false);
+      if (alive) pendingAction.set(null);
     }
   };
   return {
     proposal,
     pending,
+    pendingAction,
+    resuming,
     error,
     notice,
     check,

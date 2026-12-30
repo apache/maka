@@ -121,6 +121,7 @@ export type BakaWorkbench = {
   itemFor(ref: ScopedSessionRef): WorkItem | undefined;
   bindDirect(manager: string, ref: ScopedSessionRef): Promise<void>;
   setMode(item: WorkItem, mode: WorkItem['mode']): void;
+  openTarget(item: WorkItem): ScopedSessionRef | null;
   openItem(item: WorkItem): void;
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;

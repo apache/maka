@@ -1618,6 +1618,7 @@ impl Owner {
         Ok(RoomStateView {
             session_id,
             topic: page.topic,
+            default_responder: page.default_responder,
             owner_display_name,
             owner_avatar_id,
             pinned: projected_messages(

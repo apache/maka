@@ -61,7 +61,7 @@ pub(crate) use candidates::{
     AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
 };
 pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
-pub(crate) use history::{HistoryDelivery, Inputs, PreparedHistory};
+pub(crate) use history::{ExternalHistoryDelivery, HistoryDelivery, Inputs, PreparedHistory};
 pub(crate) use runtime::uses_relative_command_context;
 pub(crate) use tools::{
     HostEffects, HostToolReturn, HostTools, RemoteToolProxy, Tools as HostBoundTools,
@@ -1747,7 +1747,7 @@ impl Call {
                     material_root: material_root.clone(),
                 })
             } else {
-                if let history::HistoryApplyOutcome::DeferredResource(fully_read) = history_delivery
+                if let history::HistoryApplyOutcome::DeferredResource(delivery) = history_delivery
                     .apply(
                         inputs.as_ref(),
                         request.task_id,
@@ -1757,7 +1757,7 @@ impl Call {
                     )
                     .await?
                 {
-                    journal.defer_delivery_until_read(fully_read);
+                    journal.defer_delivery_until_completion(delivery);
                 }
                 None
             };

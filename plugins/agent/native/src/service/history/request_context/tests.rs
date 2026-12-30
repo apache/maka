@@ -1995,7 +1995,7 @@ async fn enforces_through_fence_cross_session_boundary_and_snapshot_access() {
 }
 
 #[tokio::test]
-async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_excluded() {
+async fn reconstructed_filters_manage_memory_and_recall_facts_for_non_baka_sessions() {
     use maka_agent_facts::memory::MemoryAdmission;
 
     let mut h = TestHarness::open().await;
@@ -2258,10 +2258,10 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         )
         .await;
 
-    // Run 2: Room-triggered request on Baka with MemoryAdmission::Excluded (reconstructed path).
+    // Run 2: Non-Baka (e.g. forked ordinary session) reads reconstructed context.
     let cut_before_run2 = h.history(session).capture().await.unwrap();
     let (run2, head2) = h
-        .admit_message_with_options(session, "room mention", None, MemoryAdmission::Excluded)
+        .admit_message_with_options(session, "follow up", None, MemoryAdmission::Disabled)
         .await;
     let claim2 = h.store.claim(run2).await.unwrap();
     let cut_run2 = h.history(session).capture().await.unwrap();
@@ -2342,7 +2342,7 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
             attempt2,
             ui::HistoryRequestContextSection::Messages,
             None,
-            true,
+            false,
         )
         .await
         .unwrap();

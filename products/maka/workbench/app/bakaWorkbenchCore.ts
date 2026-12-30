@@ -456,7 +456,7 @@ export function indexWorkMembers(snapshot: Snapshot) {
   for (const item of snapshot.items)
     for (const member of item.members) {
       managed.set(sessionKey(member), item);
-      if (member.adopted || item.mode === 'direct') continue;
+      if (member.archived || member.adopted || item.mode === 'direct') continue;
       let ids = native.get(member.rootId);
       if (!ids) {
         ids = new Set();

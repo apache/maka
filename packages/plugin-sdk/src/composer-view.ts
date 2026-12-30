@@ -214,6 +214,8 @@ type McpConfiguration = Extract<
 export interface ComposerProjectMcp {
   proposal(): McpConfiguration | null;
   pending(): boolean;
+  pendingAction?(): 'trust' | 'decline' | null;
+  resuming?(): boolean;
   error(): string;
   notice(): string;
   trust(revision: string): Promise<void>;
