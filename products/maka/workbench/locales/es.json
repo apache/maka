@@ -3129,7 +3129,6 @@
   "Show exact token count": "Mostrar conteo exacto de tokens",
   "Show fewer conversations in {name}": "Mostrar menos conversaciones en {name}",
   "Show fewer lines": "Mostrar menos líneas",
-  "Show fewer project conversations": "Mostrar menos",
   "Show formatted Markdown": "Mostrar Markdown con formato",
   "Show formatted message": "Mostrar mensaje con formato",
   "Show formatted thinking": "Mostrar pensamiento con formato",
@@ -3150,7 +3149,6 @@
   "Show the Agent Role selector in the composer toolbar for new conversations.": "Muestra el selector de Agent Role en la barra de herramientas de nuevas conversaciones.",
   "Show the permission application in Finder, then drag the selected app into the privacy list in System Settings. You do not need to enter a path.": "Muestra la aplicación de permisos en Finder y arrastra la aplicación seleccionada a la lista de privacidad en Configuración del Sistema. No necesitas escribir una ruta.",
   "Show thinking source": "Mostrar texto original del pensamiento",
-  "Show {count} more conversations": "Mostrar {count} más",
   "Show {count} more tasks": "Mostrar más tareas ({count})",
   "Showing first {count} matches": "Mostrando las primeras {count} coincidencias",
   "Side question": "Pregunta al margen",
@@ -5271,7 +5269,6 @@
   "Copy room reference": "Copiar referencia de la sala",
   "{title}, unread": "{title}, sin leer",
   "Archived “{title}”": "Se archivó «{title}»",
-  "Show {count} more rooms": "Mostrar {count} más",
   "Baka tasks needing attention": "Tareas de Baka pendientes: {count}",
   "Return to Baka on {computer} to send this task.": "Vuelve a Baka en {computer} para enviar esta tarea.",
   "New task": "Nueva tarea",
@@ -5416,5 +5413,10 @@
   "Set as default Agent": "Establecer como Agent predeterminado",
   "Page not found: {title}": "Página no encontrada: {title}",
   "Multiple pages match {target}": "Varias páginas coinciden con {target}",
-  "{count} matches": "{count} coincidencias"
+  "{count} matches": "{count} coincidencias",
+  "{count} in progress": "{count} en curso",
+  "{count} more waiting for you": "{count} más te esperan",
+  "Never started": "Nunca iniciada",
+  "{count} more rooms": "{count} salas más",
+  "{count} more conversations": "{count} conversaciones más"
 }

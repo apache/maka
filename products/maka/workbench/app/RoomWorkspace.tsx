@@ -96,6 +96,7 @@ import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { tr } from './locale';
 import { isObservationCancelled } from './text';
 import {
+  animateDisclosure,
   Button,
   durations,
   easeOut,
@@ -104,7 +105,6 @@ import {
   C,
   captionTextStyle,
   controlStyle,
-  DisclosureChevron,
   dropdownMotionProps,
   floatingStyle,
   Header,
@@ -137,7 +137,7 @@ import {
   fontSizes,
 } from './ui';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { sidebarIconSize, sidebarRowHeight } from './chrome';
+import { sidebarRowHeight } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ContextMenu, Input } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
@@ -152,6 +152,14 @@ import {
   type RoomComposerHandle,
   type RoomComposerPromptAction,
 } from './RoomComposer';
+import { SidebarFoldRow, SidebarSectionChevron } from './SidebarFoldRow';
+import {
+  assignIdentityColors,
+  identityColor,
+  type IdentityColors,
+  SidebarRoomTile,
+  SidebarStatusMark,
+} from './SidebarStatusMark';
 import { RoomMessageRow } from './RoomMessageRow';
 import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
@@ -1138,6 +1146,7 @@ export function createRoomWorkspace(options: {
   };
 
   const roomRow = (room: () => RoomRow) => {
+    const clipped = signal(false);
     const active = () => currentRoomId() === roomId(room());
     const waiting = () => room().activity === 'waiting';
     const unread = () => {
@@ -1155,9 +1164,13 @@ export function createRoomWorkspace(options: {
           : item.title;
       return waiting() ? `${title} · ${tr('Waiting for you')}` : title;
     };
-    const glyph = () => {
+    const kind = () => {
+      const activity = room().activity;
+      return waiting() ? 'blocked' : activity === 'working' ? 'working' : null;
+    };
+    const aside = (): 'globe' | 'pin' | null => {
       const item = room();
-      return 'membershipId' in item ? 'globe' : item.pinned ? 'pin' : 'rooms';
+      return 'membershipId' in item ? 'globe' : item.pinned ? 'pin' : null;
     };
     return (
       <ContextMenu
@@ -1170,7 +1183,10 @@ export function createRoomWorkspace(options: {
             focusable
             accessibilityLabel={unread() ? tr('{title}, unread', { title: label() }) : label()}
             accessibilityState={{ selected: active(), current: active() ? 'page' : undefined }}
-            tooltip={textTooltip(label)}
+            tooltip={textTooltip(
+              () => (clipped() || label() !== room().title ? label() : undefined),
+              'right',
+            )}
             onMouseEnter={() => schedulePrefetchRoom(roomId(room()))}
             onMouseLeave={cancelHoverPrefetch}
             onPressDown={() => prefetchRoomNow(roomId(room()))}
@@ -1205,30 +1221,33 @@ export function createRoomWorkspace(options: {
             }}
             focusStyle={quietFocusStyle()}
           >
-            <Icon
-              name={glyph()}
-              size={sidebarIconSize()}
-              color={glyph() === 'pin' ? C.accentText : C.secondary}
+            <SidebarRoomTile
+              id={() => roomId(room())}
+              color={() => identityColor(roomColors(), roomId(room()))}
+              unread={unread}
+              kind={kind}
             />
             <Text
+              onTextLayout={({ lines }) =>
+                clipped.set(lines.length > 1 || lines[0]?.text.trimEnd() !== room().title.trimEnd())
+              }
               style={{
                 ...sidebarLabelStyle,
                 flex: 1,
                 minWidth: 0,
                 ...singleLineText,
-                color: active() ? C.text : C.secondary,
+                color: C.text,
+                fontWeight:
+                  unread() || waiting()
+                    ? fontWeights.semibold
+                    : active()
+                      ? fontWeights.medium
+                      : fontWeights.regular,
               }}
             >
               {room().title}
             </Text>
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
-              }}
-            />
+            <If when={aside()}>{(name) => <Icon name={name()} size={12} color={C.muted} />}</If>
           </View>
         }
       >
@@ -1247,99 +1266,66 @@ export function createRoomWorkspace(options: {
     );
   };
 
-  const moreRoomsStyle = () => ({
-    height: sidebarRowHeight(),
-    paddingHorizontal: 8,
-    justifyContent: 'center' as const,
-    borderRadius: radius(CONTROL_RADIUS),
+  const allRooms = signal(false);
+  const headerHovered = signal(false);
+  /** Rooms shared by others sit in the same list; a globe at the end of the row tells them. */
+  const roomRows = computed<RoomRow[]>(() => [...browser.sessions(), ...sharedRooms()]);
+  const roomColors = computed((known?: IdentityColors) =>
+    assignIdentityColors(roomRows().map(roomId), known),
+  );
+  /** The fold opens downward from its own row; the room on screen stays below it when closed. */
+  const foldedRooms = computed(() => {
+    const always = (item: RoomRow, index: number) =>
+      index < ROOM_LIMIT ||
+      item.activity === 'waiting' ||
+      ('pinned' in item && Boolean(item.pinned));
+    const list = roomRows();
+    const above = list.filter(always);
+    const rest = list.filter((item, index) => !always(item, index));
+    const id = currentRoomId();
+    return { above, rest, below: allRooms() ? rest : rest.filter((item) => roomId(item) === id) };
   });
-
-  const createRoomGroup = (
-    title: () => string,
-    items: () => readonly RoomRow[],
-    more?: () => boolean,
-  ) => {
-    const all = signal(false);
-    const limited = computed(() => {
-      const list = items();
-      if (list.length <= ROOM_LIMIT) return list;
-      const id = currentRoomId();
-      return list.filter(
-        (item, index) =>
-          index < ROOM_LIMIT ||
-          roomId(item) === id ||
-          item.activity === 'waiting' ||
-          ('pinned' in item && item.pinned),
-      );
-    });
-    const hidden = () => items().length - limited().length;
-    const toggleLabel = () =>
-      all() ? tr('Show less') : tr('Show {count} more rooms', { count: hidden() });
-    const visibleItems = () => (all() ? items() : limited());
-    const height = () => {
-      const count = visibleItems().length;
-      if (count === 0) return 0;
-      const row = sidebarRowHeight();
-      const hasSubheader = sharedRooms().length > 0 && browser.sessions().length > 0;
-      const hasToggle = hidden() > 0;
-      const hasMore = Boolean(more?.() && (all() || !hidden()));
-      const blocks = count + (hasSubheader ? 1 : 0) + (hasToggle ? 1 : 0) + (hasMore ? 1 : 0);
-      return (
-        count * row +
-        (hasSubheader ? 22 : 0) +
-        (hasToggle ? row : 0) +
-        (hasMore ? row : 0) +
-        Math.max(0, blocks - 1) * 2
-      );
-    };
-    const render = () => (
-      <If when={items().length > 0}>
-        <View style={{ gap: 2 }}>
-          <If when={sharedRooms().length > 0 && browser.sessions().length > 0}>
-            <Text
-              role="header"
-              style={{
-                ...captionTextStyle,
-                color: C.muted,
-                paddingHorizontal: 8,
-                paddingTop: 4,
-              }}
-            >
-              {title()}
-            </Text>
-          </If>
-          <Each of={visibleItems()} key={roomId}>
-            {(room) => roomRow(room)}
-          </Each>
-          <If when={hidden() > 0}>
-            <Button
-              accessibilityLabel={toggleLabel()}
-              expanded={all()}
-              onPress={() => all.set(!all())}
-              style={moreRoomsStyle()}
-              surface="subtle"
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
-            </Button>
-          </If>
-          <If when={more?.() && (all() || !hidden())}>
-            <Button
-              accessibilityLabel={tr('Show more')}
-              onPress={() => void browser.loadMore()}
-              style={moreRoomsStyle()}
-              surface="subtle"
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Show more')}</Text>
-            </Button>
-          </If>
-        </View>
+  const moreRooms = () => browser.hasMore() && (allRooms() || foldedRooms().rest.length === 0);
+  const roomList = () => (
+    <If when={roomRows().length > 0}>
+      <Each of={foldedRooms().above} key={roomId}>
+        {(room) => roomRow(room)}
+      </Each>
+      <If when={foldedRooms().rest.length > 0}>
+        <SidebarFoldRow
+          label={
+            allRooms()
+              ? tr('Show less')
+              : tr('{count} more rooms', {
+                  count: foldedRooms().rest.length - foldedRooms().below.length,
+                })
+          }
+          open={allRooms()}
+          toggle={() => {
+            animateDisclosure();
+            allRooms.set(!allRooms());
+          }}
+        />
       </If>
-    );
-    return { render, height };
-  };
-
-  const sharedGroup = createRoomGroup(() => tr('Shared'), sharedRooms);
-  const localGroup = createRoomGroup(() => tr('This computer'), browser.sessions, browser.hasMore);
+      <Each of={foldedRooms().below} key={roomId}>
+        {(room) => roomRow(room)}
+      </Each>
+      <If when={moreRooms()}>
+        <SidebarFoldRow
+          label={tr('Show more')}
+          open={false}
+          foldable={false}
+          toggle={() => void browser.loadMore()}
+        />
+      </If>
+    </If>
+  );
+  const roomListHeight = () =>
+    (foldedRooms().above.length +
+      foldedRooms().below.length +
+      (foldedRooms().rest.length > 0 ? 1 : 0) +
+      (moreRooms() ? 1 : 0)) *
+    sidebarRowHeight();
 
   const browserErrorHeight = signal(88);
   const joinedErrorHeight = signal(88);
@@ -1348,13 +1334,11 @@ export function createRoomWorkspace(options: {
     const parts: number[] = [];
     if (!appUpdater.isInstalling() && Boolean(browser.error())) parts.push(browserErrorHeight());
     if (Boolean(joinedError())) parts.push(joinedErrorHeight());
-    const shared = sharedGroup.height();
-    if (shared > 0) parts.push(shared);
-    const local = localGroup.height();
-    if (local > 0) parts.push(local);
+    const rooms = roomListHeight();
+    if (rooms > 0) parts.push(rooms);
     if (showRoomsLoading()) parts.push(sidebarRowHeight());
     if (parts.length === 0) return 0;
-    return parts.reduce((sum, item) => sum + item, 0) + (parts.length - 1) * 2;
+    return parts.reduce((sum, item) => sum + item, 0);
   };
 
   const navigationView = (layout?: {
@@ -1399,8 +1383,7 @@ export function createRoomWorkspace(options: {
             />
           </View>
         </If>
-        {sharedGroup.render()}
-        {localGroup.render()}
+        {roomList()}
         <If when={showRoomsLoading()}>
           <View style={{ height: sidebarRowHeight(), justifyContent: 'center' }}>
             <LoadingIndicator />
@@ -1408,14 +1391,24 @@ export function createRoomWorkspace(options: {
         </If>
       </>
     );
-    const cappedHeight = () => {
+    const listHeight = () => {
       const limit = layout?.contentHeight?.();
-      if (limit === undefined) return undefined;
-      return navigationContentHeight() > limit ? limit : undefined;
+      return limit === undefined ? undefined : Math.min(navigationContentHeight(), limit);
     };
     return (
       <HostProvider value={host}>
-        <View testID="sidebar-rooms-section" style={{ flexShrink: 0, minHeight: 0 }}>
+        <View
+          testID="sidebar-rooms-section"
+          style={{
+            flexShrink: 0,
+            minHeight: 0,
+            // The rows slide out from under the section's edge, never over the section below. The
+            // edge reaches past the scrollbar, which sits outside the column.
+            overflow: 'hidden',
+            marginEnd: layout?.listMarginEnd ?? 0,
+            paddingEnd: -(layout?.listMarginEnd ?? 0),
+          }}
+        >
           <View
             style={{
               flexDirection: 'row',
@@ -1427,7 +1420,12 @@ export function createRoomWorkspace(options: {
             <Button
               accessibilityLabel={tr('Rooms')}
               expanded={expanded()}
-              onPress={() => expanded.set(!expanded())}
+              onMouseEnter={() => headerHovered.set(true)}
+              onMouseLeave={() => headerHovered.set(false)}
+              onPress={() => {
+                animateDisclosure();
+                expanded.set(!expanded());
+              }}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -1441,13 +1439,13 @@ export function createRoomWorkspace(options: {
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <DisclosureChevron open={expanded()} size={12} color={C.muted} />
               <Text
                 role="header"
                 style={{ ...sectionHeaderTextStyle(), ...singleLineText, flexShrink: 1 }}
               >
                 {tr('Rooms')}
               </Text>
+              <SidebarSectionChevron open={expanded()} shown={headerHovered()} />
               <If
                 when={
                   !expanded() &&
@@ -1457,7 +1455,10 @@ export function createRoomWorkspace(options: {
                       .some((room) => room.hasUnread && room.id !== currentRoomId()))
                 }
               >
-                <Icon name="unread" color={hasWaitingRoom() ? C.warning : C.accentText} />
+                <SidebarStatusMark
+                  kind={() => (hasWaitingRoom() ? 'blocked' : 'unread')}
+                  size={14}
+                />
               </If>
             </Button>
             <Menu
@@ -1495,14 +1496,14 @@ export function createRoomWorkspace(options: {
             </Menu>
           </View>
           <If when={expanded()}>
-            <If when={cappedHeight() !== undefined} else={<View style={{ gap: 2 }}>{body()}</View>}>
+            <If when={listHeight() !== undefined} else={<View>{body()}</View>}>
               <Scroll
                 style={{
-                  height: cappedHeight()!,
+                  height: listHeight()!,
                   minHeight: 0,
                   marginEnd: layout?.listMarginEnd ?? 0,
                 }}
-                contentStyle={{ gap: 2, ...(layout?.contentStyle?.() ?? {}) }}
+                contentStyle={layout?.contentStyle?.()}
                 scrollbarInset={layout?.scrollbarInset?.()}
                 fadingEdgeLength={12}
               >
@@ -1907,6 +1908,7 @@ export function createRoomWorkspace(options: {
     navigation: navigationView,
     navigationExpanded: () => expanded(),
     navigationContentHeight,
+    navigationUnfolded: () => allRooms() && foldedRooms().rest.length > 0,
     overlays,
     content,
     flush: () => activeComposer()?.flush() ?? Promise.resolve(),

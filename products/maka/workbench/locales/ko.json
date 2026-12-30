@@ -3129,7 +3129,6 @@
   "Show exact token count": "정확한 토큰 수 표시",
   "Show fewer conversations in {name}": "{name}의 대화 접기",
   "Show fewer lines": "간략히 보기",
-  "Show fewer project conversations": "간략히 보기",
   "Show formatted Markdown": "서식 있는 Markdown 보기",
   "Show formatted message": "서식 있는 메시지 보기",
   "Show formatted thinking": "서식 있는 생각 보기",
@@ -3150,7 +3149,6 @@
   "Show the Agent Role selector in the composer toolbar for new conversations.": "새 대화 입력 도구 모음에 Agent 역할 선택기를 표시합니다.",
   "Show the permission application in Finder, then drag the selected app into the privacy list in System Settings. You do not need to enter a path.": "Finder에서 권한 앱을 표시한 다음 선택한 앱을 시스템 설정의 개인정보 보호 목록으로 드래그하세요. 경로를 직접 입력할 필요가 없습니다.",
   "Show thinking source": "생각 원본 보기",
-  "Show {count} more conversations": "{count}개 더 보기",
   "Show {count} more tasks": "나머지 작업 {count}개 표시",
   "Showing first {count} matches": "상위 {count}개 일치 항목 표시 중",
   "Side question": "곁 질문",
@@ -5271,7 +5269,6 @@
   "Copy room reference": "룸 참조 복사",
   "{title}, unread": "{title}, 읽지 않음",
   "Archived “{title}”": "“{title}” 보관됨",
-  "Show {count} more rooms": "{count}개 더 보기",
   "Baka tasks needing attention": "확인이 필요한 Baka 작업 {count}개",
   "Return to Baka on {computer} to send this task.": "이 작업을 보내려면 {computer}의 Baka로 돌아가세요.",
   "New task": "새 작업",
@@ -5416,5 +5413,10 @@
   "Set as default Agent": "기본 Agent로 설정",
   "Page not found: {title}": "페이지를 찾을 수 없음: {title}",
   "Multiple pages match {target}": "{target}과(와) 일치하는 페이지가 여러 개 있습니다",
-  "{count} matches": "{count}개 일치"
+  "{count} matches": "{count}개 일치",
+  "{count} in progress": "{count}개 진행 중",
+  "{count} more waiting for you": "답변 대기 {count}개 더",
+  "Never started": "시작된 적 없음",
+  "{count} more rooms": "방 {count}개 더",
+  "{count} more conversations": "대화 {count}개 더"
 }

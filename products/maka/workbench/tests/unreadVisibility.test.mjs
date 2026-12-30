@@ -125,14 +125,14 @@ test('withinLimit keeps unread sessions past the project fold visible along with
   const keep = new Set(['s-8', 's-10']);
 
   const shown = withinLimit(group, group.sessions, projectSessionLimit(group), keep);
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8', 'child-8', 's-10']);
-  assert.equal(group.sessions.length - shown.length, 2);
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8', 's-10']);
+  assert.equal(group.sessions.length - shown.length, 3);
 });
 
 test('withinLimit leaves zero hidden rows when all overflow rows are unread', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 8 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index >= 6 }),
+    makeSession(`s-${index + 1}`, { hasUnread: index >= 5 }),
   );
   const [group] = desktopSidebarGroups(sessions, projects, [], {
     mode: 'project',
@@ -144,7 +144,7 @@ test('withinLimit leaves zero hidden rows when all overflow rows are unread', ()
     group,
     group.sessions,
     projectSessionLimit(group),
-    new Set(['s-7', 's-8']),
+    new Set(['s-6', 's-7', 's-8']),
   );
   assert.equal(shown.length, group.sessions.length);
 });
@@ -168,7 +168,6 @@ test('browserOrder steps through unread rows above the fold but still skips coll
     'a-3',
     'a-4',
     'a-5',
-    'a-6',
     'a-8',
     'b-1',
   ]);
@@ -216,7 +215,7 @@ test('withinLimit surfaces an older parent when its nested waiting child is unre
     projectSessionLimit(group),
     new Set(['child-8']),
   );
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8', 'child-8']);
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8']);
 });
 
 test('projectUnreadSessions includes pinned unread sessions owned by the project and respects path groups', () => {

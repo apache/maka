@@ -3129,7 +3129,6 @@
   "Show exact token count": "显示精确 token 数",
   "Show fewer conversations in {name}": "收起 {name} 中的更多对话",
   "Show fewer lines": "收起",
-  "Show fewer project conversations": "收起",
   "Show formatted Markdown": "排版视图",
   "Show formatted message": "显示格式化消息",
   "Show formatted thinking": "显示格式化思考",
@@ -3150,7 +3149,6 @@
   "Show the Agent Role selector in the composer toolbar for new conversations.": "在新建对话的输入工具栏中显示 Agent 角色选择器。",
   "Show the permission application in Finder, then drag the selected app into the privacy list in System Settings. You do not need to enter a path.": "在 Finder 中显示授权应用，再将选中的应用拖入系统设置的隐私列表，无需输入路径。",
   "Show thinking source": "显示思考原文",
-  "Show {count} more conversations": "展开其余 {count} 条",
   "Show {count} more tasks": "展开其余 {count} 个任务",
   "Showing first {count} matches": "仅显示前 {count} 处结果",
   "Side question": "侧边对话",
@@ -5272,7 +5270,6 @@
   "Copy room reference": "复制群组引用",
   "{title}, unread": "{title}，未读",
   "Archived “{title}”": "已归档“{title}”",
-  "Show {count} more rooms": "再显示 {count} 个群组",
   "Return to Baka on {computer} to send this task.": "请切回 {computer} 上的 Baka，再发送这个任务。",
   "New task": "新建任务",
   "Take over": "接手",
@@ -5416,5 +5413,10 @@
   "Set as default Agent": "设为默认 Agent",
   "Page not found: {title}": "未找到页面：{title}",
   "Multiple pages match {target}": "多个页面匹配 {target}",
-  "{count} matches": "{count} 个匹配"
+  "{count} matches": "{count} 个匹配",
+  "{count} in progress": "{count} 件在做",
+  "{count} more waiting for you": "其余 {count} 件等你",
+  "Never started": "从未开始",
+  "{count} more rooms": "其余 {count} 个房间",
+  "{count} more conversations": "其余 {count} 个对话"
 }

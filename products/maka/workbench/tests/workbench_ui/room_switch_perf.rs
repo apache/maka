@@ -186,7 +186,7 @@ fn swr_preview_defers_unread_settlement_and_mark_read_until_authoritative_load()
         .unwrap();
 
     // Expand the sidebar room group so the 6th room (Room SwrUnread) is visible to hover.
-    app.press("role:button[Show 4 more]").unwrap();
+    app.press("role:button[5 more rooms]").unwrap();
     app.wait_for("role:button[Room SwrUnread]").unwrap();
     // Hover to populate Room SwrUnread stale tail cache (only swr-1).
     app.hover("role:button[Room SwrUnread]").unwrap();
@@ -394,7 +394,7 @@ fn reused_inflight_prefetch_defers_unread_settlement_and_invalidates_stale_cache
     app.wait_for("text:Alpha message 60 replying to 18")
         .unwrap();
 
-    app.press("role:button[Show 4 more]").unwrap();
+    app.press("role:button[5 more rooms]").unwrap();
     app.wait_for("role:button[Room Inflight]").unwrap();
 
     // Start an in-flight hover prefetch that will resolve with stale tail inf-1..inf-10.
