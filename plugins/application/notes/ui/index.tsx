@@ -60,20 +60,17 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
         },
         async search(query: string, ctx: StageSearchContext): Promise<readonly StageSearchItem[]> {
           await store.ready;
-          const items: StageSearchItem[] = store
-            .searchPersonal(query)
-            .slice(0, 6)
-            .map((note) => ({
-              id: `note:${note.id}`,
-              title: note.title,
-              detail: tr('Personal note'),
-              icon: 'note',
-              route: {
-                target: stageTarget,
-                tabKey: formatNoteUri(note.id),
-                params: { uri: formatNoteUri(note.id) },
-              },
-            }));
+          const items: StageSearchItem[] = store.searchPersonal(query, 6).map((note) => ({
+            id: `note:${note.id}`,
+            title: note.title,
+            detail: tr('Personal note'),
+            icon: 'note',
+            route: {
+              target: stageTarget,
+              tabKey: formatNoteUri(note.id),
+              params: { uri: formatNoteUri(note.id) },
+            },
+          }));
           if (canAccessWorkspaceNotes(ctx.sessionId, ctx.workspaceAvailable)) {
             const wsFiles = await listWorkspaceMarkdownFiles(host, ctx.sessionId, query);
             for (const file of wsFiles.slice(0, 6)) {

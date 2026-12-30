@@ -34,7 +34,7 @@ use maka_agent_facts::{
 };
 #[cfg(test)]
 pub(crate) use queries::{
-    BOT_RUN_SLEPT_INDEXED_SQL, BOT_RUN_SLEPT_LEGACY_SQL, BOT_TURN_ASSISTANT_PHASE_SQL,
+    BAKA_RUN_SLEPT_INDEXED_SQL, BAKA_RUN_SLEPT_LEGACY_SQL, BAKA_TURN_ASSISTANT_PHASE_SQL,
     COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, ROOM_USER_SQL, TERMINATED_AT_SQL,
     TRANSCRIPT_CELL_SQL, live_positions_sql, unsealed_room_runs_sql,
 };
@@ -71,8 +71,8 @@ pub enum TranscriptFilter {
     All,
     /// Ordinary Chat skips turns driven solely by Room messages or Room Space wakes.
     Chat,
-    /// Bot Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
-    BotChat { send_user_turns: Arc<[String]> },
+    /// Baka Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
+    BakaChat { send_user_turns: Arc<[String]> },
 }
 #[derive(Clone)]
 pub(crate) enum PositionFilter {
@@ -126,7 +126,7 @@ pub struct CompletedWork {
     pub slept: bool,
     pub reported_worker: Option<String>,
     pub reported_attachments: Vec<(String, String)>,
-    /// Present when a completed Bot turn has no final assistant body and folds directly into a WorkGroup.
+    /// Present when a completed Baka turn has no final assistant body and folds directly into a WorkGroup.
     pub group: Option<CompletedWorkGroup>,
 }
 
@@ -256,11 +256,17 @@ impl SourceTree {
             live_only: false,
         })
     }
-    pub async fn live(history: &SessionHistory, cut: &HistoryCut) -> Result<Self, StoreError> {
-        crate::recall::ensure_session_caught_up(
+    pub async fn live(
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
             &history.data,
             &history.namespace.owner,
             &history.namespace.session,
+            Some(cut.through_sequence),
+            stop,
         )
         .await?;
         history

@@ -18,7 +18,7 @@
  */
 
 import { mount, signal, Text, View } from 'nsh';
-import { SpecView } from '../../app/SpecView';
+import { SpecView, specPresentation } from '../../app/SpecView';
 import { SpecRenderer } from '../../app/spec/runtime';
 import { SpecSession } from '../../app/spec/session';
 import { ActionButton, C } from '../../app/ui';
@@ -76,6 +76,7 @@ function App() {
 
       <View testID="runtime-card">
         <SpecRenderer
+          presentation={specPresentation}
           spec={() => flakySpec}
           session={runtimeSession}
           registry={{

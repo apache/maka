@@ -29,6 +29,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { settingsRejection, type SettingsOperations } from './settingsOperations';
 import { roomResult } from './roomMessage';
+import type { RoomRemoval } from './RoomRemovalDialog';
 import { toast } from './toastStore';
 
 export type StorageOverview = Output<'settings', 'storageOverview'>;
@@ -58,7 +59,10 @@ export interface SelectedPluginStorage {
 export type StorageConfirmRequest =
   | {
       kind: 'delete_sessions';
-      items: Pick<StorageSessionItem, 'sessionId' | 'revision' | 'title' | 'reclaimableBytes'>[];
+      items: Pick<
+        StorageSessionItem,
+        'sessionId' | 'revision' | 'title' | 'kind' | 'reclaimableBytes'
+      >[];
     }
   | {
       kind: 'delete_archived';
@@ -346,10 +350,12 @@ export function createStorageSettings(
   };
 
   const loadSessions = async (silent = false, append = false) => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = null;
     const seq = ++sessionsSeq;
     const prev = append ? sessionsPage() : null;
     const offset = prev ? prev.items.length : 0;
-    if (!silent || !sessionsPage()) sessionsLoading.set(true);
+    sessionsLoading.set(true);
     if (!silent) sessionsError.set('');
     try {
       const result = await host.query('settings', 'storageSessions', {
@@ -487,17 +493,29 @@ export function createStorageSettings(
     if (!cleanupMutating || !overview()) void loadOverview(true);
   };
 
+  const invalidateSessionPage = () => {
+    ++sessionsSeq;
+    sessionsPage.set(null);
+    sessionsLoading.set(true);
+    sessionsError.set('');
+  };
+
   const setSessionFilter = (next: StorageSessionFilter) => {
     if (sessionFilter() === next) return;
     batch(() => {
       sessionFilter.set(next);
       selectedSessions.set(new Set());
+      invalidateSessionPage();
     });
     void loadSessions(false, false);
   };
 
   const setSessionQuery = (next: string) => {
-    sessionQuery.set(next);
+    if (sessionQuery() === next) return;
+    batch(() => {
+      sessionQuery.set(next);
+      invalidateSessionPage();
+    });
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       if (alive && category() === 'conversations') {
@@ -675,7 +693,7 @@ export function createStorageSettings(
     });
   };
 
-  const executeConfirm = () => {
+  const executeConfirm = (removal?: RoomRemoval) => {
     const req = confirm();
     if (!req || cleaning() || operations.busy()) return;
     void (async () => {
@@ -692,7 +710,7 @@ export function createStorageSettings(
                   await host.control('changeSession', {
                     sessionId: item.sessionId,
                     expectedRevision: item.revision,
-                    action: 'remove',
+                    ...(removal ?? { action: 'remove' }),
                   })
                 ).reply,
               );

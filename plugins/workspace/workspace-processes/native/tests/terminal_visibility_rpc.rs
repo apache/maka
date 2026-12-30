@@ -49,7 +49,7 @@ use maka_event_log::{
 use maka_host_runtime::{
     application::{
         Context, NativeActivation, NativeContext, NativeRegistry, NativeServices,
-        host::{Client, Configuration, Host, LifecycleMode, Options},
+        host::{Client, Configuration, Host, LifecycleMode, LocalCall, Options},
         transport::{GATEWAY, Reply},
     },
     ipc::LocalListener,
@@ -123,7 +123,7 @@ async fn native_mutate(ctx: &Context, method: &str, input: Value) -> Value {
     unwrap_mutation(reply)
 }
 
-async fn client_mutate(client: &Client, method: &str, input: Value) -> Value {
+async fn prepare_mutation(client: &Client, method: &str, input: Value) -> LocalCall {
     let mut call = client
         .call("terminal", method.into(), input, Attachments::default())
         .await
@@ -134,6 +134,11 @@ async fn client_mutate(client: &Client, method: &str, input: Value) -> Value {
         matches!(prepared, Reply::Prepared { .. }),
         "expected Prepared, got: {prepared:?}"
     );
+    call
+}
+
+async fn client_mutate(client: &Client, method: &str, input: Value) -> Value {
+    let mut call = prepare_mutation(client, method, input).await;
     let reply = call.confirm(json!({})).await.unwrap();
     let value = match reply {
         Reply::Mutation { reply, cleanup } => {
@@ -255,6 +260,15 @@ impl NativeCallAccess for TestAgentAccess {
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
         Box::pin(async { Ok((String::new(), None)) })
     }
+    fn read_external_history<'a>(
+        &'a self,
+        _task_id: &'a str,
+        _request: &'a maka_agent_facts::read::ReadRequest,
+        _budget: usize,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>> {
+        Box::pin(async { Err(ToolError::Failed("External history unavailable".into())) })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -307,6 +321,7 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
             "configuration": { "type": "object" },
             "exports": {},
             "imports": {
+                "processes": { "contract": processes_contract, "cardinality": { "kind": "one" } },
                 "terminal": { "contract": terminal_contract, "cardinality": { "kind": "one" } }
             }
         }),
@@ -354,6 +369,7 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
                         "package": { "source": "pinned", "package": caller_pkg.application_ref() },
                         "usePackage": "host",
                         "bindings": {
+                            "processes": [{ "kind": "instance", "path": ["processes"], "export": maka_workspace_api::processes::EXPORT }],
                             "terminal": [{ "kind": "instance", "path": ["processes"], "export": maka_workspace_api::terminal::EXPORT }]
                         }
                     },
@@ -468,6 +484,8 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
     let stored_cfg = StoredSessionConfiguration {
         incognito: false,
         parent_session_id: None,
+        home_room: None,
+        schedule_id: None,
         backend: None,
         applied_role: None,
         collaboration_mode: CollaborationMode::default(),
@@ -872,12 +890,57 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
     assert_eq!(released_a["value"]["released"], true, "{released_a}");
     let _ = lease_a.close().await;
 
-    let _ = client_mutate(
+    let id = maka_host_runtime::shell::request::require_ref(&model_ref).unwrap();
+    let mut orphan = session_store
+        .read_shell_run(&session_id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    orphan.id.push_str("_orphan");
+    orphan.state = maka_plugin_core::shell_run::ShellState::Starting;
+    orphan.revision = 1;
+    session_store.create_shell_run(orphan).await.unwrap();
+    let mut stop = prepare_mutation(
+        &ui_b,
+        "stop",
+        json!({ "sessionId": session_id, "ref": format!("{model_ref}_orphan") }),
+    )
+    .await;
+    let failed_stop = stop.confirm(json!({})).await.unwrap();
+    assert_eq!(
+        failed_stop.cleanup().unwrap().as_ref().unwrap_err(),
+        "tool cleanup unconfirmed: Active terminal has no native owner"
+    );
+    assert_eq!(
+        stop.close().await.unwrap_err(),
+        "remote cleanup remains unconfirmed"
+    );
+
+    let reply = agent_req
+        .mutate(
+            "processes",
+            0,
+            "execute".into(),
+            json!({ "command": "printf alive", "login": false }),
+            Uuid::new_v4(),
+            json!({}),
+            Attachments::default(),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    let shell = unwrap_mutation(reply);
+    assert_eq!(shell["kind"], "completed", "{shell}");
+    assert_eq!(shell["value"]["exitCode"], 0);
+    assert_eq!(shell["value"]["output"]["stdout"], "alive");
+
+    let stopped = client_mutate(
         &ui_a,
         "stop",
         json!({ "sessionId": session_id, "ref": user_ref, "humanOnly": true }),
     )
     .await;
+    assert_eq!(stopped["value"]["applied"], true, "{stopped}");
     let _ = client_mutate(
         &ui_a,
         "stop",
@@ -891,5 +954,9 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
     serve_stop.cancel();
     serve_task.abort();
     let _ = agent_req.finish().await;
-    drop(host);
+    let error = host.shutdown().await.unwrap_err();
+    assert!(
+        error.contains("Active terminal has no native owner"),
+        "{error}"
+    );
 }

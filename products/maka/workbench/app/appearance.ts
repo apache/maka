@@ -29,15 +29,24 @@ import {
   type ExportImageTheme,
 } from './exportImageTheme';
 import {
-  contrast,
+  DEFAULT_FONT_WEIGHT,
+  DEFAULT_TEXT_SIZE,
+  FONT_WEIGHT_STEP,
+  MAX_FONT_WEIGHT,
+  MAX_TEXT_SIZE,
+  MAX_UI_SCALE,
+  MIN_FONT_WEIGHT,
+  MIN_TEXT_SIZE,
+  resolveNshThemePayload,
+} from '@maka-agent/ui/tokens';
+import {
   lookFromRecipe,
-  lookTokens,
   presetLooks,
   readLook,
+  resolveSansFont,
   sameLook,
   unchanged,
   type Look,
-  type LookColors,
   type LookId,
 } from './look';
 
@@ -45,20 +54,20 @@ export type ColorTheme = 'system' | 'light' | 'dark';
 export const colorThemes: ColorTheme[] = ['system', 'light', 'dark'];
 // The text size is chosen as the size of the conversation's text and kept as
 // its ratio to the default, which scales every text of the window alike.
-export const defaultTextSize = 14;
-export const minTextSize = 12;
-export const maxTextSize = 18;
+export const defaultTextSize = DEFAULT_TEXT_SIZE;
+export const minTextSize = MIN_TEXT_SIZE;
+export const maxTextSize = MAX_TEXT_SIZE;
 const textScale = (size: number) => size / defaultTextSize;
 // The largest ratio also admits 1.3, saved when sizes were four named steps.
 const validTextScale = (scale: number) =>
-  Number.isFinite(scale) && scale >= textScale(minTextSize) - 1e-6 && scale <= 1.3 + 1e-6;
+  Number.isFinite(scale) && scale >= textScale(minTextSize) - 1e-6 && scale <= MAX_UI_SCALE + 1e-6;
 
 // The text weight is chosen as a baseline weight (200..600 in steps of 100;
 // 400 is the default) and sent as a signed offset (-200..+200) to the window.
-export const defaultFontWeight = 400;
-export const minFontWeight = 200;
-export const maxFontWeight = 600;
-export const fontWeightStep = 100;
+export const defaultFontWeight = DEFAULT_FONT_WEIGHT;
+export const minFontWeight = MIN_FONT_WEIGHT;
+export const maxFontWeight = MAX_FONT_WEIGHT;
+export const fontWeightStep = FONT_WEIGHT_STEP;
 const validFontWeight = (weight: number) =>
   Number.isInteger(weight) &&
   weight >= minFontWeight &&
@@ -181,56 +190,24 @@ function createAppearanceOwner() {
     void applyFontWeight(weight - defaultFontWeight);
     persist(FONT_WEIGHT, String(weight));
   };
-  const themeVars = (colors: LookColors, look: Look) => {
-    const t = lookTokens(colors, look);
-    const primary = t.accentText;
-    const primaryForeground =
-      contrast('#ffffff', primary) >= contrast('#111111', primary) ? '#ffffff' : '#111111';
-    return {
-      background: t.background,
-      foreground: t.text,
-      card: t.surface,
-      'card-foreground': t.text,
-      popover: t.surface,
-      'popover-foreground': t.text,
-      primary,
-      'primary-foreground': primaryForeground,
-      secondary: t.raised,
-      'secondary-foreground': t.secondary,
-      muted: t.raised,
-      'muted-foreground': t.muted,
-      accent: t.pressed,
-      'accent-foreground': t.text,
-      border: t.line,
-      input: t.line,
-      ring: primary,
-    };
-  };
   const applyTheme = (value: Look | null) => {
-    if (!value) {
+    const payload = resolveNshThemePayload(value, { os: platform.os, idiom: platform.idiom });
+    if (!payload) {
       setTheme(null);
       return;
     }
-    const colors = {
-      light: themeVars(value.cssVars.light, value),
-      dark: themeVars(value.cssVars.dark, value),
-    };
-    const font = value.cssVars.theme['font-sans'];
+    const { light, dark } = payload.cssVars;
     try {
-      setTheme({
-        cssVars: {
-          ...colors,
-          ...(font ? { theme: { 'font-sans': font } } : {}),
-        },
-      });
+      setTheme(payload);
     } catch {
       try {
-        setTheme({ cssVars: colors });
+        setTheme({ cssVars: { light, dark } });
       } catch {
         setTheme(null);
       }
     }
   };
+  if (resolveSansFont(null, platform.os, platform.idiom)) applyTheme(null);
   const showLook = (value: Look | null) => {
     const shown = value && value.base === 'default' && unchanged(value) ? null : value;
     const prev = look();

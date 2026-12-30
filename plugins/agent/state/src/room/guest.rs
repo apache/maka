@@ -21,6 +21,7 @@ use super::{
     Connection, Notification, OptionalExtension, Prepared, Query, Statement, StoreError, invalid,
     isolated_rejection, params,
 };
+use crate::session_catalog::{member_activity_sql, read_member_activity};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +143,79 @@ impl Statement for BeginJoin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedGuestBinding {
+    pub membership_id: String,
+    pub is_default: bool,
+}
+
+/// Remove a deleted local session from agent_joined_room_actors inside the removal
+/// transaction, cancelling unsettled guest wakes for default seats and returning active
+/// collaborative memberships that also need remote unbind/detach synchronization.
+pub fn detach_removed_local_session_in_tx(
+    db: &Connection,
+    session: &str,
+    at: i64,
+) -> Result<(bool, Vec<RemovedGuestBinding>), StoreError> {
+    let mut stmt = db.prepare_cached(
+        "SELECT a.join_id, r.membership_id, a.is_default, r.state, r.mode
+         FROM agent_joined_room_actors a
+         JOIN agent_joined_remote_rooms r ON r.join_id = a.join_id
+         WHERE a.local_session_id = ?1 AND r.membership_id IS NOT NULL
+         ORDER BY r.membership_id ASC, a.is_default DESC",
+    )?;
+    let rows: Vec<(String, String, bool, String, String)> = stmt
+        .query_map([session], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut changed = false;
+    let mut remote_sync = Vec::new();
+    for (join_id, membership_id, is_default, state, mode) in rows {
+        if is_default {
+            let wakes = db.execute(
+                "UPDATE agent_room_guest_wakes
+                 SET terminal=COALESCE(terminal,'\"cancelled\"'),settled=1
+                 WHERE membership_id=? AND settled=0",
+                [&membership_id],
+            )?;
+            changed |= wakes > 0;
+        }
+        let deleted = db.execute(
+            "DELETE FROM agent_joined_room_actors
+             WHERE join_id=?1 AND local_session_id=?2 AND is_default=?3",
+            params![join_id, session, i64::from(is_default)],
+        )?;
+        if deleted > 0 {
+            changed = true;
+            if state == "active" {
+                db.execute(
+                    "UPDATE agent_joined_remote_rooms SET updated_at=?1 WHERE membership_id=?2",
+                    params![at, membership_id],
+                )?;
+                if mode == "collaborate" {
+                    remote_sync.push(RemovedGuestBinding {
+                        membership_id,
+                        is_default,
+                    });
+                }
+            }
+        }
+    }
+    let leftover = db.execute(
+        "DELETE FROM agent_joined_room_actors WHERE local_session_id=?1",
+        [session],
+    )?;
+    changed |= leftover > 0;
+    Ok((changed, remote_sync))
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum JoinedState {
     Active,
@@ -222,6 +296,25 @@ impl Query for Joined {
     }
 }
 
+/// Non-default local sessions currently attached to a joined remote Room.
+pub struct AttachedLocalSessions(pub String);
+impl Query for AttachedLocalSessions {
+    type Output = Vec<String>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT a.local_session_id
+             FROM agent_joined_room_actors a
+             JOIN agent_joined_remote_rooms r ON r.join_id = a.join_id
+             WHERE r.membership_id = ?1 AND a.is_default = 0
+             ORDER BY a.local_session_id ASC",
+        )?;
+        Ok(stmt
+            .query_map([self.0], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 pub struct Resume;
 impl Query for Resume {
     type Output = Vec<String>;
@@ -286,6 +379,7 @@ fn release(db: &Connection, home: &Home) -> Result<Option<String>, StoreError> {
 
 pub enum Change {
     Activate {
+        new_agent: bool,
         join_id: String,
         routes_json: Option<String>,
     },
@@ -344,6 +438,7 @@ impl Statement for Update {
         };
         let changed = match change {
             Change::Activate {
+                new_agent,
                 join_id,
                 routes_json,
             } => {
@@ -358,6 +453,21 @@ impl Statement for Update {
                     )
                     .optional()?
                     .ok_or_else(|| invalid("guest join no longer pending"))?;
+                if *new_agent {
+                    let session: Option<String> = db.query_row(
+                        "UPDATE session_control
+                         SET configuration=json_set(configuration,'$.homeRoom',json_object('kind','joined','membershipId',?1))
+                         WHERE id=(SELECT local_session_id FROM agent_joined_room_actors WHERE join_id=?2 AND is_default=1)
+                         AND NOT archived AND NOT COALESCE(json_extract(configuration,'$.pinned'),0)
+                         AND json_extract(configuration,'$.homeRoom') IS NULL RETURNING id",
+                        params![id, join_id],
+                        |row| row.get(0),
+                    ).optional()?;
+                    if let Some(session) = session {
+                        maka_event_log::sessions::advance_revision(db, &session)?;
+                        notify_sessions.push(session);
+                    }
+                }
                 if let Some(routes_json) = routes_json {
                     db.execute(
                         "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
@@ -477,6 +587,12 @@ impl Statement for Update {
                 }
             }
         };
+        if changed != 0 && !matches!(change, Change::Routes(_)) {
+            db.execute(
+                "UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1",
+                [],
+            )?;
+        }
         let notification = if matches!(change, Change::Routes(_)) {
             Notification::NONE
         } else if notify_sessions.is_empty() {
@@ -659,11 +775,48 @@ impl Query for LeavingMembership {
     }
 }
 
+static EXCLUSIVE_AGENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "s.id=j.local_session_id AND s.catalog_unpinned=1
+             AND json_extract(s.configuration,'$.homeRoom.kind')='joined'
+             AND json_extract(s.configuration,'$.homeRoom.membershipId')=j.membership_id
+             AND NOT {}",
+        super::lifecycle::SHARED
+    )
+});
+
+pub fn leave_and_archive_in_tx(
+    db: &Connection,
+    membership_id: &str,
+    session: &str,
+    at: i64,
+) -> Result<Notification, StoreError> {
+    let exclusive = db
+        .prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM agent_joined_chat_rooms j JOIN session_control s ON s.id=?2
+                       WHERE j.membership_id=?1 AND j.state='active' AND {})", *EXCLUSIVE_AGENT
+    ))?
+        .query_row(params![membership_id, session], |row| row.get::<_, bool>(0))?;
+    if !exclusive {
+        return Err(invalid("The agent is no longer exclusive to this room"));
+    }
+    Ok(Update {
+        membership_id: membership_id.to_owned(),
+        change: Change::Leave,
+        at,
+    }
+    .execute(db)?
+    .notification)
+}
+
 pub struct ActiveRooms {
+    pub owner: super::RunOwner,
     pub local_session: Option<String>,
 }
 
 pub struct ActiveRoom {
+    pub can_archive_agent: bool,
+    pub activity: super::RoomParticipantActivity,
     pub binding: Binding,
     pub host_name: String,
     pub mode: String,
@@ -673,15 +826,25 @@ impl Query for ActiveRooms {
     type Output = Vec<ActiveRoom>;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        let mut stmt = db.prepare_cached(
-            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,COALESCE(?1,local_session_id),
-                    home_name,mode,human_display_name FROM agent_joined_chat_rooms
-             WHERE state!='revoked' AND state='active' AND (?1 IS NULL OR EXISTS(SELECT 1 FROM agent_joined_room_actors a WHERE a.join_id=agent_joined_chat_rooms.join_id AND a.local_session_id=?1))
-             ORDER BY joined_at DESC,membership_id",
-        )?;
+        let activity = member_activity_sql(
+            "agent_joined_room_actors",
+            "m.local_session_id",
+            "m.join_id=j.join_id AND (?2 IS NULL OR m.local_session_id=?2)",
+        );
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,COALESCE(?2,local_session_id),
+                    home_name,mode,human_display_name,{activity},
+                    EXISTS(SELECT 1 FROM session_control s WHERE s.archived=0 AND {})
+             FROM agent_joined_chat_rooms j
+             WHERE state='active' AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_joined_room_actors a WHERE a.join_id=j.join_id AND a.local_session_id=?2))
+             ORDER BY joined_at DESC,membership_id", *EXCLUSIVE_AGENT
+        ))?;
+        let owner = serde_json::to_string(&self.owner)?;
         Ok(stmt
-            .query_map([self.local_session], |row| {
+            .query_map(params![owner, self.local_session], |row| {
                 Ok(ActiveRoom {
+                    can_archive_agent: row.get(10)?,
+                    activity: read_member_activity(row, 9)?,
                     binding: Binding::read(row)?,
                     host_name: row.get(6)?,
                     mode: row.get(7)?,

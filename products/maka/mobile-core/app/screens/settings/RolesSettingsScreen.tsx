@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
 import { Sheet } from 'nsh/base';
 import type {
   AgentModelChoice,
@@ -31,6 +31,12 @@ import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/g
 import { watchHost } from '../../bridge';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
+import { modelOption, type ModelChoice } from '../../state/modelMenu';
+import {
+  resolveModelSelection,
+  roleBackendThinking,
+  withRoleBackendThinking,
+} from '../../state/modelSelection';
 import { listHostModels } from '../../state/sessions';
 import {
   loadModelCatalog,
@@ -42,20 +48,24 @@ import {
   deleteRole,
   roleBackendFromChoice,
   roleBackendKey,
-  roleBackendThinking,
   saveRole,
   slugifyRoleName,
-  withRoleBackendThinking,
   workspaceSelectionFromAgent,
   type RoleDetail,
   type RoleDraft,
   type RoleSummary,
 } from '../../state/settings/roles';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import {
+  partitionRolesByScope,
+  type RoleScopePartition,
+} from '../../../../workbench/app/roleSettingsCore';
+import { hapticSelection } from '../../state/preferences';
 import { readSkills } from '../../state/settings/skills';
-import { BannerNotice, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import { BannerNotice, Button, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { type } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import {
   confirmSettingAction,
   SettingChoice,
@@ -76,8 +86,6 @@ export type RoleTarget = {
 function roleStatusBadge(role: RoleSummary): string | null {
   if (role.overridden) return tr('Overridden');
   switch (role.availability.kind) {
-    case 'disabled':
-      return tr('Disabled');
     case 'backendUnavailable':
       return tr('Model or runtime unavailable');
     case 'thinkingLevelUnavailable':
@@ -179,8 +187,9 @@ export function RolesSettingsScreen(
     cleanup(stop);
   });
 
-  const projectRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'project');
-  const personalRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'user');
+  const partitioned = () => partitionRolesByScope(snapshot()?.roles ?? []);
+  const projectDisabledOpen = signal(false);
+  const personalDisabledOpen = signal(false);
 
   const renderRoleRow = (role: () => RoleSummary, index: () => number, total: () => number) => {
     const badge = () => roleStatusBadge(role());
@@ -209,6 +218,74 @@ export function RolesSettingsScreen(
     );
   };
 
+  const renderScopeGroups = (
+    scopeTitle: string,
+    part: () => RoleScopePartition<RoleSummary>,
+    disabledOpen: typeof projectDisabledOpen,
+  ) => {
+    const enabledHeader = () => `${scopeTitle} · ${tr('Enabled')} (${part().enabled.length})`;
+    const disabledHeader = () => `${scopeTitle} · ${tr('Disabled')} (${part().disabled.length})`;
+    return (
+      <>
+        <If when={part().enabled.length > 0}>
+          <InsetGroup header={enabledHeader()}>
+            <Each of={part().enabled} key={(role) => `${role.location}:${role.slug}`}>
+              {(role, index) => renderRoleRow(role, index, () => part().enabled.length)}
+            </Each>
+          </InsetGroup>
+        </If>
+        <If when={part().disabled.length > 0}>
+          <View style={{ marginBottom: spacing.sectionGap }}>
+            <Button
+              accessibilityLabel={disabledHeader()}
+              accessibilityState={{ expanded: disabledOpen() }}
+              onPress={() => {
+                hapticSelection();
+                disabledOpen.set(!disabledOpen());
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                minHeight: 44,
+                paddingHorizontal: spacing.pageX + 16,
+                marginBottom: disabledOpen() ? 2 : 0,
+              }}
+            >
+              <Text
+                style={{
+                  ...type.footnote,
+                  flex: 1,
+                  minWidth: 0,
+                  fontWeight: '500',
+                  color: token('muted-foreground'),
+                }}
+              >
+                {disabledHeader()}
+              </Text>
+              <DisclosureSymbol expanded={disabledOpen()} />
+            </Button>
+            <If when={disabledOpen()}>
+              <View
+                style={{
+                  marginHorizontal: spacing.pageX,
+                  borderRadius: spacing.groupRadius,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('surface'),
+                  overflow: 'hidden',
+                }}
+              >
+                <Each of={part().disabled} key={(role) => `${role.location}:${role.slug}`}>
+                  {(role, index) => renderRoleRow(role, index, () => part().disabled.length)}
+                </Each>
+              </View>
+            </If>
+          </View>
+        </If>
+      </>
+    );
+  };
+
   return (
     <SettingsForm
       active={props.active}
@@ -232,21 +309,8 @@ export function RolesSettingsScreen(
         />
       </InsetGroup>
 
-      <If when={projectRoles().length > 0}>
-        <InsetGroup header={tr('Project roles')}>
-          <Each of={projectRoles()} key={(role) => `${role.location}:${role.slug}`}>
-            {(role, index) => renderRoleRow(role, index, () => projectRoles().length)}
-          </Each>
-        </InsetGroup>
-      </If>
-
-      <If when={personalRoles().length > 0}>
-        <InsetGroup header={tr('Personal roles')}>
-          <Each of={personalRoles()} key={(role) => `${role.location}:${role.slug}`}>
-            {(role, index) => renderRoleRow(role, index, () => personalRoles().length)}
-          </Each>
-        </InsetGroup>
-      </If>
+      {renderScopeGroups(tr('Project roles'), () => partitioned().project, projectDisabledOpen)}
+      {renderScopeGroups(tr('Personal roles'), () => partitioned().user, personalDisabledOpen)}
 
       <InsetGroup>
         <GroupRow
@@ -292,7 +356,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const original = signal<RoleDetail | null>(null);
-  const choices = signal<AgentModelChoice[]>([]);
+  const choices = signal<ModelChoice[]>([]);
   const draft = signal<RoleDraft | null>(null);
   const skillCatalog = signal<SkillLibraryEntry[]>([]);
   const skillsLoading = signal(false);
@@ -583,18 +647,25 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     return selected.join(', ');
   };
 
-  const currentChoice = () => {
+  const executor = computed(() => {
+    const backend = draft()?.backend;
+    if (backend?.kind === 'executor')
+      return resolveModelSelection(backend, choices(), props.rootId);
+  });
+  const currentBackend = () => {
+    const resolved = executor()?.backend;
+    return resolved?.kind === 'executor' ? resolved : draft()!.backend;
+  };
+  const currentChoice = computed(() => {
     const backend = draft()?.backend;
     if (!backend) return undefined;
+    if (backend.kind === 'executor') return executor()?.choice;
     const key = roleBackendKey(backend, props.rootId);
     const direct = choices().find((choice) => choiceBackendKey(choice, props.rootId) === key);
     if (direct) return direct;
     const originalBackend = original()?.summary.backend;
     const resolved = original()?.summary.backendDisplay?.backend;
-    const backendHost =
-      backend.kind === 'model' && backend.hostRootId !== props.rootId
-        ? (backend.hostRootId ?? '')
-        : '';
+    const backendHost = backend.hostRootId !== props.rootId ? (backend.hostRootId ?? '') : '';
     const originalHost =
       originalBackend?.kind === 'model' && originalBackend.hostRootId !== props.rootId
         ? (originalBackend.hostRootId ?? '')
@@ -604,7 +675,6 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         ? (resolved.hostRootId ?? '')
         : '';
     if (
-      backend.kind === 'model' &&
       originalBackend?.kind === 'model' &&
       originalHost === backendHost &&
       originalBackend.connection === backend.connection &&
@@ -616,6 +686,12 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       return choices().find((choice) => choiceBackendKey(choice, props.rootId) === resolvedKey);
     }
     return undefined;
+  });
+  const currentChoiceId = () => {
+    const choice = currentChoice();
+    return choice
+      ? choiceBackendKey(choice, props.rootId)
+      : roleBackendKey(draft()!.backend, props.rootId);
   };
 
   const fallbackBackendLabel = () => {
@@ -649,7 +725,12 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     void work.run(async () => {
       const value = draft()!;
       if (!value.name.trim()) throw new Error(tr('Enter a role name.'));
-      await saveRole(rpc, value, original(), props.target.workspace);
+      await saveRole(
+        rpc,
+        { ...value, backend: currentBackend() },
+        original(),
+        props.target.workspace,
+      );
       if (work.canWrite()) props.onBack();
     });
 
@@ -756,7 +837,8 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingChoice
           title={tr('Model')}
-          value={roleBackendKey(draft()!.backend, props.rootId)}
+          multiline
+          value={currentChoiceId()}
           options={[
             { id: '', label: tr('Follow default') },
             ...(!currentChoice() && draft()!.backend
@@ -767,10 +849,9 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
                   },
                 ]
               : []),
-            ...choices().map((choice) => ({
-              id: choiceBackendKey(choice, props.rootId),
-              label: choice.label,
-            })),
+            ...choices().map((choice) =>
+              modelOption(choice, choiceBackendKey(choice, props.rootId)),
+            ),
           ]}
           disabled={work.busy()}
           divider={Boolean(currentChoice()?.thinkingLevels.length)}
@@ -779,7 +860,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
               edit({ backend: null });
               return;
             }
-            if (id === roleBackendKey(draft()!.backend, props.rootId)) return;
+            if (id === currentChoiceId()) return;
             const matched = choices().find(
               (choice) => choiceBackendKey(choice, props.rootId) === id,
             );
@@ -789,7 +870,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         <If when={Boolean(currentChoice()?.thinkingLevels.length)}>
           <SettingChoice
             title={tr('Reasoning effort')}
-            value={roleBackendThinking(draft()!.backend) ?? ''}
+            value={roleBackendThinking(currentBackend()) ?? ''}
             options={[
               { id: '', label: tr('Default') },
               ...currentChoice()!.thinkingLevels.map((id) => ({
@@ -799,11 +880,11 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
             ]}
             disabled={work.busy()}
             change={(level) => {
-              const currentBackend = draft()!.backend;
-              if (!currentBackend) return;
+              const backend = currentBackend();
+              if (!backend) return;
               edit({
                 backend: withRoleBackendThinking(
-                  currentBackend,
+                  backend,
                   level ? (level as NonNullable<ReturnType<typeof roleBackendThinking>>) : null,
                 ),
               });

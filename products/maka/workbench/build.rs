@@ -30,8 +30,8 @@ fn main() {
             "ApplicationServices",
             "AVFoundation",
             "AppKit",
-            "AudioToolbox",
-            "CoreAudio",
+            "Carbon",
+            "CoreFoundation",
             "Security",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");

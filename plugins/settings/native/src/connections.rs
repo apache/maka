@@ -104,18 +104,81 @@ pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<
 
 pub(crate) async fn dictation_status(
     store: &ConfigurationStore,
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
     input: Value,
 ) -> Result<Value, String> {
     let _: crate::preferences::Read =
         serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    crate::dictation::dictation_status_json(store).await
+    crate::dictation::dictation_status_with_assets_json(store, Some(voice_assets)).await
 }
 
 pub(crate) async fn transcribe(
     store: &ConfigurationStore,
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
     input: DictationInput,
+    cancellation: CancellationToken,
 ) -> Result<Value, String> {
-    crate::dictation::transcribe(store, input).await
+    crate::dictation::transcribe_with_assets(store, Some(voice_assets), input, cancellation).await
+}
+
+pub(crate) async fn voice_assets_status(
+    store: &ConfigurationStore,
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
+    input: Value,
+) -> Result<Value, String> {
+    let read: VoiceAssetsStatusInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let runtime_policy = store
+        .runtime_policy()
+        .await
+        .map_err(|_| "settings_store_unavailable".to_string())?;
+    let active_model_id = match runtime_policy.policy.dictation.target {
+        Some(maka_agent_facts::configuration::policy::DictationTarget::LocalNative {
+            model_id,
+        }) => model_id,
+        _ => None,
+    };
+    let status = voice_assets
+        .status_for_model(active_model_id, read.verify)
+        .await?;
+    encode(status)
+}
+
+pub(crate) async fn voice_asset_install(
+    store: &ConfigurationStore,
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
+    input: Value,
+    cancellation: CancellationToken,
+) -> Result<Value, String> {
+    let req: VoiceAssetActionInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let network = store
+        .network_configuration()
+        .await
+        .map_err(|_| "settings_store_unavailable".to_string())?;
+    let network_policy =
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
+            .map_err(|error| match error {
+                maka_network::Error::ProxyDiscovery(_) => {
+                    "System proxy discovery failed".to_string()
+                }
+                _ => "Invalid network configuration".to_string(),
+            })?;
+    let result = voice_assets
+        .install(&req.asset_id, network_policy, cancellation)
+        .await?;
+    encode(result)
+}
+
+pub(crate) async fn voice_asset_remove(
+    voice_assets: &crate::dictation::voice_assets_service::VoiceAssetsCoordinator,
+    input: Value,
+) -> Result<Value, String> {
+    let req: VoiceAssetActionInput =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let result = voice_assets.remove(&req.asset_id).await?;
+    encode(result)
 }
 
 pub(crate) async fn usage_limits(

@@ -408,6 +408,7 @@ impl RoomStore {
             }
             db.execute("INSERT INTO agent_room_membership_outbox(membership_id,kind,payload) VALUES(?,'title',?)", params![membership, title])?;
             bump(db, &owner, &room)?;
+            bump_catalog(db)?;
             Ok(change(membership.clone(), Some(room)))
         });
         self.data.write(op).await
@@ -539,6 +540,7 @@ pub(super) fn revoke_active(
         )?;
     }
     bump(db, owner, room)?;
+    bump_catalog(db)?;
     Ok(true)
 }
 
@@ -745,6 +747,14 @@ pub(super) fn update_guest_agent_binding_tx(
         next_title != current_title.as_deref() || next_hint != current_hint.as_deref();
     if binding_changed {
         set_default_agent(db, membership_id, next_title, next_hint)?;
+        bump_catalog(db)?;
+        if next_title.is_none() || next_hint != current_hint.as_deref() {
+            db.execute(
+                "UPDATE agent_rooms SET default_responder=NULL
+                 WHERE owner=?1 AND session=?2 AND default_responder=?3",
+                params![owner, room, format!("guest_agent_{membership_id}")],
+            )?;
+        }
     }
     let wakes_cancelled = if next_title.is_none() {
         db.execute(
@@ -772,6 +782,15 @@ pub(super) fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), Store
     db.execute(
         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
         params![owner, room],
+    )?;
+    Ok(())
+}
+
+/// The session list counts a Room's Agents, so who is inside is part of its structure.
+pub(super) fn bump_catalog(db: &Connection) -> Result<(), StoreError> {
+    db.execute(
+        "UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1",
+        [],
     )?;
     Ok(())
 }

@@ -101,6 +101,7 @@ pub(crate) mod fallback;
 mod local;
 pub use local::LocalResult;
 mod metadata;
+pub(crate) use metadata::latest_message_backend;
 pub use metadata::{NotificationAttention, NotificationState};
 mod publication;
 pub(crate) mod quiescence;
@@ -117,6 +118,16 @@ pub trait AdmissionGuard: Send + Sync {
     fn validate(&self, c: &Connection, run: RunId, spec: &RunSpec) -> Result<(), StoreError>;
 }
 
+pub(crate) trait WorkFactsWrite: Send + Sync {
+    fn apply(&self, c: &Connection) -> Result<Prepared<()>, StoreError>;
+}
+
+impl<S: Statement<Value = (), Output = ()> + Sync> WorkFactsWrite for S {
+    fn apply(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        self.execute(c)
+    }
+}
+
 /// Prepared once before admission. Retain this original object/id if observing
 /// the commit becomes uncertain; constructing another Admission is another Run.
 #[derive(Clone)]
@@ -128,6 +139,7 @@ pub struct Admission {
     pub(crate) contents: Vec<ContentBlob>,
     pub(crate) queue: Option<crate::queue::Consume>,
     pub(crate) guard: Option<Arc<dyn AdmissionGuard>>,
+    pub(crate) work_facts_write: Option<Arc<dyn WorkFactsWrite>>,
     pub(crate) goal_completion_owner: Option<String>,
 }
 impl Admission {
@@ -148,6 +160,7 @@ impl Admission {
             contents,
             queue: None,
             guard: None,
+            work_facts_write: None,
             goal_completion_owner: None,
         }
     }
@@ -174,6 +187,16 @@ impl Admission {
     }
     pub fn with_queue(mut self, consume: crate::queue::Consume) -> Self {
         self.queue = Some(consume);
+        self
+    }
+    pub fn with_work_facts_delta(
+        mut self,
+        delta: ContentBlob,
+        write: impl Statement<Value = (), Output = ()> + Sync,
+    ) -> Self {
+        self.spec.work_facts_delta = Some(delta.reference().clone());
+        self.contents.push(delta);
+        self.work_facts_write = Some(Arc::new(write));
         self
     }
     pub fn with_goal_completion_owner(mut self, owner: String) -> Self {
@@ -1352,7 +1375,7 @@ impl Store {
         head: Head,
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
-        consume: crate::queue::Consume,
+        consume: impl Into<crate::queue::SteeringAdmission>,
     ) -> Result<Commit, StoreError> {
         if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
             return Err(invalid("foreign driver claim"));
@@ -1367,7 +1390,7 @@ impl Store {
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
-                steering: Some(consume),
+                steering: Some(consume.into()),
                 artifacts: Default::default(),
             })
             .await
@@ -1704,7 +1727,11 @@ impl Statement for Admit {
         Ok(self)
     }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        vec![Arc::new((self.0.contents.clone(), self.0.guard.clone()))]
+        vec![Arc::new((
+            self.0.contents.clone(),
+            self.0.guard.clone(),
+            self.0.work_facts_write.clone(),
+        ))]
     }
     type Value = Commit;
     type Output = Commit;
@@ -1713,6 +1740,12 @@ impl Statement for Admit {
         let mut notification = sql::notification(connection, value.facts[0].run, changed)?;
         if changed {
             notification = notification.with_topic(CommitTopic::Queue);
+            if let Some(write) = &self.0.work_facts_write {
+                let cursors = write.apply(connection)?;
+                if cursors.changed {
+                    notification = notification.combine(cursors.notification);
+                }
+            }
         }
         Ok(Prepared {
             value,
@@ -1857,7 +1890,7 @@ struct Append {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     precomputed_facts: Vec<(u64, ContentBlob)>,
-    steering: Option<crate::queue::Consume>,
+    steering: Option<crate::queue::SteeringAdmission>,
     mode: Mode,
     artifacts: crate::artifacts::ArtifactBatch,
 }
@@ -1916,7 +1949,13 @@ impl Statement for Append {
             }
             _ => None,
         };
-        let steering = self.steering.is_some();
+        use crate::queue::SteeringAdmission;
+        let (cut, update) = match &self.steering {
+            Some(SteeringAdmission::Model { cut, update }) => (Some(cut), update.as_ref()),
+            Some(SteeringAdmission::External(update)) => (None, Some(update)),
+            None => (None, None),
+        };
+        let updated = update.map(|update| update.apply(connection)).transpose()?;
         let Prepared {
             value,
             changed,
@@ -1932,8 +1971,11 @@ impl Statement for Append {
                 artifacts: &self.artifacts,
             },
             &self.mode,
-            self.steering.as_ref(),
+            cut,
         )?;
+        if let Some(updated) = updated {
+            notification = notification.combine(updated);
+        }
         if changed {
             let finished = value.facts.iter().any(|fact| {
                 matches!(
@@ -1945,7 +1987,7 @@ impl Statement for Append {
                 notification = notification.with_topic(CommitTopic::RunFinished);
             }
             if finished
-                || steering
+                || cut.is_some()
                 || value
                     .facts
                     .iter()

@@ -19,6 +19,9 @@
 
 export const TRAY_MENU_CONFIG_VERSION = 1 as const;
 export const TRAY_MENU_STORAGE_KEY = 'tray-menu-preferences';
+export const MAX_INLINE_TRAY_TOOLS = 5;
+export const MORE_TRAY_TOOLS_SYMBOL = 'ellipsis.circle';
+export const DEFAULT_TRAY_TOOL_SYMBOL = 'bolt';
 
 export type TrayClickMode = 'menu' | 'focus' | 'quick-launcher';
 
@@ -26,7 +29,7 @@ export const ALL_TRAY_SYSTEM_ACTIONS = [
   'open-maka',
   'new-conversation',
   'quick-launcher',
-  'maka-bot',
+  'maka-baka',
   'settings',
   'customize-menu',
   'check-updates',
@@ -35,6 +38,44 @@ export const ALL_TRAY_SYSTEM_ACTIONS = [
 ] as const;
 
 export type TraySystemActionId = (typeof ALL_TRAY_SYSTEM_ACTIONS)[number];
+
+export const TRAY_SYSTEM_ACTION_SYMBOLS: Readonly<Record<TraySystemActionId, string>> = {
+  'open-maka': 'macwindow',
+  'new-conversation': 'square.and.pencil',
+  'quick-launcher': 'command',
+  'maka-baka': 'sparkles',
+  settings: 'gearshape',
+  'customize-menu': 'slider.horizontal.3',
+  'check-updates': 'arrow.triangle.2.circlepath',
+  restart: 'arrow.clockwise',
+  quit: 'power',
+};
+
+export const TRAY_TOOL_SYMBOLS: Readonly<Record<string, string>> = {
+  'screenshot-ui/tool/capture': 'camera.viewfinder',
+  'clipboard-history-ui/tool/history': 'doc.on.clipboard',
+  'quick-notes-ui/tool/notes': 'note.text',
+  'quick-notes-ui/todos/todos': 'checklist',
+  'calculator-ui/tool/calc': 'plus.forwardslash.minus',
+  'quick-library-ui/links/links': 'link',
+  'quick-library-ui/snippets/snippets': 'chevron.left.forwardslash.chevron.right',
+  'quick-chat-ui/tool/baka': 'sparkles',
+  'quick-chat-ui/tool/sessions': 'bubble.left.and.bubble.right',
+  'quick-qa-ui/tool/history': 'questionmark.circle',
+  'dictation-ui/tool/start': 'mic',
+  'applications-ui/tool/search': 'square.grid.2x2',
+  'file-search-ui/tool/search': 'doc.text.magnifyingglass',
+  'symbols-ui/tool/symbols': 'number',
+};
+
+export function traySystemActionSymbol(id: TraySystemActionId, os = 'macos'): string | undefined {
+  return os === 'macos' ? TRAY_SYSTEM_ACTION_SYMBOLS[id] : undefined;
+}
+
+export function trayToolSymbol(key: string, os = 'macos'): string | undefined {
+  if (os !== 'macos') return undefined;
+  return TRAY_TOOL_SYMBOLS[key] ?? DEFAULT_TRAY_TOOL_SYMBOL;
+}
 
 const PROTECTED_TRAY_SYSTEM_ACTION: TraySystemActionId = 'quit';
 
@@ -64,13 +105,15 @@ export interface TrayQuickToolDescriptor {
   readonly shortcut?: string;
 }
 
-type NativeTrayMenuItem =
+export type NativeTrayMenuItem =
   | { readonly type: 'separator' }
   | {
       readonly label: string;
       readonly shortcut?: string;
+      readonly symbol?: string;
       readonly disabled?: boolean;
       readonly onSelect?: () => void;
+      readonly submenu?: readonly NativeTrayMenuItem[];
     };
 
 interface TrayMenuBuildContext {
@@ -83,6 +126,8 @@ interface TrayMenuBuildContext {
   readonly tools: readonly TrayQuickToolDescriptor[];
   readonly systemLabel: (id: TraySystemActionId) => string;
   readonly updateLabel: (state: Exclude<TrayUpdateMenuState, 'hidden'>) => string;
+  readonly moreToolsLabel?: string;
+  readonly maxInlineTools?: number;
   readonly runSystem: (id: TraySystemActionId) => void;
   readonly runTool: (key: string) => void;
 }
@@ -307,6 +352,34 @@ function normalizeTrayClickMode(raw: unknown, os: string): TrayClickMode {
     : defaultTrayClickMode(os);
 }
 
+const LEGACY_TRAY_TOOL_KEYS: Readonly<Record<string, string>> = {
+  'quick-chat-ui/tool/bot': 'quick-chat-ui/tool/baka',
+  'conversations-ui/quickConversations/bot': 'quick-chat-ui/tool/baka',
+  'maka.quick-chat/bot': 'maka.quick-chat/baka',
+};
+
+function migrateLegacyTrayMenuItems(raw: unknown): { items: unknown; migrated: boolean } {
+  if (!Array.isArray(raw)) return { items: raw, migrated: false };
+  let migrated = false;
+  const next = raw.map((candidate) => {
+    if (!candidate || typeof candidate !== 'object') return candidate;
+    const record = candidate as Record<string, unknown>;
+    if (record.kind === 'system' && record.id === 'maka-bot') {
+      migrated = true;
+      return { ...record, id: 'maka-baka' };
+    }
+    if (record.kind === 'tool' && typeof record.key === 'string') {
+      const mapped = LEGACY_TRAY_TOOL_KEYS[record.key.trim()];
+      if (mapped) {
+        migrated = true;
+        return { ...record, key: mapped };
+      }
+    }
+    return candidate;
+  });
+  return { items: migrated ? next : raw, migrated };
+}
+
 export function normalizeTrayMenuItems(raw: unknown): TrayMenuEntry[] {
   if (!Array.isArray(raw)) return defaultTrayMenuItems();
   const seenSystem = new Set<TraySystemActionId>();
@@ -417,6 +490,18 @@ export function hasTrayToolAction(items: readonly TrayMenuEntry[], key: string):
   return items.some((entry) => entry.kind === 'tool' && entry.key === key);
 }
 
+function findTrayToolInsertIndex(items: readonly TrayMenuEntry[]): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i]?.kind === 'tool') return i + 1;
+  }
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i]?.kind === 'separator') return i + 1;
+  }
+  const last = items[items.length - 1];
+  if (last && isProtectedTrayMenuEntry(last)) return items.length - 1;
+  return items.length;
+}
+
 export function addTrayMenuItem(
   items: readonly TrayMenuEntry[],
   entry: Extract<TrayMenuEntry, { kind: 'system' | 'tool' }>,
@@ -425,7 +510,9 @@ export function addTrayMenuItem(
   if (entry.kind === 'tool') {
     const key = entry.key.trim();
     if (!key || hasTrayToolAction(items, key)) return [...items];
-    entry = { kind: 'tool', key };
+    const next = [...items];
+    next.splice(findTrayToolInsertIndex(next), 0, { kind: 'tool', key });
+    return normalizeTrayMenuItems(next);
   }
   const next = [...items];
   const last = next[next.length - 1];
@@ -531,7 +618,7 @@ function isSystemActionAvailable(id: TraySystemActionId, context: TrayMenuBuildC
     case 'restart':
       return Boolean(context.canRestart);
     case 'new-conversation':
-    case 'maka-bot':
+    case 'maka-baka':
     case 'settings':
     case 'customize-menu':
       return context.appReady;
@@ -542,17 +629,123 @@ function isSystemActionAvailable(id: TraySystemActionId, context: TrayMenuBuildC
   }
 }
 
+export function countVisibleTrayTools(
+  items: readonly TrayMenuEntry[],
+  quickToolsEnabled: boolean,
+  availableToolKeys: ReadonlySet<string>,
+): number {
+  if (!quickToolsEnabled) return 0;
+  let count = 0;
+  for (const entry of items) {
+    if (entry.kind === 'tool' && availableToolKeys.has(entry.key)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export interface TrayMenuRowMeta {
+  readonly subtitle?: string | undefined;
+  readonly statusBadge?: string | undefined;
+  readonly shortcut?: string | undefined;
+  readonly hidden: boolean;
+}
+
+export function describeTraySystemRow(options: {
+  readonly id: TraySystemActionId;
+  readonly quickToolsEnabled: boolean;
+  readonly updatesAvailable: boolean;
+  readonly canRestart: boolean;
+  readonly shortcut?: string | undefined;
+  readonly labels: {
+    readonly hidden: string;
+    readonly alwaysKept: string;
+    readonly quickToolsOff: string;
+    readonly updatesUnavailable: string;
+    readonly restartUnavailable: string;
+  };
+}): TrayMenuRowMeta {
+  if (options.id === 'quit') {
+    return { subtitle: options.labels.alwaysKept, hidden: false };
+  }
+  if (options.id === 'quick-launcher' && !options.quickToolsEnabled) {
+    return {
+      subtitle: options.labels.quickToolsOff,
+      statusBadge: options.labels.hidden,
+      hidden: true,
+    };
+  }
+  if (options.id === 'check-updates' && !options.updatesAvailable) {
+    return {
+      subtitle: options.labels.updatesUnavailable,
+      statusBadge: options.labels.hidden,
+      hidden: true,
+    };
+  }
+  if (options.id === 'restart' && !options.canRestart) {
+    return {
+      subtitle: options.labels.restartUnavailable,
+      statusBadge: options.labels.hidden,
+      hidden: true,
+    };
+  }
+  return {
+    shortcut: options.shortcut,
+    hidden: false,
+  };
+}
+
+export function describeTrayToolRow(options: {
+  readonly quickToolsEnabled: boolean;
+  readonly tool?: { readonly title: string; readonly pluginTitle?: string | undefined } | undefined;
+  readonly shortcut?: string | undefined;
+  readonly labels: {
+    readonly hidden: string;
+    readonly quickToolsOff: string;
+    readonly toolUnavailable: string;
+  };
+}): TrayMenuRowMeta {
+  if (!options.quickToolsEnabled) {
+    return {
+      subtitle: options.labels.quickToolsOff,
+      statusBadge: options.labels.hidden,
+      hidden: true,
+    };
+  }
+  if (!options.tool) {
+    return {
+      subtitle: options.labels.toolUnavailable,
+      statusBadge: options.labels.hidden,
+      hidden: true,
+    };
+  }
+  const source =
+    options.tool.pluginTitle && options.tool.pluginTitle !== options.tool.title
+      ? options.tool.pluginTitle
+      : undefined;
+  return {
+    subtitle: source,
+    shortcut: options.shortcut,
+    hidden: false,
+  };
+}
+
 export function buildNativeTrayMenu(
   items: readonly TrayMenuEntry[],
   context: TrayMenuBuildContext,
 ): NativeTrayMenuItem[] {
   const os = context.os ?? 'macos';
+  const maxInlineTools = Math.max(0, context.maxInlineTools ?? MAX_INLINE_TRAY_TOOLS);
   const toolsByKey = new Map<string, TrayQuickToolDescriptor>();
   for (const tool of context.tools) {
     if (!toolsByKey.has(tool.key)) toolsByKey.set(tool.key, tool);
   }
 
   const raw: NativeTrayMenuItem[] = [];
+  const overflowTools: NativeTrayMenuItem[] = [];
+  let inlineToolCount = 0;
+  let firstToolInsertIndex = -1;
+  let lastInlineToolIndex = -1;
   let hasQuit = false;
 
   for (const entry of items) {
@@ -563,11 +756,13 @@ export function buildNativeTrayMenu(
     if (entry.kind === 'system') {
       if (!isSystemActionAvailable(entry.id, context)) continue;
       if (entry.id === 'quit') hasQuit = true;
+      const symbol = traySystemActionSymbol(entry.id, os);
       if (entry.id === 'check-updates') {
         const state = context.updateState;
         if (state === 'hidden') continue;
         raw.push({
           label: context.updateLabel(state),
+          ...(symbol ? { symbol } : {}),
           ...(state === 'installing'
             ? { disabled: true }
             : { onSelect: () => context.runSystem('check-updates') }),
@@ -577,6 +772,7 @@ export function buildNativeTrayMenu(
       if (entry.id === 'restart') {
         raw.push({
           label: context.systemLabel('restart'),
+          ...(symbol ? { symbol } : {}),
           ...(context.updateState === 'installing'
             ? { disabled: true }
             : { onSelect: () => context.runSystem('restart') }),
@@ -592,6 +788,7 @@ export function buildNativeTrayMenu(
       const shortcut = sanitizeTrayMenuShortcut(rawShortcut, os);
       raw.push({
         label: context.systemLabel(entry.id),
+        ...(symbol ? { symbol } : {}),
         ...(shortcut ? { shortcut } : {}),
         onSelect: () => context.runSystem(entry.id),
       });
@@ -601,16 +798,45 @@ export function buildNativeTrayMenu(
     const tool = toolsByKey.get(entry.key);
     if (!tool) continue;
     const shortcut = sanitizeTrayMenuShortcut(tool.shortcut, os);
-    raw.push({
+    const symbol = trayToolSymbol(tool.key, os);
+    const toolItem: NativeTrayMenuItem = {
       label: tool.title,
+      ...(symbol ? { symbol } : {}),
       ...(shortcut ? { shortcut } : {}),
       onSelect: () => context.runTool(tool.key),
-    });
+    };
+    if (firstToolInsertIndex === -1) {
+      firstToolInsertIndex = raw.length;
+    }
+    if (inlineToolCount < maxInlineTools) {
+      raw.push(toolItem);
+      lastInlineToolIndex = raw.length - 1;
+      inlineToolCount += 1;
+    } else {
+      overflowTools.push(toolItem);
+    }
+  }
+
+  if (overflowTools.length > 0) {
+    const moreItem: NativeTrayMenuItem = {
+      label: context.moreToolsLabel ?? 'More quick tools',
+      ...(os === 'macos' ? { symbol: MORE_TRAY_TOOLS_SYMBOL } : {}),
+      submenu: overflowTools,
+    };
+    if (lastInlineToolIndex >= 0) {
+      raw.splice(lastInlineToolIndex + 1, 0, moreItem);
+    } else if (firstToolInsertIndex >= 0) {
+      raw.splice(firstToolInsertIndex, 0, moreItem);
+    } else {
+      raw.push(moreItem);
+    }
   }
 
   if (!hasQuit) {
+    const quitSymbol = traySystemActionSymbol('quit', os);
     raw.push({
       label: context.systemLabel('quit'),
+      ...(quitSymbol ? { symbol: quitSymbol } : {}),
       onSelect: () => context.runSystem('quit'),
     });
   }
@@ -788,13 +1014,20 @@ export function createTrayMenuStore(options: {
           if (!parsed || typeof parsed !== 'object') return;
           const record = parsed as Record<string, unknown>;
           const current = configCell.get();
+          const legacyItems =
+            'items' in record
+              ? migrateLegacyTrayMenuItems(record.items)
+              : { items: undefined, migrated: false };
           const loaded: TrayMenuConfig = {
             version: TRAY_MENU_CONFIG_VERSION,
             clickMode: normalizeTrayClickMode(record.clickMode, os),
-            items: 'items' in record ? normalizeTrayMenuItems(record.items) : current.items,
+            items: 'items' in record ? normalizeTrayMenuItems(legacyItems.items) : current.items,
           };
           if (!sameTrayMenuConfig(current, loaded)) {
             setConfig(loaded);
+          }
+          if (legacyItems.migrated) {
+            persist();
           }
         })
         .catch((reason) => {

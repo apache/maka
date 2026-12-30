@@ -111,7 +111,16 @@ fn shell_config(
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+#[path = "../tests/fixtures/history_preview.rs"]
+mod history_preview;
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
 fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
+    preview_fixture_platform(path, host, false)
+}
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+fn preview_fixture_platform(path: &str, host: HostChannel, ios: bool) -> nsh_testing::Headless {
     use std::path::Path;
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
@@ -130,12 +139,15 @@ fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    nsh_testing::Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         host,
         ui_sets: ui_sets(None, None),
         ..EngineConfig::new(bundle)
-    })
-    .unwrap()
+    };
+    if ios {
+        config.environment.os = nsh_core::platform::Os::Ios;
+    }
+    nsh_testing::Headless::start(config).unwrap()
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
@@ -544,6 +556,54 @@ fn reply_actions_copy_more_and_toggles_keep_reply_body_mounted() {
     assert!(app.shows("Maka"));
     assert!(app.shows("Reply body"));
     assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle bottom menu]").unwrap();
+    app.wait_for_gone("text:Maka", Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(copy_button).unwrap());
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_some());
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle partial reply]").unwrap();
+    app.press(toggle_actions).unwrap();
+    app.wait_for_gone(copy_button, Duration::from_secs(2))
+        .unwrap();
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_none());
+    let (_, more_props) = live_component(app.screen(), MENU_BUTTON_COMPONENT).unwrap();
+    let copy = more_props["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "copy")
+        .unwrap();
+    assert_eq!(copy["disabled"], json!(true));
+    let after_more = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    app.press(toggle_sender).unwrap();
+    app.wait_until(
+        "More hidden during selection",
+        Duration::from_secs(2),
+        |screen| live_component(screen, MENU_BUTTON_COMPONENT).is_none(),
+    )
+    .unwrap();
+    let after_selection = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    assert_eq!(after_more, after_selection);
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
@@ -565,9 +625,125 @@ fn menu_only_exposes_verified_bytes_from_the_current_connection() {
     app.wait_for("text:cold").unwrap();
     assert!(reads.try_recv().is_err());
     app.press("role:button[Open]").unwrap();
+    app.wait_for("text:local ready").unwrap();
+    let query = |session: &str, source: serde_json::Value| {
+        json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
+            "input":{"sessionId":session,"source":source,"offset":0}})
+    };
+    let art = json!({"kind":"artifact","id":"art"});
+    assert_eq!(
+        reads.try_iter().collect::<Vec<_>>(),
+        [
+            query("chat", json!({"kind":"uploaded","id":"doc"})),
+            query("chat", art.clone()),
+        ]
+    );
+    app.press("role:button[Worker]").unwrap();
     app.wait_for("text:verified").unwrap();
-    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [
-        json!({"kind":"uploaded","id":"doc"}), json!({"kind":"artifact","id":"art"})
-    ].map(|source| json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
-        "input":{"sessionId":"chat","source":source,"offset":0}})));
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [query("worker", art)]);
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn document_pages_keep_message_order_and_retry_the_original_history_address() {
+    use serde_json::json;
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/documentPages.tsx", host);
+    let room = |index: usize| json!({"kind":"room","messageId":"message","attachmentIndex":index});
+    let history = |index: usize| {
+        json!({"kind":"history","through":12,"attachmentIndex":index,
+        "position":{"kind":"live","sequence":3,"fact":"five","itemIndex":1}})
+    };
+    let page = |source, corrupt: bool| {
+        let call = reads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            call.data(),
+            &json!({
+                "rootId":"root","generation":1,"endpoint":"agent","method":"readFileRange",
+                "input":{"sessionId":"chat","path":{"attachment":source},"offset":0,"limit":262144}
+            })
+        );
+        assert!(reads.try_recv().is_err(), "parallel document read");
+        call.resolve(json!({"value":{
+            "kind":"ready","offset":0,"eof":true,"bytesRead":3,
+            "dataBase64":if corrupt { "YmFk" } else { "cGRm" }, "totalBytes":3, "mimeType":"application/pdf",
+            "version":"sha256:c35b21d6ca39aa7cc3b79a705d989f1a6e88b99ab43988d74048799e3db926a3"
+        }}));
+    };
+    page(room(2), false);
+    app.wait_for("text:swiped").unwrap();
+    page(room(0), false);
+    page(room(3), false);
+    app.wait_for("text:disconnected").unwrap();
+    page(room(0), false);
+    app.press("role:button[Reconnect]").unwrap();
+    page(history(0), false);
+    page(history(1), true);
+    page(history(1), false);
+    app.wait_for("text:verified").unwrap();
+    app.wait_for("role:button[Quick Look]").unwrap();
+    app.press("role:button[Quick Look]").unwrap();
+    page(history(0), false);
+    app.wait_for("text:paged").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn gallery_rechecks_remounted_thumbnails_and_pages_past_missing_and_large_images() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/galleryPreview.tsx", host);
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap();
+    let version = "sha256:6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec";
+    let read = |path: &str, offset: usize| {
+        let call = reads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let input = &call.data()["input"];
+        assert_eq!(input["path"]["bytesBase64"], STANDARD.encode(path));
+        assert_eq!(input["offset"], offset);
+        if offset == 0 {
+            assert_eq!(input["limit"], 1);
+        } else {
+            assert_eq!(input["expectedVersion"], version);
+        }
+        call
+    };
+    let page = |offset: usize, data: &[u8], total: usize| {
+        json!({"value":{
+            "kind":"ready","offset":offset,"eof":offset+data.len()==total,"bytesRead":data.len(),
+            "dataBase64":STANDARD.encode(data),"totalBytes":total,"mimeType":"image/png","version":version
+        }})
+    };
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    read("small.png", 1).resolve(page(1, &png[1..], png.len()));
+    app.wait_for("text:thumbnail").unwrap();
+    app.press("role:button[Toggle]").unwrap();
+    app.wait_for_gone("text:thumbnail", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.press("role:button[Toggle]").unwrap();
+    app.wait_for("text:checking").unwrap();
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    app.wait_for("text:thumbnail").unwrap();
+
+    app.press("role:button[Open]").unwrap();
+    read("missing.png", 0).resolve(json!({"value":{"kind":"missing"}}));
+    app.wait_for("text:1:failed").unwrap();
+    app.press("role:button[Large]").unwrap();
+    read("large.png", 0).resolve(page(0, &png[..1], 33 << 20));
+    app.wait_for(&format!("text:2:large.png:{version}"))
+        .unwrap();
+    app.press("role:button[Small]").unwrap();
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    app.wait_for("text:0:ready").unwrap();
+    assert!(reads.try_recv().is_err());
 }

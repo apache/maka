@@ -127,3 +127,119 @@ fn idle_remote_member_mention_keeps_the_delivery_toggle_hidden() {
         "mentioning an idle member must not surface the delivery toggle"
     );
 }
+
+#[test]
+fn archived_room_member_is_hidden_and_restored_in_room_inspector() {
+    let mut app = start_fixture();
+    app.wait_for("text:Composer ready").unwrap();
+    wait_draft_restored(&mut app);
+
+    app.send_host_event("fixture-mode", "archived-member".into())
+        .unwrap();
+    app.wait_for("text:Mode: archived-member").unwrap();
+    app.wait_for("text:Local Builder").unwrap();
+    assert!(
+        !app.screen().shows("Archived Builder"),
+        "archived member must be hidden from active Room members list"
+    );
+
+    app.send_host_event("fixture-mode", "restored-member".into())
+        .unwrap();
+    app.wait_for("text:Mode: restored-member").unwrap();
+    app.wait_for("text:Archived Builder").unwrap();
+}
+
+#[test]
+fn guest_room_renders_archived_host_agent_name_and_avatar_from_historical_participants() {
+    let mut app = start_fixture();
+    app.wait_for("text:Composer ready").unwrap();
+    wait_draft_restored(&mut app);
+
+    app.send_host_event("fixture-mode", "guest-archived-author".into())
+        .unwrap();
+    app.wait_for("text:Mode: guest-archived-author").unwrap();
+    app.wait_for("text:Historical update before archive")
+        .unwrap();
+    app.wait_for("text:Room Nick · Home").unwrap();
+    app.wait_for(&format!("text:avatar:{}", "a".repeat(64)))
+        .unwrap();
+    assert!(
+        !app.screen().shows("Deleted session"),
+        "guest view must resolve archived host agent name from historical participants"
+    );
+}
+
+#[test]
+fn default_responder_composer_picker_visibility_role_override_guest_and_members_modal() {
+    let mut app = start_fixture();
+    app.wait_for("text:Composer ready").unwrap();
+    wait_draft_restored(&mut app);
+
+    // No agent candidates: hide toolbar default button cleanly.
+    app.send_host_event("fixture-mode", "empty-members".into())
+        .unwrap();
+    app.wait_for("text:Mode: empty-members").unwrap();
+    assert!(
+        !app.screen().shows("Default"),
+        "toolbar default control must stay hidden when no candidate Agents exist"
+    );
+
+    // Owner with active local-working agent: pick Local Builder from dropdown -> surfaces Steer.
+    app.send_host_event("fixture-mode", "local-working".into())
+        .unwrap();
+    app.wait_for("text:Mode: local-working").unwrap();
+    app.wait_for("id:room-default-responder-button").unwrap();
+    app.press("id:room-default-responder-button").unwrap();
+    app.wait_for("id:room-default-responder-option-local_1")
+        .unwrap();
+    app.press("id:room-default-responder-option-local_1")
+        .unwrap();
+    app.wait_for("text:default:local_1").unwrap();
+    app.wait_for("text:Default: Local Builder").unwrap();
+    app.wait_for("text:Steer").unwrap();
+
+    // Inserting an inline @role mention overrides the default Agent and suppresses its busy Steer toggle.
+    app.send_host_event(
+        "fixture-insert-text",
+        "[@Reviewer](maka://role/reviewer) ".into(),
+    )
+    .unwrap();
+    app.wait_for_gone("text:Steer", Duration::from_secs(2))
+        .unwrap();
+
+    // Clear default responder back to none.
+    app.press("id:room-default-responder-button").unwrap();
+    app.wait_for("id:room-default-responder-option-none")
+        .unwrap();
+    app.press("id:room-default-responder-option-none").unwrap();
+    app.wait_for("text:default:none").unwrap();
+
+    // Collaborate guest sees read-only pill; chat_only guest hides it.
+    app.send_host_event("fixture-default", "local_1".into())
+        .unwrap();
+    app.send_host_event("fixture-mode", "guest-collab-default".into())
+        .unwrap();
+    app.wait_for("text:Mode: guest-collab-default").unwrap();
+    app.wait_for("id:room-default-responder-readonly").unwrap();
+    app.wait_for("text:Default: Local Builder").unwrap();
+
+    app.send_host_event("fixture-mode", "guest-chat-only-default".into())
+        .unwrap();
+    app.wait_for("text:Mode: guest-chat-only-default").unwrap();
+    assert!(
+        !app.screen().shows("Default: Local Builder"),
+        "chat_only guest must not see default Agent pill"
+    );
+
+    // Members modal shows Default badge and supports toggling default Agent.
+    app.send_host_event("fixture-default", "".into()).unwrap();
+    app.send_host_event("fixture-mode", "members-modal".into())
+        .unwrap();
+    app.wait_for("text:Mode: members-modal").unwrap();
+    app.wait_for("id:room-member-default-local_1").unwrap();
+    app.press("id:room-member-default-local_1").unwrap();
+    app.wait_for("text:default:local_1").unwrap();
+    app.wait_for("text:Default").unwrap();
+    app.press("id:room-member-default-local_1").unwrap();
+    app.wait_for("text:default:none").unwrap();
+}

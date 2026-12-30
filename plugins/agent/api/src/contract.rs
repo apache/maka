@@ -58,8 +58,8 @@ mod sample;
 pub use sample::*;
 mod scheduler;
 pub use scheduler::*;
-mod bot;
-pub use bot::*;
+mod baka;
+pub use baka::*;
 mod quick_tools;
 pub use quick_tools::*;
 mod recall;
@@ -118,10 +118,10 @@ pub struct Configuration {
     /// Enable the session-scoped, model-maintained checklist.
     #[serde(default)]
     pub todo: bool,
-    /// Enable the Bot mode: one persistent Session that reaches its user only
+    /// Enable the Baka mode: one persistent Session that reaches its user only
     /// through `SendUser`, with a Host-owned outbox.
     #[serde(default)]
-    pub bot: bool,
+    pub baka: bool,
     /// Generate a bounded auxiliary title for automatically named conversations.
     #[serde(default)]
     pub automatic_titles: bool,
@@ -259,6 +259,9 @@ pub struct List {
     /// Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
     #[serde(default)]
     pub roots_only: bool,
+    /// Leave out conversations a schedule started. Its run history lists them.
+    #[serde(default)]
+    pub exclude_scheduled: bool,
     pub position: SessionPosition,
     #[serde(default)]
     pub scope: SessionListScope,
@@ -365,10 +368,27 @@ pub enum SessionKind {
     Room,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentHomeRoomRef")]
+pub enum HomeRoomRef {
+    Local { room_session_id: String },
+    Joined { membership_id: String },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreate")]
 pub struct Create {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<HomeRoomRef>,
+    #[serde(default)]
+    pub guest_agent: bool,
     #[serde(default = "HostCapabilities::all")]
     pub host_capabilities: HostCapabilities,
     /// Immutable memory privacy boundary; descendants inherit it.
@@ -376,6 +396,8 @@ pub struct Create {
     pub incognito: bool,
     #[serde(default)]
     pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baka_work_mode: Option<WorkMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<maka_room_runtime::RoomLayout>,
     /// Apply a file-driven Agent Role by slug at creation.
@@ -519,6 +541,8 @@ pub struct Workspace {
 pub struct Metadata {
     #[serde(default)]
     pub host_capabilities: Option<HostCapabilities>,
+    #[serde(default)]
+    pub move_to_conversations: bool,
     /// Omission preserves the conversation's position in the catalog.
     #[serde(default)]
     pub pinned: Option<bool>,
@@ -537,6 +561,8 @@ pub struct Metadata {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentChangeSession")]
 pub struct ChangeSession {
+    #[serde(default)]
+    pub confirmed_member_ids: Vec<String>,
     pub session_id: String,
     pub expected_revision: u64,
     pub action: SessionAction,
@@ -548,6 +574,7 @@ pub enum SessionAction {
     Archive,
     Restore,
     Remove,
+    RemoveKeepMembers,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -879,6 +906,7 @@ pub struct Send {
 #[schemars(rename = "AgentOnComplete")]
 pub enum OnComplete {
     NotifyCaller,
+    DeliverToUser,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -976,6 +1004,12 @@ pub struct DataSource {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSession")]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room: Option<HomeRoomRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_session_id: Option<String>,
     #[serde(default)]
     pub host_capabilities: HostCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1019,9 +1053,18 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub has_unread: bool,
+    /// Number of unread Room messages for Room sessions; zero for other sessions.
+    #[serde(default)]
+    pub unread_count: u64,
+    /// Whether notifications for this Room are muted.
+    #[serde(default)]
+    pub muted: bool,
     /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
+    /// How many Agents are in this Room; absent for a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_agents: Option<u32>,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
@@ -1149,6 +1192,7 @@ pub enum CompletionRegistration {
 pub enum SendRejection {
     ModelUnavailable,
     WorkspaceUnavailable,
+    McpTrustRequired,
     SkillsUnavailable,
     TurnStopped,
     OriginalOperationUnsettled,
@@ -2083,11 +2127,17 @@ pub struct RoomStateView {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 impl From<maka_agent_facts::room::RoomState> for RoomStateView {
@@ -2095,10 +2145,13 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
         Self {
             session_id: state.session_id,
             topic: state.topic,
+            default_responder: state.default_responder,
             owner_display_name: state.owner_display_name,
             owner_avatar_id: state.owner_avatar_id,
+            muted: state.muted,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
+            layout: state.layout,
         }
     }
 }
@@ -2141,6 +2194,7 @@ pub struct RoomSearchResult {
 #[schemars(rename = "AgentRoomManageAction")]
 pub enum RoomManageAction {
     ReadCore,
+    PreviewRemoval,
     SetLayout {
         layout: maka_room_runtime::RoomLayout,
     },
@@ -2153,6 +2207,13 @@ pub enum RoomManageAction {
     },
     SetTopic {
         topic: String,
+    },
+    SetDefaultResponder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
+    },
+    SetMuted {
+        muted: bool,
     },
     AddMembers {
         member_session_ids: Vec<String>,
@@ -2221,6 +2282,12 @@ pub enum RoomManageAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
     },
+    StopMessage {
+        #[schemars(length(min = 1))]
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2271,6 +2338,10 @@ pub struct RoomManage {
 )]
 #[schemars(rename = "AgentRoomManageResult")]
 pub enum RoomManageResult {
+    RemovalPreview {
+        exclusive_session_ids: Vec<String>,
+        external_human_count: u64,
+    },
     Core {
         core: maka_agent_facts::room::RoomCore,
     },
@@ -2280,11 +2351,20 @@ pub enum RoomManageResult {
     TopicUpdated {
         topic: String,
     },
+    DefaultResponderUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_responder: Option<String>,
+    },
+    MutedUpdated {
+        muted: bool,
+    },
     MembersAdded {
         added: Vec<String>,
     },
     MembersRemoved {
         removed: Vec<String>,
+        archived: Vec<String>,
+        promoted: Vec<String>,
     },
     ReactionUpdated {
         message_id: String,
@@ -2323,6 +2403,12 @@ pub enum RoomManageResult {
         local_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
+    },
+    MessageStopped {
+        message: Box<RoomMessage>,
+        retracted: Vec<String>,
+        stopped: Vec<String>,
+        skipped_shared: Vec<String>,
     },
 }
 
@@ -2656,6 +2742,7 @@ pub fn contract() -> Contract {
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
+                ("manageMemoryList".into(), method::<ManageMemoryList, ManageMemoryResult>(MethodMode::Query)),
                 ("manageMemory".into(), method::<ManageMemory, ManageMemoryResult>(MethodMode::Mutation)),
                 ("saveRole".into(), method::<RoleSave, RoleResult>(MethodMode::Mutation)),
                 ("deleteRole".into(), method::<RoleDelete, RoleResult>(MethodMode::Mutation)),
@@ -2720,6 +2807,10 @@ pub fn contract() -> Contract {
                     },
                 ),
                 (
+                    "polishDictation".into(),
+                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Mutation),
+                ),
+                (
                     "watchWorkerProgress".into(),
                     method::<WorkerProgressRead, WorkerProgressFrame>(MethodMode::Subscription),
                 ),
@@ -2728,28 +2819,40 @@ pub fn contract() -> Contract {
                     method::<ChecklistRead, Checklist>(MethodMode::Subscription),
                 ),
                 (
-                    "openBot".into(),
-                    method::<BotOpen, BotOpened>(MethodMode::Mutation),
+                    "openBaka".into(),
+                    method::<BakaOpen, BakaOpened>(MethodMode::Mutation),
                 ),
                 (
-                    "markBotRead".into(),
-                    method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
+                    "markBakaRead".into(),
+                    method::<BakaMarkRead, BakaOutbox>(MethodMode::Mutation),
                 ),
                 (
-                    "respondBotChoice".into(),
-                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                    "respondBakaChoice".into(),
+                    method::<BakaChoiceRespond, BakaChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
-                    "dismissBotChoice".into(),
-                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                    "dismissBakaChoice".into(),
+                    method::<BakaChoiceDismiss, BakaChoiceDismissResult>(MethodMode::Mutation),
                 ),
                 (
-                    "botOutbox".into(),
-                    method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
+                    "bakaWorkItems".into(),
+                    method::<BakaWorkItemsRead, BakaWorkItems>(MethodMode::Query),
                 ),
                 (
-                    "watchBotOutbox".into(),
-                    method::<BotOutboxRead, BotOutbox>(MethodMode::Subscription),
+                    "watchBakaWorkItems".into(),
+                    method::<BakaWorkItemsRead, BakaWorkItems>(MethodMode::Subscription),
+                ),
+                (
+                    "changeBakaWorkItem".into(),
+                    method::<BakaWorkChange, BakaWorkChanged>(MethodMode::Mutation),
+                ),
+                (
+                    "bakaOutbox".into(),
+                    method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
+                ),
+                (
+                    "watchBakaOutbox".into(),
+                    method::<BakaOutboxRead, BakaOutbox>(MethodMode::Subscription),
                 ),
                 (
                     "schedules".into(),
@@ -2844,7 +2947,7 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "selectWorkspace".into(),
-                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Mutation),
+                    method::<DirectoryPath, Option<Workspace>>(MethodMode::Query),
                 ),
                 (
                     "observe".into(),
@@ -2867,13 +2970,17 @@ pub fn contract() -> Contract {
                 ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
                 ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
                 ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
-                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<LeaveRoom, bool>(MethodMode::Mutation)),
                 ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
                 ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
                 ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
+                ),
+                (
+                    "roomCore".into(),
+                    method::<RoomStateRead, maka_agent_facts::room::RoomCore>(MethodMode::Query),
                 ),
                 (
                     "roomSearch".into(),
@@ -3328,6 +3435,14 @@ pub mod cross_root;
 pub mod memory;
 pub use memory::*;
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
+}
+
 #[cfg(test)]
 mod compatibility_tests {
     use super::contract;
@@ -3379,12 +3494,4 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
-}
-
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "AgentRoomReply")]
-pub struct RoomReply {
-    pub session_id: String,
-    pub message_id: String,
 }

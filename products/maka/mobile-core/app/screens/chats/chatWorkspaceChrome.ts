@@ -22,7 +22,8 @@ export interface ChatSubtitleInput {
   pendingMainTitle?: string;
   mainChatTitle?: string;
   side: boolean;
-  isBot: boolean;
+  isBaka: boolean;
+  manualLabel?: string;
   hostName: string;
   workspacePath?: string;
   multiHost: boolean;
@@ -40,29 +41,31 @@ export function resolveChatSubtitleLine(input: ChatSubtitleInput): string {
   if (input.mainChatTitle !== undefined)
     return input.labels.sideQuestionWithTitle(input.mainChatTitle);
   if (input.side) return input.labels.sideQuestion;
-  if (input.isBot) return input.multiHost ? input.hostName : '';
+  if (input.isBaka) return input.multiHost ? input.hostName : '';
   const workspace =
     input.workspacePath?.split('/').filter(Boolean).pop() || input.labels.defaultWorkspace;
-  return input.multiHost ? input.hostName + ' · ' + workspace : workspace;
+  return [input.manualLabel, input.multiHost ? input.hostName : '', workspace]
+    .filter(Boolean)
+    .join(' · ');
 }
 
-export function isActiveBotOutboxHead(
+export function isActiveBakaOutboxHead(
   head: { readonly sessionId?: string | null },
   sessionId: string,
 ): boolean {
   return head.sessionId === sessionId;
 }
 
-export function showChatFilesEntry(input: { isRoom: boolean; isBot: boolean }): {
+export function showChatFilesEntry(input: { isRoom: boolean; isBaka: boolean }): {
   headerButton: boolean;
   menuItem: boolean;
   composerCommand: boolean;
   keyboardAccessory: boolean;
 } {
   return {
-    headerButton: !input.isRoom && !input.isBot,
-    menuItem: !input.isBot,
-    composerCommand: !input.isBot,
-    keyboardAccessory: !input.isBot,
+    headerButton: !input.isRoom && !input.isBaka,
+    menuItem: !input.isBaka,
+    composerCommand: !input.isBaka,
+    keyboardAccessory: !input.isBaka,
   };
 }

@@ -68,6 +68,31 @@ pub struct DictationResolved {
     pub blocked_reason: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationLocalNativeStatus")]
+pub struct DictationLocalNativeStatus {
+    pub model_id: String,
+    pub ready: bool,
+    pub assets_ready: bool,
+    pub ort_ready: bool,
+    pub blocked_reason: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationPolishTargetSummary")]
+pub struct DictationPolishTargetSummary {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub provider_name: String,
+    pub model_id: String,
+    pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsDictationStatus")]
@@ -76,12 +101,19 @@ pub struct DictationStatus {
     pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
     pub choices: Vec<DictationChoice>,
     pub resolved: Option<DictationResolved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_native: Option<DictationLocalNativeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish_target: Option<DictationPolishTargetSummary>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DictationInput {
-    pub connection: ConnectionVersionBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionVersionBasis>,
+    #[serde(default)]
+    pub local_native: bool,
     #[schemars(length(max = 34952536))]
     pub audio: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +124,112 @@ pub struct DictationInput {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceAssetsStatusInput")]
+pub struct VoiceAssetsStatusInput {
+    #[serde(default)]
+    pub verify: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsVoiceRuntimeSourceKind")]
+pub enum VoiceRuntimeSourceKind {
+    Asset,
+    EnvOverride,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsVoiceRuntimeState")]
+pub enum VoiceRuntimeState {
+    Missing,
+    Configured,
+    Loaded,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceRuntimeStatus")]
+pub struct VoiceRuntimeStatus {
+    pub state: VoiceRuntimeState,
+    pub ready: bool,
+    pub loaded: bool,
+    pub source: VoiceRuntimeSourceKind,
+    pub managed_asset_id: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsVoiceAssetInstallState")]
+pub enum VoiceAssetInstallState {
+    NotInstalled,
+    Downloading,
+    Installed,
+    Corrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceAssetItemSummary")]
+pub struct VoiceAssetItemSummary {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub version: String,
+    pub license: String,
+    pub expected_bytes: u64,
+    pub installed_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub state: VoiceAssetInstallState,
+    pub verified: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsQwen3Acceleration")]
+pub enum Qwen3AccelerationKind {
+    Metal,
+    Cpu,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceAssetsStatus")]
+pub struct VoiceAssetsStatus {
+    pub assets_dir: Option<String>,
+    pub total_disk_bytes: u64,
+    pub installed_bytes: u64,
+    pub staging_bytes: u64,
+    pub ort_runtime: VoiceRuntimeStatus,
+    pub local_asr: DictationLocalNativeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen3_acceleration: Option<Qwen3AccelerationKind>,
+    pub assets: Vec<VoiceAssetItemSummary>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceAssetActionInput")]
+pub struct VoiceAssetActionInput {
+    pub asset_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsVoiceAssetActionResult")]
+pub struct VoiceAssetActionResult {
+    pub asset_id: String,
+    pub status: String,
+    pub freed_bytes: u64,
+    pub message: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -670,6 +808,18 @@ pub fn contract() -> Contract {
                 (
                     "transcribeDictation".into(),
                     method::<DictationInput, String>(MethodMode::Query),
+                ),
+                (
+                    "voiceAssetsStatus".into(),
+                    method::<VoiceAssetsStatusInput, VoiceAssetsStatus>(MethodMode::Query),
+                ),
+                (
+                    "voiceAssetInstall".into(),
+                    method::<VoiceAssetActionInput, VoiceAssetActionResult>(MethodMode::Mutation),
+                ),
+                (
+                    "voiceAssetRemove".into(),
+                    method::<VoiceAssetActionInput, VoiceAssetActionResult>(MethodMode::Mutation),
                 ),
                 (
                     "connectionUsageLimits".into(),

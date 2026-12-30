@@ -18,10 +18,25 @@
  */
 
 import { iosAttachments } from 'maka/host';
-import { fontScale, Image, resource, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import {
+  computed,
+  fontScale,
+  Image,
+  resource,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  type JSX,
+} from 'nsh';
 import { ContextMenu, type MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import type { AgentAttachmentImageSource, AttachmentPreview } from '../../state/attachmentPreview';
+import {
+  sourceKey,
+  type AgentAttachmentImageSource,
+  type AttachmentPreview,
+} from '../../state/attachmentPreview';
 import {
   isPreviewableImage,
   isVideo,
@@ -31,7 +46,7 @@ import {
   type ReadyAttachment,
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
-import { spacing, type } from '../../theme/tokens';
+import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
@@ -128,8 +143,11 @@ function durationLabel(seconds: number) {
 export function AttachmentMenu(props: {
   name: string;
   detail?: string;
+  identity?: string;
   image?: string;
-  file?: { url: string; name: string; draft?: { issue?: string; add(): void } };
+  file?:
+    | { url: string; name: string; draft?: { issue?: string; add(): void } }
+    | { path: string; share: (path: string) => void };
   open: () => void;
   children: JSX.Element;
 }) {
@@ -140,7 +158,7 @@ export function AttachmentMenu(props: {
     const file = props.file;
     if (file) {
       list.push({ id: 'share', label: tr('Share or save'), icon: 'square.and.arrow.up' });
-      if (file.draft)
+      if ('draft' in file && file.draft)
         list.push({
           id: 'draft',
           label: file.draft.issue ?? tr('Add to draft for editing'),
@@ -152,12 +170,22 @@ export function AttachmentMenu(props: {
   };
   // UIKit finishes dismissing before it reports the choice. Don't act on
   // a replacement file if the row changed while the menu was up.
-  let shown: { name: string; url?: string } | undefined;
+  const fileKey = () => {
+    const file = props.file;
+    return file && ('path' in file ? file.path : file.url);
+  };
+  const identity = () => props.identity ?? fileKey();
+  let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.name !== props.name || shown.url !== file?.url) return;
+    if (!shown || shown.key !== identity() || (!props.identity && shown.name !== props.name))
+      return;
     if (id === 'open') return props.open();
     if (!file) return;
+    if ('path' in file) {
+      if (id === 'share') file.share(file.path);
+      return;
+    }
     if (id === 'draft') file.draft?.add();
     if (id === 'share')
       void iosAttachments
@@ -169,7 +197,7 @@ export function AttachmentMenu(props: {
       items={items()}
       onSelect={select}
       onOpen={() => {
-        shown = { name: props.name, url: props.file?.url };
+        shown = { name: props.name, key: identity() };
       }}
       onPreviewPress={() => select({ id: 'open' })}
       trigger={props.children}
@@ -388,6 +416,7 @@ function AttachmentRow(props: {
       </If>
       <If when={recording()}>
         <Button
+          ios={{ largeContentSymbol: 'square.and.arrow.up' }}
           accessibilityLabel={tr('Share or save')}
           disabled={sharing()}
           onPress={() => void shareRecording()}
@@ -406,16 +435,35 @@ function AttachmentRow(props: {
             )}
             disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
-            style={{ ...buttonStyle, maxWidth: 104 }}
+            ios={{
+              largeContentSymbol: largePhoneText()
+                ? action() === 'retry'
+                  ? 'arrow.clockwise'
+                  : 'folder'
+                : undefined,
+            }}
+            style={{ ...buttonStyle, maxWidth: largePhoneText() ? 44 : 104 }}
             activeStyle={glassContentPressStyle()}
           >
-            <Text style={{ ...type.caption, color: token('glass-foreground') }}>
-              {action() === 'retry' ? tr('Retry') : tr('Choose again')}
-            </Text>
+            <If
+              when={largePhoneText()}
+              else={
+                <Text style={{ ...type.caption, color: token('glass-foreground') }}>
+                  {action() === 'retry' ? tr('Retry') : tr('Choose again')}
+                </Text>
+              }
+            >
+              <Icon
+                name={action() === 'retry' ? 'refresh' : 'folder'}
+                color={token('glass-foreground')}
+                size={18}
+              />
+            </If>
           </Button>
         )}
       </If>
       <Button
+        ios={{ largeContentSymbol: 'xmark' }}
         accessibilityLabel={tr('Remove {name}', { name: label() })}
         onPress={() => props.composer.remove(item().key)}
         style={{
@@ -476,7 +524,12 @@ export function AttachmentStrip(props: {
 
 export type OnAttachmentPreview = {
   cachedUrl: AttachmentPreview['cachedUrl'];
-  open(info: AttachmentInfo, source: AgentAttachmentImageSource, zoomSource?: string): void;
+  open(
+    info: AttachmentInfo,
+    source: AgentAttachmentImageSource,
+    zoomSource: string | undefined,
+    items: readonly AttachmentInfo[],
+  ): void;
   duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
@@ -495,30 +548,189 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   source: (item: T, index: number) => AgentAttachmentImageSource | undefined;
   onPreview?: OnAttachmentPreview;
   sheet?: boolean;
+  thumbnails?: { visible: boolean; inlineAttachment: AttachmentPreview['inlineAttachment'] };
 }) {
+  const isThumbnail = (item: T, index: number) =>
+    !!props.thumbnails &&
+    !!props.onPreview &&
+    !!props.source(item, index) &&
+    isPreviewableImage(item.mimeType);
+  const hasImages = computed(() => props.items.some(isThumbnail));
+  const multipleImages = computed(() => {
+    let count = 0;
+    return props.items.some((item, index) => isThumbnail(item, index) && ++count > 1);
+  });
   return (
     <If when={props.items.length}>
       <View style={{ gap: 4 }}>
+        <If when={hasImages()}>
+          <View
+            style={
+              multipleImages() ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }
+            }
+          >
+            <Each of={props.items}>
+              {(item, index) => (
+                <If when={isThumbnail(item(), index())}>
+                  <HistoryImage
+                    item={item()}
+                    source={props.source(item(), index())!}
+                    visible={props.thumbnails!.visible}
+                    multiple={multipleImages()}
+                    inlineAttachment={props.thumbnails!.inlineAttachment}
+                    cachedUrl={() =>
+                      props.onPreview!.cachedUrl(item(), props.source(item(), index())!)
+                    }
+                    open={(zoom) =>
+                      props.onPreview!.open(
+                        item(),
+                        props.source(item(), index())!,
+                        zoom,
+                        props.items,
+                      )
+                    }
+                  />
+                </If>
+              )}
+            </Each>
+          </View>
+        </If>
         <Each of={props.items}>
           {(item, index) => {
             const source = () => props.source(item(), index());
             return (
-              <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
-                {(location) => (
-                  <AttachmentChip
-                    item={item()}
-                    sheet={props.sheet}
-                    onPress={(source) => props.onPreview!.open(item(), location(), source)}
-                    duration={() => props.onPreview!.duration(location())}
-                    cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
-                  />
-                )}
+              <If when={!isThumbnail(item(), index())}>
+                <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
+                  {(location) => (
+                    <AttachmentChip
+                      item={item()}
+                      sheet={props.sheet}
+                      onPress={(source) =>
+                        props.onPreview!.open(item(), location(), source, props.items)
+                      }
+                      duration={() => props.onPreview!.duration(location())}
+                      cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
+                    />
+                  )}
+                </If>
               </If>
             );
           }}
         </Each>
       </View>
     </If>
+  );
+}
+
+function HistoryImage(props: {
+  item: AttachmentInfo;
+  source: AgentAttachmentImageSource;
+  visible: boolean;
+  multiple: boolean;
+  inlineAttachment: AttachmentPreview['inlineAttachment'];
+  cachedUrl: () => string | undefined;
+  open: (zoom?: string) => void;
+}) {
+  const address = computed(
+    () => (props.visible ? { source: props.source, info: props.item } : undefined),
+    {
+      equals: (a, b) =>
+        a === b ||
+        (!!a &&
+          !!b &&
+          JSON.stringify(a.source) === JSON.stringify(b.source) &&
+          a.info.mimeType === b.info.mimeType &&
+          a.info.bytes === b.info.bytes),
+    },
+  );
+  const { image: loaded, failed: downloadFailed } = props.inlineAttachment(address);
+  const zoom = 'chat-attachment-' + ++nextPreviewSource;
+  const failed = signal<string>();
+  const url = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
+  const zoomSource = () => (url() ? zoom : undefined);
+  const size = () => {
+    const image = loaded()?.size;
+    if (props.multiple) return { width: 104, height: 104 };
+    if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
+    const ratio = Math.max(0.5, Math.min(2, image.width / image.height));
+    const longest = Math.min(240, Math.max(image.width, image.height));
+    return ratio >= 1
+      ? { width: longest, height: longest / ratio }
+      : { width: longest * ratio, height: longest };
+  };
+  const file = () => {
+    const value = url();
+    if (value && props.cachedUrl() === value) return { url: value, name: props.item.name };
+  };
+  return (
+    <AttachmentMenu
+      name={props.item.name}
+      detail={sizeLabel(props.item.bytes)}
+      identity={JSON.stringify(sourceKey(props.source, false))}
+      image={url()}
+      file={file()}
+      open={() => props.open(zoomSource())}
+    >
+      <Button
+        testID="chat-history-image"
+        accessibilityLabel={tr('Preview {name}', { name: props.item.name })}
+        onPress={() => props.open(zoomSource())}
+        style={{
+          ...size(),
+          minWidth: 44,
+          minHeight: 44,
+          maxWidth: '100%',
+          overflow: 'hidden',
+          borderRadius: 10,
+          borderCurve: 'continuous',
+          borderWidth: 0.5,
+          borderColor: token('glass-border'),
+          backgroundColor: token('inline-card'),
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <If
+          when={url()}
+          else={
+            <View style={{ alignItems: 'center', gap: 4, paddingHorizontal: 8 }}>
+              <If when={downloadFailed() || (!!failed() && failed() === loaded()?.url)}>
+                <AttachmentGlyph mimeType={props.item.mimeType} failed />
+              </If>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('glass-foreground'),
+                  numberOfLines: 2,
+                  textAlign: 'center',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {props.item.name}
+              </Text>
+            </View>
+          }
+        >
+          {(url) => (
+            <Image
+              sharedElement={zoomSource()}
+              src={url()}
+              accessibilityLabel={props.item.name}
+              onError={({ message }) => {
+                console.warn('Could not display attachment image', message);
+                failed.set(url());
+              }}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+        </If>
+      </Button>
+    </AttachmentMenu>
   );
 }
 

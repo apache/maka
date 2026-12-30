@@ -18,6 +18,8 @@
  */
 
 import type {
+  AgentRoomDeliveryState,
+  AgentRoomHistoryPage,
   AgentRoomMember,
   AgentRoomMessage,
   AgentSession,
@@ -71,6 +73,8 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
       return author.execution.sessionId;
     case 'remote':
       return roomSessionId(author.sessionId, author.rootId);
+    case 'scheduled':
+      return null;
   }
 }
 
@@ -102,6 +106,31 @@ export function guestMember(id: string) {
 
 export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
   return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomDefaultResponderCandidates(
+  members: readonly AgentRoomMember[],
+  roomId: string,
+): AgentRoomMember[] {
+  return members.filter(
+    (member) =>
+      !member.unavailable &&
+      !member.archived &&
+      !isHumanRoomMember(member) &&
+      roomMemberId(member) !== roomId,
+  );
+}
+
+export function effectiveRoomDeliveryTargets(input: {
+  mentions: readonly string[];
+  inlineRoles?: readonly string[];
+  replyTo: string | null;
+  defaultResponder: string | null | undefined;
+}): string[] {
+  if (input.mentions.length > 0) return [...input.mentions];
+  if ((input.inlineRoles?.length ?? 0) > 0) return [];
+  if (input.replyTo !== null) return [];
+  return input.defaultResponder ? [input.defaultResponder] : [];
 }
 
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
@@ -176,6 +205,8 @@ function roomAuthorKey(message: AgentRoomMessage): string {
       return `session:${author.execution.sessionId}`;
     case 'remote':
       return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+    case 'scheduled':
+      return 'scheduled';
   }
 }
 
@@ -274,6 +305,7 @@ export type RoomMentionChoice =
       title: string;
       roleName?: string | null;
       roleSlug?: string | null;
+      homeRoomTitle?: string | null;
       workspacePath: string;
       activity: 'idle' | 'working' | 'waiting';
       isMember: boolean;
@@ -441,6 +473,7 @@ export function buildRoomMentionChoices(options: {
       title: session.title,
       roleName: session.appliedRole?.name ?? null,
       roleSlug: session.appliedRole?.slug ?? null,
+      homeRoomTitle: session.homeRoomTitle,
       workspacePath: session.workspace.path,
       activity: session.activity,
       isMember: false,
@@ -500,6 +533,20 @@ export function extractInlineMentionIds(text: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const match of stripBlockquoteLines(text).matchAll(INLINE_MENTION_RE)) {
+    const id = match[1] ?? match[2];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/** Extract inline mention IDs exactly as Host Room delivery scans them, including blockquote lines. */
+export function extractRoomMentionIdsForDelivery(text: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(INLINE_MENTION_RE)) {
     const id = match[1] ?? match[2];
     if (id && !seen.has(id)) {
       seen.add(id);
@@ -670,6 +717,25 @@ export function roomDeliveryReasonKey(reason: string): RoomDeliveryReasonKey | n
   }
 }
 
+/** Deliveries a per-message stop can still act on: local queued / working / waiting flagged stoppable. */
+export function roomStoppableDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) =>
+      (s.kind === 'queued' || s.kind === 'working' || s.kind === 'waiting') && s.stoppable === true,
+  );
+}
+
+/** Deliveries a stopped Run is still winding down: working / waiting flagged stopping. */
+export function roomStoppingDeliveries(
+  states: readonly AgentRoomDeliveryState[] | undefined,
+): AgentRoomDeliveryState[] {
+  return (states ?? []).filter(
+    (s) => (s.kind === 'working' || s.kind === 'waiting') && s.stopping === true,
+  );
+}
+
 export interface RoomWatchState {
   through: number;
   revision: number | null;
@@ -789,4 +855,139 @@ export function roomResult<T>(reply: unknown): T {
   if (outcome.kind !== 'returned') throw new Error(`Operation outcome: ${outcome.kind}`);
   if (outcome.result.kind === 'failure') throw new Error(outcome.result.diagnostic);
   return outcome.result.value as T;
+}
+
+export function mergeRoomMentions(input: {
+  text: string;
+  extraMentions: readonly string[];
+  replyAutoMention: string | null;
+  selfSessionId: string;
+}): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (!id || id === input.selfSessionId || seen.has(id)) return;
+    seen.add(id);
+    merged.push(id);
+  };
+  for (const id of extractInlineMentionIds(input.text)) add(id);
+  for (const id of input.extraMentions) add(id);
+  if (input.replyAutoMention) add(input.replyAutoMention);
+  return merged;
+}
+
+export function visibleRoomExtraMentions(input: {
+  text: string;
+  extraMentions: readonly string[];
+  replyAutoMention: string | null;
+  selfSessionId: string;
+}): string[] {
+  const inline = new Set(extractInlineMentionIds(input.text));
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (!id || id === input.selfSessionId || inline.has(id) || seen.has(id)) return;
+    seen.add(id);
+    visible.push(id);
+  };
+  for (const id of input.extraMentions) add(id);
+  if (input.replyAutoMention) add(input.replyAutoMention);
+  return visible;
+}
+
+export function planReplyAutoMention(input: {
+  sender: string | null;
+  selfSessionId: string;
+  text: string;
+  extraMentions: readonly string[];
+}): string | null {
+  if (!input.sender || input.sender === input.selfSessionId) return null;
+  if (extractInlineMentionIds(input.text).includes(input.sender)) return null;
+  if (input.extraMentions.includes(input.sender)) return null;
+  return input.sender;
+}
+
+export function normalizeRestoredRoomDraft(input: {
+  text: string;
+  mentions?: readonly string[];
+  replyTo?: string | null;
+  replyAutoMention?: string | null;
+  selfSessionId: string;
+}): { extraMentions: string[]; replyAutoMention: string | null } {
+  const inlineIds = new Set(extractInlineMentionIds(input.text));
+  const extraMentions: string[] = [];
+  const seen = new Set<string>();
+  for (const id of input.mentions ?? []) {
+    if (!id || id === input.selfSessionId || inlineIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    extraMentions.push(id);
+  }
+  const candidate = input.replyTo ? (input.replyAutoMention ?? null) : null;
+  const replyAutoMention =
+    candidate &&
+    candidate !== input.selfSessionId &&
+    !inlineIds.has(candidate) &&
+    !seen.has(candidate)
+      ? candidate
+      : null;
+  return { extraMentions, replyAutoMention };
+}
+
+export type RoomSearchState<T> =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly query: string }
+  | { readonly kind: 'error'; readonly query: string; readonly message: string }
+  | { readonly kind: 'empty'; readonly query: string }
+  | { readonly kind: 'results'; readonly query: string; readonly items: readonly T[] };
+
+export function beginRoomSearch<T>(rawQuery: string): RoomSearchState<T> {
+  const query = rawQuery.trim();
+  if (!query) return { kind: 'idle' };
+  return { kind: 'loading', query };
+}
+
+export function resolveRoomSearchSuccess<T>(
+  query: string,
+  items: readonly T[],
+): RoomSearchState<T> {
+  if (items.length === 0) return { kind: 'empty', query };
+  return { kind: 'results', query, items };
+}
+
+/** Rough character weight for bounding the room tail SWR cache. */
+export function estimateRoomHistoryPageChars(page: AgentRoomHistoryPage): number {
+  let chars = 0;
+  for (const item of page.items) {
+    chars += item.content.text.length + 64;
+  }
+  return chars;
+}
+
+/**
+ * Whether a cached room tail page can paint immediately before fresh RPCs settle.
+ * Rooms with a saved non-tail anchor skip tail hydration to avoid flashing the wrong span.
+ */
+export function canHydrateRoomTailFromCache(
+  cached: AgentRoomHistoryPage | null,
+  saved: { readonly messageId: string; readonly nearTail: boolean } | null,
+): cached is AgentRoomHistoryPage {
+  if (cached === null) return false;
+  if (saved === null) return true;
+  if (!saved.nearTail) return false;
+  return cached.items.some((message) => message.id === saved.messageId);
+}
+
+/**
+ * Whether a virtualized room list opened at the tail needs to scroll up to reveal the first
+ * unread message instead of staying at the bottom.
+ */
+export function shouldOpenRoomAtUnread(
+  targetIndex: number,
+  viewportStart: { readonly index: number; readonly offset: number } | null,
+): boolean {
+  if (targetIndex < 0 || viewportStart === null) return false;
+  return (
+    targetIndex < viewportStart.index ||
+    (targetIndex === viewportStart.index && viewportStart.offset > 0)
+  );
 }

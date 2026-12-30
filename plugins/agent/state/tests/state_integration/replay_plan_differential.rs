@@ -113,6 +113,7 @@ fn run_spec(
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: blob_ref.clone(),
@@ -155,6 +156,8 @@ fn request_spec_with_purpose(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture,
         source_digest: blob_ref.digest.clone(),
         effective_source_digest: blob_ref.digest.clone(),
@@ -580,6 +583,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     store

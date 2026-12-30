@@ -74,7 +74,7 @@ fn stage_isolation_app() -> nsh_testing::Headless {
     session_app("stage-session-isolation.tsx")
 }
 
-fn session_app(fixture: &str) -> nsh_testing::Headless {
+pub(super) fn session_app(fixture: &str) -> nsh_testing::Headless {
     session_app_with_clock(fixture, Clock::system())
 }
 
@@ -184,6 +184,50 @@ fn deploying_a_new_room_package_replaces_only_its_live_webview() {
     app.press("role:button[Poker]").unwrap();
     app.wait_for("text:reads:3 connections:3").unwrap();
     assert_eq!(app.screen().id(poker).unwrap(), rebuilt);
+}
+
+#[test]
+fn room_split_opens_attachments_and_links_in_the_room_stage() {
+    let mut app = session_app("room-split.tsx");
+    app.set_viewport(Size::new(px(1280.), px(900.))).unwrap();
+    app.press("role:button[Room main]").unwrap();
+    app.press("role:button[Open side room]").unwrap();
+    let attachment = "role:button[Open attachment notes.txt]";
+    app.wait_for(attachment).unwrap();
+    assert!(!app.screen().matches("text:Room stage visible").unwrap());
+    app.press(attachment).unwrap();
+    app.wait_for("text:Room stage visible").unwrap();
+    app.press("role:button[Close room stage]").unwrap();
+    app.wait_for_gone("text:Room stage visible", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.press_at("text:Guide >> nth=1", Point::new(px(12.), px(10.)))
+        .unwrap();
+    app.wait_for("text:Resolved from room-a").unwrap();
+    app.wait_for("text:Room stage visible").unwrap();
+}
+
+#[test]
+fn room_split_flush_waits_for_its_own_draft_write() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:reads:1 connections:0").unwrap();
+    app.type_text("id:room-message-input", "X").unwrap();
+    app.wait_for("text:room-a X").unwrap();
+    app.press("role:button[Flush]").unwrap();
+    app.wait_for("text:Flushing").unwrap();
+    app.press("role:button[Finish save]").unwrap();
+    app.wait_for("text:Flushed room-a X").unwrap();
+    app.wait_for("text:Split room").unwrap();
+}
+
+#[test]
+fn joined_room_split_opens_the_qualified_room_in_main() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:Split room").unwrap();
+    app.press("role:button[Joined]").unwrap();
+    app.wait_for("text:Joined room").unwrap();
+    app.wait_for("text:Watching joined room").unwrap();
+    app.press("role:button[Open in main pane]").unwrap();
+    app.wait_for("text:Joined room in main").unwrap();
 }
 
 #[test]

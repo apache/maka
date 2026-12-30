@@ -51,7 +51,7 @@ macro_rules! room_origins_sql {
 macro_rules! activity_origins_sql {
     () => {
         concat!(
-            "'session','session_completion','automation','bot_worker','discovery_report','discovery',",
+            "'session','session_completion','cross_root','automation','baka_worker','discovery_report','discovery',",
             room_origins_sql!()
         )
     };
@@ -72,7 +72,7 @@ fn room_only_sql(key: &str) -> String {
            EXCEPT
            SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
            WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
-             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ({rooms}))"#,
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ({rooms},'work_facts_delta'))"#,
         rooms = room_origins_sql!()
     )
 }
@@ -165,7 +165,7 @@ impl Query for LivePositions {
             && c.prepare_cached(ROOM_USER_SQL)?
                 .exists(params![namespace_id, through])?;
         let allowed_turns = match transcript {
-            TranscriptFilter::BotChat { send_user_turns }
+            TranscriptFilter::BakaChat { send_user_turns }
                 if has_room && !send_user_turns.is_empty() =>
             {
                 Some(send_user_turns.as_ref())
@@ -517,7 +517,7 @@ pub(super) struct CompletedWorkAt {
     pub(super) cut: HistoryCut,
     pub(super) run: RunId,
     pub(super) turn: String,
-    pub(super) include_bot_metadata: bool,
+    pub(super) include_baka_metadata: bool,
     pub(super) include_thinking: bool,
 }
 
@@ -559,14 +559,14 @@ pub fn extract_attachment_ids(text: &str) -> Vec<String> {
     ids
 }
 
-pub(crate) const BOT_RUN_SLEPT_INDEXED_SQL: &str = "SELECT EXISTS(
+pub(crate) const BAKA_RUN_SLEPT_INDEXED_SQL: &str = "SELECT EXISTS(
                 SELECT 1
                 FROM agent_session_history h INDEXED BY agent_session_history_run_fk
                 WHERE h.run=?1 AND h.sequence<=?2 AND h.namespace_id=?3
                   AND h.tool_start=1 AND h.tool_name='sleep'
              )";
 
-pub(crate) const BOT_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
+pub(crate) const BAKA_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
                       CASE WHEN h.tool_name IS NULL AND h.kind='model_observed'
                            THEN json_extract(maka_content_text(b.payload,b.encoding),'$.fact.part.call.name')
                            ELSE NULL END
@@ -577,14 +577,14 @@ pub(crate) const BOT_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
                WHERE h.run=?1 AND h.sequence<=?2 AND h.namespace_id=?3 AND h.tool_start=1
                ORDER BY h.sequence DESC LIMIT 1"#;
 
-fn bot_run_slept(
+fn baka_run_slept(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     run: &str,
     through: i64,
 ) -> Result<bool, StoreError> {
     let indexed: bool = c
-        .prepare_cached(BOT_RUN_SLEPT_INDEXED_SQL)?
+        .prepare_cached(BAKA_RUN_SLEPT_INDEXED_SQL)?
         .query_row(params![run, through, namespace_id], |row| row.get(0))?;
     if indexed {
         return Ok(true);
@@ -592,7 +592,7 @@ fn bot_run_slept(
     // Legacy rows written before tool_name population: sleep is DirectOnly + FinishTurn,
     // so it can only appear as the run's last tool_start; inspect at most that 1 record.
     let last_tool: Option<(Option<String>, Option<String>)> = c
-        .prepare_cached(BOT_RUN_SLEPT_LEGACY_SQL)?
+        .prepare_cached(BAKA_RUN_SLEPT_LEGACY_SQL)?
         .query_row(params![run, through, namespace_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
@@ -603,15 +603,15 @@ fn bot_run_slept(
     ))
 }
 
-type BotTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
+type BakaTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
 
-fn bot_turn_worker_metadata(
+fn baka_turn_worker_metadata(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
     run: &str,
     through: i64,
-) -> Result<BotTurnWorkerMetadata, StoreError> {
+) -> Result<BakaTurnWorkerMetadata, StoreError> {
     let mut stmt = c.prepare_cached(
         r#"SELECT d.origin_json,
                   maka_content_text(d.body,d.body_encoding),
@@ -642,7 +642,7 @@ fn bot_turn_worker_metadata(
             continue;
         };
         let sender = match &origin {
-            maka_agent_facts::message::MessageOrigin::BotWorker { session_id, .. }
+            maka_agent_facts::message::MessageOrigin::BakaWorker { session_id, .. }
             | maka_agent_facts::message::MessageOrigin::DiscoveryReport { session_id }
             | maka_agent_facts::message::MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
@@ -809,7 +809,7 @@ pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = concat!(
                    FROM visible"#
 );
 
-pub(crate) const BOT_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
+pub(crate) const BAKA_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
                       CASE WHEN h.kind='model_observed'
                            THEN coalesce(
                              json_extract(maka_content_text(b.payload,b.encoding),
@@ -826,7 +826,7 @@ pub(crate) const BOT_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
                WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
                  AND d.transcript_visible=1 AND d.role='"assistant"' AND d.internal=0"#;
 
-fn bot_turn_assistant_phase_counts(
+fn baka_turn_assistant_phase_counts(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
@@ -834,7 +834,7 @@ fn bot_turn_assistant_phase_counts(
     through: i64,
     attempt: &str,
 ) -> Result<(u64, u64, u64), StoreError> {
-    let mut stmt = c.prepare_cached(BOT_TURN_ASSISTANT_PHASE_SQL)?;
+    let mut stmt = c.prepare_cached(BAKA_TURN_ASSISTANT_PHASE_SQL)?;
     let mut rows = stmt.query(params![namespace_id, turn, through, run, attempt])?;
     let mut earlier_non_commentary = 0u64;
     let mut final_non_commentary = 0u64;
@@ -905,12 +905,12 @@ impl Query for CompletedWorkAt {
                 },
             )?;
         // Ordinary sessions stay 100% metadata-only (zero BLOB decompression).
-        // Bot turns with candidate non-internal assistant rows inspect each candidate once
+        // Baka turns with candidate non-internal assistant rows inspect each candidate once
         // so commentary + sleep turns keep a visible folded WorkGroup anchor.
         let mut non_step_other = failure_or_compaction + earlier_output + final_output;
-        if self.include_bot_metadata && earlier_output + final_output > 0 {
+        if self.include_baka_metadata && earlier_output + final_output > 0 {
             let (earlier_non_commentary, final_non_commentary, commentary) =
-                bot_turn_assistant_phase_counts(
+                baka_turn_assistant_phase_counts(
                     c,
                     namespace_id,
                     &self.turn,
@@ -927,7 +927,7 @@ impl Query for CompletedWorkAt {
                 return Ok(None);
             }
             None
-        } else if self.include_bot_metadata
+        } else if self.include_baka_metadata
             && non_step_other == 0
             && thoughts + tools + messages > 0
             && min_step_seq
@@ -949,13 +949,14 @@ impl Query for CompletedWorkAt {
         } else {
             return Ok(None);
         };
-        let slept = if self.include_bot_metadata && tools > 0 {
-            bot_run_slept(c, namespace_id, &run, through)?
+        let slept = if self.include_baka_metadata && tools > 0 {
+            baka_run_slept(c, namespace_id, &run, through)?
         } else {
             false
         };
-        let (reported_worker, reported_attachments) = if self.include_bot_metadata && messages > 0 {
-            bot_turn_worker_metadata(c, namespace_id, &self.turn, &run, through)?
+        let (reported_worker, reported_attachments) = if self.include_baka_metadata && messages > 0
+        {
+            baka_turn_worker_metadata(c, namespace_id, &self.turn, &run, through)?
         } else {
             (None, Vec::new())
         };
@@ -1184,5 +1185,145 @@ impl Query for ProjectedCellAt {
             .optional()?;
         row.map(|body| serde_json::from_str(&body).map_err(StoreError::from))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_root_messages_fold_into_completed_work_group_and_count() {
+        let db = Connection::open_in_memory().unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+
+        let cross_fact = FactId::new();
+        let reply_fact = FactId::new();
+        let human_fact = FactId::new();
+        let cross_origin =
+            serde_json::to_string(&maka_agent_facts::message::MessageOrigin::CrossRoot {
+                root_id: "root_remote_alpha".into(),
+                session_id: Some("remote-sess-1".into()),
+                hop_count: 1,
+            })
+            .unwrap();
+
+        let ns = crate::namespace::ensure_id(&db, "owner", "s_cross_root").unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        db.execute(
+            r#"INSERT INTO agent_recall_messages(namespace_id,sequence,ordinal,run,turn,message,at,role,body,fields_json,origin_json,internal,attachments,references_json,transcript_visible)
+             VALUES(?1,10,0,'run-cross','turn-cross','m-1',1000,'"user"',X'','[]',?2,0,'[]','[]',1),
+                   (?1,11,0,'run-cross','turn-cross','m-2',1100,'"assistant"',X'','[]',NULL,0,'[]','[]',1),
+                   (?1,20,0,'run-human','turn-human','m-3',2000,'"user"',X'','[]',NULL,0,'[]','[]',1)"#,
+            params![ns, cross_origin],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_session_history(namespace_id,sequence,run,attempt,admission_sequence,kind,prefix_digest,tool_start,opening_message,fact_id,result_source)
+             VALUES(?1,10,'run-cross',NULL,10,'user_message','',0,1,?2,0),
+                   (?1,11,'run-cross','attempt-final',10,'model_observed','',0,0,?3,0),
+                   (?1,20,'run-human',NULL,20,'user_message','',0,1,?4,0)",
+            params![ns, cross_fact.to_string(), reply_fact.to_string(), human_fact.to_string()],
+        )
+        .unwrap();
+
+        let (
+            thoughts,
+            messages,
+            tools,
+            prior_out,
+            final_out,
+            markers,
+            last_user_seq,
+            first_work_seq,
+        ): (u64, u64, u64, u64, u64, u64, u64, Option<u64>) = db
+            .prepare(COMPLETED_WORK_AGGREGATE_SQL)
+            .unwrap()
+            .query_row(
+                params![ns, "turn-cross", 100, "run-cross", "attempt-final"],
+                |r| {
+                    Ok((
+                        sql::read_u64(r, 0)?,
+                        sql::read_u64(r, 1)?,
+                        sql::read_u64(r, 2)?,
+                        sql::read_u64(r, 3)?,
+                        sql::read_u64(r, 4)?,
+                        sql::read_u64(r, 5)?,
+                        sql::read_u64(r, 6)?,
+                        r.get::<_, Option<i64>>(7)?
+                            .map(|v| u64::try_from(v).unwrap()),
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                thoughts,
+                messages,
+                tools,
+                prior_out,
+                final_out,
+                markers,
+                last_user_seq,
+                first_work_seq
+            ),
+            (0, 1, 0, 0, 1, 0, 0, Some(10))
+        );
+
+        let group = load_completed_work_group(&db, ns, "turn-cross", "run-cross", 100, true)
+            .unwrap()
+            .expect("cross_root message must anchor CompletedWorkGroup");
+        assert_eq!(group.first_sequence, 10);
+        assert_eq!(group.first_ordinal, 0);
+        assert_eq!(group.first_fact, cross_fact);
+        assert_eq!(group.first_message_order, Some((10, 0)));
+
+        let folded_positions =
+            |run_name: &str, attempt: Option<&str>, anchor: Option<(i64, i64)>| {
+                let filter = PositionFilter::Transcript {
+                    run: Some(RunRows::Folded {
+                        run: RunId::new(),
+                        attempt: None,
+                        anchor_step: anchor.map(|(s, o)| (s as u64, o as u64)),
+                    }),
+                    transcript: TranscriptFilter::Chat,
+                };
+                db.prepare(&live_positions_sql(false, false, &filter, false))
+                    .unwrap()
+                    .query_map(
+                        params![
+                            ns,
+                            100,
+                            0,
+                            0,
+                            0,
+                            32,
+                            run_name,
+                            attempt,
+                            anchor.map(|(s, _)| s),
+                            anchor.map(|(_, o)| o),
+                            None::<&str>,
+                        ],
+                        |r| r.get::<_, i64>(1),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+
+        assert_eq!(
+            folded_positions("run-cross", Some("attempt-final"), None),
+            vec![11, 20]
+        );
+        assert_eq!(
+            folded_positions("run-cross", Some("attempt-final"), Some((10, 0))),
+            vec![10, 11, 20]
+        );
+        assert_eq!(folded_positions("run-human", None, None), vec![10, 11, 20]);
     }
 }

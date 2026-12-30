@@ -18,23 +18,21 @@
  */
 
 import { type JSX, Text, View } from 'nsh';
+import {
+  Button,
+  FONT_WEIGHTS,
+  MakaUiProvider,
+  proportionalLineHeight,
+  resolveListRowDangerRecipe,
+  Surface,
+  UiIcon,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type {
   UiContext,
   UiHost,
   UiToolProps,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  isTouchIdiom,
-  quietFocusStyle,
-  sheetStyle,
-  lineWidth as uiLineWidth,
-  radius as uiRadius,
-} from '../../../../products/maka/workbench/app/ui';
 import { formatHostLabel, validateStrictHttpUrl } from '../urlSecurity';
 import type { BrowserTranslator } from './i18n';
 
@@ -60,6 +58,79 @@ function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
   return { ok, url, title, error };
 }
 
+function BrowserToolCardBody(props: {
+  readonly payload: ParsedBrowserOpenPayload;
+  readonly sessionId: string;
+  readonly t: BrowserTranslator;
+  readonly openInBrowser: (url: string, title: string | undefined, sessionId: string) => void;
+}) {
+  const { payload, t, openInBrowser } = props;
+  const theme = () => useResolvedTheme();
+  const titleSize = () => theme().typography.fontSizes.secondary;
+  const detailSize = () => theme().typography.fontSizes.small;
+
+  return (
+    <Surface
+      level="sheet"
+      radius={10}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        gap: 10,
+      }}
+    >
+      <UiIcon
+        name="globe"
+        size={14}
+        color={() => (payload.ok ? theme().colors.accentText : theme().colors.warning)}
+      />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text
+          style={{
+            fontSize: titleSize(),
+            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
+            color: payload.ok
+              ? theme().colors.text
+              : resolveListRowDangerRecipe(theme()).foregroundColor,
+            fontWeight: FONT_WEIGHTS.medium,
+            numberOfLines: 1,
+          }}
+        >
+          {payload.ok
+            ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
+            : t('toolCardFailed')}
+        </Text>
+        <Text
+          style={{
+            fontSize: detailSize(),
+            lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
+            color: theme().colors.muted,
+            numberOfLines: 1,
+          }}
+        >
+          {payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
+        </Text>
+      </View>
+      <If when={payload.ok && payload.url !== null}>
+        <Button
+          emphasis="default"
+          tone="neutral"
+          size="sm"
+          label={t('toolCardOpenButton')}
+          accessibilityLabel={t('toolCardOpenButton')}
+          fill={theme().surfaces.panel.background}
+          onPress={() => {
+            if (!payload.url) return;
+            openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
+          }}
+        />
+      </If>
+    </Surface>
+  );
+}
+
 export function BrowserToolCard(
   props: UiToolProps & {
     readonly uiContext: UiContext<UiHost, JSX.Element>;
@@ -70,75 +141,28 @@ export function BrowserToolCard(
   // Render only on the tool result so ToolCard does not display duplicate cards for arguments and result.
   if (props.field !== 'result') return null;
 
-  const { uiContext, t, openInBrowser } = props;
-  const theme = uiContext.ui?.theme;
-  const colors = theme ? theme.colors : C;
-  const rad = (n: number) => (theme ? theme.radius(n) : uiRadius(n));
-  const lw = () => (theme ? theme.lineWidth() : uiLineWidth());
   const payload = parsePayload(props.value);
+  const ui = props.uiContext.ui;
 
-  const globeColor = () => (payload.ok ? colors.accentText : colors.warning);
-  const renderGlobe = () =>
-    uiContext.ui ? (
-      uiContext.ui.icon('globe', { size: 14, color: globeColor })
-    ) : (
-      <Icon name="globe" size={14} color={globeColor()} />
+  if (ui) {
+    return (
+      <MakaUiProvider runtime={ui}>
+        <BrowserToolCardBody
+          payload={payload}
+          sessionId={props.sessionId}
+          t={props.t}
+          openInBrowser={props.openInBrowser}
+        />
+      </MakaUiProvider>
     );
+  }
 
   return (
-    <View
-      style={{
-        ...sheetStyle(10),
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        gap: 10,
-      }}
-    >
-      {renderGlobe()}
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text
-          style={[
-            {
-              ...captionTextStyle,
-              color: payload.ok ? colors.text : colors.danger,
-              fontWeight: fontWeights.medium,
-            },
-            { numberOfLines: 1 },
-          ]}
-        >
-          {payload.ok
-            ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
-            : t('toolCardFailed')}
-        </Text>
-        <Text style={[{ ...captionTextStyle, color: colors.muted }, { numberOfLines: 1 }]}>
-          {payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
-        </Text>
-      </View>
-      <If when={payload.ok && payload.url !== null}>
-        <Button
-          accessibilityLabel={t('toolCardOpenButton')}
-          onPress={() => {
-            if (!payload.url) return;
-            openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
-          }}
-          focusStyle={quietFocusStyle()}
-          style={{
-            height: isTouchIdiom() ? 36 : 26,
-            paddingHorizontal: 10,
-            borderRadius: rad(6),
-            borderWidth: lw(),
-            borderColor: colors.lineSoft,
-            backgroundColor: colors.panel,
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: colors.text }}>{t('toolCardOpenButton')}</Text>
-        </Button>
-      </If>
-    </View>
+    <BrowserToolCardBody
+      payload={payload}
+      sessionId={props.sessionId}
+      t={props.t}
+      openInBrowser={props.openInBrowser}
+    />
   );
 }

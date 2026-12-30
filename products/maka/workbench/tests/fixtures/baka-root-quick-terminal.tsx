@@ -35,7 +35,7 @@ import { ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
 import { C, captionTextStyle, fontWeights, layered, radius } from '../../app/ui';
 
-type Mode = 'baka' | 'root' | 'root-no-bot' | 'regular';
+type Mode = 'baka' | 'root' | 'root-no-baka' | 'regular';
 
 const PTY_SIZE = { cols: 80, rows: 24 };
 const completed = <T,>(value: T) => ({ kind: 'completed' as const, value });
@@ -128,8 +128,9 @@ mount(() => {
   currentLocale.set(rawLocale);
   installWorkbenchLocaleCatalog();
 
+  const hidden = signal(false);
   const mode = signal<Mode>('baka');
-  const botReady = signal(true);
+  const bakaReady = signal(true);
   const localHost = signal(true);
   const startLog = signal('start:none');
   const watchLog = signal('watch:none');
@@ -138,7 +139,7 @@ mount(() => {
   const stopLog = signal('stop:none');
 
   const shells: ResourceUpdate[] = [
-    makePty('bot-session-1', 'model-on-bot', 'model', '/workspace/hidden', 'workspace-shell', 1),
+    makePty('baka-session-1', 'model-on-baka', 'model', '/workspace/hidden', 'workspace-shell', 1),
     makePty(
       'regular-session-1',
       'workspace-pty',
@@ -359,18 +360,18 @@ mount(() => {
     renderer: () => null,
   } as unknown as UiRuntime<JSX.Element>;
 
-  const botSessionId = () =>
-    mode() === 'root-no-bot' ? null : botReady() ? 'bot-session-1' : null;
+  const bakaSessionId = () =>
+    mode() === 'root-no-baka' ? null : bakaReady() ? 'baka-session-1' : null;
   const mountedSessions = () =>
-    mode() === 'baka' ? ['bot-session-1'] : mode() === 'regular' ? ['regular-session-1'] : [];
+    mode() === 'baka' ? ['baka-session-1'] : mode() === 'regular' ? ['regular-session-1'] : [];
 
   const resources = createResources(host, {
     runtime,
     sessions: mountedSessions,
-    botSession: botSessionId,
+    bakaSession: bakaSessionId,
     blocked: () => false,
     directory: (sid) => (sid === 'regular-session-1' ? '/workspace/project' : '/Users/alice'),
-    hideWorkspaceTools: (sid) => Boolean(botSessionId()) && sid === botSessionId(),
+    hideWorkspaceTools: (sid) => Boolean(bakaSessionId()) && sid === bakaSessionId(),
     canPrompt: () => true,
     prompt: () => true,
     report: () => {},
@@ -378,12 +379,12 @@ mount(() => {
 
   const switchMode = (next: Mode) => {
     mode.set(next);
-    if (next === 'baka') resources.openLaunchpad({ sessionId: 'bot-session-1' });
+    if (next === 'baka') resources.openLaunchpad({ sessionId: 'baka-session-1' });
     else if (next === 'regular') resources.openLaunchpad({ sessionId: 'regular-session-1' });
     else resources.openLaunchpad({ sessionId: null });
   };
 
-  resources.openLaunchpad({ sessionId: 'bot-session-1' });
+  resources.openLaunchpad({ sessionId: 'baka-session-1' });
   const ViewRuntime = viewRuntimeContext.Provider;
 
   return (
@@ -428,16 +429,16 @@ mount(() => {
                 <Text style={{ ...captionTextStyle, color: C.text }}>Root</Text>
               </Button>
               <Button
-                accessibilityLabel="mode:root-no-bot"
-                onPress={() => switchMode('root-no-bot')}
+                accessibilityLabel="mode:root-no-baka"
+                onPress={() => switchMode('root-no-baka')}
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: mode() === 'root-no-bot' ? layered(C.card, 'selected') : C.card,
+                  backgroundColor: mode() === 'root-no-baka' ? layered(C.card, 'selected') : C.card,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Root No Bot</Text>
+                <Text style={{ ...captionTextStyle, color: C.text }}>Root No Baka</Text>
               </Button>
               <Button
                 accessibilityLabel="mode:regular"
@@ -452,8 +453,8 @@ mount(() => {
                 <Text style={{ ...captionTextStyle, color: C.text }}>Regular</Text>
               </Button>
               <Button
-                accessibilityLabel="toggle:botReady"
-                onPress={() => botReady.set(!botReady())}
+                accessibilityLabel="toggle:bakaReady"
+                onPress={() => bakaReady.set(!bakaReady())}
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 5,
@@ -462,7 +463,7 @@ mount(() => {
                 }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {botReady() ? 'Bot:ready' : 'Bot:pending'}
+                  {bakaReady() ? 'Baka:ready' : 'Baka:pending'}
                 </Text>
               </Button>
               <Button
@@ -492,6 +493,9 @@ mount(() => {
                 <Text style={{ ...captionTextStyle, color: C.text }}>Toggle Root Term</Text>
               </Button>
             </View>
+            <Button accessibilityLabel="Switch destination" onPress={() => hidden.set(!hidden())}>
+              <Text>Switch destination</Text>
+            </Button>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{startLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{watchLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -513,7 +517,18 @@ mount(() => {
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Each of={resources.scope() ? [resources.scope()!] : []} key={(scope) => scope}>
-              {() => <ResourcePane resources={resources} docked={true} />}
+              {() => (
+                <View
+                  style={{ flex: 1, flexDirection: 'column', display: hidden() ? 'none' : 'flex' }}
+                >
+                  <ResourcePane
+                    resources={resources}
+                    compact={mode() === 'baka'}
+                    hidden={hidden()}
+                    docked={true}
+                  />
+                </View>
+              )}
             </Each>
           </View>
         </View>

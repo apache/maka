@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { List, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
+import {
+  computed,
+  cleanup,
+  signal,
+  List,
+  safeAreaInsets,
+  Scroll,
+  Text,
+  token,
+  View,
+  type JSX,
+} from 'nsh';
 import { NavPage } from 'nsh/base';
 import { Markdown } from '../CodeBlockModal';
 import {
@@ -36,10 +47,15 @@ import { readMirror } from '../bridge';
 import { tr } from '../locale';
 import {
   configureServer,
+  isHostConnected,
   connectSavedHost,
   directoryStatus,
   joinedServer,
+  savedHosts,
   hostById,
+  hostStatusText,
+  hostStatusKind,
+  retryDisconnectedHosts,
   manualHostConnection,
   openChatLink,
   showToast,
@@ -47,6 +63,7 @@ import {
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 import { LinkPaste } from '../ui/LinkPaste';
+import { duplicateHostIds } from './settings/hostDisplay';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -88,6 +105,8 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
 
 export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
   const insets = safeAreaInsets();
+  const computers = computed(() => savedHosts().filter((host) => host.mirrored));
+  const duplicateIds = computed(() => duplicateHostIds(computers()));
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -107,18 +126,63 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
           paddingRight: insets().right,
         }}
       >
-        <InsetGroup header={tr('Joined server')}>
-          <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
-            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
-              {joinedServer()!.origin}
-            </Text>
-            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-              {directoryStatus() ?? tr('Computers up to date')}
-            </Text>
-          </View>
-        </InsetGroup>
+        <If when={joinedServer()}>
+          <InsetGroup header={tr('Joined server')}>
+            <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
+              <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+                {joinedServer()?.origin}
+              </Text>
+              <If when={directoryStatus() || !computers().length}>
+                <Text
+                  style={{
+                    ...type.footnote,
+                    color: token(
+                      joinedServer()?.sync === 'accessDenied' ? 'destructive' : 'muted-foreground',
+                    ),
+                  }}
+                >
+                  {directoryStatus() ?? tr('Computers up to date')}
+                </Text>
+              </If>
+            </View>
+          </InsetGroup>
+        </If>
+        <If when={computers().length}>
+          <InsetGroup header={tr('Computers')}>
+            <Each of={computers()} key={(host) => host.rootId}>
+              {(host, index) => {
+                const rootId = host().rootId;
+                const canRetry = () => ['offline', 'error'].includes(hostStatusKind(rootId));
+                return (
+                  <GroupRow
+                    first={index() === 0}
+                    divider={index() < computers().length - 1}
+                    title={host().hostName}
+                    subtitle={[duplicateIds().get(host().rootId), hostStatusText(rootId)]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    multiline={duplicateIds().has(host().rootId)}
+                    value={canRetry() ? tr('Retry') : undefined}
+                    onPress={
+                      canRetry()
+                        ? () => {
+                            if (manualHostConnection(rootId)) void connectSavedHost(rootId);
+                            else retryDisconnectedHosts(rootId);
+                          }
+                        : undefined
+                    }
+                  />
+                );
+              }}
+            </Each>
+          </InsetGroup>
+        </If>
         <InsetGroup>
-          <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />
+          <GroupRow
+            title={joinedServer() ? tr('Use a new invitation') : tr('Join Maka Server')}
+            chevron
+            onPress={props.replace}
+          />
         </InsetGroup>
       </Scroll>
     </NavPage>
@@ -132,6 +196,11 @@ export function ServerEnrollmentScreen(props: {
   onBack?(): void;
   close(): void;
 }) {
+  const reviewing = signal(!!props.invitation);
+  let dismissed = false;
+  cleanup(() => {
+    dismissed = true;
+  });
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -146,11 +215,13 @@ export function ServerEnrollmentScreen(props: {
         />
       }
     >
-      <ServerEnrollmentContent />
+      <If when={reviewing()} else={<ServerEnrollmentContent />}>
+        <ServerEnrollmentContent invitation={props.invitation} />
+      </If>
     </NavPage>
   );
 
-  function ServerEnrollmentContent() {
+  function ServerEnrollmentContent(entry: { invitation?: ServerInvite }) {
     const insets = safeAreaInsets();
     return (
       <Scroll
@@ -164,10 +235,20 @@ export function ServerEnrollmentScreen(props: {
           paddingBottom: Math.max(insets().bottom, 16) + 16,
         }}
       >
+        <If when={joinedServer()}>
+          <View style={{ gap: 4, marginBottom: 16 }}>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('Joined server')}
+            </Text>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {joinedServer()?.origin}
+            </Text>
+          </View>
+        </If>
         <ServerEnrollmentForm
           theme={iosServerTheme}
           deviceName="Maka iPhone"
-          invitation={props.invitation}
+          invitation={entry.invitation}
           scan={props.scan}
           labels={() => ({
             link: tr('Paste invitation link'),
@@ -183,18 +264,36 @@ export function ServerEnrollmentScreen(props: {
             joinFailed: tr('Could not join Maka Server.'),
           })}
           enroll={async (input) => {
-            await configureServer(input);
-            props.close();
+            try {
+              await configureServer(input);
+            } catch (cause) {
+              if (dismissed)
+                showToast(
+                  cause instanceof Error ? cause.message : tr('Could not join Maka Server.'),
+                );
+              throw cause;
+            }
+            if (!dismissed) props.close();
           }}
           renderLinkPaste={(link, busy) => <LinkPaste link={link} disabled={busy()} />}
           renderActions={(action) => (
-            <ActionButton
-              title={action.label}
-              accessibilityLabel={action.accessibilityLabel}
-              variant="primary"
-              disabled={action.disabled}
-              onPress={action.submit}
-            />
+            <View style={{ gap: 8 }}>
+              <ActionButton
+                title={action.label}
+                accessibilityLabel={action.accessibilityLabel}
+                variant="primary"
+                disabled={action.disabled}
+                onPress={action.submit}
+              />
+              <If when={entry.invitation}>
+                <ActionButton
+                  title={tr('Use a new invitation')}
+                  variant="quiet"
+                  disabled={action.busy}
+                  onPress={() => reviewing.set(false)}
+                />
+              </If>
+            </View>
           )}
         />
       </Scroll>
@@ -422,38 +521,37 @@ function MirrorTranscriptList(props: { rootId: string; ctx: MirrorTranscriptCont
         </View>
       }
     >
-      {(item) => (
-        <Each of={[item()]} key={(entry) => entry.key}>
-          {(entry) => (
-            <If
-              when={entry().kind === 'activity'}
-              else={
-                <MirrorMessageView
-                  rootId={props.rootId}
-                  message={() =>
-                    (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
-                  }
-                />
-              }
+      {(item) => {
+        const message = () => {
+          const current = item();
+          return current.kind === 'message' ? current.message : null;
+        };
+        return (
+          <If
+            when={item().kind === 'activity'}
+            else={
+              <If when={message()}>
+                {(current) => <MirrorMessageView rootId={props.rootId} message={current} />}
+              </If>
+            }
+          >
+            <View
+              style={{
+                alignSelf: 'flex-start',
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 10,
+                borderCurve: 'continuous',
+                backgroundColor: token('inline-card'),
+              }}
             >
-              <View
-                style={{
-                  alignSelf: 'flex-start',
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 10,
-                  borderCurve: 'continuous',
-                  backgroundColor: token('inline-card'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {activityLabel(entry())}
-                </Text>
-              </View>
-            </If>
-          )}
-        </Each>
-      )}
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {item().kind === 'activity' ? activityLabel(item()) : ''}
+              </Text>
+            </View>
+          </If>
+        );
+      }}
     </List>
   );
 }
@@ -484,6 +582,7 @@ export function ServerMirror(props: {
         read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
+        isConnected={isHostConnected}
         open={props.open}
         onTitle={props.onTitle}
         hideHeaderTitle

@@ -343,14 +343,14 @@ impl Owner {
             .authority
             .set(Arc::downgrade(self))
             .expect("Recall bound once");
-        self.bot.bind(self);
+        self.baka.bind(self);
         self.goals.bind(self);
         // Managed execution owns one ordinary Session, not Root-wide producers.
         if self.store.checkpoint_execution().is_none() {
             self.start_goals();
             self.start_schedules();
-            self.start_bot_wake();
-            self.start_bot_choice_expiry();
+            self.start_baka_wake();
+            self.start_baka_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
             self.start_root_delivery();
@@ -921,7 +921,7 @@ impl Owner {
             QueuedBudget::Ready(guard) => guard,
             QueuedBudget::Limited => return Ok(AdmissionOutcome::Deferred),
         };
-        let replacement = match &mut queued.spec.backend {
+        let (replacement, refreshed_editing_tools) = match &mut queued.spec.backend {
             BackendSpec::Executor {
                 selection,
                 descriptor,
@@ -937,17 +937,42 @@ impl Owner {
                     .select(selection.clone())
                     .map_err(AdmissionError::Permanent)?
                     .accepted;
+                let editing_tools = accepted.editing_tools();
                 let current = ContentBlob::json(&accepted)
                     .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
-                if current.reference() == descriptor {
+                let replacement = if current.reference() == descriptor {
                     None
                 } else {
                     *descriptor = current.reference().clone();
                     Some(current)
-                }
+                };
+                (replacement, Some(editing_tools))
             }
-            _ => None,
+            _ => (None, None),
         };
+        let editing_tools = match refreshed_editing_tools {
+            Some(editing) => editing,
+            None => {
+                self.queued_backend_editing_tools(session, &request, &queued.spec.backend)
+                    .await?
+            }
+        };
+        let selection_bytes = self
+            .durable
+            .queue()
+            .content(
+                session.into(),
+                request.clone(),
+                queued.spec.tool_selection.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let original_selection: crate::tools::SelectionSnapshot =
+            serde_json::from_slice(&selection_bytes)
+                .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+        // Keep admission off the MCP startup/trust path so goals.gate never
+        // blocks on external processes and driver_assembly owns MCP blockers.
+        let live_base = self.mcp_projects.base();
         let (lease, effects) = scope.accept(self.stop.child_token());
         let committed: Result<Admitted, String> = async {
             let selected = lease.store();
@@ -996,12 +1021,10 @@ impl Owner {
             let mut contents = Vec::new();
             let guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
-            if queued.spec.budget_basis.is_none()
-                && matches!(
-                    queued.spec.memory_admission,
-                    MemoryAdmission::Enabled | MemoryAdmission::Disabled
-                )
-            {
+            if matches!(
+                queued.spec.memory_admission,
+                MemoryAdmission::Enabled | MemoryAdmission::Disabled
+            ) {
                 queued.spec.memory_projection = None;
                 if self.is_baka_memory_session(session) && self.memory_read_enabled().await? {
                     queued.spec.memory_admission = MemoryAdmission::Enabled;
@@ -1041,11 +1064,53 @@ impl Owner {
                     queued.spec.memory_admission = MemoryAdmission::Disabled;
                 }
             }
+            let rebound_selection = {
+                let rebound = self.rebind_queued_selection(
+                    session,
+                    &queued.spec,
+                    editing_tools,
+                    &live_base,
+                    &original_selection,
+                );
+                if rebound != original_selection {
+                    let blob = ContentBlob::json(&rebound).map_err(|error| error.to_string())?;
+                    let reference = blob.reference().clone();
+                    queued.spec.tool_selection = reference.clone();
+                    contents.push(blob);
+                    Some((reference, Arc::new(rebound)))
+                } else {
+                    None
+                }
+            };
+            let work_facts = if self.is_baka_memory_session(session)
+                && matches!(
+                    queued.spec.trigger,
+                    Trigger::Message { .. } | Trigger::Schedule { .. } | Trigger::Goal { .. }
+                )
+                && let Some((text, write)) = self.work_facts_for_admission(session, &queued).await?
+            {
+                let content = MessageInput::from(text);
+                let delta = ContentBlob::json(&DeliveredMessage {
+                    message_id: format!("m_{}", Uuid::new_v4()),
+                    origin: Some(MessageOrigin::WorkFactsDelta {}),
+                    submitted_content_digest: content
+                        .content_digest()
+                        .map_err(|e| e.to_string())?,
+                    content,
+                })
+                .map_err(|e| e.to_string())?;
+                Some((delta, write))
+            } else {
+                None
+            };
             let mut admission = Admission::new(queued.spec, at, contents).with_queue(Consume {
                 session: session.into(),
                 requests: vec![request],
                 expected_revision,
             });
+            if let Some((delta, write)) = work_facts {
+                admission = admission.with_work_facts_delta(delta, write);
+            }
             if let Some(guard) = guard {
                 admission = admission.with_guard(guard);
             }
@@ -1055,7 +1120,12 @@ impl Owner {
             let run = admission.run();
             for retry in [false, true] {
                 let error = match state.admit(admission.clone()).await {
-                    Ok(_) => return Ok(Admitted::Run(run)),
+                    Ok(_) => {
+                        if let Some((reference, snapshot)) = rebound_selection {
+                            self.cache_selection_snapshot(reference, snapshot);
+                        }
+                        return Ok(Admitted::Run(run));
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -1102,6 +1172,9 @@ impl Owner {
                     .await
                     .map_err(|error| error.to_string())?
                 {
+                    if let Some((reference, snapshot)) = rebound_selection {
+                        self.cache_selection_snapshot(reference, snapshot);
+                    }
                     return Ok(Admitted::Run(run));
                 }
                 if retry {
@@ -1126,6 +1199,76 @@ impl Owner {
             Admitted::Deferred => Ok(AdmissionOutcome::Deferred),
             Admitted::Rescan => Ok(AdmissionOutcome::Rescan),
         }
+    }
+
+    async fn queued_backend_editing_tools(
+        &self,
+        session: &str,
+        request: &RequestId,
+        backend: &BackendSpec,
+    ) -> Result<Option<maka_agent_facts::execution::EditingTools>, AdmissionError> {
+        match backend {
+            BackendSpec::Model { descriptor, .. } => {
+                let bytes = self
+                    .durable
+                    .queue()
+                    .content(session.into(), request.clone(), descriptor.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let model = crate::model::AcceptedModel::from_backend(backend, &bytes)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+                Ok(model.editing_tools)
+            }
+            BackendSpec::Executor { descriptor, .. } => {
+                let bytes = self
+                    .durable
+                    .queue()
+                    .content(session.into(), request.clone(), descriptor.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let accepted: crate::executor::Accepted = serde_json::from_slice(&bytes)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
+                Ok(accepted.editing_tools())
+            }
+            BackendSpec::Historical {} => Ok(None),
+        }
+    }
+
+    fn rebind_queued_selection(
+        &self,
+        session: &str,
+        spec: &RunSpec,
+        editing_tools: Option<maka_agent_facts::execution::EditingTools>,
+        live_base: &crate::mcp::Catalog,
+        original: &crate::tools::SelectionSnapshot,
+    ) -> crate::tools::SelectionSnapshot {
+        let excluded_host_tools = host_capability_excluded_tools(spec.host_capabilities);
+        let live_tools = self
+            .select_run_tools(
+                &live_base.tools,
+                session,
+                spec.allowed_tools.as_deref(),
+                editing_tools,
+                matches!(&spec.backend, BackendSpec::Model { .. }),
+            )
+            .excluding(excluded_host_tools);
+        let uses_host_services = !matches!(
+            &spec.backend,
+            BackendSpec::Executor { selection, .. } if selection.executor != "external"
+        );
+        let empty_bindings = BTreeMap::new();
+        let live_bindings = if uses_host_services {
+            live_base.bindings.as_ref()
+        } else {
+            &empty_bindings
+        };
+        original.rebind_for_unadmitted(
+            &live_tools,
+            &self.tool_basis,
+            live_bindings,
+            uses_host_services,
+            excluded_host_tools,
+        )
     }
 
     pub(super) async fn wake_run(self: &Arc<Self>, run: RunId) -> Result<(), String> {

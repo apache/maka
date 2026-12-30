@@ -232,6 +232,42 @@ impl Storage {
             &format!("{}{key}", self.prefix),
         )
     }
+    pub fn live_scan_in_transaction(
+        &self,
+        connection: &rusqlite::Connection,
+        query: Scan,
+        writer: &maka_event_log::root_store::DataWriter,
+    ) -> Result<Page, maka_event_log::StoreError> {
+        query
+            .validate()
+            .map_err(|e| maka_event_log::StoreError::InvalidTransition(e.to_string()))?;
+        self.log
+            .validate_data_writer_in_transaction(writer, connection)?;
+        let page = maka_event_log::EventLog::live_plugin_data_in_transaction(
+            connection,
+            &self.namespace,
+            self.scoped_scan(query),
+        )?;
+        Ok(self.local_page(page))
+    }
+
+    fn scoped_scan(&self, query: Scan) -> Scan {
+        Scan {
+            prefix: format!("{}{}", self.prefix, query.prefix),
+            after: query.after.map(|key| format!("{}{key}", self.prefix)),
+        }
+    }
+
+    fn local_page(&self, mut page: Page) -> Page {
+        for entry in &mut page.entries {
+            entry.key.drain(..self.prefix.len());
+        }
+        page.next_after = page
+            .next_after
+            .map(|key| key[self.prefix.len()..].to_owned());
+        page
+    }
+
     pub fn validate_root(
         &self,
         data: &maka_event_log::root_store::DataWriter,
@@ -260,24 +296,12 @@ impl Storage {
                 query
                     .validate()
                     .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-                let mut page = store
+                let page = store
                     .log
-                    .plugin_data_live_scan(
-                        &store.namespace,
-                        Scan {
-                            prefix: format!("{}{}", store.prefix, query.prefix),
-                            after: query.after.map(|key| format!("{}{key}", store.prefix)),
-                        },
-                    )
+                    .plugin_data_live_scan(&store.namespace, store.scoped_scan(query))
                     .await
                     .map_err(|cause| error(&cause))?;
-                for entry in &mut page.entries {
-                    entry.key = entry.key[store.prefix.len()..].to_owned();
-                }
-                page.next_after = page
-                    .next_after
-                    .map(|key| key[store.prefix.len()..].to_owned());
-                Ok(page)
+                Ok(store.local_page(page))
             })
         })
         .await
@@ -330,24 +354,12 @@ impl storage::Store for Storage {
                     query
                         .validate()
                         .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-                    let mut page = store
+                    let page = store
                         .log
-                        .plugin_data_scan(
-                            &store.namespace,
-                            Scan {
-                                prefix: format!("{}{}", store.prefix, query.prefix),
-                                after: query.after.map(|key| format!("{}{key}", store.prefix)),
-                            },
-                        )
+                        .plugin_data_scan(&store.namespace, store.scoped_scan(query))
                         .await
                         .map_err(|cause| error(&cause))?;
-                    for entry in &mut page.entries {
-                        entry.key = entry.key[store.prefix.len()..].to_owned();
-                    }
-                    page.next_after = page
-                        .next_after
-                        .map(|key| key[store.prefix.len()..].to_owned());
-                    Ok(page)
+                    Ok(store.local_page(page))
                 })
             })
             .await

@@ -68,6 +68,7 @@ import {
   type Output,
 } from './host';
 import { createAttachmentDraft } from './attachmentDraft';
+import { draftWriteQueue } from './draftWriteQueue';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
 import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
@@ -75,6 +76,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
@@ -96,7 +98,6 @@ import {
   lineWidth,
   PILL,
   radius,
-  sheetElevation,
   stateLayer,
   COMPOSER_CORNER,
   roomComposerColumnStyle,
@@ -109,18 +110,25 @@ import { tr } from './locale';
 import {
   appendRoomPrompt,
   buildRoomMentionChoices,
+  effectiveRoomDeliveryTargets,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomPreviewText,
   formatRoomQuote,
+  mergeRoomMentions,
+  normalizeRestoredRoomDraft,
+  planReplyAutoMention,
   replaceInlineRoleMention,
   roomAuthorMember,
+  roomDefaultResponderCandidates,
   roomMemberId,
+  roomSessionId,
   roomMentionAt,
   roomResult,
   stripInlineMention,
+  visibleRoomExtraMentions,
   workspaceTailName,
   type RoomMentionChoice,
 } from './roomMessage';
@@ -137,6 +145,8 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  flushBackground(): void;
+  flushForLeave(): Promise<void>;
   hasUnsavedDraft(): boolean;
   mention(id: string): void;
   reply(message: AgentRoomMessage): void;
@@ -153,11 +163,14 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 }
 
 export function RoomComposer(props: {
+  title?(): string;
   guest?: Output<'agent', 'joinedRooms'>['rooms'][number];
   sessionId: string;
   workspacePath?(): string | undefined;
   activeStageContext?(sessionId: string): StageActiveContext | null;
   members(): readonly AgentRoomMember[];
+  defaultResponder?(): string | null;
+  onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
   waitingMembers?(): readonly AgentRoomMember[];
   promptHistory?(): readonly string[];
   streamError?(): string;
@@ -179,9 +192,13 @@ export function RoomComposer(props: {
   const guest = props.guest;
   const client = guest ? null : host.session(props.sessionId);
   const draftKey = guest && 'maka.room.draft.' + guest.membershipId;
+  const draftQueueKey = draftKey ?? props.sessionId;
   const text = signal('');
-  // Extra explicit mentions (e.g. from reply) in addition to inline [@Title](maka://session/<id>) tokens.
+  // Manual explicit mentions in addition to inline [@Title](maka://session/<id>) tokens.
   const extraMentions = signal<string[]>([]);
+  // Mention automatically added for the active reply target, kept separate so cancelling
+  // or switching replies never leaves stale recipients behind or drops manual mentions.
+  const replyAutoMention = signal<string | null>(null);
   const replyTo = signal<string | null>(null);
   const replyQuote = signal<AgentRoomMessage | null>(null);
   const delivery = signal<AgentSendDelivery>('steer');
@@ -195,6 +212,27 @@ export function RoomComposer(props: {
   const query = signal('');
   const choices = signal<AgentSession[]>([]);
   const roles = signal<RoleSummary[]>([]);
+  const inlineRoles = computed(() =>
+    text().includes('maka://role/') ? extractInlineRoleMentions(text()) : [],
+  );
+  const activeRoles = computed(
+    () =>
+      new Map(
+        props
+          .members()
+          .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
+          .map((member) => [member.roleSlug!, member] as const),
+      ),
+  );
+  const createsFullAccessAgent = computed(
+    () =>
+      !guest &&
+      inlineRoles().some((slug) => {
+        if (activeRoles().has(slug)) return false;
+        const role = roles().find((item) => !item.overridden && item.slug === slug);
+        return !role || role.permissions === 'inherit';
+      }),
+  );
   const choice = signal(0);
   const searching = signal(false);
   const selection = signal({ start: 0, end: 0 });
@@ -205,6 +243,9 @@ export function RoomComposer(props: {
   const searchField = signal<InputRef | null>(null);
   const searchFocused = signal(false);
   const composerCard = signal<ViewRef | null>(null);
+  const defaultPickerOpen = signal(false);
+  const defaultResponderAnchor = signal<ViewRef | null>(null);
+  const settingDefaultResponder = signal(false);
   let alive = true;
   let revision = 0;
   let dirty = false;
@@ -243,63 +284,112 @@ export function RoomComposer(props: {
       dismiss: () => dismissPicker(),
     });
 
-  // Single source of truth for effective mentions: inline tokens in text + explicit extra chips.
-  const effectiveMentions = () => {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    for (const id of extractInlineMentionIds(text())) {
-      if (id !== props.sessionId && !seen.has(id)) {
-        seen.add(id);
-        merged.push(id);
-      }
-    }
-    for (const id of extraMentions()) {
-      if (id !== props.sessionId && !seen.has(id)) {
-        seen.add(id);
-        merged.push(id);
-      }
-    }
-    return merged;
-  };
+  // Manual mentions only (inline tokens + explicit extra chips), kept separate from replyAutoMention in persisted drafts.
+  const manualMentions = () =>
+    mergeRoomMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: null,
+      selfSessionId: props.sessionId,
+    });
 
-  const snapshot = () => ({
+  // Effective outgoing mentions merged at the send boundary: manual mentions + active replyAutoMention.
+  const effectiveMentions = () =>
+    mergeRoomMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: replyAutoMention(),
+      selfSessionId: props.sessionId,
+    });
+
+  const visibleExtraMentions = () =>
+    visibleRoomExtraMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: replyAutoMention(),
+      selfSessionId: props.sessionId,
+    });
+
+  const draftSnapshot = () => ({
     text: text(),
-    mentions: effectiveMentions(),
+    mentions: manualMentions(),
     replyTo: replyTo(),
+    replyAutoMention: replyTo() ? replyAutoMention() : null,
   });
+
+  function enqueueCurrentDraft(onFailure?: (reason: unknown) => void): Promise<void> {
+    if (!ready() || !dirty) return draftWriteQueue.drain(host, draftQueueKey);
+    dirty = false;
+    const edit = draftSnapshot();
+    if (draftKey) {
+      const serialized =
+        edit.text || edit.replyTo || edit.mentions.length || edit.replyAutoMention
+          ? JSON.stringify(edit)
+          : null;
+      return draftWriteQueue
+        .enqueue(host, draftQueueKey, {
+          baseRevision: 0,
+          edit: serialized,
+          save: async (_rev, nextRaw) => {
+            if (nextRaw !== null) await Storage.setItem(draftKey, nextRaw);
+            else await Storage.removeItem(draftKey);
+            return nextRaw;
+          },
+          onError: (reason) => {
+            if (alive) dirty = true;
+            onFailure?.(reason);
+          },
+        })
+        .then(() => draftWriteQueue.drain(host, draftQueueKey));
+    }
+    const files = attachments!.snapshot();
+    const payload = { ...edit, ...files };
+    return draftWriteQueue
+      .enqueue(host, draftQueueKey, {
+        baseRevision: revision,
+        edit: payload,
+        save: (rev, nextEdit) => saveDraft(client!, rev, nextEdit),
+        savedRevision: (saved) => saved.revision,
+        onSaved: (saved) => {
+          revision = saved.revision;
+          if (!alive) return;
+          attachments!.saved(files);
+        },
+        onError: (reason) => {
+          if (alive) dirty = true;
+          onFailure?.(reason);
+        },
+      })
+      .then(() => draftWriteQueue.drain(host, draftQueueKey));
+  }
 
   function changed() {
     dirty = true;
-    if (ready())
-      void flush().catch((reason) => {
+    if (ready()) {
+      void enqueueCurrentDraft((reason) => {
         if (alive) error.set(describe(reason));
-      });
+      }).catch(() => {});
+    }
+  }
+
+  function flushBackground(): void {
+    if (!ready() || !dirty) return;
+    void enqueueCurrentDraft((reason) => {
+      if (alive) error.set(describe(reason));
+    }).catch(() => {});
   }
 
   function flush(): Promise<void> {
     if (saving) return saving;
-    if (!ready() || !dirty) return Promise.resolve();
-    saving = (async () => {
-      while (dirty) {
-        dirty = false;
-        const edit = snapshot();
-        try {
-          if (draftKey) {
-            if (edit.text || edit.replyTo || edit.mentions.length)
-              await Storage.setItem(draftKey, JSON.stringify(edit));
-            else await Storage.removeItem(draftKey);
-          } else {
-            const files = attachments!.snapshot();
-            const saved = await saveDraft(client!, revision, { ...edit, ...files });
-            revision = saved.revision;
-            attachments!.saved(files);
-          }
-        } catch (reason) {
-          dirty = true;
-          throw reason;
-        }
-      }
-    })().finally(() => {
+    if (!ready()) return Promise.resolve();
+    if (
+      !dirty &&
+      !draftWriteQueue.hasPending(host, draftQueueKey) &&
+      !draftWriteQueue.hasFailed(host, draftQueueKey)
+    ) {
+      return Promise.resolve();
+    }
+    saving = enqueueCurrentDraft().finally(() => {
       saving = null;
     });
     return saving;
@@ -325,28 +415,82 @@ export function RoomComposer(props: {
 
   const restore = async () => {
     if (draftKey) {
-      const raw = await Storage.getItem(draftKey);
+      const loaded = await draftWriteQueue.load<string | null, string | null>(
+        host,
+        draftQueueKey,
+        () => Storage.getItem(draftKey),
+      );
       if (!alive) return;
+      const raw =
+        loaded.kind === 'loaded' && loaded.failedEdit !== undefined
+          ? loaded.failedEdit
+          : loaded.saved;
       if (raw) applyText(JSON.parse(raw));
+      if (loaded.kind === 'loaded' && loaded.failedEdit !== undefined) {
+        dirty = true;
+        error.set(describe(loaded.failedError));
+      }
       ready.set(true);
     } else {
-      const [draft, operations] = await Promise.all([loadDraft(client!), pendingSends(client!)]);
+      const [loaded, operations] = await Promise.all([
+        draftWriteQueue.load<
+          Awaited<ReturnType<typeof loadDraft>>,
+          ReturnType<typeof draftSnapshot> & ReturnType<NonNullable<typeof attachments>['snapshot']>
+        >(host, draftQueueKey, () => loadDraft(client!)),
+        pendingSends(client!),
+      ]);
       if (!alive) return;
+      const draft = loaded.saved;
+      const restoredDraft =
+        loaded.kind === 'loaded' && loaded.failedEdit ? loaded.failedEdit : draft;
       batch(() => {
         applyDraft(draft);
+        if (loaded.kind === 'loaded' && loaded.failedEdit) {
+          applyText(loaded.failedEdit);
+          attachments!.restore(loaded.failedEdit.attachments);
+          dirty = true;
+          error.set(describe(loaded.failedError));
+        }
         pending.set(operations[0] ?? null);
         ready.set(true);
       });
-      void props.resolveNames(draft.mentions ?? []).catch(() => {});
+      const pendingDraft = operations[0]?.correlation.draft;
+      const restoredMentionIds = mergeRoomMentions({
+        text: restoredDraft.text,
+        extraMentions: [
+          ...(restoredDraft.mentions ?? []),
+          ...(pendingDraft?.mentions ?? []),
+          ...(pendingDraft?.replyAutoMention ? [pendingDraft.replyAutoMention] : []),
+        ],
+        replyAutoMention: restoredDraft.replyAutoMention ?? null,
+        selfSessionId: props.sessionId,
+      });
+      void props.resolveNames(restoredMentionIds).catch(() => {});
     }
     await hydrateRestoredDraft();
   };
-  function applyText(draft: { text: string; mentions?: string[]; replyTo?: string | null }) {
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+  function applyText(draft: {
+    text: string;
+    mentions?: string[];
+    replyTo?: string | null;
+    replyAutoMention?: string | null;
+  }) {
+    const nextReplyTo = draft.replyTo ?? null;
+    const normalized = normalizeRestoredRoomDraft({
+      text: draft.text,
+      mentions: draft.mentions,
+      replyTo: nextReplyTo,
+      replyAutoMention: draft.replyAutoMention,
+      selfSessionId: props.sessionId,
+    });
+    const knownReply = nextReplyTo
+      ? (props.message(nextReplyTo) ?? (replyQuote()?.id === nextReplyTo ? replyQuote() : null))
+      : null;
     text.set(draft.text);
-    extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
-    replyTo.set(draft.replyTo ?? null);
-    if (!draft.replyTo) replyQuote.set(null);
+    extraMentions.set(normalized.extraMentions);
+    replyAutoMention.set(normalized.replyAutoMention);
+    replyTo.set(nextReplyTo);
+    replyQuote.set(knownReply);
   }
 
   void restore().catch((reason) => {
@@ -355,7 +499,13 @@ export function RoomComposer(props: {
 
   const addExtraMention = (id: string) => {
     if (id === props.sessionId) return;
-    if (!effectiveMentions().includes(id)) extraMentions.set([...extraMentions(), id]);
+    const inline = extractInlineMentionIds(text()).includes(id);
+    batch(() => {
+      if (replyAutoMention() === id) replyAutoMention.set(null);
+      if (!inline && !extraMentions().includes(id)) {
+        extraMentions.set([...extraMentions(), id]);
+      }
+    });
     changed();
   };
 
@@ -364,6 +514,7 @@ export function RoomComposer(props: {
     batch(() => {
       if (stripped !== text()) text.set(stripped);
       extraMentions.set(extraMentions().filter((value) => value !== id));
+      if (replyAutoMention() === id) replyAutoMention.set(null);
     });
     changed();
   };
@@ -376,7 +527,19 @@ export function RoomComposer(props: {
 
   const handle: RoomComposerHandle = {
     flush: () => posting ?? flush(),
-    hasUnsavedDraft: () => dirty || saving !== null || posting !== null,
+    flushBackground: () => {
+      if (!posting) flushBackground();
+    },
+    flushForLeave: () => {
+      if (posting) return posting;
+      flushBackground();
+      return Promise.resolve();
+    },
+    hasUnsavedDraft: () =>
+      dirty ||
+      saving !== null ||
+      posting !== null ||
+      draftWriteQueue.hasFailed(host, draftQueueKey),
     mention(id) {
       if (!ready() || busy() || pending()) return;
       addExtraMention(id);
@@ -384,11 +547,23 @@ export function RoomComposer(props: {
     },
     reply(message) {
       if (!ready() || busy() || pending()) return;
-      replyTo.set(message.id);
-      replyQuote.set(message);
       const sender = roomAuthorMember(message, Boolean(guest));
-      if (sender && (!guest || props.members().some((member) => roomMemberId(member) === sender)))
-        addExtraMention(sender);
+      const eligibleSender =
+        sender && (!guest || props.members().some((member) => roomMemberId(member) === sender))
+          ? sender
+          : null;
+      batch(() => {
+        replyTo.set(message.id);
+        replyQuote.set(message);
+        replyAutoMention.set(
+          planReplyAutoMention({
+            sender: eligibleSender,
+            selfSessionId: props.sessionId,
+            text: text(),
+            extraMentions: extraMentions(),
+          }),
+        );
+      });
       changed();
       editor()?.focus();
     },
@@ -402,7 +577,7 @@ export function RoomComposer(props: {
         existing.trim().length > 0 ||
         attachments.files().length > 0 ||
         replyTo() !== null ||
-        extraMentions().length > 0;
+        effectiveMentions().length > 0;
       const hasRecipientMention =
         extractInlineMentionIds(incoming).length > 0 ||
         extractInlineRoleMentions(incoming).length > 0;
@@ -427,6 +602,7 @@ export function RoomComposer(props: {
         !hasExistingDraft &&
         fileList.length === 0 &&
         hasRecipientMention &&
+        !createsFullAccessAgent() &&
         canSend()
       ) {
         void send();
@@ -483,6 +659,7 @@ export function RoomComposer(props: {
 
   props.attach(handle);
   cleanup(() => {
+    if (!posting) flushBackground();
     alive = false;
     searchGeneration++;
     void roleWatch?.close().catch(() => {});
@@ -509,17 +686,23 @@ export function RoomComposer(props: {
     // Typing kept during a failed confirm must be saved before the reload reads the draft back.
     await flush();
     const draft = await loadDraft(client!);
+    draftWriteQueue.clear(host, draftQueueKey);
     if (alive) applyDraft(draft);
   };
 
-  const accept = async (reply: unknown, reload = true) => {
+  const accept = async (reply: unknown, reload = true, submittedGuestDraft?: string) => {
     const result = roomResult<AgentSendResult>(reply);
     if (result.kind !== 'posted')
       throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
     if (guest) {
-      batch(() => applyText({ text: '' }));
-      dirty = true;
-      await flush();
+      if (
+        submittedGuestDraft === undefined ||
+        JSON.stringify(draftSnapshot()) === submittedGuestDraft
+      ) {
+        batch(() => applyText({ text: '' }));
+        dirty = true;
+        await flush();
+      }
     } else if (reload) await reloadDraft();
     if (!alive) return;
     batch(() => {
@@ -533,7 +716,7 @@ export function RoomComposer(props: {
   const pendingRoleSessions = new Map<string, { id: string; title: string }>();
 
   const materializeRoleMentions = async () => {
-    const slugs = extractInlineRoleMentions(text());
+    const slugs = inlineRoles();
     if (slugs.length === 0) return;
     let nextText = text();
     const commitDraft = () => {
@@ -542,12 +725,7 @@ export function RoomComposer(props: {
         dirty = true;
       }
     };
-    const activeBySlug = new Map(
-      props
-        .members()
-        .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
-        .map((member) => [member.roleSlug!, member] as const),
-    );
+    const activeBySlug = activeRoles();
     const catalog = roles();
     for (const slug of slugs) {
       const existing = activeBySlug.get(slug);
@@ -582,6 +760,7 @@ export function RoomComposer(props: {
           (
             await host.control('create', {
               kind: 'agent',
+              homeRoom: { kind: 'local', roomSessionId: props.sessionId },
               title: role.name,
               labels: [],
               role: role.slug,
@@ -616,8 +795,14 @@ export function RoomComposer(props: {
 
   const postGuest = async () => {
     await flush();
-    const { reply } = await host.control('roomPost', { sessionId: props.sessionId, ...snapshot() });
-    await accept(reply);
+    const submittedDraft = JSON.stringify(draftSnapshot());
+    const { reply } = await host.control('roomPost', {
+      sessionId: props.sessionId,
+      text: text(),
+      mentions: effectiveMentions(),
+      replyTo: replyTo(),
+    });
+    await accept(reply, true, submittedDraft);
   };
 
   const send = async () => {
@@ -653,26 +838,33 @@ export function RoomComposer(props: {
         await posting;
         return;
       }
-      await materializeRoleMentions();
-      show();
-      await flush();
-      const stageContext = buildStageContextPayload(
-        props.activeStageContext?.(props.sessionId) ?? null,
-      );
-      const id = await reserveSend(client, revision, {
-        delivery: delivery(),
-        ...(stageContext ? { stageContext } : {}),
-      });
-      // Reserving consumed the saved draft, so the composer can clear and take the next
-      // message while the Host prepares delivery.
-      await reloadDraft();
-      if (!alive) return;
-      batch(() => {
-        confirming.set(true);
-        busy.set(false);
-      });
-      editor()?.focus();
-      await accept((await confirmSend(client, id)).reply, false);
+      const postHost = async () => {
+        await materializeRoleMentions();
+        show();
+        await flush();
+        const stageContext = buildStageContextPayload(
+          props.activeStageContext?.(props.sessionId) ?? null,
+        );
+        const id = await reserveSend(client, revision, {
+          delivery: delivery(),
+          ...(stageContext ? { stageContext } : {}),
+        });
+        // Reserving consumed the saved draft, so the composer can clear and take the next
+        // message while the Host prepares delivery.
+        await reloadDraft();
+        if (!alive) {
+          await confirmSend(client, id);
+          return;
+        }
+        batch(() => {
+          confirming.set(true);
+          busy.set(false);
+        });
+        editor()?.focus();
+        await accept((await confirmSend(client, id)).reply, false);
+      };
+      posting = postHost();
+      await posting;
     } catch (reason) {
       if (alive) error.set(describe(reason));
       await refreshPending();
@@ -732,10 +924,20 @@ export function RoomComposer(props: {
     try {
       await flush();
       const draft = await restoreSend(client, original.id, revision);
+      draftWriteQueue.clear(host, draftQueueKey);
       if (!alive) return;
       applyDraft(draft);
       await refreshPending();
       if (!alive) return;
+      const restoredReplyId = replyTo();
+      if (
+        restoredReplyId &&
+        !props.message(restoredReplyId) &&
+        replyQuote()?.id !== restoredReplyId
+      ) {
+        await hydrateRestoredDraft();
+        if (!alive) return;
+      }
       error.set('');
       editor()?.focus();
     } catch (reason) {
@@ -833,7 +1035,7 @@ export function RoomComposer(props: {
       sessions: choices(),
       roles: roles(),
       alreadyMentioned: new Set(effectiveMentions()),
-      alreadyMentionedRoles: new Set(extractInlineRoleMentions(text())),
+      alreadyMentionedRoles: new Set(inlineRoles()),
       query: pickerQuery(),
       allLabel: tr('All room members'),
       allKeywords: tr('room.mention_all_keywords')
@@ -1005,16 +1207,62 @@ export function RoomComposer(props: {
     };
   });
 
+  const defaultResponderCandidates = computed(() =>
+    roomDefaultResponderCandidates(props.members(), props.sessionId),
+  );
+  const activeDefaultResponder = () => {
+    const id = props.defaultResponder?.() ?? null;
+    if (!id) return null;
+    return defaultResponderCandidates().some((member) => roomMemberId(member) === id) ? id : null;
+  };
+  const defaultResponderOverridden = () =>
+    activeDefaultResponder() !== null &&
+    (effectiveMentions().length > 0 || inlineRoles().length > 0 || replyTo() !== null);
+
   const openPicker = () => {
     const next = !choosing();
-    choosing.set(next);
-    query.set('');
-    dismissedAt.set(null);
+    batch(() => {
+      choosing.set(next);
+      query.set('');
+      dismissedAt.set(null);
+      if (next) defaultPickerOpen.set(false);
+    });
+  };
+
+  const toggleDefaultPicker = () => {
+    const next = !defaultPickerOpen();
+    batch(() => {
+      defaultPickerOpen.set(next);
+      if (next) {
+        choosing.set(false);
+        query.set('');
+      }
+    });
+  };
+
+  const chooseDefaultResponder = async (memberSessionId: string | null) => {
+    if (!props.onSetDefaultResponder || settingDefaultResponder()) return;
+    defaultPickerOpen.set(false);
+    if (memberSessionId === (props.defaultResponder?.() ?? null)) return;
+    settingDefaultResponder.set(true);
+    error.set('');
+    try {
+      await props.onSetDefaultResponder(memberSessionId);
+    } catch (reason) {
+      if (alive) error.set(describe(reason));
+    } finally {
+      if (alive) settingDefaultResponder.set(false);
+    }
   };
 
   const hasBusyTarget = () => {
     const memberMap = new Map(props.members().map((m) => [roomMemberId(m), m.activity]));
-    return effectiveMentions().some((id) => memberMap.get(id) === 'working');
+    return effectiveRoomDeliveryTargets({
+      mentions: effectiveMentions(),
+      inlineRoles: inlineRoles(),
+      replyTo: replyTo(),
+      defaultResponder: activeDefaultResponder(),
+    }).some((id) => memberMap.get(id) === 'working');
   };
 
   const duplicateTitles = () => {
@@ -1046,6 +1294,8 @@ export function RoomComposer(props: {
   const hasFailure = () => Boolean(streamError() || error() || pending());
   const hasAttachmentWarning = () => Boolean(attachmentWarning());
   const hasWaiting = () => waiting().length > 0;
+  const showShelf = () =>
+    hasFailure() || hasAttachmentWarning() || hasWaiting() || createsFullAccessAgent();
   const failureMessage = () =>
     error() || (pending() ? tr('Could not send to the room.') : streamError());
   // The Host restores only sends it knows did not post.
@@ -1063,7 +1313,14 @@ export function RoomComposer(props: {
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;
     if (!draft) return '';
-    const mentions = (draft.mentions ?? []).map((id) => '@' + props.name(id)).join(' ');
+    const mentions = mergeRoomMentions({
+      text: draft.text,
+      extraMentions: draft.mentions ?? [],
+      replyAutoMention: draft.replyAutoMention ?? null,
+      selfSessionId: props.sessionId,
+    })
+      .map((id) => '@' + props.name(id))
+      .join(' ');
     return [draft.text.trim(), mentions].filter(Boolean).join(' ');
   };
   const retryFailure = () => {
@@ -1210,11 +1467,15 @@ export function RoomComposer(props: {
                   const cur = entry();
                   if (cur.kind === 'agent') return cur.roleName ?? null;
                   if (cur.kind !== 'role') return null;
-                  const parts: string[] = [];
+                  const parts = [roomRoleAccess(cur.permissions)];
                   if (cur.backendLabel) parts.push(cur.backendLabel);
-                  if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
                   if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
-                  return parts.join(' · ') || cur.description || null;
+                  if (parts.length === 1 && cur.description) parts.push(cur.description);
+                  return parts.join(' · ');
+                };
+                const homeRoomTitle = () => {
+                  const cur = entry();
+                  return cur.kind === 'agent' ? cur.homeRoomTitle : null;
                 };
                 const duplicateWorkspace = () => {
                   const cur = entry();
@@ -1251,6 +1512,7 @@ export function RoomComposer(props: {
                     </If>
                     <Button
                       accessibilityLabel={entry().title}
+                      accessibilityDescription={homeRoomTitle() ?? undefined}
                       onPress={() => void selectChoice(entry())}
                       style={{
                         flexDirection: 'row',
@@ -1353,6 +1615,7 @@ export function RoomComposer(props: {
                           </Text>
                         </If>
                       </View>
+                      <RoomHomeLabel title={homeRoomTitle} />
                       <If when={activity() !== 'idle'}>
                         <View
                           style={{
@@ -1377,16 +1640,180 @@ export function RoomComposer(props: {
         </If>
       </AnimatedOverlay>
 
+      <AnimatedOverlay
+        open={defaultPickerOpen() && defaultResponderAnchor() !== null}
+        anchor={defaultResponderAnchor()}
+        placement="top"
+        align="start"
+        offset={8}
+        margin={8}
+        onPressOutside={() => defaultPickerOpen.set(false)}
+        onCancel={() => {
+          defaultPickerOpen.set(false);
+          editor()?.focus();
+        }}
+        accessibilityLabel={tr('Default Agent')}
+        style={{
+          ...floatingStyle(),
+          width: Math.min(280, Math.max(210, windowSize().width - 32)),
+          maxHeight: Math.min(320, Math.max(160, windowSize().height - 120)),
+          padding: 4,
+          gap: 2,
+        }}
+      >
+        <Text
+          style={{
+            ...captionTextStyle,
+            color: C.muted,
+            paddingHorizontal: 10,
+            paddingTop: 4,
+            paddingBottom: 2,
+          }}
+        >
+          {tr('Default Agent')}
+        </Text>
+        <Button
+          testID="room-default-responder-option-none"
+          accessibilityLabel={tr('No default Agent')}
+          disabled={settingDefaultResponder()}
+          onPress={() => void chooseDefaultResponder(null)}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: radius(8),
+            backgroundColor:
+              activeDefaultResponder() === null ? stateLayer('selected') : 'transparent',
+          }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
+          focusVisibleStyle={controlFocusStyle()}
+        >
+          <View
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 11,
+              backgroundColor: C.surface,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="close" size={11} color={C.muted} />
+          </View>
+          <Text style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
+            {tr('No default Agent')}
+          </Text>
+          <If when={activeDefaultResponder() === null}>
+            <Icon name="check" size={14} color={C.accentText} />
+          </If>
+        </Button>
+        <If when={defaultResponderCandidates().length > 0}>
+          <View
+            style={{
+              height: lineWidth(),
+              backgroundColor: C.lineSoft,
+              marginVertical: 2,
+              marginHorizontal: 6,
+            }}
+          />
+          <Scroll
+            style={{
+              maxHeight: Math.min(220, Math.max(100, windowSize().height - 220)),
+              minHeight: 0,
+              flexShrink: 1,
+              flexGrow: 0,
+            }}
+            contentStyle={{ gap: 2 }}
+          >
+            <Each of={defaultResponderCandidates()} key={roomMemberId}>
+              {(member) => {
+                const id = () => roomMemberId(member());
+                const selected = () => activeDefaultResponder() === id();
+                const subtitle = () =>
+                  [member().roleName, member().backendLabel].filter(Boolean).join(' · ');
+                return (
+                  <Button
+                    testID={`room-default-responder-option-${id()}`}
+                    accessibilityLabel={props.name(id())}
+                    disabled={settingDefaultResponder()}
+                    onPress={() => void chooseDefaultResponder(id())}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: radius(8),
+                      backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                    }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                    activeStyle={{ backgroundColor: stateLayer('press') }}
+                    focusVisibleStyle={controlFocusStyle()}
+                  >
+                    <RoomAvatar
+                      id={id}
+                      name={() => props.name(id())}
+                      size={22}
+                      fontSize={fontSizes.caption}
+                      sessionId={props.sessionId}
+                      avatarId={() => member().avatarId ?? props.avatarId?.(id())}
+                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                        {props.name(id())}
+                      </Text>
+                      <If when={Boolean(subtitle())}>
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {subtitle()}
+                        </Text>
+                      </If>
+                    </View>
+                    <If when={selected()}>
+                      <Icon name="check" size={14} color={C.accentText} />
+                    </If>
+                  </Button>
+                );
+              }}
+            </Each>
+          </Scroll>
+        </If>
+        <If when={defaultResponderCandidates().length === 0}>
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.muted,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+            }}
+          >
+            {tr('No members yet')}
+          </Text>
+        </If>
+      </AnimatedOverlay>
+
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
-            ? composerTrayStyle(COMPOSER_CORNER)
-            : {}),
+          ...(showShelf() ? composerTrayStyle(COMPOSER_CORNER) : {}),
         }}
       >
-        <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
+        <If when={showShelf()}>
           <ComposerShelf inset={18}>
+            <If when={createsFullAccessAgent()}>
+              <ComposerShelfRow
+                tone="warning"
+                icon="sandboxOff"
+                message={tr('This agent will run with full access.')}
+                divided={hasFailure() || hasAttachmentWarning() || hasWaiting()}
+              />
+            </If>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1444,14 +1871,7 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
-              ? composerFieldStyle(editorFocused())
-              : {
-                  backgroundColor: C.sheet,
-                  borderWidth: lineWidth(),
-                  borderColor: editorFocused() ? C.line : C.lineSoft,
-                  ...sheetElevation(),
-                }),
+            ...composerFieldStyle(editorFocused(), !showShelf()),
             borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,
@@ -1483,8 +1903,11 @@ export function RoomComposer(props: {
                 accessibilityLabel={tr('Cancel reply')}
                 disabled={busy() || pending() !== null}
                 onPress={() => {
-                  replyTo.set(null);
-                  replyQuote.set(null);
+                  batch(() => {
+                    replyTo.set(null);
+                    replyQuote.set(null);
+                    replyAutoMention.set(null);
+                  });
                   changed();
                 }}
                 style={{
@@ -1500,20 +1923,9 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <If
-            when={(() => {
-              const inline = new Set(extractInlineMentionIds(text()));
-              return extraMentions().some((id) => !inline.has(id));
-            })()}
-          >
+          <If when={visibleExtraMentions().length > 0}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 6 }}>
-              <Each
-                of={(() => {
-                  const inline = new Set(extractInlineMentionIds(text()));
-                  return extraMentions().filter((id) => !inline.has(id));
-                })()}
-                key={(id) => id}
-              >
+              <Each of={visibleExtraMentions()} key={(id) => id}>
                 {(id) => (
                   <Button
                     accessibilityLabel={tr('Remove mention {name}', { name: props.name(id()) })}
@@ -1565,7 +1977,11 @@ export function RoomComposer(props: {
             accessibilityLabel={tr('Message room')}
             value={text()}
             readonly={!ready() || busy() || pending() !== null}
-            placeholder={tr('Message this room…')}
+            placeholder={
+              props.title?.()
+                ? tr('Message “{title}”…', { title: props.title() })
+                : tr('Message this room…')
+            }
             autoFocus={false}
             style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {
@@ -1576,17 +1992,23 @@ export function RoomComposer(props: {
               selection.set(value);
               historyCursor.set(touchPromptHistoryCursor(historyCursor(), text(), value));
             }}
-            onOpenSessionReference={({ sessionId }) => props.openAgent(sessionId)}
+            onOpenSessionReference={({ rootId, sessionId }) =>
+              props.openAgent(roomSessionId(sessionId, rootId))
+            }
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;
               if (candidate) void selectChoice(candidate);
               else if (!pickerOpen() || !searching()) void send();
             }}
-            onEscape={() => dismissPicker()}
+            onEscape={() => {
+              defaultPickerOpen.set(false);
+              dismissPicker();
+            }}
             onPaste={paste ? (event) => paste.paste(pasteOwner!, event) : undefined}
             onFileDrop={paste ? (event) => paste.drop(pasteOwner!, event) : undefined}
             onFocus={() => {
               if (choosing()) dismissPicker();
+              if (defaultPickerOpen()) defaultPickerOpen.set(false);
               editorFocused.set(true);
               paste?.focus(pasteOwner!);
             }}
@@ -1636,6 +2058,118 @@ export function RoomComposer(props: {
                 @
               </Text>
             </Button>
+            <If
+              when={
+                !guest &&
+                Boolean(props.onSetDefaultResponder) &&
+                defaultResponderCandidates().length > 0
+              }
+            >
+              <View ref={(node) => defaultResponderAnchor.set(node)}>
+                <Button
+                  testID="room-default-responder-button"
+                  accessibilityLabel={
+                    activeDefaultResponder()
+                      ? tr('Default: {name}', {
+                          name: props.name(activeDefaultResponder()!),
+                        })
+                      : tr('Default Agent')
+                  }
+                  disabled={!ready() || settingDefaultResponder()}
+                  onPress={toggleDefaultPicker}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    height: isTouchIdiom() ? 34 : 26,
+                    maxWidth: 196,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(PILL),
+                    backgroundColor: defaultPickerOpen()
+                      ? stateLayer('selected')
+                      : activeDefaultResponder()
+                        ? C.surface
+                        : 'transparent',
+                    opacity: defaultResponderOverridden()
+                      ? 0.52
+                      : activeDefaultResponder() || defaultPickerOpen()
+                        ? 1
+                        : 0.72,
+                  }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover'), opacity: 1 }}
+                  activeStyle={{ backgroundColor: stateLayer('press'), opacity: 1 }}
+                  focusVisibleStyle={controlFocusStyle()}
+                >
+                  <If
+                    when={activeDefaultResponder()}
+                    else={<Icon name="bot" size={13} color={C.muted} />}
+                  >
+                    {(id) => (
+                      <RoomAvatar
+                        id={id}
+                        name={() => props.name(id())}
+                        size={15}
+                        fontSize={9}
+                        sessionId={props.sessionId}
+                        avatarId={() => props.avatarId?.(id())}
+                      />
+                    )}
+                  </If>
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: activeDefaultResponder() ? C.text : C.muted,
+                        flexShrink: 1,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {activeDefaultResponder()
+                      ? tr('Default: {name}', {
+                          name: props.name(activeDefaultResponder()!),
+                        })
+                      : tr('Default')}
+                  </Text>
+                  <Icon name="down" size={12} color={C.muted} />
+                </Button>
+              </View>
+            </If>
+            <If when={Boolean(guest && guest.mode !== 'chat_only' && activeDefaultResponder())}>
+              <View
+                testID="room-default-responder-readonly"
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  height: isTouchIdiom() ? 34 : 26,
+                  maxWidth: 196,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(PILL),
+                  backgroundColor: C.surface,
+                  opacity: defaultResponderOverridden() ? 0.52 : 1,
+                }}
+              >
+                <RoomAvatar
+                  id={() => activeDefaultResponder()!}
+                  name={() => props.name(activeDefaultResponder()!)}
+                  size={15}
+                  fontSize={9}
+                  sessionId={props.sessionId}
+                  avatarId={() => props.avatarId?.(activeDefaultResponder()!)}
+                />
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.secondary, flexShrink: 1 },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {tr('Default: {name}', {
+                    name: props.name(activeDefaultResponder()!),
+                  })}
+                </Text>
+              </View>
+            </If>
             <If when={!guest && hasBusyTarget()}>
               <Button
                 accessibilityLabel={

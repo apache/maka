@@ -45,7 +45,7 @@ pub enum ScheduledEffect {
         model: ModelSelection,
         thinking_level: Option<maka_agent_facts::execution::ThinkingLevel>,
     },
-    /// Investigation in a fresh worker. The target is the current Bot.
+    /// Investigation in a fresh worker. The target is the current Baka.
     Discovery {
         target: ScheduledTarget,
         model: ModelSelection,
@@ -56,6 +56,13 @@ pub enum ScheduledEffect {
         /// The profile and the current Session ceiling still apply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_tools: Option<DiscoveryToolSelection>,
+    },
+    /// Host-executed Room message. The Room has no execution target or sandbox.
+    RoomMessage {
+        room_id: String,
+        /// Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
     },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -90,19 +97,44 @@ impl ScheduledEffect {
         }
     }
 
-    pub fn target(&self) -> &ScheduledTarget {
+    pub fn target(&self) -> Option<&ScheduledTarget> {
         match self {
             Self::Session { target, .. }
             | Self::ExecutorSession { target, .. }
             | Self::AgentRun { target, .. }
-            | Self::Discovery { target, .. } => target,
+            | Self::Discovery { target, .. } => Some(target),
+            Self::RoomMessage { .. } => None,
         }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::RoomMessage { room_id, .. } => Some(room_id),
+            effect => effect.target().map(|target| target.session_id.as_str()),
+        }
+    }
+
+    pub fn is_room_message(&self) -> bool {
+        matches!(self, Self::RoomMessage { .. })
     }
 }
 
 impl maka_scheduler::task::TaskEffect for ScheduledEffect {
     fn validate(&self) -> Result<(), maka_scheduler::Error> {
-        let target = self.target();
+        if let Self::RoomMessage {
+            room_id, mentions, ..
+        } = self
+        {
+            if room_id.trim().is_empty() || mentions.iter().any(|id| id.trim().is_empty()) {
+                return Err(maka_scheduler::Error::Invalid(
+                    "invalid scheduled Room target".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let Some(target) = self.target() else {
+            unreachable!("Room effects validated above");
+        };
         if target.session_id.is_empty()
             || target.boundary_revision > maka_agent_facts::interaction::MAX_SAFE_INTEGER
             || target.binding.validate().is_err()
@@ -186,6 +218,9 @@ pub enum ScheduleRead {
         expected_revision: Option<u64>,
         #[serde(default)]
         session_id: Option<String>,
+        /// When true, list Room message schedules instead of ordinary automations.
+        #[serde(default)]
+        room: Option<bool>,
     },
     Get {
         task_id: String,
@@ -255,8 +290,14 @@ pub struct ScheduledSummary {
     pub revision: u64,
     pub title: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub room: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_room_session_id: Option<String>,
     pub workspace_path: String,
     pub schedule: ScheduleSummary,
     pub timezone: String,
@@ -264,7 +305,7 @@ pub struct ScheduledSummary {
     pub script: bool,
     pub approved: bool,
     pub status: maka_scheduler::task::Status,
-    /// A Bot-created one-time discovery that no longer needs approval.
+    /// A Baka-created one-time discovery that no longer needs approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background_followup: bool,
     pub next_fire_at: Option<i64>,

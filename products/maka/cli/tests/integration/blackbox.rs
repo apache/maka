@@ -63,8 +63,8 @@ mod sandbox;
 mod startup;
 mod terminal_shell;
 
-#[path = "../bot_watch.rs"]
-mod bot_watch;
+#[path = "../baka_watch.rs"]
+mod baka_watch;
 
 #[path = "../retirement_recovery.rs"]
 mod retirement_recovery;

@@ -48,10 +48,19 @@ pub struct Peer {
     source: DeploymentRef,
     consumers: BTreeSet<InstanceId>,
     authenticated_root: Option<String>,
+    host_authority: Option<crate::application::HostCallerAuthority>,
 }
 impl Peer {
     pub(in crate::application) fn with_authenticated_root(mut self, root: String) -> Self {
         self.authenticated_root = Some(root);
+        self
+    }
+
+    pub(in crate::application) fn with_host_authority(
+        mut self,
+        authority: crate::application::HostCallerAuthority,
+    ) -> Self {
+        self.host_authority = Some(authority);
         self
     }
 
@@ -64,6 +73,7 @@ impl Peer {
             source,
             consumers,
             authenticated_root: None,
+            host_authority: None,
         })
     }
 }
@@ -311,7 +321,8 @@ impl Policy for PeerPolicy {
                 evidence.source.consumer.clone(),
                 evidence.source.mount,
             )
-            .with_authenticated_root(evidence.approval.peer.authenticated_root.clone()),
+            .with_authenticated_root(evidence.approval.peer.authenticated_root.clone())
+            .with_host_authority(evidence.approval.peer.host_authority.clone()),
         )
     }
     fn admit(&self, invocation: Invocation<'_>) -> Result<()> {

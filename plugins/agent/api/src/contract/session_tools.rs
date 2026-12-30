@@ -21,7 +21,7 @@
 use super::{
     BackendPreference, ContinuationRejection, Execution, ModelSelection, QueueAction,
     QueueMutationResult, Rejection, RoomManageResult, SendDelivery, Session, SessionActivity,
-    SessionKind, WorkspacePermissions,
+    SessionKind, WorkMode, WorkspacePermissions,
 };
 use maka_agent_facts::{
     attachment::AttachmentKind,
@@ -172,7 +172,8 @@ pub enum SessionTranscriptView {
     Raw,
     /// Return only Session status, Run state, pending interactions, and queue without transcript rows.
     StatusOnly,
-    /// Read one text body using sessionId and row with through. Continue by passing next unchanged.
+    /// Read a text body using sessionId and row with through, or a delivered worker messageId
+    /// in your own Baka chat. Continue by passing next unchanged.
     Source,
 }
 
@@ -257,7 +258,7 @@ pub struct SessionReadInput {
     /// Opaque pagination token from beforeCursor, afterCursor or a source page's next.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Jump to or around a specific Room messageId.
+    /// Jump to a Room post, or use view "source" to read your own delivered worker answer.
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
@@ -521,6 +522,11 @@ pub struct SessionCreateInput {
     pub title: String,
     #[serde(default)]
     pub kind: Option<SessionKind>,
+    #[schemars(
+        description = "Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly."
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<WorkMode>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
@@ -559,6 +565,7 @@ pub enum SessionCreateOutput {
 #[schemars(rename = "AgentSessionNotifyMode")]
 pub enum SessionNotifyMode {
     NotifyCaller,
+    DeliverToUser,
     None,
 }
 
@@ -576,7 +583,9 @@ pub struct SessionSendInput {
     /// Pass queue to wait until the current turn finishes before delivering.
     #[serde(default)]
     pub delivery: Option<SendDelivery>,
-    /// For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+    #[schemars(
+        description = "Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review."
+    )]
     #[serde(default)]
     pub on_complete: Option<SessionNotifyMode>,
     #[serde(default)]
@@ -816,6 +825,8 @@ pub struct RoomSpaceObserveOutput {
     pub legal_actions: Vec<serde_json::Value>,
     #[serde(default)]
     pub events: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_event_count: Option<u64>,
 }
 
 fn default_empty_object() -> serde_json::Value {

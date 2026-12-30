@@ -119,7 +119,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetDictation { value } => dictation(value),
         RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
         RuntimePolicyMutation::SetRemoteModelSharing { .. }
-        | RuntimePolicyMutation::SetBotChoiceAutoExpire { .. }
+        | RuntimePolicyMutation::SetBakaChoiceAutoExpire { .. }
         | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
@@ -192,26 +192,45 @@ fn normalize_dictation_optional(
 }
 
 fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
-    if let Some(DictationTarget::Connection {
-        connection_id,
-        protocol,
-        model,
-    }) = &mut value.target
-    {
-        if controls(connection_id) {
-            return Err("dictation.target.connectionId contains control characters".into());
+    match &mut value.target {
+        Some(DictationTarget::Connection {
+            connection_id,
+            protocol,
+            model,
+        }) => {
+            if controls(connection_id) {
+                return Err("dictation.target.connectionId contains control characters".into());
+            }
+            let trimmed_id = trim(connection_id);
+            if trimmed_id.is_empty() {
+                return Err("dictation.target.connectionId requires a non-empty identifier".into());
+            }
+            if trimmed_id != connection_id {
+                *connection_id = trimmed_id.to_owned();
+            }
+            normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
+            if *protocol == DictationProtocol::DeepseekToolsAsr {
+                *model = None;
+            }
         }
-        let trimmed_id = trim(connection_id);
-        if trimmed_id.is_empty() {
-            return Err("dictation.target.connectionId requires a non-empty identifier".into());
+        Some(DictationTarget::LocalNative { model_id }) => {
+            normalize_dictation_optional(
+                "target.modelId",
+                model_id,
+                MAX_DICTATION_LOCAL_MODEL_ID_CHARS,
+            )?;
+            if let Some(id) = model_id.as_deref()
+                && !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(
+                    "dictation.target.modelId may contain only ASCII letters, digits, '-', '_', or '.'"
+                        .into(),
+                );
+            }
         }
-        if trimmed_id != connection_id {
-            *connection_id = trimmed_id.to_owned();
-        }
-        normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
-        if *protocol == DictationProtocol::DeepseekToolsAsr {
-            *model = None;
-        }
+        None => {}
     }
     normalize_dictation_optional(
         "language",
@@ -219,6 +238,64 @@ fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
         MAX_DICTATION_LANGUAGE_CHARS,
     )?;
     normalize_dictation_optional("prompt", &mut value.prompt, MAX_DICTATION_PROMPT_CHARS)?;
+    dictation_polish(&mut value.polish)?;
+    Ok(())
+}
+
+const MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT: usize = 1000;
+
+fn dictation_polish(value: &mut DictationPolishPolicy) -> Result<(), String> {
+    normalize_dictation_optional(
+        "polish.connectionId",
+        &mut value.connection_id,
+        MAX_DICTATION_POLISH_CONNECTION_ID_CHARS,
+    )?;
+    normalize_dictation_optional(
+        "polish.modelId",
+        &mut value.model_id,
+        MAX_DICTATION_POLISH_MODEL_ID_CHARS,
+    )?;
+    if value.connection_id.is_some() != value.model_id.is_some() {
+        return Err(
+            "dictation.polish.connectionId and dictation.polish.modelId must be set together"
+                .into(),
+        );
+    }
+    if value.dictionary_terms.len() > MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT {
+        return Err(format!(
+            "dictation.polish.dictionaryTerms accepts at most {MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT} raw entries"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(
+        value
+            .dictionary_terms
+            .len()
+            .min(MAX_DICTATION_POLISH_DICTIONARY_TERMS),
+    );
+    for raw in std::mem::take(&mut value.dictionary_terms) {
+        if controls(&raw) {
+            return Err("dictation.polish.dictionaryTerms contains control characters".into());
+        }
+        let trimmed = trim(&raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_DICTATION_POLISH_TERM_CHARS {
+            return Err(format!(
+                "dictation.polish.dictionaryTerms entries may be at most {MAX_DICTATION_POLISH_TERM_CHARS} characters"
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            if normalized.len() >= MAX_DICTATION_POLISH_DICTIONARY_TERMS {
+                return Err(format!(
+                    "dictation.polish.dictionaryTerms accepts at most {MAX_DICTATION_POLISH_DICTIONARY_TERMS} terms"
+                ));
+            }
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    value.dictionary_terms = normalized;
     Ok(())
 }
 
@@ -563,6 +640,7 @@ mod tests {
                 allow_loopback: true,
                 language: Some("zh".into()),
                 prompt: Some("Maka".into()),
+                polish: DictationPolishPolicy::default(),
             }
         );
 
@@ -593,6 +671,172 @@ mod tests {
                     "kind": "set_dictation",
                     "value": {
                         "language": "en\u{0007}"
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Polish settings default disabled and serialize/deserialize cleanly with dedup & trimming.
+        let polish_norm = normalize_mutation(json!({
+            "expectedRevision": 5,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "enabled": true,
+                        "connectionId": "  conn-fast  ",
+                        "modelId": "  gpt-4o-mini  ",
+                        "dictionaryTerms": ["  Maka  ", "", "   ", "Qwen3-ASR", "Maka", "NSH"]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value: polish_val } = polish_norm.operation
+        else {
+            panic!("expected set_dictation");
+        };
+        assert_eq!(
+            polish_val.polish,
+            DictationPolishPolicy {
+                enabled: true,
+                connection_id: Some("conn-fast".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                dictionary_terms: vec!["Maka".into(), "Qwen3-ASR".into(), "NSH".into()],
+            }
+        );
+
+        // Paired connectionId/modelId requirement.
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "enabled": true,
+                            "connectionId": "conn-fast"
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject terms exceeding per-term length limit (> 64 chars).
+        let long_term = "a".repeat(MAX_DICTATION_POLISH_TERM_CHARS + 1);
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": [long_term]
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject > 200 unique dictionary terms.
+        let too_many: Vec<String> = (0..=MAX_DICTATION_POLISH_DICTIONARY_TERMS)
+            .map(|i| format!("term-{i}"))
+            .collect();
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": too_many
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject > 1000 raw input entries with accurate raw cap in error message.
+        let raw_flood: Vec<String> = (0..=MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT)
+            .map(|_| String::new())
+            .collect();
+        let flood_err = normalize_mutation(json!({
+            "expectedRevision": 5,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "dictionaryTerms": raw_flood
+                    }
+                }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            flood_err.contains(&MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT.to_string()),
+            "expected raw cap 1000 in error, got: {flood_err}"
+        );
+
+        // Backward-compatibility: legacy snapshots without polish or with partial polish decode canonically.
+        let mut legacy_json = serde_json::to_value(&RuntimePolicySnapshot {
+            revision: 7,
+            policy: RuntimePolicy::default(),
+        })
+        .unwrap();
+        legacy_json["policy"]["dictation"] = json!({
+            "target": {
+                "kind": "local_native",
+                "modelId": "whisper-base-int8"
+            },
+            "language": "zh"
+        });
+        let legacy_no_polish = decode_canonical_snapshot(legacy_json).unwrap();
+        assert_eq!(
+            legacy_no_polish.policy.dictation.polish,
+            DictationPolishPolicy::default()
+        );
+        assert!(!legacy_no_polish.policy.dictation.polish.enabled);
+
+        let partial_polish = normalize_mutation(json!({
+            "expectedRevision": 7,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "enabled": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value: partial_val } = partial_polish.operation
+        else {
+            panic!("expected set_dictation");
+        };
+        assert_eq!(
+            partial_val.polish,
+            DictationPolishPolicy {
+                enabled: true,
+                connection_id: None,
+                model_id: None,
+                dictionary_terms: vec![],
+            }
+        );
+
+        // Reject control characters in dictionary terms.
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": ["Maka\nInject"]
+                        }
                     }
                 }
             }))

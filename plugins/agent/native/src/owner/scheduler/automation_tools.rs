@@ -115,8 +115,10 @@ impl AutomationTools {
         let nested = selected.as_catalog().nested();
         let mut excluded = vec![
             "ScheduledTask",
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
+            baka::SEND_USER,
+            baka::DISMISS_CHOICE,
+            baka::GROUP_WORK,
+            baka::GET_RUNTIME_SNAPSHOT,
             "Desktop",
             "Browser",
             "CreateGoal",
@@ -127,7 +129,7 @@ impl AutomationTools {
             mcp_tools::UPDATE,
             mcp_tools::UNINSTALL,
         ];
-        if !owner.bot.is(session_id) {
+        if !owner.baka.is(session_id) {
             excluded.push(discovery::MEMORY);
         }
         let mcp: BTreeMap<_, _> = effective
@@ -343,10 +345,14 @@ impl ToolExecutor for AutomationTools {
         }
         if name == settings_tools::GET {
             return Box::pin(async move {
-                settings_tools::execute_get(owner, cancellation)
-                    .await?
-                    .into_code_value()
-                    .map_err(failed)
+                settings_tools::execute_get(
+                    owner,
+                    settings_tools::ReadOnlyScope::Restricted,
+                    cancellation,
+                )
+                .await?
+                .into_code_value()
+                .map_err(failed)
             });
         }
         if name == quick_tools_tools::GET {

@@ -161,6 +161,55 @@ export function computeReorderProjection(
 }
 
 /**
+ * Where an item that itself moves would go: past every neighbour whose middle its edge has crossed.
+ * It reads the places from before the drag, so making room never moves the answer.
+ */
+export function carriedIndex(
+  slots: readonly ReorderSlotBox[],
+  id: string,
+  carried: number,
+): number {
+  const from = slots.findIndex((slot) => slot.id === id);
+  const own = slots[from];
+  if (!own) return 0;
+  const middle = (slot: ReorderSlotBox) => slot.start + slot.size / 2;
+  const before = slots.slice(0, from).findIndex((slot) => own.start + carried < middle(slot));
+  if (before >= 0) return before;
+  const end = own.start + own.size + carried;
+  return from + 1 + slots.slice(from + 1).filter((slot) => end > middle(slot)).length;
+}
+
+/**
+ * How far each slot stands from its laid-out place while `id` is on its way to `targetIndex`:
+ * the slots it passed close up behind it, and its own entry is where it would land.
+ * `carried` puts `id` at the pointer instead, never past the ends of the strip.
+ */
+export function reorderShifts(
+  slots: readonly ReorderSlotBox[],
+  id: string,
+  targetIndex: number,
+  carried?: number,
+): Map<string, number> {
+  const from = slots.findIndex((slot) => slot.id === id);
+  const shifts = new Map<string, number>();
+  if (from < 0) return shifts;
+  let at = slots[0]!.start;
+  moveArrayItem(slots, from, targetIndex).forEach((slot, index) => {
+    shifts.set(slot.id, at - slot.start);
+    const next = slots[index + 1];
+    const gap = next ? next.start - slots[index]!.start - slots[index]!.size : 0;
+    at += slot.size + gap;
+  });
+  if (carried !== undefined) {
+    const own = slots[from]!;
+    const last = slots[slots.length - 1]!;
+    const most = last.start + last.size - own.start - own.size;
+    shifts.set(id, Math.max(slots[0]!.start - own.start, Math.min(carried, most)));
+  }
+  return shifts;
+}
+
+/**
  * Moves an element from `fromIndex` to insertion slot `targetIndex`
  * (in the coordinate space of `items` before removal).
  */
@@ -313,6 +362,12 @@ export interface ReorderDragState<Id extends string> {
   readonly hoveredSlotId: string | null;
   readonly insideTrack: boolean;
   readonly overDropTarget: boolean;
+  /** The strip that is reordered, and where else the item can go, once they are measured. */
+  readonly track: RectBox | null;
+  readonly dropRect: RectBox | null;
+  readonly slots: readonly ReorderSlotBox[];
+  /** How far the hand has taken the item from its place, along the strip. */
+  readonly carried: number;
 }
 
 export function createReorderCore<Id extends string>(callbacks: {
@@ -321,6 +376,8 @@ export function createReorderCore<Id extends string>(callbacks: {
   onDrop?(id: Id): void;
   alongMargin?: number;
   crossMargin?: number;
+  /** The item itself moves with the hand, so its edges decide, not the pointer. */
+  carries?: boolean;
 }) {
   let generation = 0;
   let active: {
@@ -329,19 +386,35 @@ export function createReorderCore<Id extends string>(callbacks: {
     id: Id;
     label: string;
     initialIndex: number;
+    origin: DragPoint;
     point: DragPoint;
     released: boolean;
     measured: MeasuredReorderTrack | null;
+    /** Where on the item the hand holds it. */
+    grip: number | null;
   } | null = null;
+
+  const slotStart = (track: MeasuredReorderTrack, id: Id) =>
+    track.slots.find((slot) => slot.id === id)?.start ?? 0;
+  const along = (point: DragPoint, track: MeasuredReorderTrack) =>
+    track.axis === 'horizontal' ? point.pageX : point.pageY;
+  const carriedTo = (point: DragPoint, track: MeasuredReorderTrack) =>
+    active ? along(point, track) - (active.grip ?? 0) - slotStart(track, active.id) : 0;
 
   const project = (point: DragPoint, track: MeasuredReorderTrack) => {
     if (callbacks.onDrop && track.dropRect && pointInRect(point, track.dropRect)) return 'drop';
-    return computeReorderProjection(
+    const projection = computeReorderProjection(
       point,
       track,
       callbacks.alongMargin ?? 32,
       callbacks.crossMargin ?? 56,
     );
+    return projection && callbacks.carries && active
+      ? {
+          ...projection,
+          targetIndex: carriedIndex(track.slots, active.id, carriedTo(point, track)),
+        }
+      : projection;
   };
 
   const emit = () => {
@@ -360,16 +433,19 @@ export function createReorderCore<Id extends string>(callbacks: {
       hoveredSlotId: p ? p.hoveredSlotId : null,
       insideTrack: p !== null,
       overDropTarget: projection === 'drop',
+      track: active.measured?.rect ?? null,
+      dropRect: active.measured?.dropRect ?? null,
+      slots: active.measured?.slots ?? [],
+      carried: active.measured ? carriedTo(active.point, active.measured) : 0,
     });
   };
 
   const commitIfReady = () => {
     if (!active || !active.released || !active.measured) return;
     const { id, point, measured } = active;
+    const p = measured.slots.length ? project(point, measured) : null;
     active = null;
     callbacks.onChange(null);
-    if (!measured.slots.length) return;
-    const p = project(point, measured);
     if (p === 'drop') callbacks.onDrop?.(id);
     else if (p) callbacks.onCommit(id, p.targetIndex);
   };
@@ -388,6 +464,7 @@ export function createReorderCore<Id extends string>(callbacks: {
           return;
         }
         active.measured = measured;
+        active.grip ??= along(active.origin, measured) - slotStart(measured, active.id);
         if (active.released) commitIfReady();
         else emit();
       },
@@ -415,9 +492,11 @@ export function createReorderCore<Id extends string>(callbacks: {
         id,
         label,
         initialIndex,
+        origin: point,
         point,
         released: false,
         measured: null,
+        grip: null,
       };
       emit();
       acceptMeasure(gen, 1, measureTrack);

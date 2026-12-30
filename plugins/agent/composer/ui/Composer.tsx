@@ -19,7 +19,6 @@
 
 import {
   Button,
-  actionFocusStyle,
   composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
@@ -116,6 +115,7 @@ import {
 import {
   attachDictation,
   DictationBar,
+  DictationLivePreview,
   dictationRetryStatus,
   microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
@@ -157,7 +157,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     composerCardRef = null;
     props.measureComposerCard?.(null);
   });
-  const externalDrop = () => props.dropHighlight?.() ?? null;
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
   if (desktopAvailable && supportsDictation()) {
@@ -506,6 +505,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       return;
     }
     if (completion.composing()) return;
+    const owner = props.session();
+    if (owner && owner.editable()) {
+      const replyIndex = owner.quotes().findIndex((quote) => Boolean(quote.isReply));
+      if (replyIndex >= 0) {
+        owner.removeQuote(replyIndex);
+        return;
+      }
+    }
     const suggestion = suggestedMessage();
     const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
     if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);
@@ -578,9 +585,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </Button>
     );
   const primaryButton = () => (
-    <View
-      role="button"
-      focusable
+    <Button
+      surface="action"
+      pressScale="icon"
       accessibilityLabel={
         stopPrimary()
           ? props.session()!.stopping()
@@ -598,6 +605,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
+      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -630,9 +638,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         borderRadius: radius(PILL),
         ...controlShadow(),
       }}
-      hoverStyle={{ backgroundColor: C.actionHover }}
-      focusVisibleStyle={actionFocusStyle()}
-      activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
@@ -648,7 +653,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       >
         <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
       </If>
-    </View>
+    </Button>
   );
   const noticeToastId = `composer.${nextComposerToastOwner++}.notice`;
   let lastNoticeKey = '';
@@ -748,7 +753,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (goal && !goal.dismissed) return true;
     if (current.sends().length > 0) return true;
     if (current.queue.snapshot()?.entries.some((entry) => entry.kind === 'followup')) return true;
-    if (current.projectMcp.proposal()) return true;
     return detailsVisibleSession() === current.sessionId;
   };
 
@@ -852,6 +856,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         </View>
       </If>
       {props.request}
+      <Each of={props.session() ? [props.session()!] : []} key={(session) => session.sessionId}>
+        {(session) => <ProjectMcp owner={session().projectMcp} />}
+      </Each>
       <If when={props.session() !== null}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
@@ -876,7 +883,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             const owner = session();
             return (
               <View>
-                <ProjectMcp owner={owner.projectMcp} />
                 <ComposerDetails
                   session={owner}
                   statuses={shelfStatuses}
@@ -905,7 +911,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
               : composerFieldStyle(editorFocused(), !hasShelf())),
             borderRadius: cardRadius(),
-            ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
+            ...(fileDragging() ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -1358,11 +1364,13 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         placeholder={
                           suggestedMessage() !== null
                             ? ''
-                            : owner || local
-                              ? (owner?.promptHistory?.().length ?? 0) > 0
-                                ? tr('@ reference · $ skills · / commands · ↑ history')
-                                : tr('@ reference · $ skills · / commands')
-                              : tr('Choose a workspace to begin…')
+                            : props.messageTarget?.()
+                              ? tr('Message “{title}”…', { title: props.messageTarget()! })
+                              : owner || local
+                                ? (owner?.promptHistory?.().length ?? 0) > 0
+                                  ? tr('@ reference · $ skills · / commands · ↑ history')
+                                  : tr('@ reference · $ skills · / commands')
+                                : tr('Choose a workspace to begin…')
                         }
                         fill={(owner !== null || local !== null) && suggestedMessage() !== null}
                         style={[
@@ -1401,6 +1409,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               );
             }}
           </Each>
+          <If when={listening() && dictation()?.hasLivePreview()}>
+            <View style={{ paddingBottom: 6 }}>
+              <DictationLivePreview state={dictation()!} />
+            </View>
+          </If>
           <ToolbarCompactProvider value={narrowToolbar}>
             <View
               onLayout={
@@ -1618,58 +1631,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             </View>
           </ToolbarCompactProvider>
           <FileDropHint visible={fileDragging()} radius={cardRadius()} />
-          <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
-            <View
-              style={[
-                {
-                  position: 'absolute',
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  borderRadius: cardRadius(),
-                  backgroundColor: stateLayer('selected'),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  paddingHorizontal: 12,
-                },
-                { pointerEvents: 'none' },
-              ]}
-            >
-              <If when={Boolean(externalDrop()?.label)}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    maxWidth: '100%',
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: radius(PILL),
-                    backgroundColor: C.floating,
-                    borderWidth: lineWidth(),
-                    borderColor: C.accent,
-                  }}
-                >
-                  <Icon name="reply" size={13} color={C.accentText} />
-                  <Text
-                    style={[
-                      {
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: C.accentText,
-                        flexShrink: 1,
-                        minWidth: 0,
-                      },
-                      { numberOfLines: 1, textOverflow: 'ellipsis' },
-                    ]}
-                  >
-                    {externalDrop()?.label}
-                  </Text>
-                </View>
-              </If>
-            </View>
-          </If>
           <ComposerCompletion state={completion} />
         </View>
         {/* The terminal reserves the warning row so the composer never jumps;

@@ -3337,7 +3337,7 @@ mod maka_worker_and_offscreen {
     };
 
     use nsh_base::{
-        MarkdownPlugin, MarkdownPlugins, text_view,
+        MarkdownPlugin, MarkdownPlugins, TextViewHeadingsEvent, text_view,
         text_view::{Block, ParseContext, mdast},
     };
     use nsh_core::{
@@ -3408,6 +3408,7 @@ mod maka_worker_and_offscreen {
         let source = signal(SharedString::from("**FIRST**"));
         let source_id = signal(SharedString::from("message"));
         let visible = signal(true);
+        let outline = signal(String::from("awaiting headings"));
         let status = signal(SharedString::from("ready"));
         view()
             .flex_col()
@@ -3442,11 +3443,15 @@ mod maka_worker_and_offscreen {
                     .on_press(move || status.set("probe received".into())),
             )
             .child(text(move || status.get()))
+            .child(text(move || outline.get()))
             .child(dynamic(move || {
                 visible.get().then(|| {
                     text_view()
                         .markdown(move || Some(source.get()))
                         .source_id(move || Some(source_id.get()))
+                        .on_headings_change(move |event: &TextViewHeadingsEvent| {
+                            outline.set(format!("headings {}", event.headings.len()))
+                        })
                         .selectable(true)
                 })
             }))
@@ -3462,8 +3467,10 @@ mod maka_worker_and_offscreen {
         })
         .unwrap();
         let _release = Release(gate.clone());
-        app.wait_for("text:**FIRST**").unwrap();
         gate.entered(1);
+        app.wait_for("ready").unwrap();
+        assert!(app.screen().shows("awaiting headings"));
+        assert!(!app.screen().shows("**FIRST**"));
         app.press("id:append1").unwrap();
         app.press("id:append2").unwrap();
         app.wait_for("append2 received").unwrap();
@@ -3471,6 +3478,7 @@ mod maka_worker_and_offscreen {
         gate.release(1);
         gate.entered(2);
         app.wait_for("text:FIRST").unwrap();
+        app.wait_for("headings 0").unwrap();
         assert_eq!(gate.sources(), ["**FIRST**", "**FIRST** tail2"]);
         gate.release(2);
         app.wait_for("text:FIRST tail2").unwrap();
@@ -3481,14 +3489,82 @@ mod maka_worker_and_offscreen {
         gate.entered(4);
         app.press("id:probe").unwrap();
         app.wait_for("probe received").unwrap();
-        // The prior identity's completed parse must not replace this literal.
-        app.wait_for("text:**REPLACED**").unwrap();
+        assert!(!app.shows("**REPLACED**"));
         assert!(!app.shows("REPLACED"));
+        assert!(!app.shows("FIRST tail2"));
         app.press("id:dispose").unwrap();
         gate.release(4);
         app.wait_for("disposed").unwrap();
-        app.wait_for_gone("text:**REPLACED**", Duration::from_secs(5))
+        assert!(!app.shows("REPLACED"));
+    }
+
+    #[component]
+    fn MappedReply() -> impl IntoElement {
+        let step = signal(0);
+        view()
+            .test_id("advance")
+            .on_press(move || step.update(|n| *n += 1))
+            .child(text_view().source_id("reply").markdown(move || {
+                let prefix = "# **First**";
+                Some(match step.get() {
+                    0 => prefix.into(),
+                    1 => format!("{prefix}\n\n## Second").into(),
+                    2 => format!("{prefix}\n\n## Second\n\n{}", "x".repeat(8192)).into(),
+                    3 => format!("{prefix}\n\n## Second\n\n## New").into(),
+                    _ => format!(
+                        "{prefix}\n\n## Second\n\n## New\n\n**Done**{}",
+                        " ".repeat(8192)
+                    )
+                    .into(),
+                })
+            }))
+    }
+
+    #[test]
+    fn mapped_first_frame_and_replacement_survive_an_older_prefix_in_flight() {
+        use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || gate.recv());
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(500.0), px(800.0)));
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&nsh_testing::windowed_root_with::<MappedReply>(|| ()));
+        let mut screen = nsh_testing::Screen::default();
+        screen.apply(&core.commit().unwrap());
+        assert!(screen.shows("First"), "{:?}", screen.texts());
+        let advance = screen.id("id:advance").unwrap();
+        let press = |core: &mut Core<ApproxTextEngine>, screen: &mut nsh_testing::Screen| {
+            assert!(core.component_event(advance, EventKind::Press, &EventPayload::None));
+            if let Some(batch) = core.commit() {
+                screen.apply(&batch);
+            }
+        };
+        press(&mut core, &mut screen);
+        core.run_component_tasks();
+        assert!(screen.shows("First"));
+        assert!(!screen.shows("Second"));
+        press(&mut core, &mut screen);
+        press(&mut core, &mut screen);
+        assert!(screen.shows("New"));
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap().unwrap();
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            screen.apply(&batch);
+        }
+        assert!(screen.shows("New"));
+        press(&mut core, &mut screen);
+        assert!(screen.shows("New"));
+        assert!(!screen.shows("Done"));
+        core.run_component_tasks();
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        core.run_component_tasks();
+        screen.apply(&core.commit().unwrap());
+        assert!(screen.shows("Done"), "{:?}", screen.texts());
     }
 
     struct Failing;
@@ -3497,7 +3573,7 @@ mod maka_worker_and_offscreen {
             "test parser failure"
         }
         fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
-            if matches!(node, mdast::Node::Paragraph(_)) && cx.source().contains("tail") {
+            if matches!(node, mdast::Node::Paragraph(_)) && cx.source().ends_with("tail") {
                 panic!("test parser failure");
             }
             None
@@ -3521,6 +3597,12 @@ mod maka_worker_and_offscreen {
                     .test_id("recover")
                     .h(px(20.0))
                     .on_press(move || source.set("**RECOVERED**".into())),
+            )
+            .child(
+                view()
+                    .test_id("append")
+                    .h(px(20.0))
+                    .on_press(move || source.set("**FIRST** full tail **done**".into())),
             )
             .child(text(move || failure.get()))
             .child(
@@ -3551,6 +3633,36 @@ mod maka_worker_and_offscreen {
         app.press("id:recover").unwrap();
         app.wait_for("text:RECOVERED").unwrap();
         app.wait_for("no error").unwrap();
+    }
+
+    #[test]
+    fn a_failed_prefix_cannot_publish_the_appended_source_or_an_error() {
+        let gate = Arc::new(Gate::default());
+        gate.release(1);
+        let plugins = MarkdownPlugins::new()
+            .with(Paused(gate.clone()))
+            .with(Failing);
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            context: EngineContext::default().with(plugins),
+            ..EngineConfig::new(Root::of::<Failure>())
+        })
+        .unwrap();
+        let _release = Release(gate.clone());
+        app.wait_for("text:FIRST").unwrap();
+        app.press("id:fail").unwrap();
+        gate.entered(2);
+        app.press("id:append").unwrap();
+        assert!(app.settle());
+        gate.release(2);
+        gate.entered(3);
+        assert!(app.settle());
+        assert!(app.shows("no error"));
+        assert!(app.shows("FIRST"));
+        assert!(!app.shows("**FIRST** full tail **done**"));
+        gate.release(3);
+        app.wait_for("text:FIRST full tail done").unwrap();
+        assert!(app.shows("no error"));
     }
 
     #[component]
@@ -3609,6 +3721,7 @@ mod maka_worker_and_offscreen {
             .map(|index| format!("[Paragraph{index:02}](https://example.invalid/{path}{index})"))
             .collect::<Vec<_>>()
             .join("\n\n");
+        let source = signal(SharedString::from(format!("{source} tail")));
         view()
             .flex_col()
             .w_full()
@@ -3635,6 +3748,14 @@ mod maka_worker_and_offscreen {
                             })
                             .child(text("Top")),
                     )
+                    .child(
+                        view()
+                            .test_id("retry")
+                            .w(px(60.0))
+                            .h(px(20.0))
+                            .on_press(move || source.update(|s| *s = format!("{s}\n").into()))
+                            .child(text("Retry")),
+                    )
                     .child(text(move || format!("extent {:.0}", extent.get())).text_size(px(10.0)))
                     .child(
                         text(move || format!("scrolled {:.0}", scrolled.get())).text_size(px(10.0)),
@@ -3656,7 +3777,7 @@ mod maka_worker_and_offscreen {
                             .child(
                                 text_view()
                                     .source_id("offscreen-paragraphs")
-                                    .markdown(source)
+                                    .markdown(move || Some(source.get()))
                                     .content_style(ListContentStyle {
                                         row_gap: px(16.0),
                                         ..Default::default()
@@ -3679,7 +3800,9 @@ mod maka_worker_and_offscreen {
     #[test]
     fn an_offscreen_parsed_paragraph_does_not_inherit_the_whole_literal_rows_height() {
         let gate = Arc::new(Gate::default());
-        let plugins = MarkdownPlugins::new().with(Paused(gate.clone()));
+        let plugins = MarkdownPlugins::new()
+            .with(Failing)
+            .with(Paused(gate.clone()));
         let observed = Arc::new(Mutex::new(ObservedParagraphs::default()));
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(px(500.0), px(220.0)),
@@ -3714,7 +3837,6 @@ mod maka_worker_and_offscreen {
         };
         // Thirty unmeasured parsed rows, plus their twenty-nine exact gaps.
         let parsed_upper = 30.0 * 50.0 + 29.0 * 16.0;
-        gate.entered(1);
         app.wait_until(
             "the complete literal has its actual measured extent",
             Duration::from_secs(5),
@@ -3741,8 +3863,11 @@ mod maka_worker_and_offscreen {
         )
         .unwrap();
 
+        app.press("id:retry").unwrap();
+        gate.entered(1);
+        assert!(app.settle());
+        assert_eq!(extent(app.screen()), Some(literal_extent));
         gate.release(usize::MAX);
-        gate.entered(30);
         // Wait for any actual layout publication, including the wrong larger
         // extent. The bound below is the assertion, rather than the wait target.
         app.wait_until(
@@ -3753,7 +3878,7 @@ mod maka_worker_and_offscreen {
         .unwrap();
         let parsed_extent = extent(app.screen()).unwrap();
         assert!(
-            parsed_extent <= parsed_upper,
+            parsed_extent > 0.0 && parsed_extent <= parsed_upper,
             "the offscreen parsed tree kept a literal measurement: raw {literal_extent}, parsed {parsed_extent}, upper {parsed_upper}"
         );
         assert_eq!(app.screen().matches("text:/Paragraph00/"), Ok(false));
@@ -6686,5 +6811,65 @@ fn updating_non_virtualized_content_style_does_not_remount_blocks() {
         mounts.load(std::sync::atomic::Ordering::Relaxed),
         1,
         "updating content_style must not tear down and remount TextView blocks"
+    );
+}
+
+#[test]
+fn heading_after_rule_part_applies_only_to_headings_following_a_rule() {
+    const DOC: &str = "Intro paragraph.\n\n## After Paragraph\n\n---\n\n## After Rule";
+
+    #[component]
+    fn HeadingAfterRuleBaseline() -> impl IntoElement {
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(TextViewStyles::default()).markdown(DOC))
+    }
+
+    #[component]
+    fn HeadingAfterRuleStyled() -> impl IntoElement {
+        let styles = TextViewStyles {
+            heading_after_rule: Some(
+                Style::default()
+                    .with(
+                        StyleKey::MarginTop,
+                        StyleKey::MarginTop.number_value(0.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(styles).markdown(DOC))
+    }
+
+    let top_of =
+        |app: &mut Headless, text: &str| app.screen().layout(text).unwrap().unwrap().bounds.top().0;
+
+    let mut baseline = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleBaseline>())
+    })
+    .unwrap();
+    baseline.wait_for("After Rule").unwrap();
+    let baseline_after_para = top_of(&mut baseline, "After Paragraph");
+    let baseline_after_rule = top_of(&mut baseline, "After Rule");
+
+    let mut styled = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleStyled>())
+    })
+    .unwrap();
+    styled.wait_for("After Rule").unwrap();
+    let styled_after_para = top_of(&mut styled, "After Paragraph");
+    let styled_after_rule = top_of(&mut styled, "After Rule");
+
+    assert!(
+        (styled_after_para - baseline_after_para).abs() < 0.01,
+        "Part::HeadingAfterRule must not affect headings following a paragraph (baseline={baseline_after_para}, styled={styled_after_para})",
+    );
+    assert!(
+        baseline_after_rule - styled_after_rule > 0.5,
+        "Part::HeadingAfterRule (marginTop: 0) must tighten the heading following a rule (baseline={baseline_after_rule}, styled={styled_after_rule})",
     );
 }

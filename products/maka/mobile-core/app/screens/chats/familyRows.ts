@@ -21,7 +21,11 @@ import type { AgentSession } from '../../bridge';
 
 type Session = Pick<AgentSession, 'id' | 'title' | 'activity'>;
 
-export function familyRows<T extends Session>(sessions: readonly T[], currentId: string) {
+export function familyRows<T extends Session>(
+  sessions: readonly T[],
+  currentId: string,
+  visible?: (session: T) => boolean,
+) {
   const groups: Record<Session['activity'], T[]> = { waiting: [], working: [], idle: [] };
   // A duplicate keeps its number even if its activity changes or one of the siblings is self.
   const counts = new Map<string, number>();
@@ -30,7 +34,8 @@ export function familyRows<T extends Session>(sessions: readonly T[], currentId:
     const ordinal = (counts.get(session.title) ?? 0) + 1;
     counts.set(session.title, ordinal);
     if (ordinal > 1) ordinals.set(session.id, ordinal);
-    if (session.id !== currentId) groups[session.activity].push(session);
+    if (session.id !== currentId && (!visible || visible(session)))
+      groups[session.activity].push(session);
   }
   const { waiting, working, idle } = groups;
   return {

@@ -19,15 +19,17 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBotTranscriptCore } from '../app/botTranscriptCore.ts';
+import { createBakaTranscriptCore } from '../app/bakaTranscriptCore.ts';
 import {
   accessibleLinkNames,
   aggregateSessionAssetMentions,
   attachmentProbeTarget,
   buildTurnWindowBounds,
   compareAnchors,
+  createDocumentTargetsCache,
   createScanPublishScheduler,
   documentTargets,
+  mayContainMarkdownTarget,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractFoldedWorkerReportSummaries,
@@ -36,16 +38,16 @@ import {
   filterSessionAssets,
   isActiveStreamingRow,
   isAmbiguousAttachmentTarget,
-  isBotTurnReportsReady,
+  isBakaTurnReportsReady,
   isMoreCompleteCoverage,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   normalizeAssetTarget,
-  preferBotTurnFallback,
+  preferBakaTurnFallback,
   preferMoreCompleteRow,
   preferNewerStreamingRow,
   reportedImageSessionFromSummaries,
-  resolveBotTurnJumpTarget,
+  resolveBakaTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
   toRowCoverageSummary,
@@ -163,9 +165,12 @@ test('documentTargets extracts links and images across blocks while ignoring fen
 });
 
 test('isScanEligibleHistoryRow scans user and assistant bodies while filtering thinking, tools, citations, and hidden prompts', () => {
-  assert.equal(isScanEligibleHistoryRow({ role: 'user', field: 'body' }, { botChat: false }), true);
   assert.equal(
-    isScanEligibleHistoryRow({ role: 'assistant', field: 'body' }, { botChat: false }),
+    isScanEligibleHistoryRow({ role: 'user', field: 'body' }, { bakaChat: false }),
+    true,
+  );
+  assert.equal(
+    isScanEligibleHistoryRow({ role: 'assistant', field: 'body' }, { bakaChat: false }),
     true,
   );
   assert.equal(
@@ -178,35 +183,35 @@ test('isScanEligibleHistoryRow scans user and assistant bodies while filtering t
           execution: { sessionId: 'peer-1', turnId: 't1', runId: 'r1' },
         },
       },
-      { botChat: false },
+      { bakaChat: false },
     ),
     true,
   );
 
   assert.equal(
-    isScanEligibleHistoryRow({ role: 'assistant', field: 'thinking' }, { botChat: false }),
+    isScanEligibleHistoryRow({ role: 'assistant', field: 'thinking' }, { bakaChat: false }),
     false,
   );
   assert.equal(
-    isScanEligibleHistoryRow({ role: 'thinking', field: 'thinking' }, { botChat: false }),
+    isScanEligibleHistoryRow({ role: 'thinking', field: 'thinking' }, { bakaChat: false }),
     false,
   );
   assert.equal(
     isScanEligibleHistoryRow(
       { role: 'assistant', field: 'body', tool: { toolUseId: 't1' } },
-      { botChat: false },
+      { bakaChat: false },
     ),
     false,
   );
   assert.equal(
     isScanEligibleHistoryRow(
       { role: 'assistant', field: 'body', sourceCitation: true },
-      { botChat: false },
+      { bakaChat: false },
     ),
     false,
   );
   assert.equal(
-    isScanEligibleHistoryRow({ role: 'system', field: 'body' }, { botChat: false }),
+    isScanEligibleHistoryRow({ role: 'system', field: 'body' }, { bakaChat: false }),
     false,
   );
 
@@ -214,26 +219,26 @@ test('isScanEligibleHistoryRow scans user and assistant bodies while filtering t
     { kind: 'automation', automationId: 'a1', title: 'Cron' },
     { kind: 'session_completion', sessionId: 'w1', messageId: 'm1' },
     { kind: 'goal', goalId: 'g1', objective: 'Ship' },
-    { kind: 'bot_worker', sessionId: 'w2' },
+    { kind: 'baka_worker', sessionId: 'w2' },
     { kind: 'discovery_report', sessionId: 'w3' },
   ]) {
     assert.equal(
-      isScanEligibleHistoryRow({ role: 'user', field: 'body', origin }, { botChat: false }),
+      isScanEligibleHistoryRow({ role: 'user', field: 'body', origin }, { bakaChat: false }),
       false,
       `ordinary view should hide ${origin.kind}`,
     );
     assert.equal(
-      isScanEligibleHistoryRow({ role: 'user', field: 'body', origin }, { botChat: true }),
+      isScanEligibleHistoryRow({ role: 'user', field: 'body', origin }, { bakaChat: true }),
       false,
-      `bot view should hide ${origin.kind}`,
+      `baka view should hide ${origin.kind}`,
     );
   }
 
   assert.equal(
-    isScanEligibleHistoryRow({ role: 'assistant', field: 'body' }, { botChat: true }),
+    isScanEligibleHistoryRow({ role: 'assistant', field: 'body' }, { bakaChat: true }),
     false,
   );
-  assert.equal(isScanEligibleHistoryRow({ role: 'user', field: 'body' }, { botChat: true }), true);
+  assert.equal(isScanEligibleHistoryRow({ role: 'user', field: 'body' }, { bakaChat: true }), true);
 });
 
 test('normalizeAssetTarget unifies attachments, file URLs, workspace paths, web URLs, and rejects noise', () => {
@@ -355,7 +360,7 @@ test('worker resource ownership stays strictly separated from parent message anc
   assert.equal(asset.label, 'Latency chart');
 });
 
-test('attachments on history rows and bot messages are extracted and deduplicated with inline references', () => {
+test('attachments on history rows and baka messages are extracted and deduplicated with inline references', () => {
   const pos = { kind: 'committed', sequence: 12, index: 0 };
   const historyMentions = extractHistoryAttachmentMentions(
     [
@@ -382,24 +387,24 @@ test('attachments on history rows and bot messages are extracted and deduplicate
   const [pdfAsset] = aggregateSessionAssetMentions(historyMentions);
   assert.equal(attachmentProbeTarget(pdfAsset), null);
 
-  const botAnchor = makeAnchor({
-    anchorSessionId: 'bot-1',
-    entryKey: 'bot/turn-7',
-    sourceKey: 'bot:turn-7:3:0',
+  const bakaAnchor = makeAnchor({
+    anchorSessionId: 'baka-1',
+    entryKey: 'baka/turn-7',
+    sourceKey: 'baka:turn-7:3:0',
     turnId: 'turn-7',
-    sourceKind: 'bot',
+    sourceKind: 'baka',
     at: 3000,
     order: 3,
   });
-  const botInline = extractDocumentAssetMentions(
+  const bakaInline = extractDocumentAssetMentions(
     [{ target: 'attachment:art_99', label: 'art_99', kind: 'File' }],
-    { actor: 'assistant', anchor: botAnchor, resolveTargetSessionId: () => 'bot-1' },
+    { actor: 'assistant', anchor: bakaAnchor, resolveTargetSessionId: () => 'baka-1' },
   );
-  const botAtt = extractArtifactAttachmentMentions(
+  const bakaAtt = extractArtifactAttachmentMentions(
     [{ id: 'art_99', name: 'architecture.png', mimeType: 'image/png', bytes: 1024, kind: 'image' }],
-    { targetSessionId: 'bot-1', anchor: botAnchor },
+    { targetSessionId: 'baka-1', anchor: bakaAnchor },
   );
-  const merged = aggregateSessionAssetMentions([...botInline, ...botAtt]);
+  const merged = aggregateSessionAssetMentions([...bakaInline, ...bakaAtt]);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].label, 'architecture.png');
   assert.equal(merged[0].kind, 'Image');
@@ -599,7 +604,7 @@ test('isScanEligibleHistoryRow skips work rows and isActiveStreamingRow detects 
   assert.equal(
     isScanEligibleHistoryRow(
       { role: 'assistant', field: 'body', work: { kinds: ['tool'] } },
-      { botChat: false },
+      { bakaChat: false },
     ),
     false,
   );
@@ -755,11 +760,11 @@ test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaki
   );
   assert.equal(calls, 2);
 
-  const botMsg = { id: 'bot-msg' };
-  let owner = 'bot-1';
-  let botCalls = 0;
-  const extractBot = () => {
-    botCalls += 1;
+  const bakaMsg = { id: 'baka-msg' };
+  let owner = 'baka-1';
+  let bakaCalls = 0;
+  const extractBaka = () => {
+    bakaCalls += 1;
     return extractDocumentAssetMentions(
       [{ target: 'attachment:img_7', label: 'Chart', kind: 'Image' }],
       {
@@ -767,23 +772,23 @@ test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaki
         anchor: makeAnchor({
           at: 600,
           order: 6,
-          entryKey: 'bot/t1',
-          sourceKey: 'bot:t1:1:0',
-          sourceKind: 'bot',
+          entryKey: 'baka/t1',
+          sourceKey: 'baka:t1:1:0',
+          sourceKind: 'baka',
         }),
         resolveTargetSessionId: () => owner,
       },
     );
   };
-  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot), true);
-  assert.equal(index.list()[0].targetSessionId, 'bot-1');
+  assert.equal(index.upsertSource('baka:t1:1:0', bakaMsg, extractBaka), true);
+  assert.equal(index.list()[0].targetSessionId, 'baka-1');
 
   owner = 'worker-7';
-  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot, { force: true }), true);
+  assert.equal(index.upsertSource('baka:t1:1:0', bakaMsg, extractBaka, { force: true }), true);
   assert.equal(index.list()[0].targetSessionId, 'worker-7');
   assert.equal(index.list()[0].anchorSessionId, 'parent-session');
-  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot), false);
-  assert.equal(botCalls, 2);
+  assert.equal(index.upsertSource('baka:t1:1:0', bakaMsg, extractBaka), false);
+  assert.equal(bakaCalls, 2);
 
   for (let i = 1; i <= 6; i++) {
     const changed = index.upsertSource(`row:old-${i}`, { id: `old-${i}` }, () =>
@@ -806,7 +811,7 @@ test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaki
   assert.equal(index.size(), 2);
   assert.equal(index.storedSize(), 8);
 
-  assert.equal(index.removeSource('bot:t1:1:0'), true);
+  assert.equal(index.removeSource('baka:t1:1:0'), true);
   assert.deepEqual(
     index.list().map((item) => item.label),
     ['Recovered', 'Old 6'],
@@ -952,9 +957,9 @@ test('normalizeAssetTarget emits Host-compatible openTarget while preserving cop
   }
 });
 
-test('isBotTurnReportsReady prevents misattribution when window starts at beginning with unloaded tail', () => {
+test('isBakaTurnReportsReady prevents misattribution when window starts at beginning with unloaded tail', () => {
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 'turn-80',
       olderScanComplete: false,
       windowBefore: null,
@@ -965,7 +970,7 @@ test('isBotTurnReportsReady prevents misattribution when window starts at beginn
     false,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 'turn-3',
       olderScanComplete: false,
       windowBefore: null,
@@ -976,7 +981,7 @@ test('isBotTurnReportsReady prevents misattribution when window starts at beginn
     false,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 'turn-1',
       olderScanComplete: false,
       windowBefore: null,
@@ -987,7 +992,7 @@ test('isBotTurnReportsReady prevents misattribution when window starts at beginn
     true,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 'turn-80',
       olderScanComplete: false,
       windowBefore: null,
@@ -998,7 +1003,7 @@ test('isBotTurnReportsReady prevents misattribution when window starts at beginn
     true,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 'turn-80',
       olderScanComplete: true,
       windowBefore: { offset: 10 },
@@ -1071,19 +1076,19 @@ test('preferMoreCompleteRow is symmetric and breaks equal-coverage ties by metad
   assert.equal(preferMoreCompleteRow(completeNewer, completeFinal), completeNewer);
 });
 
-test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via scanned fallback position', () => {
+test('resolveBakaTurnJumpTarget resolves >64-turn un-landmarked baka turns via scanned fallback position', () => {
   const fallbackPos = {
     position: { kind: 'committed', sequence: 800, index: 0 },
     through: 1200,
     field: 'body',
   };
-  const unlandmarked = resolveBotTurnJumpTarget({
+  const unlandmarked = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/turn-80',
+      entryKey: 'baka/turn-80',
       turnId: 'turn-80',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
     }),
-    loadedEntryKeys: ['bot/turn-100', 'bot/turn-101'],
+    loadedEntryKeys: ['baka/turn-100', 'baka/turn-101'],
     hasLandmark: false,
     turnFallback: fallbackPos,
     defaultThrough: 1500,
@@ -1091,17 +1096,17 @@ test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via sca
   assert.deepEqual(unlandmarked, {
     kind: 'fallback',
     turnId: 'turn-80',
-    entryKey: 'bot/turn-80',
+    entryKey: 'baka/turn-80',
     fallback: fallbackPos,
   });
 
-  const landmarked = resolveBotTurnJumpTarget({
+  const landmarked = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/turn-40',
+      entryKey: 'baka/turn-40',
       turnId: 'turn-40',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
     }),
-    loadedEntryKeys: ['bot/turn-100'],
+    loadedEntryKeys: ['baka/turn-100'],
     hasLandmark: true,
     turnFallback: fallbackPos,
     defaultThrough: 1500,
@@ -1109,31 +1114,31 @@ test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via sca
   assert.deepEqual(landmarked, {
     kind: 'landmark',
     turnId: 'turn-40',
-    entryKey: 'bot/turn-40',
+    entryKey: 'baka/turn-40',
   });
 
-  const loaded = resolveBotTurnJumpTarget({
+  const loaded = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/turn-100',
+      entryKey: 'baka/turn-100',
       turnId: 'turn-100',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
     }),
-    loadedEntryKeys: ['bot/turn-100'],
+    loadedEntryKeys: ['baka/turn-100'],
     hasLandmark: false,
     defaultThrough: 1500,
   });
-  assert.deepEqual(loaded, { kind: 'loaded', entryKey: 'bot/turn-100' });
+  assert.deepEqual(loaded, { kind: 'loaded', entryKey: 'baka/turn-100' });
 
   const thinkingFallback = {
     position: { kind: 'committed', sequence: 810, index: 1 },
     through: 1200,
     field: 'thinking',
   };
-  const thinkingOnly = resolveBotTurnJumpTarget({
+  const thinkingOnly = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/turn-81',
+      entryKey: 'baka/turn-81',
       turnId: 'turn-81',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
       position: thinkingFallback.position,
       positionField: 'thinking',
       through: 1200,
@@ -1146,15 +1151,15 @@ test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via sca
   assert.deepEqual(thinkingOnly, {
     kind: 'fallback',
     turnId: 'turn-81',
-    entryKey: 'bot/turn-81',
+    entryKey: 'baka/turn-81',
     fallback: thinkingFallback,
   });
 
-  const upgradedToBody = resolveBotTurnJumpTarget({
+  const upgradedToBody = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/turn-81',
+      entryKey: 'baka/turn-81',
       turnId: 'turn-81',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
       position: thinkingFallback.position,
       positionField: 'thinking',
       through: 1200,
@@ -1167,7 +1172,7 @@ test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via sca
   assert.deepEqual(upgradedToBody, {
     kind: 'fallback',
     turnId: 'turn-81',
-    entryKey: 'bot/turn-81',
+    entryKey: 'baka/turn-81',
     fallback: fallbackPos,
   });
 });
@@ -1270,16 +1275,16 @@ test('compareAnchors satisfies strict weak ordering across all 24 permutations o
       historyOrder: { path: [2], itemIndex: 0 },
     }),
     makeAnchor({
-      entryKey: 'bot/turn-c',
-      sourceKey: 'bot:c:1:0',
-      sourceKind: 'bot',
+      entryKey: 'baka/turn-c',
+      sourceKey: 'baka:c:1:0',
+      sourceKind: 'baka',
       at: 1000,
       order: 3,
     }),
     makeAnchor({
-      entryKey: 'bot/turn-d',
-      sourceKey: 'bot:d:1:0',
-      sourceKind: 'bot',
+      entryKey: 'baka/turn-d',
+      sourceKey: 'baka:d:1:0',
+      sourceKind: 'baka',
       at: 1000,
       order: 2,
     }),
@@ -1330,7 +1335,7 @@ test('compareAnchors satisfies strict weak ordering across all 24 permutations o
   }
 });
 
-test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStreamingRow prevents regression, and preferBotTurnFallback favors body then higher through', () => {
+test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStreamingRow prevents regression, and preferBakaTurnFallback favors body then higher through', () => {
   const bounds = buildTurnWindowBounds([undefined, 't1', 't1', 't2', 't3']);
   assert.equal(bounds.length, 5);
   assert.equal(bounds.firstDefinedIdx, 1);
@@ -1338,7 +1343,7 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
   assert.deepEqual(bounds.turns.get('t1'), { first: 1, last: 2 });
 
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 't1',
       olderScanComplete: false,
       windowBefore: { offset: 1 },
@@ -1349,7 +1354,7 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
     false,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 't2',
       olderScanComplete: false,
       windowBefore: { offset: 1 },
@@ -1360,7 +1365,7 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
     true,
   );
   assert.equal(
-    isBotTurnReportsReady({
+    isBakaTurnReportsReady({
       turn: 't3',
       olderScanComplete: false,
       windowBefore: null,
@@ -1417,16 +1422,16 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
     through: 700,
     field: 'body',
   };
-  assert.equal(preferBotTurnFallback(thinkingNew, bodyOld), bodyOld);
-  assert.equal(preferBotTurnFallback(bodyOld, thinkingNew), bodyOld);
-  assert.equal(preferBotTurnFallback(bodyOld, bodyNew), bodyNew);
-  assert.equal(preferBotTurnFallback(bodyNew, bodyOld), bodyNew);
+  assert.equal(preferBakaTurnFallback(thinkingNew, bodyOld), bodyOld);
+  assert.equal(preferBakaTurnFallback(bodyOld, thinkingNew), bodyOld);
+  assert.equal(preferBakaTurnFallback(bodyOld, bodyNew), bodyNew);
+  assert.equal(preferBakaTurnFallback(bodyNew, bodyOld), bodyNew);
 
-  const resolved = resolveBotTurnJumpTarget({
+  const resolved = resolveBakaTurnJumpTarget({
     anchor: makeAnchor({
-      entryKey: 'bot/t10',
+      entryKey: 'baka/t10',
       turnId: 't10',
-      sourceKind: 'bot',
+      sourceKind: 'baka',
       position: bodyOld.position,
       positionField: 'body',
       through: bodyOld.through,
@@ -1439,9 +1444,55 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
   assert.deepEqual(resolved, {
     kind: 'fallback',
     turnId: 't10',
-    entryKey: 'bot/t10',
+    entryKey: 'baka/t10',
     fallback: bodyNew,
   });
+});
+
+test('createDocumentTargetsCache enforces total char budget and skips caching oversized entries', () => {
+  let parseCount = 0;
+  const parse = (source) => {
+    parseCount += 1;
+    return {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'link',
+              url: source.slice(4, -1),
+              content: [{ type: 'text', text: 'item' }],
+            },
+          ],
+        },
+      ],
+    };
+  };
+  const cache = createDocumentTargetsCache({ maxEntries: 10, maxChars: 60, maxEntryChars: 35 });
+
+  const a = '[a](file:///111111111111111)';
+  const b = '[b](file:///222222222222222)';
+  const c = '[c](file:///333333333333333)';
+  const huge = '[h](file:///' + 'x'.repeat(50) + ')';
+
+  cache.get(a, parse);
+  cache.get(a, parse);
+  assert.equal(parseCount, 1);
+
+  cache.get(b, parse);
+  cache.get(a, parse);
+  assert.equal(parseCount, 2);
+
+  cache.get(c, parse);
+  assert.equal(parseCount, 3);
+  cache.get(a, parse);
+  assert.equal(parseCount, 3);
+  cache.get(b, parse);
+  assert.equal(parseCount, 4);
+
+  cache.get(huge, parse);
+  cache.get(huge, parse);
+  assert.equal(parseCount, 6);
 });
 
 test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {
@@ -1463,7 +1514,7 @@ test('skipAmbiguousAttachments defers direct attachments while keeping explicit 
     {
       actor: 'assistant',
       anchor: makeAnchor({ at: 100, order: 1 }),
-      resolveTargetSessionId: () => 'bot-1',
+      resolveTargetSessionId: () => 'baka-1',
       skipAmbiguousAttachments: true,
     },
   );
@@ -1471,7 +1522,7 @@ test('skipAmbiguousAttachments defers direct attachments while keeping explicit 
     mentions.map((m) => [m.label, m.targetSessionId]),
     [
       ['Known worker', 'worker-2'],
-      ['Docs', 'bot-1'],
+      ['Docs', 'baka-1'],
     ],
   );
 });
@@ -1551,36 +1602,36 @@ test('SessionAssetIndex.batch coalesces bulk updates and returns false when batc
   assert.equal(index.list()[0].label, 'f18.ts');
 });
 
-test('compareAnchors orders same-turn bot SendUser messages numerically by botSequence and stays transitive', () => {
+test('compareAnchors orders same-turn baka SendUser messages numerically by bakaSequence and stays transitive', () => {
   const seq9 = makeAnchor({
-    entryKey: 'bot/turn-1',
-    sourceKey: 'bot:turn-1:9:0',
-    sourceKind: 'bot',
+    entryKey: 'baka/turn-1',
+    sourceKey: 'baka:turn-1:9:0',
+    sourceKind: 'baka',
     turnId: 'turn-1',
     at: 5000,
     order: 2,
-    botSequence: 9,
-    botIndex: 0,
+    bakaSequence: 9,
+    bakaIndex: 0,
   });
   const seq10 = makeAnchor({
-    entryKey: 'bot/turn-1',
-    sourceKey: 'bot:turn-1:10:0',
-    sourceKind: 'bot',
+    entryKey: 'baka/turn-1',
+    sourceKey: 'baka:turn-1:10:0',
+    sourceKind: 'baka',
     turnId: 'turn-1',
     at: 5000,
     order: 1,
-    botSequence: 10,
-    botIndex: 0,
+    bakaSequence: 10,
+    bakaIndex: 0,
   });
   const seq10Idx1 = makeAnchor({
-    entryKey: 'bot/turn-1',
-    sourceKey: 'bot:turn-1:10:1',
-    sourceKind: 'bot',
+    entryKey: 'baka/turn-1',
+    sourceKey: 'baka:turn-1:10:1',
+    sourceKind: 'baka',
     turnId: 'turn-1',
     at: 5000,
     order: 0,
-    botSequence: 10,
-    botIndex: 1,
+    bakaSequence: 10,
+    bakaIndex: 1,
   });
   assert.ok(compareAnchors(seq9, seq10) < 0);
   assert.ok(compareAnchors(seq10, seq10Idx1) < 0);
@@ -1589,16 +1640,16 @@ test('compareAnchors orders same-turn bot SendUser messages numerically by botSe
   const index = new SessionAssetIndex();
   const m9 = extractDocumentAssetMentions(
     [{ target: 'docs/spec.md', label: 'Spec', kind: 'File' }],
-    { actor: 'assistant', anchor: seq9, resolveTargetSessionId: () => 'bot-1' },
+    { actor: 'assistant', anchor: seq9, resolveTargetSessionId: () => 'baka-1' },
   );
   const m10 = extractDocumentAssetMentions(
     [{ target: 'docs/spec.md', label: 'Spec', kind: 'File' }],
-    { actor: 'assistant', anchor: seq10, resolveTargetSessionId: () => 'bot-1' },
+    { actor: 'assistant', anchor: seq10, resolveTargetSessionId: () => 'baka-1' },
   );
-  index.upsertSource('bot:turn-1:9:0', {}, () => m9);
-  index.upsertSource('bot:turn-1:10:0', {}, () => m10);
-  assert.equal(index.list()[0].firstAnchor.botSequence, 9);
-  assert.equal(index.list()[0].latestAnchor.botSequence, 10);
+  index.upsertSource('baka:turn-1:9:0', {}, () => m9);
+  index.upsertSource('baka:turn-1:10:0', {}, () => m10);
+  assert.equal(index.list()[0].firstAnchor.bakaSequence, 9);
+  assert.equal(index.list()[0].latestAnchor.bakaSequence, 10);
 
   const pool = [
     seq9,
@@ -1686,7 +1737,7 @@ test('compact RowCoverageSummary and WorkerReportSummary preserve completeness a
     field: 'body',
     text: 'Done: attachment:img_1 and maka://runtime/attachments/img_shared',
     metadataThrough: 10,
-    origin: { kind: 'bot_worker', sessionId: 'worker-A' },
+    origin: { kind: 'baka_worker', sessionId: 'worker-A' },
   });
   const workerB = extractWorkerReportSummary({
     key: 'r2',
@@ -1826,16 +1877,16 @@ test('floating jump resolution succeeds when fallback is captured before synchro
     ],
   ]);
   const anchor = makeAnchor({
-    entryKey: 'bot/turn-88',
-    sourceKey: 'bot:turn-88:1:0',
-    sourceKind: 'bot',
+    entryKey: 'baka/turn-88',
+    sourceKey: 'baka:turn-88:1:0',
+    sourceKind: 'baka',
     turnId: 'turn-88',
   });
 
   const capturedFallback = turnFallbackPositions.get('turn-88');
-  const resolvedBeforeClose = resolveBotTurnJumpTarget({
+  const resolvedBeforeClose = resolveBakaTurnJumpTarget({
     anchor,
-    loadedEntryKeys: ['bot/turn-120'],
+    loadedEntryKeys: ['baka/turn-120'],
     hasLandmark: false,
     turnFallback: capturedFallback,
     defaultThrough: 1500,
@@ -1844,9 +1895,9 @@ test('floating jump resolution succeeds when fallback is captured before synchro
   assert.equal(resolvedBeforeClose.kind, 'fallback');
   assert.equal(resolvedBeforeClose.fallback.through, 1200);
 
-  const resolvedAfterClose = resolveBotTurnJumpTarget({
+  const resolvedAfterClose = resolveBakaTurnJumpTarget({
     anchor,
-    loadedEntryKeys: ['bot/turn-120'],
+    loadedEntryKeys: ['baka/turn-120'],
     hasLandmark: false,
     turnFallback: turnFallbackPositions.get('turn-88'),
     defaultThrough: 1500,
@@ -2017,7 +2068,7 @@ test('upsertSource leaves prior index state intact on extractor error and partia
   assert.equal(coverage.has('r-bad'), false);
 });
 
-test('memoized botView isolates background history scan from watchBotOutbox readThrough ticks', async () => {
+test('memoized bakaView isolates background history scan from watchBakaOutbox readThrough ticks', async () => {
   const events = [];
   let resolveNext = null;
   let version = 0;
@@ -2025,7 +2076,7 @@ test('memoized botView isolates background history scan from watchBotOutbox read
   let scanStarts = 0;
   const listeners = new Set();
 
-  const recomputeStableBotView = (nextIdentity) => {
+  const recomputeStableBakaView = (nextIdentity) => {
     if (Object.is(stableView, nextIdentity)) return;
     stableView = nextIdentity;
     for (const listener of listeners) listener(stableView);
@@ -2044,8 +2095,8 @@ test('memoized botView isolates background history scan from watchBotOutbox read
   let core = null;
   const host = {
     async query(_endpoint, method) {
-      assert.equal(method, 'botOutbox');
-      return { sessionId: 'bot-1', isBot: true, through: 1, messages: [] };
+      assert.equal(method, 'bakaOutbox');
+      return { sessionId: 'baka-1', isBaka: true, through: 1, messages: [] };
     },
     async subscribe() {
       return {
@@ -2066,20 +2117,20 @@ test('memoized botView isolates background history scan from watchBotOutbox read
     if (view !== 'unknown') scanStarts += 1;
   });
 
-  core = createBotTranscriptCore(
+  core = createBakaTranscriptCore(
     host,
-    'bot-1',
+    'baka-1',
     () => {
       version += 1;
-      recomputeStableBotView(core.identity());
+      recomputeStableBakaView(core.identity());
     },
     async () => {},
     () => undefined,
   );
 
   await core.whenIdentified;
-  recomputeStableBotView(core.identity());
-  assert.equal(stableView, 'bot');
+  recomputeStableBakaView(core.identity());
+  assert.equal(stableView, 'baka');
   assert.equal(scanStarts, 1);
 
   const versionBeforeTicks = version;
@@ -2088,10 +2139,10 @@ test('memoized botView isolates background history scan from watchBotOutbox read
     await new Promise((resolve) => setImmediate(resolve));
   }
   assert.ok(version > versionBeforeTicks);
-  assert.equal(core.identity(), 'bot');
+  assert.equal(core.identity(), 'baka');
   assert.equal(scanStarts, 1);
 
-  recomputeStableBotView('ordinary');
+  recomputeStableBakaView('ordinary');
   assert.equal(scanStarts, 2);
 
   core.close();
@@ -2265,10 +2316,10 @@ test('createScanPublishScheduler coalesces 1000x8 paginated scans, flushes on co
   assert.equal(cancelledIndex.hasPendingPublish(), false);
 });
 
-test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves deferred scan queue', async () => {
+test('stableBakaTurns ignores readThrough ticks and no-op regular batch preserves deferred scan queue', async () => {
   const events = [];
   let resolveNext = null;
-  let botSyncRuns = 0;
+  let bakaSyncRuns = 0;
   let stableTurns = null;
   const pushWatchEvent = (event) => {
     if (resolveNext) {
@@ -2282,7 +2333,7 @@ test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves
   let core = null;
   const host = {
     async query() {
-      return { sessionId: 'bot-1', isBot: true, through: 1, messages: [] };
+      return { sessionId: 'baka-1', isBaka: true, through: 1, messages: [] };
     },
     async subscribe() {
       return {
@@ -2302,18 +2353,18 @@ test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves
     const next = core.turns();
     if (Object.is(stableTurns, next)) return;
     stableTurns = next;
-    botSyncRuns += 1;
+    bakaSyncRuns += 1;
   };
-  core = createBotTranscriptCore(
+  core = createBakaTranscriptCore(
     host,
-    'bot-1',
+    'baka-1',
     () => recomputeTurns(),
     async () => {},
     () => undefined,
   );
   await core.whenIdentified;
   recomputeTurns();
-  assert.equal(botSyncRuns, 1);
+  assert.equal(bakaSyncRuns, 1);
 
   const index = new SessionAssetIndex();
   const scanMention = extractDocumentAssetMentions(
@@ -2321,7 +2372,7 @@ test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves
     {
       actor: 'assistant',
       anchor: makeAnchor({ entryKey: 'r1', sourceKey: 'row:1', at: 10, order: 1 }),
-      resolveTargetSessionId: () => 'bot-1',
+      resolveTargetSessionId: () => 'baka-1',
     },
   );
   index.batch(
@@ -2337,12 +2388,12 @@ test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves
     pushWatchEvent({ kind: 'advanced', readThrough: through });
     await new Promise((resolve) => setImmediate(resolve));
   }
-  assert.equal(botSyncRuns, 1);
+  assert.equal(bakaSyncRuns, 1);
 
   const emptyRef = { empty: true };
   const noopChanged = index.batch(() => {
     index.upsertSource('row:empty', emptyRef, () => []);
-    index.pruneSources(new Set(), 'bot:');
+    index.pruneSources(new Set(), 'baka:');
   });
   assert.equal(noopChanged, false);
   assert.equal(index.hasPendingPublish(), true);
@@ -2353,7 +2404,7 @@ test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves
     {
       actor: 'assistant',
       anchor: makeAnchor({ entryKey: 'r2', sourceKey: 'row:2', at: 20, order: 2 }),
-      resolveTargetSessionId: () => 'bot-1',
+      resolveTargetSessionId: () => 'baka-1',
     },
   );
   const liveChanged = index.batch(() => {
@@ -2427,23 +2478,23 @@ test('createScanPublishScheduler bounds slow-RPC 1000x8 scan publishes to O(log 
 
 test('upsertSource with new ref producing identical mentions skips rebuild and does not flush deferred scan queue', () => {
   const index = new SessionAssetIndex();
-  const makeBotMention = (label = 'Spec') =>
+  const makeBakaMention = (label = 'Spec') =>
     extractDocumentAssetMentions([{ target: 'docs/spec.md', label, kind: 'File' }], {
       actor: 'assistant',
       anchor: makeAnchor({
-        entryKey: 'bot/t1',
-        sourceKey: 'bot:t1:1:0',
-        sourceKind: 'bot',
+        entryKey: 'baka/t1',
+        sourceKey: 'baka:t1:1:0',
+        sourceKind: 'baka',
         turnId: 't1',
         at: 1000,
         order: 1,
-        botSequence: 1,
-        botIndex: 0,
+        bakaSequence: 1,
+        bakaIndex: 0,
       }),
-      resolveTargetSessionId: () => 'bot-1',
+      resolveTargetSessionId: () => 'baka-1',
     });
 
-  index.upsertSource('bot:t1:1:0', { rev: 1 }, () => makeBotMention('Spec'));
+  index.upsertSource('baka:t1:1:0', { rev: 1 }, () => makeBakaMention('Spec'));
   const publishedBefore = index.list();
   const assetBefore = publishedBefore[0];
   assert.equal(publishedBefore.length, 1);
@@ -2461,7 +2512,7 @@ test('upsertSource with new ref producing identical mentions skips rebuild and d
               at: 500,
               order: 2,
             }),
-            resolveTargetSessionId: () => 'bot-1',
+            resolveTargetSessionId: () => 'baka-1',
           },
         ),
       );
@@ -2473,7 +2524,7 @@ test('upsertSource with new ref producing identical mentions skips rebuild and d
 
   const newRef = { rev: 2 };
   const unchangedBatch = index.batch(() => {
-    const changed = index.upsertSource('bot:t1:1:0', newRef, () => makeBotMention('Spec'));
+    const changed = index.upsertSource('baka:t1:1:0', newRef, () => makeBakaMention('Spec'));
     assert.equal(changed, false);
   });
   assert.equal(unchangedBatch, false);
@@ -2483,16 +2534,16 @@ test('upsertSource with new ref producing identical mentions skips rebuild and d
   assert.equal(index.size(), 1);
 
   let extractCalls = 0;
-  const cachedHit = index.upsertSource('bot:t1:1:0', newRef, () => {
+  const cachedHit = index.upsertSource('baka:t1:1:0', newRef, () => {
     extractCalls += 1;
-    return makeBotMention('Spec');
+    return makeBakaMention('Spec');
   });
   assert.equal(cachedHit, false);
   assert.equal(extractCalls, 0);
   assert.equal(index.hasPendingPublish(), true);
 
   const realChangeBatch = index.batch(() => {
-    index.upsertSource('bot:t1:1:0', { rev: 3 }, () => makeBotMention('Updated Spec'));
+    index.upsertSource('baka:t1:1:0', { rev: 3 }, () => makeBakaMention('Updated Spec'));
   });
   assert.equal(realChangeBatch, true);
   assert.equal(index.hasPendingPublish(), false);
@@ -2601,4 +2652,42 @@ test('extractFoldedWorkerReportSummaries preserves multi-worker attachment attri
     'worker-a',
   );
   assert.equal(reportedImageSessionFromSummaries(summaries, 'attachment:img_shared'), undefined);
+});
+
+test('createDocumentTargetsCache skips plain prose and reuses parsed targets across lookups', () => {
+  const cache = createDocumentTargetsCache(2);
+  let parseCount = 0;
+  const parse = (source) => {
+    parseCount += 1;
+    return {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'link', url: source.includes('a.ts') ? './a.ts' : './b.ts', content: [] },
+          ],
+        },
+      ],
+    };
+  };
+
+  assert.equal(mayContainMarkdownTarget('Plain response without links or images.'), false);
+  assert.deepEqual(cache.get('Plain response without links or images.', parse), []);
+  assert.equal(parseCount, 0);
+
+  const first = cache.get('Inspect [a](./a.ts)', parse);
+  const second = cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 1);
+  assert.equal(second, first);
+  assert.equal(first[0].target, './a.ts');
+
+  cache.get('Inspect [b](./b.ts)', parse);
+  cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 2);
+
+  // Evicts least recently used ('./b.ts'), keeping './a.ts' hot.
+  cache.get('Inspect [c](./c.ts)', parse);
+  assert.equal(parseCount, 3);
+  cache.get('Inspect [a](./a.ts)', parse);
+  assert.equal(parseCount, 3);
 });

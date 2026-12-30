@@ -223,14 +223,7 @@ impl Producer {
         };
         if matches!(rule, Rule::Admission | Rule::QueueSources) {
             match Box::pin(self.canonical_input_source(
-                batch,
-                row,
-                sequence,
-                item_index,
-                &rule,
-                &spec.input,
-                &reader,
-                metadata,
+                batch, row, sequence, item_index, &rule, spec, &reader, metadata,
             ))
             .await?
             {
@@ -369,7 +362,7 @@ impl Producer {
         sequence: u64,
         item_index: u64,
         rule: &Rule<'_>,
-        spec_input: &ContentRef,
+        spec: &RunSpec,
         reader: &ToolResultReader,
         mut metadata: Metadata,
     ) -> Result<Option<Metadata>, StoreError> {
@@ -377,54 +370,43 @@ impl Producer {
             .snapshot
             .sources(sequence, item_index.checked_sub(1), 1)
             .await?;
-        if let Some(source) = page.sources.into_iter().find(|s| s.position == item_index) {
-            let json = reader.source(&source.source).await.map_err(io_error)?;
-            let origin = json::field(&json, &["origin"], self.budget.clone())
-                .await
-                .map_err(io_error)?;
-            metadata.role = AuthorRole::Canonical(Role::User);
-            metadata.origin = match origin {
-                Some(v) if v.kind != JsonKind::Null => Some(small(v, &self.budget).await?),
-                _ => None,
-            };
-            let mut doc = Document::new(batch, row, metadata).await?;
-            input(
-                &mut doc,
-                required(&json, &["content"], &self.budget).await?.source,
-                &self.budget,
-            )
-            .await?;
-            doc.finish().await?;
-            return Ok(None);
-        }
-        let input_source = match rule {
-            Rule::Admission => {
-                let original = reader.source(spec_input).await.map_err(io_error)?;
+        let input_source = match page.sources.into_iter().find(|s| s.position == item_index) {
+            Some(source) => Some(reader.source(&source.source).await.map_err(io_error)?),
+            None if matches!(rule, Rule::Admission) => {
+                let original = reader.source(&spec.input).await.map_err(io_error)?;
                 let kind = required(&original, &["kind"], &self.budget).await?;
-                if eq(&kind, "message", &self.budget).await? {
-                    match json::field(&original, &["source_messages"], self.budget.clone())
-                        .await
-                        .map_err(io_error)?
-                    {
-                        Some(sources) => {
-                            array_item(sources.source, item_index, &self.budget).await?
-                        }
-                        None => None,
-                    }
+                let message = eq(&kind, "message", &self.budget).await?;
+                let inline = if message
+                    && let Some(sources) =
+                        json::field(&original, &["source_messages"], self.budget.clone())
+                            .await
+                            .map_err(io_error)?
+                {
+                    array_item(sources.source, item_index, &self.budget).await?
                 } else {
                     None
+                };
+                if let Some(source) = inline {
+                    Some(source.source)
+                } else if item_index == 0 && (message || eq(&kind, "code", &self.budget).await?) {
+                    None
+                } else {
+                    let delta = spec
+                        .work_facts_delta
+                        .as_ref()
+                        .ok_or_else(|| invalid("snapshot admission input missing"))?;
+                    Some(reader.source(delta).await.map_err(io_error)?)
                 }
             }
-            Rule::QueueSources => {
+            None => {
                 return Err(invalid(
                     "snapshot queue source position has no consumed input",
                 ));
             }
-            _ => unreachable!("input classifier already matched"),
         };
         if let Some(source) = input_source {
             metadata.role = AuthorRole::Canonical(Role::User);
-            metadata.origin = match json::field(&source.source, &["origin"], self.budget.clone())
+            metadata.origin = match json::field(&source, &["origin"], self.budget.clone())
                 .await
                 .map_err(io_error)?
                 .filter(|v| v.kind != JsonKind::Null)
@@ -435,9 +417,7 @@ impl Producer {
             let mut doc = Document::new(batch, row, metadata).await?;
             input(
                 &mut doc,
-                required(&source.source, &["content"], &self.budget)
-                    .await?
-                    .source,
+                required(&source, &["content"], &self.budget).await?.source,
                 &self.budget,
             )
             .await?;

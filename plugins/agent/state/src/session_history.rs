@@ -54,8 +54,8 @@ pub(crate) use sql::{
     RUNS_REPLAY_COVERED_REV_SQL,
 };
 pub(crate) use sql::{
-    HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
-    read_prefix_digest,
+    HistoryBatchCursor, chain as chain_prefix_digest, encode_prefix_digest, index_new_fact,
+    index_queue, index_retained_known, read_prefix_digest, seed as seed_prefix_digest,
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
@@ -69,6 +69,20 @@ pub use metrics::{
 };
 
 pub const CONTENT_READ_BATCH_SIZE: usize = 64;
+
+pub fn admission_input_count(input: &maka_agent_facts::input::RunInput) -> u64 {
+    use maka_agent_facts::input::RunInput;
+    match input {
+        RunInput::Message {
+            source_messages, ..
+        } => source_messages.len().max(1) as u64,
+        RunInput::Code { .. } => 1,
+        RunInput::Continuation { .. }
+        | RunInput::CheckpointHandoff { .. }
+        | RunInput::ContextCompact { .. }
+        | RunInput::HistorySource { .. } => 0,
+    }
+}
 
 fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>, StoreError> {
     let Fact::ModelClosed {
@@ -275,11 +289,19 @@ pub(crate) fn rebuild_history_owner(
 pub struct LiveObservation {
     pub cut: HistoryCut,
     pub latest: Option<LiveRunObservation>,
+    pub remembered_backend: Option<RememberedBackendSource>,
+}
+pub struct RememberedBackendSource {
+    pub run: RunId,
+    pub backend: BackendSpec,
+    pub descriptor: Option<Vec<u8>>,
 }
 pub struct LiveRunObservation {
     pub source: RunSource,
-    pub model_terminal: Option<Terminal>,
+    pub view: std::sync::Arc<crate::fold::RunView>,
     pub pending_interactions: u64,
+    pub compacting: Option<(String, UnixMillis)>,
+    pub tool_seeds: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -594,12 +616,6 @@ impl SessionHistory {
         cut: &HistoryCut,
         id: &str,
     ) -> Result<Option<maka_agent_facts::history::RowPosition>, StoreError> {
-        crate::recall::ensure_session_caught_up(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-        )
-        .await?;
         self.query_hot(ToolPosition(self.clone(), cut.clone(), id.into()))
             .await
     }
@@ -610,12 +626,6 @@ impl SessionHistory {
         after: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
-        crate::recall::ensure_session_caught_up(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-        )
-        .await?;
         self.query_hot(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
             .await
     }
@@ -769,6 +779,10 @@ impl SessionHistory {
             boundary.clone(),
         ))
         .await
+    }
+    pub async fn latest_compaction_id(&self) -> Result<Option<FactId>, StoreError> {
+        self.query_hot(ReadLatestCompaction(self.namespace.clone()))
+            .await
     }
     pub async fn project_base_plan(&self, cut: &HistoryCut) -> Result<ProjectBasePlan, StoreError> {
         self.query_hot(ReadProjectBasePlan(self.namespace.clone(), cut.clone()))
@@ -962,6 +976,20 @@ pub(crate) fn pending_interaction_count(
         |row| sql::read_u64(row, 0),
     )?)
 }
+#[cfg(test)]
+static LIVE_OBSERVATION_REPLAYS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub fn live_observation_replay_count() -> usize {
+    LIVE_OBSERVATION_REPLAYS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub fn reset_live_observation_replay_count() {
+    LIVE_OBSERVATION_REPLAYS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 struct ReadLiveObservation(SessionHistory);
 impl Query for ReadLiveObservation {
     type Output = LiveObservation;
@@ -969,29 +997,150 @@ impl Query for ReadLiveObservation {
         let cut = sql::capture(c, &self.0.namespace, None)?;
         let latest = sql::latest(c, &self.0.namespace, &cut)?
             .map(|source| -> Result<_, StoreError> {
-                let model_terminal = if matches!(source.spec.backend, BackendSpec::Model { .. }) {
-                    c.prepare_cached("SELECT terminal FROM agent_runs WHERE run=?")?
-                        .query_row([source.run.to_string()], |row| {
-                            row.get::<_, Option<String>>(0)
-                        })?
-                        .map(|raw| serde_json::from_str(&raw))
-                        .transpose()?
+                let run_str = source.run.to_string();
+                let target_revision =
+                    sql::run_fact_through(c, &run_str, cut.through_sequence)?.map(|(_, rev)| rev);
+                let view = if let Some(target_revision) = target_revision
+                    && let Some(projected) = crate::sql::load_live_observation_view(
+                        c,
+                        source.run,
+                        source.spec.clone(),
+                        source.spec_ref.clone(),
+                        target_revision,
+                    )? {
+                    std::sync::Arc::new(projected)
                 } else {
-                    None
+                    #[cfg(test)]
+                    LIVE_OBSERVATION_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if matches!(source.spec.backend, BackendSpec::Executor { .. }) {
+                        sql::executor_view_at(
+                            c,
+                            self.0.data.store_instance_id(),
+                            &self.0.namespace,
+                            &cut,
+                            source.run,
+                            None,
+                        )?
+                        .0
+                    } else {
+                        std::sync::Arc::new(sql::view_at(
+                            c,
+                            &self.0.namespace,
+                            &cut,
+                            source.run,
+                            |_, _| {},
+                        )?)
+                    }
                 };
-                let pending_interactions = if model_terminal.is_some() {
-                    0
+                let (pending_interactions, compacting, tool_seeds) = if view.terminal.is_some() {
+                    (0, None, Vec::new())
                 } else {
-                    pending_interaction_count(c, source.run, &self.0.namespace.session)?
+                    let pending_interactions =
+                        pending_interaction_count(c, source.run, &self.0.namespace.session)?;
+                    let compacting = if matches!(view.spec.trigger, Trigger::ContextCompact) {
+                        Some((source.admission.id.to_string(), source.admission.at))
+                    } else if !view.stopped
+                        && let Some((attempt, summary)) = view.proactive_summary_attempt()
+                        && summary.closed.is_none()
+                        && summary.interrupted.is_none()
+                        && view.waits.values().any(|wait| {
+                            wait.satisfied.is_none()
+                                && wait.cancelled.is_none()
+                                && matches!(
+                                    wait.reason,
+                                    maka_agent_facts::durable::WaitReason::Model { attempt: id }
+                                        if id == attempt
+                                )
+                        })
+                    {
+                        let (_, prepared_at) = sql::request_preparation(
+                            c,
+                            &self.0.namespace,
+                            &cut,
+                            view.run,
+                            summary.step,
+                        )?;
+                        Some((summary.step.to_string(), prepared_at))
+                    } else if !view.stopped
+                        && let Some(step) = view.current_step
+                        && !view
+                            .current_attempt
+                            .and_then(|id| view.attempts.get(&id))
+                            .is_some_and(|attempt| {
+                                attempt.step == step
+                                    && (attempt.closed.is_some() || attempt.interrupted.is_some())
+                            })
+                    {
+                        let (request, prepared_at) =
+                            sql::request_preparation(c, &self.0.namespace, &cut, view.run, step)?;
+                        (request.accounting.purpose
+                            == maka_agent_facts::context::ModelPurpose::Summary)
+                            .then(|| (step.to_string(), prepared_at))
+                    } else {
+                        None
+                    };
+                    let tool_seeds = if matches!(view.spec.backend, BackendSpec::Historical {}) {
+                        Vec::new()
+                    } else {
+                        let mut active_tools: Vec<String> = view
+                            .tools
+                            .values()
+                            .filter(|tool| tool.accepted.is_none())
+                            .map(|tool| {
+                                maka_agent_facts::tool_call::tool_use_id(
+                                    view.run,
+                                    &format!("{}:{}", tool.key.attempt, tool.key.call),
+                                )
+                            })
+                            .collect();
+                        if let Some(task) =
+                            view.external.as_ref().filter(|task| task.closed.is_none())
+                        {
+                            active_tools.extend(task.active_tools.iter().map(|id| {
+                                maka_agent_facts::tool_call::tool_use_id(
+                                    view.run,
+                                    &format!("{}:{id}", task.task),
+                                )
+                            }));
+                        }
+                        sql::tool_positions_batch(c, &self.0.namespace, &cut, &active_tools)?
+                    };
+                    (pending_interactions, compacting, tool_seeds)
                 };
                 Ok(LiveRunObservation {
                     source,
-                    model_terminal,
+                    view,
                     pending_interactions,
+                    compacting,
+                    tool_seeds,
                 })
             })
             .transpose()?;
-        Ok(LiveObservation { cut, latest })
+        let remembered_backend = crate::store::latest_message_backend(
+            c,
+            &self.0.namespace.owner,
+            &self.0.namespace.session,
+        )?
+        .map(|(run, backend)| -> Result<_, StoreError> {
+            let descriptor = match &backend {
+                BackendSpec::Model { descriptor, .. }
+                | BackendSpec::Executor { descriptor, .. } => {
+                    Some(crate::sql::owned_content(c, run, descriptor)?)
+                }
+                BackendSpec::Historical {} => None,
+            };
+            Ok(RememberedBackendSource {
+                run,
+                backend,
+                descriptor,
+            })
+        })
+        .transpose()?;
+        Ok(LiveObservation {
+            cut,
+            latest,
+            remembered_backend,
+        })
     }
 }
 struct Page(SessionHistory, HistoryCut, u64, u32);
@@ -1079,6 +1228,13 @@ impl Query for VerifySingleRunTail {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::verify_single_run_tail(c, &self.0, &self.1, self.2, self.3, &self.4)
+    }
+}
+struct ReadLatestCompaction(HistoryNamespace);
+impl Query for ReadLatestCompaction {
+    type Output = Option<FactId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_compaction_id(c, &self.0)
     }
 }
 struct ReadProjectBasePlan(HistoryNamespace, HistoryCut);

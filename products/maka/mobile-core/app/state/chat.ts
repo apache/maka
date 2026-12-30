@@ -26,15 +26,18 @@ import {
   historyAddressKey,
   sameHistoryField,
   chunkEnd,
+  isCompleteHistoryRow,
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
+import { consumeSentQuotes, mergePendingQuotes, saveQuoteComment } from './draftQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { copySteerIfCurrent, indexSteers } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -59,7 +62,6 @@ import {
   type AgentHistoryPage,
   type AgentInteractionRecord,
   type AgentInteractionResult,
-  type AgentModelChoice,
   type AgentMetadataResult,
   type AgentQueueAction,
   type AgentQueueEntry,
@@ -80,13 +82,21 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { currentObservation, templateDelivery, type TemplateSource } from './chatObservation';
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
-import { dismissInboxRequest, refreshHostInbox } from './inbox';
+import {
+  dismissInboxRequest,
+  inboxRequestKey,
+  isInboxItemBusy,
+  refreshHostInbox,
+  withInboxResponse,
+} from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
-  isHostBotSession,
+  isHostBakaSession,
+  rememberHostBakaSession,
   listHostModels,
   manageRoom,
   readRoom,
@@ -101,6 +111,7 @@ import {
   refreshRoomWindow,
   roomAddress,
   roomReply,
+  roomStoppingDeliveries,
   type RoomReply,
 } from './roomDraft';
 import {
@@ -147,16 +158,18 @@ import {
   type ReadyAttachment,
 } from './attachments';
 
-import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import { isActiveBakaOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { compareHistoryRows, conversationKey, historyAddressKey };
+export { compareHistoryRows, conversationKey, historyAddressKey, isCompleteHistoryRow };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
     backend.kind === 'model'
       ? [
           'model',
+          backend.hostRootId ?? null,
           backend.connectionId,
           backend.modelId,
           backend.serviceTier ?? null,
@@ -164,22 +177,13 @@ export const backendKey = (backend: AgentBackendPreference) =>
         ]
       : [
           'executor',
+          backend.selection.hostRootId ?? null,
           backend.selection.executor,
           backend.selection.settings?.runtime ?? null,
           backend.selection.settings?.model ?? null,
           backend.selection.settings?.thinkingLevel ?? null,
         ],
   );
-
-export const displayModelKey = (backend: AgentBackendPreference) =>
-  backend.kind === 'model'
-    ? JSON.stringify(['model', backend.connectionId, backend.modelId])
-    : JSON.stringify([
-        'executor',
-        backend.selection.executor,
-        backend.selection.settings.runtime ?? null,
-        backend.selection.settings.model ?? null,
-      ]);
 
 export interface HistoryRow {
   key: string;
@@ -230,19 +234,14 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
   return merged;
 }
 
-export function historyQuote(row: HistoryRow, text: string): QuoteRef {
+export function historyQuote(row: HistoryRow, text: string, assistant: string): QuoteRef {
   const { messageId, turnId, role } = row.first;
   return {
     text: trimHostWhitespace(text),
-    label: role === 'user' ? tr('You') : 'Maka',
+    label: role === 'user' ? tr('You') : assistant,
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
-}
-
-export function isCompleteHistoryRow(row: HistoryRow): boolean {
-  const { last } = row;
-  return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -466,6 +465,28 @@ export function appendDraftQuotes(
   return true;
 }
 
+export function appendCommentedQuote(
+  rootId: string,
+  sessionId: string,
+  quote: Omit<DraftQuote, 'id'>,
+  note: string,
+): boolean {
+  const prepared = prepareQuote(quote.reference);
+  if (!prepared) return false;
+  const next = saveQuoteComment(
+    getDraft(rootId, sessionId).quotes,
+    draftQuote(quote.sourceKey, prepared, quote.anchor),
+    note,
+    quoteLimit,
+  );
+  if (!next) {
+    showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+    return false;
+  }
+  updateDraft(rootId, sessionId, (draft) => ({ ...draft, quotes: next }));
+  return true;
+}
+
 export function removeDraftQuote(rootId: string, sessionId: string, id: number) {
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
@@ -642,13 +663,12 @@ function hasContent(draft: DraftContent) {
 }
 
 function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent) {
-  const sentQuoteIds = new Set(snapshot.quotes.map((quote) => quote.id));
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
     reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
-    quotes: draft.quotes.filter((quote) => !sentQuoteIds.has(quote.id)),
+    quotes: consumeSentQuotes(draft.quotes, snapshot.quotes),
     links: draft.links.filter((link) => !snapshot.links.includes(link)),
   }));
 }
@@ -709,19 +729,21 @@ function deliverDraft(
 
 function sendRejection(
   result: Extract<AgentSendResult, { kind: 'rejected' }>,
-  isBot: () => boolean,
+  isBaka: () => boolean,
 ) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot()
+        isBaka()
           ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
     case 'model_unavailable':
       return tr('The selected model is unavailable. Try again or choose another model.');
+    case 'mcp_trust_required':
+      return tr('Approve workspace connections, then retry this message.');
     case 'original_operation_unsettled':
       return tr(
         'Message was not sent because the previous run is unsettled. Your message is kept.',
@@ -802,7 +824,7 @@ type SendAttempt = {
   address?: ReturnType<typeof roomAddress>;
 };
 
-type ComposerSend = ComposerSubmission &
+export type ComposerSend = ComposerSubmission &
   (
     | { state: 'sending'; attempt: SendAttempt; messageId?: string }
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
@@ -833,12 +855,12 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot: () => boolean,
+  isBaka: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
   if (result.kind === 'rejected')
-    return { ...send, state: 'failed', detail: sendRejection(result, isBot) };
+    return { ...send, state: 'failed', detail: sendRejection(result, isBaka) };
   const { messageId } = result;
   return result.kind === 'queued'
     ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
@@ -860,20 +882,11 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      () => isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBakaSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
 });
-
-export function sendPreview(draft: DraftContent) {
-  return (
-    trimHostWhitespace(draft.input.text) ||
-    draft.quotes[0]?.reference.text ||
-    draft.links[0]?.title ||
-    ''
-  );
-}
 
 export function createConversationController(
   rootId: string,
@@ -883,12 +896,10 @@ export function createConversationController(
 ) {
   const sessionId = initialSession.id;
   const observed = signal<{ generation: number; value: AgentObservation } | null>(null);
-  const observation = () => {
-    const snapshot = observed();
-    return snapshot && snapshot.generation === activeHostInfo(rootId)?.generation
-      ? snapshot.value
-      : null;
-  };
+  const watchObserveTip = signal<{ generation: number; through: number }>();
+  const observation = () => currentObservation(observed(), activeHostInfo(rootId)?.generation);
+  const settledObservation = () =>
+    currentObservation(observed(), activeHostInfo(rootId)?.generation, watchObserveTip());
   const selectedBackend = () => {
     const current = observation();
     return current?.session.backend ?? current?.rememberedBackend ?? null;
@@ -912,6 +923,7 @@ export function createConversationController(
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
   };
   const error = signal<string | null>(null);
+  const pageEpoch = signal(0);
   const queueSnapshot = signal<QueueSnapshot | null>(null);
   const queue = () => {
     const snapshot = queueSnapshot();
@@ -921,6 +933,11 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
+  const queuedSteers = computed(() =>
+    indexSteers(queue(), activeHostInfo(rootId)?.generation, rootId, sessionId, pageEpoch()),
+  );
+  const editableMessage = (id: string) =>
+    queuedSteers().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
@@ -1070,8 +1087,13 @@ export function createConversationController(
     responding: null,
   });
   const pendingInteractions = computed(() => interactions().rows);
-  const models = signal<AgentModelChoice[]>([]);
-  const responding = () => interactions().responding;
+  const models = signal<ModelChoice[]>([]);
+  const responding = () =>
+    interactions().responding ??
+    interactions().rows.find((record) =>
+      isInboxItemBusy(inboxRequestKey(rootId, sessionId, record.requestId)),
+    ) ??
+    null;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {
     const state = interactionSync();
@@ -1093,10 +1115,9 @@ export function createConversationController(
     }
   };
   const historyFence = signal<HistoryFence>();
-  let pageEpoch = 0;
   effect(() => {
     if (active()) return;
-    pageEpoch++;
+    pageEpoch.update((epoch) => epoch + 1);
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let stopSubscription: ReturnType<typeof watchConversation> | undefined;
@@ -1195,11 +1216,11 @@ export function createConversationController(
     fence: HistoryFence,
     wanted: () => boolean,
   ) => {
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       activeHostInfo(rootId)?.generation === fence.generation &&
       wanted();
     let position: HistoryPosition = { kind: 'row', position: anchor.position, field: anchor.field };
@@ -1291,6 +1312,56 @@ export function createConversationController(
     }
   };
 
+  const applyStoppedRoomMessage = (stopped: AgentRoomMessage) => {
+    if (!roomWindow()) {
+      roomMessages.update(
+        (messages) =>
+          messages?.map((message) => (message.id === stopped.id ? stopped : message)) ?? null,
+      );
+    } else {
+      const window = roomWindow();
+      if (window?.page.items.some((item) => item.id === stopped.id))
+        roomWindow.set({
+          ...window,
+          page: {
+            ...window.page,
+            items: window.page.items.map((item) => (item.id === stopped.id ? stopped : item)),
+          },
+        });
+    }
+  };
+
+  const refreshOffTailStoppingMessages = async (generation: number, tailFirstSequence: number) => {
+    const offTailIds = (roomMessages() ?? [])
+      .filter(
+        (item) =>
+          item.sequence < tailFirstSequence &&
+          roomStoppingDeliveries(item.deliveryStates).length > 0,
+      )
+      .map((item) => item.id);
+    if (!offTailIds.length) return;
+    const fetched = await Promise.all(
+      offTailIds.map(async (id) => {
+        try {
+          const page = await around(id);
+          return page.items.find((item) => item.id === id) ?? null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (!isCurrent(generation)) return;
+    const updates = new Map(
+      fetched
+        .filter((item): item is AgentRoomMessage => item !== null)
+        .map((item) => [item.id, item]),
+    );
+    if (!updates.size) return;
+    roomMessages.update(
+      (messages) => messages?.map((message) => updates.get(message.id) ?? message) ?? null,
+    );
+  };
+
   const changeRoom = async (action: RoomAction) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (generation === undefined || roomBusy() || disposed) return false;
@@ -1299,6 +1370,7 @@ export function createConversationController(
     try {
       const result = await manageRoom(rootId, generation, sessionId, action);
       if (!isCurrent(generation)) return false;
+      if (result.kind === 'message_stopped') applyStoppedRoomMessage(result.message);
       await loadHistory();
       if (result.kind === 'reaction_updated' && isCurrent(generation) && !roomWindow()) {
         const target = roomMessages()?.find((message) => message.id === result.messageId);
@@ -1316,7 +1388,7 @@ export function createConversationController(
             );
         }
       }
-      return true;
+      return result;
     } catch (cause) {
       if (isCurrent(generation)) {
         const message = cause instanceof Error ? cause.message : String(cause);
@@ -1375,6 +1447,8 @@ export function createConversationController(
           lastThrough = Math.max(lastThrough ?? 0, through);
           if (before != null) retireDelivered(confirmedPosts);
         });
+        if (generation !== undefined && page.page.items.length > 0 && !roomWindow())
+          await refreshOffTailStoppingMessages(generation, page.page.items[0].sequence);
       } else {
         const existing = chunks() ?? [];
         let { chunks: tail, before, through } = page;
@@ -1386,8 +1460,8 @@ export function createConversationController(
           // earlier rows survived projection. Re-read that boundary at its
           // new fence; only splice untouched history beyond the Run.
           const boundaryRun = projectionKey(tail[0]);
-          const epoch = pageEpoch;
-          const reading = () => current() && active() && epoch === pageEpoch;
+          const epoch = pageEpoch();
+          const reading = () => current() && active() && epoch === pageEpoch();
           preserve = false;
           if (generation !== undefined && before != null && reading()) {
             const flight = { kind: 'loading', generation } as const;
@@ -1474,10 +1548,12 @@ export function createConversationController(
     return historyFlight;
   };
 
+  let modelRead = 0;
   const loadModels = async () => {
     const connection = activeHostInfo(rootId);
     if (!connection || isRoom()) return;
-    const current = () => !disposed && connection.generation === activeHostInfo(rootId)?.generation;
+    const read = ++modelRead;
+    const current = () => read === modelRead && isCurrent(connection.generation);
     const metadata = connection.endpoints.includes('settings')
       ? loadModelCatalog(settingsRpc(rootId))
       : null;
@@ -1664,9 +1740,7 @@ export function createConversationController(
       queueSnapshot.set({ generation, value });
       // A watched steer is authoritative even if Confirm's reply never arrives.
       // Retain its local draft until delivery or cancellation is known.
-      const steering = new Set(
-        value.entries.filter((entry) => entry.kind === 'steering').map((entry) => entry.messageId),
-      );
+      const steering = queuedSteers();
       if (steering.size)
         updateSends((sends) =>
           sends.map((send) => {
@@ -1877,20 +1951,20 @@ export function createConversationController(
     }
   });
 
-  // A Bot is also an agent. The host-wide outbox may still be cold and only
-  // names the current Bot; a session-scoped head also identifies former Bots.
-  const nonBotGeneration = signal<number>();
-  const botGeneration = signal<number>();
-  const nonBotSession = () => {
+  // A Baka is also an agent. The host-wide outbox may still be cold and only
+  // names the current Baka; a session-scoped head also identifies former Bakas.
+  const nonBakaGeneration = signal<number>();
+  const bakaGeneration = signal<number>();
+  const nonBakaSession = () => {
     const snapshot = observed();
-    if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
+    if (snapshot && snapshot.generation === nonBakaGeneration() && isCurrent(snapshot.generation))
       return snapshot.value.session;
   };
-  const isBot = () => {
-    const generation = botGeneration();
+  const isBaka = () => {
+    const generation = bakaGeneration();
     return generation !== undefined && isCurrent(generation);
   };
-  const checkBotIdentity = async () => {
+  const checkBakaIdentity = async () => {
     const generation = activeHostInfo(rootId)?.generation;
     if (
       generation === undefined ||
@@ -1900,19 +1974,20 @@ export function createConversationController(
     )
       return;
     try {
-      const head = await hostQuery<AgentOutput<'botOutbox'>>(
+      const head = await hostQuery<AgentOutput<'bakaOutbox'>>(
         'agent',
-        'botOutbox',
+        'bakaOutbox',
         { sessionId, limit: 0 },
         rootId,
         generation,
       );
       if (!isCurrent(generation)) return;
-      if (isActiveBotOutboxHead(head, sessionId)) botGeneration.set(generation);
-      else if (botGeneration() === generation) botGeneration.set(undefined);
-      if (head.isBot === false) nonBotGeneration.set(generation);
+      if (head.isBaka === true) rememberHostBakaSession(rootId, sessionId);
+      if (isActiveBakaOutboxHead(head, sessionId)) bakaGeneration.set(generation);
+      else if (bakaGeneration() === generation) bakaGeneration.set(undefined);
+      if (head.isBaka === false) nonBakaGeneration.set(generation);
     } catch (cause) {
-      if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
+      if (isCurrent(generation)) console.warn('Could not check Baka identity', cause);
     }
   };
 
@@ -1920,15 +1995,13 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
-    void checkBotIdentity();
-    void refreshQueue();
     try {
-      const [snapshot] = await Promise.all([
-        loadObserve(),
-        loadHistory(),
-        loadInteractions(),
-        loadModels(),
-      ]);
+      const transcript = Promise.all([loadObserve(), loadHistory()]);
+      void checkBakaIdentity();
+      void refreshQueue();
+      void loadInteractions();
+      void loadModels();
+      const [snapshot] = await transcript;
       if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
       return snapshot;
     } finally {
@@ -1963,11 +2036,11 @@ export function createConversationController(
       if (!disposed && earlierState() === flight) earlierState.set(null);
     };
     signal?.addEventListener('abort', release);
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       earlierState() === flight &&
       (!seek || seek.current()) &&
       visibleEarlier() === edge &&
@@ -2207,7 +2280,7 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        () => isBot() || isHostBotSession(rootId, sessionId),
+        () => isBaka() || isHostBakaSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
         if (settle(terminal)) notifyFailure(terminal.detail);
@@ -2240,9 +2313,11 @@ export function createConversationController(
   };
   const canSendTemplate = () =>
     active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
-  const sendTemplate = async (text: string) => {
+  const sendTemplate = async (source: TemplateSource, text: string) => {
     if (!canSendTemplate()) return false;
-    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, 'steer');
+    const delivery = templateDelivery(source, settledObservation());
+    if (!delivery) return false;
+    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, delivery);
   };
   const failedSend = (id: number) =>
     composerSends().find(
@@ -2261,19 +2336,13 @@ export function createConversationController(
     const send = failedSend(id);
     if (!send || sending()) return false;
     const current = draft();
-    if (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id) {
+    const quotes = mergePendingQuotes(current.quotes, send.draft.quotes);
+    if (
+      !quotes ||
+      (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id)
+    ) {
       showToast(tr('Could not copy the edit.'));
       return false;
-    }
-    const quotes = [...current.quotes];
-    for (const quote of send.draft.quotes) {
-      if (
-        !quotes.some(
-          (item) =>
-            item.sourceKey === quote.sourceKey && item.reference.text === quote.reference.text,
-        )
-      )
-        quotes.push(quote);
     }
     if (quotes.length > quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
@@ -2366,18 +2435,7 @@ export function createConversationController(
     }
   };
 
-  const watchObserveTip = signal<{ generation: number; through: number }>();
   const completedEventTurn = signal<string | null>(null);
-  const predictionObservation = () => {
-    const obs = observation();
-    const tip = watchObserveTip();
-    return obs &&
-      tip &&
-      tip.generation === activeHostInfo(rootId)?.generation &&
-      obs.through < tip.through
-      ? null
-      : obs;
-  };
   const predictionDismissed = (turnId: string) => {
     const turn = predictionTurns.get(key);
     return turn?.turnId === turnId && turn.kind === 'dismissed';
@@ -2677,6 +2735,23 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
+        if (edit.kind === 'retract') {
+          batch(() => {
+            forgetSteering(new Set([edit.messageId]));
+            updateSends((sends) => sends.filter((send) => send.messageId !== edit.messageId));
+          });
+        } else if (edit.kind === 'update') {
+          updateSends((sends) =>
+            sends.map((send) =>
+              send.messageId === edit.messageId && sendText(send.draft) !== edit.message
+                ? {
+                    ...send,
+                    draft: { ...send.draft, input: { text: edit.message }, links: [] },
+                  }
+                : send,
+            ),
+          );
+        }
         if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
@@ -2724,7 +2799,7 @@ export function createConversationController(
       if (
         result.kind === 'ready' &&
         result.revision === queue()?.revision &&
-        queuedMessages().some((item) => item.messageId === messageId)
+        editableMessage(messageId)
       )
         return { ...result, generation };
       reportQueueError(generation, result.kind === 'missing' ? queueMissing() : queueChanged());
@@ -2743,9 +2818,15 @@ export function createConversationController(
     answer: Record<string, unknown>,
   ) => {
     const generation = activeGeneration;
-    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+    if (
+      !active() ||
+      !isCurrent(generation) ||
+      responding() ||
+      !canSubmitInteraction(interactions(), record)
+    )
       return null;
     const { requestId } = record;
+    const key = inboxRequestKey(rootId, sessionId, requestId);
     interactions.update((queue) => ({ ...queue, responding: record }));
     const remove = () => {
       interactions.update((queue) => ({
@@ -2755,41 +2836,46 @@ export function createConversationController(
       dismissInboxRequest(rootId, sessionId, requestId);
     };
     try {
-      const result = await hostMutate<AgentInteractionResult>(
-        'agent',
-        'respond',
-        { sessionId, requestId, answer },
-        { rootId, generation },
-      );
-      if (!isCurrent(generation)) return null;
-      if (result.kind === 'rejected') {
-        if (result.reason === 'closed') remove();
-        throw approvalRejectionError(result.reason);
-      }
-      const outcome = matchingOutcome(record, result.record);
-      if (!outcome) throw new Error(tr('Request is unavailable'));
-      remove();
-      refreshHostInbox(rootId);
-      void loadInteractions();
-      void loadObserve();
-      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
-      if (!active()) return null;
-      const accepted = approvalOutcome(outcome);
+      const receipt = await withInboxResponse(key, async () => {
+        try {
+          const result = await hostMutate<AgentInteractionResult>(
+            'agent',
+            'respond',
+            { sessionId, requestId, answer },
+            { rootId, generation },
+          );
+          if (!isCurrent(generation)) return null;
+          if (result.kind === 'rejected') {
+            if (result.reason === 'closed') remove();
+            throw approvalRejectionError(result.reason);
+          }
+          const outcome = matchingOutcome(record, result.record);
+          if (!outcome) throw new Error(tr('Request is unavailable'));
+          remove();
+          refreshHostInbox(rootId);
+          void loadInteractions();
+          void loadObserve();
+          void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+          return result.record;
+        } catch (cause) {
+          if (isCurrent(generation)) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+            if (active()) {
+              hapticNotification('error');
+              showToast(message);
+            }
+            void loadInteractions();
+          }
+          return null;
+        }
+      });
+      if (!receipt || !active()) return null;
+      const accepted = approvalOutcome(receipt.outcome);
       hapticNotification(accepted === false ? 'warning' : 'success');
       return accepted;
-    } catch (cause) {
-      if (isCurrent(generation)) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
-        if (active()) {
-          hapticNotification('error');
-          showToast(message);
-        }
-        void loadInteractions();
-      }
-      return null;
     } finally {
-      if (!disposed && responding() === record)
+      if (!disposed && interactions().responding === record)
         interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
@@ -2936,7 +3022,7 @@ export function createConversationController(
   const forking = signal(false);
   const fork = async (position: AgentFork['position'], open: (session: AgentSession) => void) => {
     const generation = activeHostInfo(rootId)?.generation;
-    const source = nonBotSession();
+    const source = nonBakaSession();
     if (
       !enabled ||
       !active() ||
@@ -3035,7 +3121,7 @@ export function createConversationController(
     forking,
     observation,
     lastObservation,
-    predictionObservation,
+    settledObservation,
     completedEventTurn,
     predictionDismissed,
     dismissPrediction,
@@ -3059,8 +3145,8 @@ export function createConversationController(
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
-    isBot,
-    nonBotSession,
+    isBaka,
+    nonBakaSession,
     isRoom,
     hasMoreBefore: () => visibleEarlier() !== null,
     loading,
@@ -3073,6 +3159,8 @@ export function createConversationController(
     error,
     queue,
     queuedMessages,
+    queuedSteers,
+    editableMessage,
     steeringMessages,
     pendingSends,
     editPendingSend,
@@ -3109,6 +3197,13 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    copyQueuedSteer: (messageId: string, key: string, copy: (message: string) => void) =>
+      copySteerIfCurrent(
+        key,
+        () => (!disposed && active() ? queuedSteers().get(messageId)?.menuKey : undefined),
+        () => readQueuedMessage(messageId),
+        copy,
+      ),
     canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
     moveQueuedMessage: (request: QueueMove) => {
       if (disposed || queueBusy()) return;

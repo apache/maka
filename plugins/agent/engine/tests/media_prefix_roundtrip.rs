@@ -17,9 +17,12 @@
  * under the License.
  */
 
-use maka_agent_engine::preparation::{
-    PreparationIo, PromptBuilder, PromptSettings, prepare_dispatch_prompt, restore_prompt,
-    snapshot_prompt,
+use maka_agent_engine::{
+    RunError,
+    preparation::{
+        PreparationIo, PromptBuilder, PromptSettings, prepare_dispatch_prompt, prepare_wire,
+        restore_prompt, snapshot_prompt,
+    },
 };
 use maka_agent_facts::{
     accounting::ModelEvidence,
@@ -173,6 +176,7 @@ fn dummy_run_spec(
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: blob_ref.clone(),
@@ -395,6 +399,8 @@ async fn roundtrip(png_a_b64: &str, prov: ProviderConfig) {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: input_ref.clone(),
         source_digest: input_ref.digest.clone(),
         effective_source_digest: input_ref.digest.clone(),
@@ -622,5 +628,403 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         ample.try_retain_resident(1024 * 1024).is_some(),
         "PromptBuilder::close must release resident permits from both arenas"
     );
+    work_lease.finish();
+}
+
+async fn collect_texts_and_images(
+    prompt: &maka_agent_engine::prepared_prompt::PreparedPrompt,
+    resources: &ModelPreparationResources,
+) -> (Vec<String>, Vec<Vec<u8>>) {
+    use maka_agent_facts::model::prompt_source::source::text;
+
+    let recipes = prompt.recipes().expect("canonical prompt has recipes");
+    let work = resources.acquire_work().await.unwrap();
+    let budget = work.budget();
+    let mut cursor = recipes.open(0);
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    while let Some(msg) = cursor.next().await.unwrap() {
+        let parts = match msg {
+            MessageRecipe::User { content, .. } => vec![content],
+            MessageRecipe::Tool { content, .. } => {
+                let mut results = content.open(0);
+                let mut out = Vec::new();
+                while let Some(res) = results.next().await.unwrap() {
+                    if let ToolOutputRecipe::Content(parts) = res.output {
+                        out.push(parts);
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        for list in parts {
+            let mut pc = list.open(0);
+            while let Some(part) = pc.next().await.unwrap() {
+                match part {
+                    ContentRecipe::Text { text, .. } => {
+                        let mut bc = text::cursor(text, budget.clone());
+                        let mut buf = budget.allocate(4096).await.unwrap();
+                        let mut raw = Vec::new();
+                        loop {
+                            let read = bc.read_chunk(buf).await.unwrap();
+                            raw.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+                            buf = read.buffer;
+                            if read.eof {
+                                break;
+                            }
+                        }
+                        texts.push(String::from_utf8(raw).unwrap());
+                    }
+                    ContentRecipe::Media { media, .. } => {
+                        let mut bc = media.bytes.open(budget.clone());
+                        let mut buf = budget.allocate(4096).await.unwrap();
+                        let mut raw = Vec::new();
+                        loop {
+                            let read = bc.read_chunk(buf).await.unwrap();
+                            raw.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+                            buf = read.buffer;
+                            if read.eof {
+                                break;
+                            }
+                        }
+                        images.push(raw);
+                    }
+                }
+            }
+        }
+    }
+    (texts, images)
+}
+
+#[tokio::test]
+async fn cell_notification_unreadable_png_and_avif_degrade_in_prepared_prompt_while_user_images_still_fail()
+ {
+    const TRUNCATED_2048X64_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAACAAAAABACAIAAAABcgBs";
+    const AVIF_1X1_B64: &str = "AAAAGGZ0eXBhdmlmAAAAAGF2aWZtaWYxAAAAMG1ldGEAAAAAAAAAJOppcnAAAAAcaXBjbxAAABRpc3BlAAAAAAAAAAEAAAAB";
+
+    let temp = tempfile::tempdir().unwrap();
+    let ns = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner_root = Arc::new(RootOwner::create(&temp.path().join("root"), &ns).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("cell-degrade-test", "fp-3", &json!({}), 1)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(cancel.clone());
+    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let res = resources();
+    let prov = provider();
+    let opts = json!({});
+    let settings = PromptSettings {
+        operation: ModelOperation::Inference,
+        codex: None,
+        language: Language::EN,
+        provider: &prov,
+        options: &opts,
+        context_window: None,
+        tool_choice: maka_model::ToolChoiceMode::Auto,
+    };
+    let sys = Arc::new(String::from("sys"));
+    let cell_label = maka_agent_facts::i18n::history::cell_async_notification_label(Language::EN);
+
+    // 1. Structured cell notification with a 2048x64 IHDR-only PNG (fails decode during resize) + valid PNG.
+    let mut cell_png_builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    cell_png_builder
+        .append_cell_message(Message::User {
+            content: vec![
+                ContentPart::text(format!(
+                    "{cell_label}\n{{\"cell\":\"c1\",\"state\":\"completed\"}}"
+                )),
+                ContentPart::text("keep-text"),
+                ContentPart::File {
+                    data: FileData::Data(TRUNCATED_2048X64_PNG_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+                ContentPart::File {
+                    data: FileData::Data(PNG_A_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    let (mut cell_png_prompt, _) =
+        prepare_dispatch_prompt(cell_png_builder, &settings, &cancel, sys.clone())
+            .await
+            .unwrap();
+    prepare_wire(&settings, &mut cell_png_prompt, &[], None, &cancel)
+        .await
+        .expect("cell notification broken PNG must degrade instead of failing Run");
+    let (texts, images) = collect_texts_and_images(&cell_png_prompt, &res).await;
+    assert!(texts.iter().any(|t| t == "keep-text"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Omitted unreadable image (image/png)"))
+    );
+    assert_eq!(images.len(), 1);
+    cell_png_prompt.close().await.unwrap();
+
+    // 2. Structured cell notification with a Host-ref-style AVIF (rejected during probe) + valid PNG.
+    let mut cell_avif_builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    cell_avif_builder
+        .append_cell_message(Message::User {
+            content: vec![
+                ContentPart::text(format!(
+                    "{cell_label}\n{{\"cell\":\"c2\",\"state\":\"completed\"}}"
+                )),
+                ContentPart::text("keep-avif-sibling"),
+                ContentPart::File {
+                    data: FileData::Data(AVIF_1X1_B64.into()),
+                    media_type: "image/avif".into(),
+                    provider_options: None,
+                },
+                ContentPart::File {
+                    data: FileData::Data(PNG_B_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    let (mut cell_avif_prompt, _) =
+        prepare_dispatch_prompt(cell_avif_builder, &settings, &cancel, sys.clone())
+            .await
+            .unwrap();
+    prepare_wire(&settings, &mut cell_avif_prompt, &[], None, &cancel)
+        .await
+        .expect("cell notification AVIF must degrade instead of failing Run");
+    let (texts, images) = collect_texts_and_images(&cell_avif_prompt, &res).await;
+    assert!(texts.iter().any(|t| t == "keep-avif-sibling"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Omitted unreadable image (image/avif)"))
+    );
+    assert_eq!(images.len(), 1);
+    cell_avif_prompt.close().await.unwrap();
+
+    // 3. Direct user messages with the exact same cell label prefix + broken PNG or AVIF still fail with InvalidImage.
+    let mut user_png_builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    user_png_builder
+        .append(Message::User {
+            content: vec![
+                ContentPart::text(format!(
+                    "{cell_label}\nuser pasted a cell log with a broken png"
+                )),
+                ContentPart::File {
+                    data: FileData::Data(TRUNCATED_2048X64_PNG_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    let (mut user_png_prompt, _) =
+        prepare_dispatch_prompt(user_png_builder, &settings, &cancel, sys.clone())
+            .await
+            .unwrap();
+    let err = prepare_wire(&settings, &mut user_png_prompt, &[], None, &cancel)
+        .await
+        .expect_err("direct user broken PNG must still fail with InvalidImage");
+    assert!(matches!(err, RunError::InvalidImage(_)), "got: {err:?}");
+    user_png_prompt.close().await.unwrap();
+
+    let mut user_avif_builder = PromptBuilder::new(io, res, &cancel).await.unwrap();
+    user_avif_builder
+        .append(Message::User {
+            content: vec![
+                ContentPart::text(format!("{cell_label}\nuser pasted a cell log with an avif")),
+                ContentPart::File {
+                    data: FileData::Data(AVIF_1X1_B64.into()),
+                    media_type: "image/avif".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    let err = prepare_dispatch_prompt(user_avif_builder, &settings, &cancel, sys)
+        .await
+        .err()
+        .expect("direct user AVIF must still fail with InvalidImage");
+    assert!(matches!(err, RunError::InvalidImage(_)), "got: {err:?}");
+
+    work_lease.finish();
+}
+
+#[tokio::test]
+async fn summary_compaction_preserves_degradable_media_provenance() {
+    const TRUNCATED_2048X64_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAACAAAAABACAIAAAABcgBs";
+    const AVIF_1X1_B64: &str = "AAAAGGZ0eXBhdmlmAAAAAGF2aWZtaWYxAAAAMG1ldGEAAAAAAAAAJOppcnAAAAAcaXBjbxAAABRpc3BlAAAAAAAAAAEAAAAB";
+
+    let temp = tempfile::tempdir().unwrap();
+    let ns = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner_root = Arc::new(RootOwner::create(&temp.path().join("root"), &ns).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("summary-degrade-test", "fp-4", &json!({}), 1)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(cancel.clone());
+    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let res = resources();
+    let prov = provider();
+    let opts = json!({});
+    let settings = PromptSettings {
+        operation: ModelOperation::Inference,
+        codex: None,
+        language: Language::EN,
+        provider: &prov,
+        options: &opts,
+        context_window: None,
+        tool_choice: maka_model::ToolChoiceMode::Auto,
+    };
+    let cell_label = maka_agent_facts::i18n::history::cell_async_notification_label(Language::EN);
+    let filler = "x".repeat(40_000);
+
+    // 1. Summary-fitted prompt retaining broken Cell + Tool images alongside a valid image must degrade only the unreadable ones.
+    let mut builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    builder.append(Message::user(filler.clone())).await.unwrap();
+    builder
+        .append_cell_message(Message::User {
+            content: vec![
+                ContentPart::text(format!(
+                    "{cell_label}\n{{\"cell\":\"c-sum\",\"state\":\"completed\"}}"
+                )),
+                ContentPart::File {
+                    data: FileData::Data(TRUNCATED_2048X64_PNG_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    builder
+        .append(Message::tool(
+            "t-sum",
+            "read",
+            ToolOutput::Content(vec![
+                ContentPart::File {
+                    data: FileData::Data(AVIF_1X1_B64.into()),
+                    media_type: "image/avif".into(),
+                    provider_options: None,
+                },
+                ContentPart::File {
+                    data: FileData::Data(PNG_A_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ]),
+        ))
+        .await
+        .unwrap();
+    let raw_prompt = builder.finish().await.unwrap();
+    let mut fitted = maka_agent_engine::context_input::fit_prepared_summary(
+        &raw_prompt,
+        6_000,
+        Language::EN,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    fitted.prepare_media(&prov, &cancel).await.unwrap();
+    prepare_wire(&settings, &mut fitted, &[], None, &cancel)
+        .await
+        .expect("compacted Cell/Tool broken images must degrade instead of killing Run");
+    let (texts, images) = collect_texts_and_images(&fitted, &res).await;
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Omitted unreadable image (image/png)"))
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Omitted unreadable image (image/avif)"))
+    );
+    assert_eq!(images.len(), 1);
+    fitted.close().await.unwrap();
+    raw_prompt.close().await.unwrap();
+
+    // 2. Summary-fitted prompt retaining a broken direct-user image must still fail with InvalidImage.
+    let mut user_builder = PromptBuilder::new(io, res, &cancel).await.unwrap();
+    user_builder.append(Message::user(filler)).await.unwrap();
+    user_builder
+        .append(Message::User {
+            content: vec![
+                ContentPart::text("direct user broken image"),
+                ContentPart::File {
+                    data: FileData::Data(TRUNCATED_2048X64_PNG_B64.into()),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: None,
+        })
+        .await
+        .unwrap();
+    let raw_user = user_builder.finish().await.unwrap();
+    let mut fitted_user = maka_agent_engine::context_input::fit_prepared_summary(
+        &raw_user,
+        6_000,
+        Language::EN,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    fitted_user.prepare_media(&prov, &cancel).await.unwrap();
+    let err = prepare_wire(&settings, &mut fitted_user, &[], None, &cancel)
+        .await
+        .expect_err("compacted direct-user broken PNG must still fail with InvalidImage");
+    assert!(matches!(err, RunError::InvalidImage(_)), "got: {err:?}");
+    fitted_user.close().await.unwrap();
+    raw_user.close().await.unwrap();
+
     work_lease.finish();
 }

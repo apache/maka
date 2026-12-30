@@ -28,6 +28,7 @@ const icons = {
   filter: { material: 'tune', glyph: '⊶' },
   settings: { material: 'settings', glyph: '⚙' },
   folder: { material: 'folder', glyph: '📁' },
+  folderPlus: { material: 'folder', glyph: '⊞' },
   refresh: { material: 'refresh', glyph: '↻' },
   file: { material: 'draft', glyph: '📄' },
   terminal: { material: 'terminal', glyph: '⌁' },
@@ -115,6 +116,7 @@ const icons = {
   eye: { material: 'visibility', glyph: '◉' },
   eyeOff: { material: 'visibility_off', glyph: '◌' },
   rooms: { material: 'group', glyph: '◎' },
+  mute: { material: 'circle', glyph: '⊘' },
   smilePlus: { material: 'add_reaction', glyph: '☺' },
   reply: { material: 'reply', glyph: '↩' },
   warning: { material: 'warning', glyph: '!' },
@@ -252,6 +254,18 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.fill();
           return;
         }
+        if (props.name === 'folderPlus') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z M9 13.5h6 M12 10.5v6',
+            ),
+          );
+          return;
+        }
         if (props.name === 'doneAll') {
           cx.scale(size / 24, size / 24);
           cx.lineWidth = lucideLineWidth;
@@ -259,6 +273,17 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.lineJoin = 'round';
           cx.stroke(path('M18 6 7 17l-5-5'));
           cx.stroke(path('m22 10-7.5 7.5L13 16'));
+          return;
+        }
+        if (props.name === 'mute') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(path('M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5'));
+          cx.stroke(path('M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.5'));
+          cx.stroke(path('M10.3 21a1.94 1.94 0 0 0 3.4 0'));
+          cx.stroke(path('m2 2 20 20'));
           return;
         }
         if (props.name === 'baka') {

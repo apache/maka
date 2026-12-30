@@ -47,8 +47,10 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/spreadsheet-viewer.tsx",
     "products/maka/workbench/tests/fixtures/room-split.tsx",
     "products/maka/workbench/tests/fixtures/room-space-escape.tsx",
+    "products/maka/workbench/tests/fixtures/room-switch-perf.tsx",
     "products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "products/maka/workbench/tests/fixtures/room-composer-delivery.tsx",
+    "products/maka/workbench/tests/fixtures/dictation-polish-undo.tsx",
     "products/maka/workbench/tests/fixtures/dictation-settings-page.tsx",
     "products/maka/workbench/tests/fixtures/hold-dictation.tsx",
     "products/maka/workbench/tests/fixtures/inline-dictation.tsx",
@@ -63,12 +65,14 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/quick-settings.tsx",
     "products/maka/workbench/tests/fixtures/quick-tool-registry.tsx",
     "products/maka/workbench/tests/fixtures/settings-journal.tsx",
+    "products/maka/workbench/tests/fixtures/frontend-list-parse.tsx",
     "products/maka/workbench/tests/fixtures/terminal-sidebar.tsx",
     "products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
     "products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
     "products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
     "products/maka/workbench/tests/fixtures/rich-input-height.tsx",
     "products/maka/workbench/tests/fixtures/composer-selection.tsx",
+    "products/maka/workbench/tests/fixtures/maka-ui-provider.tsx",
     "products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
     "products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",
     "products/maka/workbench/tests/fixtures/role-select.tsx",
@@ -78,10 +82,13 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/quick-tool-rows.tsx",
     "products/maka/workbench/tests/fixtures/whats-new.tsx",
     "products/maka/workbench/tests/fixtures/plugin-error-escape-hatch.tsx",
-    "products/maka/workbench/tests/fixtures/bot-choice-pill.tsx",
+    "products/maka/workbench/tests/fixtures/baka-choice-pill.tsx",
+    "products/maka/workbench/tests/fixtures/baka-workbench.tsx",
     "products/maka/workbench/tests/fixtures/memory-tool-cards.tsx",
+    "products/maka/workbench/tests/fixtures/runtime-snapshot-tool-cards.tsx",
     "products/maka/workbench/tests/fixtures/composer-todo-bar.tsx",
     "products/maka/workbench/tests/fixtures/baka-root-quick-terminal.tsx",
+    "products/maka/workbench/tests/fixtures/panel-toggle-symmetry.tsx",
     "products/maka/terminal-shell/tests/real_host/permission_preview.tsx",
     "plugins/agent/conversations/ui/index.tsx",
     "plugins/agent/composer/ui/index.tsx",
@@ -134,7 +141,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|name| format!("../../../{name}"))
             .collect();
-        let expected = build_project_files("../../../packages/plugin-sdk/src/index.ts", &include)?;
+        let expected = build_project_files(
+            "../../../packages/plugin-sdk/src/index.ts",
+            "../../../packages/maka-ui/src/index.ts",
+            "../../../packages/maka-ui/src/tokens/index.ts",
+            &include,
+        )?;
         if arg == "--write" {
             let nsh_dir = workbench.join(".nsh");
             if nsh_dir.exists() {
@@ -173,19 +185,27 @@ fn main() -> Result<(), Box<dyn Error>> {
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let sdk_path = repo
-        .join("packages/plugin-sdk/src/index.ts")
-        .canonicalize()
-        .map_err(|source| FileError::new("resolve plugin-sdk", &repo, source))?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            FileError::new(
-                "resolve plugin-sdk",
-                &repo,
-                io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 plugin-sdk path"),
-            )
-        })?;
+    let canonical_entry = |rel: &str, label: &'static str| -> Result<String, Box<dyn Error>> {
+        let path = repo.join(rel);
+        Ok(path
+            .canonicalize()
+            .map_err(|source| FileError::new(label, &path, source))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                FileError::new(
+                    label,
+                    &path,
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 entry path"),
+                )
+            })?)
+    };
+    let sdk_path = canonical_entry("packages/plugin-sdk/src/index.ts", "resolve plugin-sdk")?;
+    let ui_path = canonical_entry("packages/maka-ui/src/index.ts", "resolve maka-ui")?;
+    let ui_tokens_path = canonical_entry(
+        "packages/maka-ui/src/tokens/index.ts",
+        "resolve maka-ui tokens",
+    )?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|source| FileError::new("create parent", parent, source))?;
@@ -194,7 +214,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&output)
         .map_err(|source| FileError::new("create fresh output", &output, source))?;
 
-    let files = build_project_files(&sdk_path, &sources)?;
+    let files = build_project_files(&sdk_path, &ui_path, &ui_tokens_path, &sources)?;
     for (rel, contents) in &files {
         write(&output.join(rel), contents)?;
     }
@@ -204,6 +224,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn build_project_files(
     plugin_sdk_entry: &str,
+    ui_entry: &str,
+    ui_tokens_entry: &str,
     sources: &[String],
 ) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn Error>> {
     let base = nsh_base::registry();
@@ -242,12 +264,17 @@ fn build_project_files(
     );
     files.insert(
         "tsconfig.json".to_owned(),
-        render_tsconfig(plugin_sdk_entry, sources)?,
+        render_tsconfig(plugin_sdk_entry, ui_entry, ui_tokens_entry, sources)?,
     );
     Ok(files)
 }
 
-fn render_tsconfig(plugin_sdk_entry: &str, sources: &[String]) -> Result<Vec<u8>, Box<dyn Error>> {
+fn render_tsconfig(
+    plugin_sdk_entry: &str,
+    ui_entry: &str,
+    ui_tokens_entry: &str,
+    sources: &[String],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"extends\": \"./.nsh/tsconfig.json\",\n");
@@ -260,8 +287,16 @@ fn render_tsconfig(plugin_sdk_entry: &str, sources: &[String]) -> Result<Vec<u8>
     out.push_str("      \"nsh/*\": [\"./.nsh/types/nsh/*.d.ts\"],\n");
     out.push_str("      \"*\": [\"./.nsh/types/*.d.ts\"],\n");
     out.push_str(&format!(
-        "      \"@maka-agent/plugin-sdk\": [{}]\n",
+        "      \"@maka-agent/plugin-sdk\": [{}],\n",
         serde_json::to_string(plugin_sdk_entry)?
+    ));
+    out.push_str(&format!(
+        "      \"@maka-agent/ui\": [{}],\n",
+        serde_json::to_string(ui_entry)?
+    ));
+    out.push_str(&format!(
+        "      \"@maka-agent/ui/tokens\": [{}]\n",
+        serde_json::to_string(ui_tokens_entry)?
     ));
     out.push_str("    }\n");
     out.push_str("  },\n");

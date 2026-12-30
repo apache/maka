@@ -24,16 +24,25 @@ import {
   type InlineCitation,
 } from '../../../../products/maka/workbench/app/answerCitations';
 import { createTrajectoryRequests } from './trajectoryRequests';
-import { decideDraftReload } from './draftReload';
+import {
+  decideDraftReload,
+  flushQueuedDraft,
+  handoffFrozenSendToComposer,
+  needsConversationLeaveFlush,
+  resolveMountedDraftLoad,
+} from './draftReload';
 import { ConversationSelectionBar } from './ForwardMessagesDialog';
 import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   draftQuoteLimit,
   appendDistinctDraftQuotes,
+  setDraftReplyQuote,
   updateDraftQuoteNote,
   upsertDraftQuote,
   confirmAfterProjectMcp,
   mergeRestoredIntoHeldDraft,
+  sendRequiresProjectMcpCheck,
+  shouldProbeProjectMcpOnAuthorityWait,
   reloadedDraftQuotes,
   restoredDraftQuotes,
   sendReceiptFailure,
@@ -42,12 +51,21 @@ import {
   unsettledSends,
   workingRowActive,
 } from './sendReceipt';
-import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
+import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
+import {
+  createHistoryEnd,
+  createHistoryPagingJump,
+  historyEndTolerance,
+  historyScrollMovement,
+} from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import type { RecallAnchor } from '../../../../products/maka/workbench/app/RecallSearch';
-import { SessionInspector } from '../../../../products/maka/workbench/app/SessionInspector';
+import {
+  SessionInspector,
+  type InspectorTab,
+} from '../../../../products/maka/workbench/app/SessionInspector';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import {
   clampDockedWidth,
@@ -70,7 +88,6 @@ import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import {
@@ -112,32 +129,33 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { JSX, ListRef, ReadonlyListSource, Signal, ViewRef } from 'nsh';
+import type { Bounds, JSX, ListRef, Point, ReadonlyListSource, Signal, ViewRef } from 'nsh';
 import { MenuItem, Presence, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
   buildTurnWindowBounds,
+  createDocumentTargetsCache,
   createScanPublishScheduler,
-  documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractFoldedWorkerReportSummaries,
   extractHistoryAttachmentMentions,
   extractWorkerReportSummary,
   isActiveStreamingRow,
-  isBotTurnReportsReady,
+  isBakaTurnReportsReady,
   isMoreCompleteCoverage,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
-  preferBotTurnFallback,
+  preferBakaTurnFallback,
   preferMoreCompleteRow,
   preferNewerStreamingRow,
   reportedImageSessionFromSummaries,
-  resolveBotTurnJumpTarget,
+  resolveBakaTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
   toRowCoverageSummary,
-  type BotTurnFallbackPosition,
+  type BakaTurnFallbackPosition,
+  type DocumentTarget,
   type RowCoverageSummary,
   type RowTextCoverage,
   type SessionAssetAnchor,
@@ -147,6 +165,7 @@ import {
 } from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
+import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import {
   useHost,
   loadDraft,
@@ -178,6 +197,7 @@ import {
   captionTextStyle,
   controlStyle,
   inspectorLayoutTransition,
+  readingMotion,
   inspectorPanelMotionProps,
   toolbarControlStyle,
   type BrowserHeader,
@@ -309,53 +329,75 @@ import {
   type UnreadVisitPhase,
 } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
-  botTurnActivity,
-  botTurnEnding,
-  botTurnStartTimestamps,
-  reportedWorker,
+  bakaTurnActivity,
+  bakaTurnEnding,
+  bakaTurnStartTimestamps,
   rowStartTimestamp,
-  botChatHidesRow,
-  resolveBotHiddenTailAnchorKey,
-  createBotTranscript,
-} from '../../../../products/maka/workbench/app/botTranscript';
+  bakaChatHidesRow,
+  resolveBakaHiddenTailAnchorKey,
+  createBakaTranscript,
+} from '../../../../products/maka/workbench/app/bakaTranscript';
 import {
   createScopedCatalog,
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
 import {
-  botChoiceEntryKey,
-  botChoiceItemKey,
+  bakaChoiceEntryKey,
+  bakaChoiceItemKey,
   classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
-  createBotChoiceDispatcher,
-  dismissAllBotChoices as dismissAllBotChoicesCore,
+  createBakaChoiceDispatcher,
+  dismissAllBakaChoices as dismissAllBakaChoicesCore,
   isChoiceCardRectVisible,
-  type BotChoiceDismissAllResult,
-  type BotChoiceDispatcher,
-  type BotChoiceDismissInput,
-  type BotChoiceDismissResultLike,
-  type BotChoiceResolutionLike,
-  type BotChoiceRespondInput,
-  type BotChoiceRespondResultLike,
-  type BotChoiceViewportPlacement,
-  type BotChoiceVisibilitySnapshot,
-  type BotOpenChoiceLike,
-} from '../../../../products/maka/workbench/app/botChoicesCore';
-import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
+  type BakaChoiceDismissAllResult,
+  type BakaChoiceDispatcher,
+  type BakaChoiceDismissInput,
+  type BakaChoiceDismissResultLike,
+  type BakaChoiceResolutionLike,
+  type BakaChoiceRespondInput,
+  type BakaChoiceRespondResultLike,
+  type BakaChoiceViewportPlacement,
+  type BakaChoiceVisibilitySnapshot,
+  type BakaOpenChoiceLike,
+} from '../../../../products/maka/workbench/app/bakaChoicesCore';
+import {
+  BakaNote,
+  BakaReply,
+  BakaWorking,
+  createMergedBakaHeaderProps,
+} from '../../../../products/maka/workbench/app/BakaReply';
+import {
+  firstVisibleBakaGroupHeader,
+  isTurnSummaryMergeable,
+  resolveMergedScrollTargetKey,
+  resolveMergedSummaryHeaders,
+} from '../../../../products/maka/workbench/app/compactTurnHeaderCore';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
-import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
+import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart';
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
+import type { BakaChatActions } from '../../../../products/maka/workbench/app/BakaCapsule';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
-  botOutlineSources,
-  quoteBotMessage,
+  bakaRowOutputSources,
+  isVisibleBakaMessage,
+  bakaTurnRowKey,
+  parseBakaMessageSequence,
+  quoteBakaMessage,
+  replyToBakaMessage,
   reportedImageSession,
-  shouldAcknowledgeBotReply,
-} from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+  nextBakaReadTarget,
+  nextWorkerReply,
+  shouldAcknowledgeBakaReply,
+  summarizeTextExcerpt,
+} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import type {
+  HistoryQuote,
+  QuoteRef,
+  StageActiveContext,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -367,7 +409,7 @@ import {
 import {
   isRunningQuote as isRunningQuoteAt,
   mergeLoadedSideQuotes,
-  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForBakaMessage,
   pendingSideQuotesForRow,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
@@ -380,6 +422,7 @@ import {
   visibleSideNotes,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
+  isStandardBodyUserRow,
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
@@ -389,24 +432,24 @@ import {
   resolveHistoryRowExportMessage,
 } from '../../../../products/maka/workbench/app/MessageExportMenu';
 import {
-  exportMessageFromBotMessage,
+  exportMessageFromBakaMessage,
   type ExportMessage,
 } from '../../../../products/maka/workbench/app/messageExport';
 import {
-  botSelectionId,
+  bakaSelectionId,
   historySelectionId,
-  isBotMessageExportable,
-  recentBotReply,
+  isBakaMessageExportable,
+  recentBakaReply,
   isHistoryRowExportable,
-  parseBotSelectionId,
+  parseBakaSelectionId,
   parseHistorySelectionId,
 } from '../../../../products/maka/workbench/app/messageExportSelectionCore';
 import {
   createMessageBatchExportController,
   MessageSelectionBar,
 } from '../../../../products/maka/workbench/app/MessageSelectionBar';
-import { formatBotMessagePlainText } from '../../../../products/maka/workbench/app/botChoicesCore';
-import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
+import { formatBakaMessagePlainText } from '../../../../products/maka/workbench/app/bakaChoicesCore';
+import type { BakaTranscriptMessage } from '../../../../products/maka/workbench/app/bakaTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
@@ -427,9 +470,14 @@ import {
 } from '../../../../products/maka/workbench/app/MessageEdit';
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
-import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import {
+  isDirectSessionAction,
+  type SessionMenuAction,
+} from '../../../../products/maka/workbench/app/SessionMenu';
 import {
   forkRejectionError,
+  sessionActionTarget,
   type SessionAction,
   type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
@@ -450,6 +498,17 @@ import {
   predictionTrigger,
   subscribePredictionPreferences,
 } from '../../../../products/maka/workbench/app/messagePrediction';
+import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
+import { userMessagePresentation } from '../../../../products/maka/workbench/app/SkillMessage';
+import {
+  BodyImageGalleryProvider,
+  createActiveSegmentMemo,
+  createBodyImageGallery,
+} from '../../../../products/maka/workbench/app/bodyImageGallery';
+import {
+  buildBodyImageDescriptors,
+  type BodyImageMessageInput,
+} from '../../../../products/maka/workbench/app/bodyImageGalleryCore';
 import {
   groupWork,
   QuietRunSummary,
@@ -460,11 +519,11 @@ import {
   TurnSummary,
 } from '../../../../products/maka/workbench/app/TurnPanel';
 import {
-  groupBotChatTurns,
+  groupBakaChatTurns,
   quietGroupKey,
-  type BotQuietTurnSlice,
-  type BotTurnBodyItem,
-} from '../../../../products/maka/workbench/app/botQuietRuns';
+  type BakaQuietTurnSlice,
+  type BakaTurnBodyItem,
+} from '../../../../products/maka/workbench/app/bakaQuietRuns';
 import { turnImages } from '../../../../products/maka/workbench/app/ToolImage';
 import type {
   ActivityPage,
@@ -501,10 +560,11 @@ import {
 import {
   applyLandmarkResponse,
   beginLandmarkRequest,
-  botNavigationCardReply,
+  bakaNavigationCardReply,
   buildTurnNavigationItems,
   createLandmarkRefreshState,
   failLandmarkRequest,
+  historyFollowThreshold,
   navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
@@ -543,7 +603,6 @@ import {
   clearSessionReadingPosition,
   isConversationReadingPositionKnown,
   isMissingHistoryAnchorError,
-  isTransientHistoryReadError,
   loadConversationReadingPosition,
   needsPrefixFillForRestore,
   peekConversationReadingPosition,
@@ -551,7 +610,13 @@ import {
   saveSessionReadingPosition,
   type ConversationReadingPosition,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
-import type { SessionHistoryCache } from './sessionPoolCore';
+import {
+  createTranscriptRecovery,
+  transcriptErrorMessage,
+  type SessionHistoryCache,
+  type TranscriptRecoveryRun,
+  type TranscriptState,
+} from './sessionPoolCore';
 
 type HistoryNavigation =
   | { kind: 'start' | 'tail' }
@@ -571,6 +636,8 @@ export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
+  bakaCapsule(): BakaChatActions | null;
+  details(): JSX.Element;
   inspectorInset(): number;
   inspectorSideBySide(): boolean;
   trajectoryWideDrawerOpen?(): boolean;
@@ -590,14 +657,16 @@ export type ConversationHandle = Omit<
   compact(prompt?: string): Promise<void>;
   interactions(): AgentPendingInteractions;
   executionWaitMessage(): string;
-  reconnecting(): boolean;
+  transcriptError(): string | null;
   reconnect(): void;
   attachmentMetadataFailed(): boolean;
   retryAttachmentMetadata(): void;
   activeTurn(): string | null;
   activityTurn(): string | null;
   flushDraft(): Promise<boolean>;
+  flushDraftBackground(): void;
   hasUnsavedDraft(): boolean;
+  needsLeaveFlush(): boolean;
   captureScrollPosition(): Promise<void>;
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
@@ -618,14 +687,15 @@ export type ConversationHandle = Omit<
   submitFollowUp?(text: string): Promise<boolean>;
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
-  /** Current viewport visibility snapshot for Bot choice cards. */
-  botChoiceVisibility?(): BotChoiceVisibilitySnapshot;
+  /** Current viewport visibility snapshot for Baka choice cards. */
+  newDiscovery?(): boolean;
+  bakaChoiceVisibility?(): BakaChoiceVisibilitySnapshot;
   /** Key of the last choice card navigated to via card/strip controls. */
-  lastFocusedBotChoiceKey?(): string | null;
-  /** Smoothly scrolls (and loads older history if needed) to an open Bot choice card. */
-  jumpToBotChoice?(choice: BotOpenChoiceLike): Promise<void>;
-  /** Dismisses every currently open Bot choice in this session without waking the Bot. */
-  dismissAllBotChoices?(): Promise<BotChoiceDismissAllResult>;
+  lastFocusedBakaChoiceKey?(): string | null;
+  /** Smoothly scrolls (and loads older history if needed) to an open Baka choice card. */
+  jumpToBakaChoice?(choice: BakaOpenChoiceLike): Promise<void>;
+  /** Dismisses every currently open Baka choice in this session without waking the Baka. */
+  dismissAllBakaChoices?(): Promise<BakaChoiceDismissAllResult>;
 };
 // What the user can do about each reason the Host declined to continue.
 const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
@@ -647,11 +717,11 @@ type ConversationProps = {
   forwardDestinations: ForwardDestinations;
   control: Control;
   continuationPending(): boolean;
-  /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
-  botSession?(): string | null | undefined;
-  botChoiceActions?: BotChoiceDispatcher;
-  botOpenChoices?(): readonly BotOpenChoiceLike[];
-  onBotChoiceSettled?(sequence: number, choiceId: string): void;
+  /** The Baka Session when the application knows it; `null` for none; `undefined` if unknown. */
+  bakaSession?(): string | null | undefined;
+  bakaChoiceActions?: BakaChoiceDispatcher;
+  bakaOpenChoices?(): readonly BakaOpenChoiceLike[];
+  onBakaChoiceSettled?(sequence: number, choiceId: string): void;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
   sessionActionBusy?(): boolean;
@@ -682,6 +752,8 @@ type ConversationProps = {
   foreground(): boolean;
   browser(): BrowserHeader;
   files?(): void;
+  toggleFiles?(): void;
+  filesOpen?(): boolean;
   changes?(): void;
   stage?(): { open: boolean; toggle(): void } | undefined;
   activeStageContext?(): StageActiveContext | null;
@@ -710,14 +782,17 @@ type ConversationProps = {
   rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
   openSessionHere?(sessionId: string): void;
+  openHomeRoom?(sessionId: string): void;
   attach(handle: ConversationHandle): void;
   detach(handle: ConversationHandle): void;
   focusComposer(): void;
   stopAction(): () => void;
-  /** Starts the Bot over; offered only on the Bot's own conversation. */
-  restartBot?(): Promise<void>;
-  /** Replaces the plain title on Bot conversations when multiple computers are available. */
-  botHeaderSlot?(): JSX.Element | undefined;
+  /** Starts the Baka over; offered only on the Baka's own conversation. */
+  restartBaka?(): Promise<void>;
+  /** Replaces the plain title on Baka conversations when multiple computers are available. */
+  bakaHeaderSlot?(): JSX.Element | undefined;
+  bakaPanel?: import('../../../../products/maka/workbench/app/bakaWorkbench').BakaWorkbench['panel'];
+  bakaCapsuleInset?: number;
   chooseModel?(): void;
   /** Opens the Automations workspace scoped to this conversation. */
   openAutomations?(sessionId: string): void;
@@ -758,12 +833,11 @@ const readingColumn = {
   paddingLeft: 16,
   paddingRight: platform.idiom === 'terminal' ? 24 : 16,
 } as const;
-const historyEndTolerance = 1;
-const historyFollowThreshold = 24;
 const ANCHOR_INSET = 12;
-const HISTORY_PADDING = 16;
+const HISTORY_PADDING = platform.idiom === 'desktop' ? 52 : 16;
 const PLACING_INTERVAL = 50;
 const PLACING_LOOKS = 20;
+const sharedDocumentTargetsCache = createDocumentTargetsCache();
 
 type ChatReadPosition =
   | { kind: 'message'; id: string }
@@ -773,6 +847,7 @@ type ChatBoundary = ReadBoundary | { kind: 'reply'; through: number; latest: num
 type ChatVisit = UnreadVisitPhase<ChatReadPosition, ChatBoundary>;
 
 export function Conversation(props: ConversationProps) {
+  const historyPadding = props.compact ? 16 : platform.idiom === 'terminal' ? 0 : HISTORY_PADDING;
   const host = useHost();
   const plugins = viewRuntimeContext();
   const focused = signal(false);
@@ -816,7 +891,7 @@ export function Conversation(props: ConversationProps) {
   const runnableQueued = () => queued()?.entries.some((entry) => entry.kind !== 'held') ?? false;
   const title = signal<string | null>(null);
   const displayTitle = () =>
-    props.botSession?.() === sessionId && !title() ? tr('Baka') : title();
+    props.bakaSession?.() === sessionId && !title() ? tr('Baka') : title();
   const parentSessionId = signal<string | null>(
     props.knownSession?.(sessionId)?.parentSessionId ?? null,
   );
@@ -849,7 +924,7 @@ export function Conversation(props: ConversationProps) {
   let workspaceCheck = 0;
   const refreshWorkspace = async () => {
     const check = ++workspaceCheck;
-    if (props.botSession?.() === sessionId) {
+    if (props.bakaSession?.() === sessionId) {
       workspaceUnavailable.set(false);
       return;
     }
@@ -858,7 +933,12 @@ export function Conversation(props: ConversationProps) {
   };
   const permissions = createSessionPermissions(host, sessionId, props.control);
   const goal = createSessionGoal(host, sessionId, props.control, permissions, () => goalBackend());
-  const projectMcp = createProjectMcp(host, sessionId, props.control);
+  const projectMcp = createProjectMcp(host, sessionId, props.control, {
+    resuming: () => {
+      const state = execution()?.state;
+      return state?.kind === 'waiting' && state.authorityUnavailable === true;
+    },
+  });
   let lastMcpProbeKey = '';
   effect(() => {
     const current = permissions.snapshot();
@@ -872,7 +952,33 @@ export function Conversation(props: ConversationProps) {
     const key = `${current.workspace.path}\0${current.workspace.worktree ?? ''}\0${current.permissions.access}`;
     if (key === lastMcpProbeKey) return;
     lastMcpProbeKey = key;
-    void projectMcp.check().catch(() => {});
+    void projectMcp.check().catch((reason) => {
+      if (!alive) return;
+      if (lastMcpProbeKey === key) lastMcpProbeKey = '';
+      report(reason, 'Could not load project MCP servers.');
+    });
+  });
+  let lastMcpAuthorityWaitKey = '';
+  effect(() => {
+    const current = permissions.snapshot();
+    const shouldProbe = shouldProbeProjectMcpOnAuthorityWait({
+      state: execution()?.state,
+      workspaceUnavailable: workspaceUnavailable(),
+      isBaka: props.bakaSession?.() === sessionId,
+      access: current?.permissions.access,
+    });
+    if (!shouldProbe) {
+      lastMcpAuthorityWaitKey = '';
+      return;
+    }
+    const key = `${latestRunId() ?? ''}\0${current?.workspace.path ?? ''}\0${current?.workspace.worktree ?? ''}`;
+    if (key === lastMcpAuthorityWaitKey) return;
+    lastMcpAuthorityWaitKey = key;
+    void projectMcp.check().catch((reason) => {
+      if (!alive) return;
+      if (lastMcpAuthorityWaitKey === key) lastMcpAuthorityWaitKey = '';
+      report(reason, 'Could not load project MCP servers.');
+    });
   });
   const runTurn = signal<string | null>(null);
   const lastCompletedTurn = signal<string | null>(null);
@@ -884,8 +990,8 @@ export function Conversation(props: ConversationProps) {
   let interactionsFromStream = false;
   const error = createText();
   const ready = signal(false);
-  const showHistoryLoading = delayed(() => !ready());
-  const transcriptStatus = signal<'loading' | 'live' | 'closing' | 'failed'>('loading');
+  const transcriptStatus = signal<TranscriptState<UiText>>({ kind: 'loading' });
+  const showHistoryLoading = delayed(() => !ready() && transcriptStatus().kind !== 'failed');
   const historyWindow = signal<HistoryWindow | null>(null);
   const atHistoryTail = () => historyWindow()?.after === null;
   const visibleRows = signal<ReadonlySet<string>>(new Set());
@@ -1038,19 +1144,19 @@ export function Conversation(props: ConversationProps) {
   const trajectorySurfaceMode = signal<RequestContextSurfaceMode>('docked');
   const trajectoryDockedWidth = signal(DOCKED_DEFAULT_WIDTH);
   const trajectoryResizing = signal(false);
-  // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
+  // In the Baka Session, Chat shows what the Baka told the user (SendUser); its own
   // replies and steps stay in Trajectory.
-  const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
-  const botChoiceActions =
-    props.botChoiceActions ??
-    createBotChoiceDispatcher((method, payload) => host.control(method, payload));
-  const patchBotChoiceSettlement = (
+  const baka = createBakaTranscript(host, sessionId, () => props.bakaSession?.());
+  const bakaChoiceActions =
+    props.bakaChoiceActions ??
+    createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const patchBakaChoiceSettlement = (
     sequence: number,
     choiceId: string,
-    resolution: BotChoiceResolutionLike,
+    resolution: BakaChoiceResolutionLike,
     turnId: string | null,
   ) => {
-    bot.applyChoiceResolution(
+    baka.applyChoiceResolution(
       sequence,
       choiceId,
       {
@@ -1064,26 +1170,58 @@ export function Conversation(props: ConversationProps) {
       },
       turnId,
     );
-    props.onBotChoiceSettled?.(sequence, choiceId);
+    props.onBakaChoiceSettled?.(sequence, choiceId);
   };
-  // A Bot that was replaced is a Bot only as an archived record of what it told the user.
+  // A Baka that was replaced is a Baka only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
   // replies must show in Chat.
-  const formerBot = () =>
-    bot.identity() === 'bot' && (props.botSession?.() ?? sessionId) !== sessionId;
-  const botView = (): 'unknown' | 'bot' | 'ordinary' => {
-    const identity = bot.identity();
-    return formerBot() && ready() && !archived() ? 'ordinary' : identity;
+  const formerBaka = () =>
+    baka.identity() === 'baka' && (props.bakaSession?.() ?? sessionId) !== sessionId;
+  const bakaView = (): 'unknown' | 'baka' | 'ordinary' => {
+    const identity = baka.identity();
+    return formerBaka() && ready() && !archived() ? 'ordinary' : identity;
   };
-  // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
-  const stableBotView = computed(() => botView());
-  const stableBotTurns = computed(() => bot.turns());
-  const readingSize = signal({ width: 640, height: 192 });
-  let historyOffset = 0;
-  let historyMaxOffset = 0;
+  // Memoize by value so watchBakaOutbox readThrough ticks do not restart inspector effects.
+  const stableBakaView = computed(() => bakaView());
+  const stableBakaTurns = computed(() => baka.turns());
+  const bakaMain = () =>
+    bakaView() === 'baka' &&
+    !props.compact &&
+    !props.side &&
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
+    platform.os !== 'web';
+  const bakaMainChat = () => bakaMain() && reading() === 'chat';
+  const historyEnd = createHistoryEnd({ signal, untracked });
+  const { readingSize, readingSizeMeasured, historyBelow, historyAwayFromEnd } = historyEnd;
+  const readingRowWidth = () =>
+    readingSizeMeasured()
+      ? Math.max(
+          0,
+          Math.min(readingSize().width, readingColumn.maxWidth) -
+            readingColumn.paddingLeft -
+            readingColumn.paddingRight,
+        )
+      : 0;
   let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
+  const highlightedBakaSequence = signal<number | null>(null);
+  let bakaSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
+  const bakaMessageNodes = new Map<number, ViewRef>();
+  let bakaReplyJumpSeq = 0;
+  let pendingBakaReplyRefine: { sequence: number; jumpSeq: number } | null = null;
+  let bakaReplyRefineTimer: ReturnType<typeof setTimeout> | undefined;
+  type ReturnJumpTarget = {
+    wasAtTail: boolean;
+    entryKey: string | null;
+    offset: number;
+    anchor: { position: HistoryRowAddress; field: HistoryField } | null;
+  };
+  const returnJumpTarget = signal<ReturnJumpTarget | null>(null);
+  cleanup(() => {
+    clearTimeout(bakaSequenceHighlight);
+    clearTimeout(bakaReplyRefineTimer);
+  });
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(anchorHighlight));
   const innerReader = signal<string | null>(null);
@@ -1216,7 +1354,7 @@ export function Conversation(props: ConversationProps) {
     },
   );
   const answerTurn = computed(() => {
-    if (!atHistoryTail() || reading() !== 'chat' || botView() !== 'ordinary') return null;
+    if (!atHistoryTail() || reading() !== 'chat' || bakaView() !== 'ordinary') return null;
     // A successful end can arrive before history marks the final answer.
     if (runId() === null) return lastCompletedTurn();
     return run() === 'running' ? runTurn() : null;
@@ -1448,7 +1586,7 @@ export function Conversation(props: ConversationProps) {
     { equals: (left, right) => left.size === right.size && [...left].every((id) => right.has(id)) },
   );
   // A worker or sender opens beside this conversation when a side pane fits, otherwise in
-  // this pane (the Bot stays pinned in the sidebar to switch back).
+  // this pane (the Baka stays pinned in the sidebar to switch back).
   // Side questions asked beside this conversation's replies. Its lists leave
   // them out, so they are read here for the replies that show them.
   const sideQuestions = signal<AgentSession[]>([]);
@@ -1560,8 +1698,12 @@ export function Conversation(props: ConversationProps) {
   const hasRunningDraftQuote = () => quotes().some(isRunningQuote);
   const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null =>
     positionOfQuoteAt(quote, sessionId, rows(), runTurn());
-  const buildBotQuote = (turnId: string, message: BotTranscriptMessage, text: string): QuoteRef => {
-    const ref = quoteBotMessage(
+  const buildBakaQuote = (
+    turnId: string,
+    message: BakaTranscriptMessage,
+    text: string,
+  ): QuoteRef => {
+    const ref = quoteBakaMessage(
       message,
       sessionId,
       message.discovery ? tr('Proactive discovery') : (displayTitle() ?? tr('New conversation')),
@@ -1624,7 +1766,7 @@ export function Conversation(props: ConversationProps) {
       ? {
           canAsk: (row: Row) =>
             !!row.position && row.turnId !== runTurn() && !hasRunningDraftQuote(),
-          canAskBot: (turnId: string) =>
+          canAskBaka: (turnId: string) =>
             turnId !== runTurn() && !hasRunningDraftQuote() && positionOfTurn(turnId) !== null,
           ask: (row: Row, passage: string | null, anchorTop?: number) => {
             if (!row.position || row.turnId === runTurn()) return false;
@@ -1653,9 +1795,9 @@ export function Conversation(props: ConversationProps) {
             askAbout(latestOf(positions), combined, anchorTop);
             return true;
           },
-          askBot: (
+          askBaka: (
             turnId: string,
-            message: BotTranscriptMessage,
+            message: BakaTranscriptMessage,
             passage: string | null,
             anchorTop?: number,
           ) => {
@@ -1666,7 +1808,7 @@ export function Conversation(props: ConversationProps) {
             if (currentQuotes.some(isRunningQuote)) return false;
             let combined = currentQuotes;
             if (passage && passage.trim()) {
-              const here = buildBotQuote(turnId, message, passage);
+              const here = buildBakaQuote(turnId, message, passage);
               const merged = upsertDraftQuote(currentQuotes, here, []);
               if (!merged) {
                 notice.set(tr('Too many quotes'));
@@ -1710,7 +1852,7 @@ export function Conversation(props: ConversationProps) {
                 const quotes = sideQuotesForRow(itemQuotes, row, inAnchoredTurn);
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
-          marksForBotMessage: (turnId: string, messageId: string) =>
+          marksForBakaMessage: (turnId: string, messageId: string) =>
             sideQuestions()
               .toReversed()
               .flatMap((item) => {
@@ -1764,7 +1906,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     if (!props.changeSession) return;
-    if (action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore') {
+    if (isDirectSessionAction(action)) {
       void props.changeSession({ kind: action, session: target }).catch((reason) => {
         if (!alive) return;
         toast.show({
@@ -1779,20 +1921,29 @@ export function Conversation(props: ConversationProps) {
   };
   const familyChildrenOpen = signal(false);
   const familySiblingsOpen = signal(false);
-  const isBotHeader = computed(
+  const isBakaHeader = computed(
     () =>
-      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
+      baka.identity() === 'baka' &&
+      Boolean(props.restartBaka) &&
+      props.bakaSession?.() === sessionId,
   );
+  const capsuleInset = () => (isBakaHeader() && bakaMain() ? (props.bakaCapsuleInset ?? 0) : 0);
+  const floatingBaka = () => capsuleInset() > 0;
+  const historyInset = () => (reading() === 'chat' ? capsuleInset() : 0);
+  const historyViewport = (frame: { pagePosition: Point; bounds: Bounds }) => ({
+    top: frame.pagePosition.y + historyInset(),
+    height: frame.bounds.size.height - historyInset(),
+  });
   const familyActiveChildren = createScopedCatalog(
     host,
     () =>
-      props.compact || isBotHeader() || platform.idiom === 'terminal'
+      props.compact || isBakaHeader() || platform.idiom === 'terminal'
         ? null
         : { kind: 'children', sessionId },
     { filter: 'active' },
   );
   const familyChildren = createScopedCatalog(host, () =>
-    !props.compact && !isBotHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
+    !props.compact && !isBakaHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
       ? { kind: 'children', sessionId }
       : null,
   );
@@ -1895,9 +2046,14 @@ export function Conversation(props: ConversationProps) {
     props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
+  // The turn whose answer just started below its work, for the moment before the work folds.
+  const foldingTurn = signal<string | null>(null);
   const turnExpanded = (turn: TurnPresentation) => {
     const fold = workFold(turn);
-    return fold === 'unavailable' || (turnState(turn.turnKey).expanded() ?? fold === 'open');
+    return (
+      fold === 'unavailable' ||
+      (turnState(turn.turnKey).expanded() ?? (fold === 'open' || foldingTurn() === turn.turnKey))
+    );
   };
   // Showing something in a folded turn opens it; an open turn keeps folding by default.
   const unfoldTurn = (turn: TurnPresentation) => {
@@ -2051,7 +2207,7 @@ export function Conversation(props: ConversationProps) {
         kind: 'quietSummary';
         key: string;
         turnKeys: readonly string[];
-        followedByBotTurnId?: string;
+        followedByBakaTurnId?: string;
         activePlaceholder?: boolean;
       }
     | {
@@ -2070,14 +2226,16 @@ export function Conversation(props: ConversationProps) {
         key: string;
         rowId: string;
         turnKey?: string;
+        work?: boolean;
+        nested?: boolean;
         repeats?: number;
         citations?: InlineCitation[];
         sources?: AnswerSource[];
         citationRowIds?: string[];
       }
-    | { kind: 'bot'; key: string; turnId: string; worker?: string }
-    | { kind: 'botNote'; key: string; turnId: string }
-    | { kind: 'botWorking'; key: string };
+    | { kind: 'baka'; key: string; turnId: string }
+    | { kind: 'bakaNote'; key: string; turnId: string }
+    | { kind: 'bakaWorking'; key: string };
   const chatSections = new WeakMap<
     ProcessProjection,
     {
@@ -2113,7 +2271,7 @@ export function Conversation(props: ConversationProps) {
     }),
   );
   const latestAnswerSources = computed<readonly AnswerSource[]>(() => {
-    if (!atHistoryTail() || botView() !== 'ordinary') return [];
+    if (!atHistoryTail() || bakaView() !== 'ordinary') return [];
     const sections = chatDisplaySections();
     for (let index = sections.length - 1; index >= 0; index--) {
       const entries = sections[index]!;
@@ -2129,10 +2287,10 @@ export function Conversation(props: ConversationProps) {
     }
     return [];
   });
-  // Dedicated memo so switching to Trajectory does not overwrite Bot Chat's previous
+  // Dedicated memo so switching to Trajectory does not overwrite Baka Chat's previous
   // quietSummary keys and collapse expanded quiet groups on return.
-  const botChatDisplay = computed<DisplayEntry[]>((previous) =>
-    botView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
+  const bakaChatDisplay = computed<DisplayEntry[]>((previous) =>
+    bakaView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
   );
   const otherDisplay = computed<DisplayEntry[]>(() => {
     if (reading() === 'trajectory') {
@@ -2144,14 +2302,14 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return botChatDisplay();
+    return bakaChatDisplay();
   });
-  const ordinaryChat = () => reading() === 'chat' && botView() === 'ordinary';
+  const ordinaryChat = () => reading() === 'chat' && bakaView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
-  // running Turn has its own header, ordinary Chat says it is at work, as Bot
+  // running Turn has its own header, ordinary Chat says it is at work, as Baka
   // Chat does. The row stays outside the cached sections, which do not follow
   // the run.
-  const workingEntries: DisplayEntry[] = [{ kind: 'botWorking', key: 'bot/working' }];
+  const workingEntries: DisplayEntry[] = [{ kind: 'bakaWorking', key: 'baka/working' }];
   const ordinaryChatSections = computed(() => {
     const sections = chatDisplaySections();
     // A message on its way out is answered by the same row a run at work shows.
@@ -2174,7 +2332,7 @@ export function Conversation(props: ConversationProps) {
     const entries = display();
     const tool = latestToolActivity(toolActivity(), runId(), running);
     return entries.some((item) => {
-      if (item.kind === 'botWorking') {
+      if (item.kind === 'bakaWorking') {
         return (
           (run() === 'waiting' && retrying(quietWaits(execution()))) ||
           (props.compact && !ordinaryChat()) ||
@@ -2195,18 +2353,20 @@ export function Conversation(props: ConversationProps) {
   });
   function chatEntries(
     section: ProcessProjection,
-    botChat: boolean,
+    bakaChat: boolean,
     previousEntries?: readonly DisplayEntry[],
   ): DisplayEntry[] {
-    const showWork = !(botChat && props.compact);
+    const showWork = !(bakaChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
     const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
-    const botActivity = botChat ? botTurnActivity(section.rowsById.values()) : undefined;
-    const botTurnStarts = botChat ? botTurnStartTimestamps(section.rowsById.values()) : undefined;
+    const bakaActivity = bakaChat ? bakaTurnActivity(section.rowsById.values()) : undefined;
+    const bakaTurnStarts = bakaChat
+      ? bakaTurnStartTimestamps(section.rowsById.values())
+      : undefined;
     const turnStartTimestamp = (turnId: string, turn: TurnPresentation): number | null => {
       const started = typeof turn.timing?.startedAt === 'number' ? turn.timing.startedAt : null;
-      const rowStart = botTurnStarts?.get(turnId) ?? null;
+      const rowStart = bakaTurnStarts?.get(turnId) ?? null;
       if (started !== null && rowStart !== null) return Math.min(started, rowStart);
       return started ?? rowStart;
     };
@@ -2215,25 +2375,25 @@ export function Conversation(props: ConversationProps) {
       return (
         turn &&
         !hiddenRoomTurns.has(turnId) &&
-        bot.coversBefore(turnStartTimestamp(turnId, turn)) &&
-        botTurnEnding({
+        baka.coversBefore(turnStartTimestamp(turnId, turn)) &&
+        bakaTurnEnding({
           finished: !turn.active && turnId !== runTurn(),
           outcome: turnOutcome(turn),
           sent,
-          activity: botActivity?.get(turnId),
+          activity: bakaActivity?.get(turnId),
         }) === 'unanswered'
       );
     };
-    if (botChat && showWork) {
+    if (bakaChat && showWork) {
       type MutableSlice = {
         turnKey: string;
         leadingVisible: DisplayEntry[];
         hasSummary: boolean;
         foldable: boolean;
         running: boolean;
-        bodyEntries: BotTurnBodyItem<DisplayEntry, DisplayEntry>[];
+        bodyEntries: BakaTurnBodyItem<DisplayEntry, DisplayEntry>[];
         trailingVisible: DisplayEntry[];
-        hasBotReply: boolean;
+        hasBakaReply: boolean;
       };
       const slices: MutableSlice[] = [];
       const runningTurn = runTurn();
@@ -2243,21 +2403,19 @@ export function Conversation(props: ConversationProps) {
       const finishCurrent = () => {
         if (!current) return;
         const turnId = current.turnKey;
-        const sent = bot.forTurn(turnId).length > 0;
-        const worker = sent ? reportedWorker(section.rowsById.values(), turnId) : undefined;
+        const sent = baka.forTurn(turnId).length > 0;
         if (sent) {
-          current.hasBotReply = true;
+          current.hasBakaReply = true;
           current.trailingVisible.push({
-            kind: 'bot',
-            key: `bot/${turnId}`,
+            kind: 'baka',
+            key: `baka/${turnId}`,
             turnId,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(turnId, sent)) {
           current.trailingVisible.push({
-            kind: 'botNote',
-            key: `bot/${turnId}/note`,
+            kind: 'bakaNote',
+            key: `baka/${turnId}/note`,
             turnId,
           });
         }
@@ -2278,12 +2436,12 @@ export function Conversation(props: ConversationProps) {
           turnId !== undefined &&
           hiddenRoomTurns.has(turnId) &&
           row?.role !== 'compaction' &&
-          bot.forTurn(turnId).length === 0
+          baka.forTurn(turnId).length === 0
         )
           continue;
 
         if (turnId === undefined) {
-          if (entry.kind === 'message' && row && !botChatHidesRow(row)) {
+          if (entry.kind === 'message' && row && !bakaChatHidesRow(row)) {
             finishCurrent();
             slices.push({
               turnKey: `anon/${anonIndex++}`,
@@ -2295,7 +2453,7 @@ export function Conversation(props: ConversationProps) {
               running: false,
               bodyEntries: [],
               trailingVisible: [],
-              hasBotReply: false,
+              hasBakaReply: false,
             });
           }
           continue;
@@ -2312,7 +2470,7 @@ export function Conversation(props: ConversationProps) {
             running: turn ? turn.active && turnOutcome(turn) === null : turnId === runningTurn,
             bodyEntries: [],
             trailingVisible: [],
-            hasBotReply: false,
+            hasBakaReply: false,
           };
         }
 
@@ -2335,7 +2493,7 @@ export function Conversation(props: ConversationProps) {
             item: { kind: 'process', key: entry.key, group: entry },
           });
         } else if (row) {
-          if (botChatHidesRow(row)) continue;
+          if (bakaChatHidesRow(row)) continue;
           const rowEntry: DisplayEntry = {
             kind: 'row',
             key: entry.key,
@@ -2382,8 +2540,8 @@ export function Conversation(props: ConversationProps) {
           }
         }
       }
-      const grouped = groupBotChatTurns<DisplayEntry, DisplayEntry>({
-        turns: slices as BotQuietTurnSlice<DisplayEntry, DisplayEntry>[],
+      const grouped = groupBakaChatTurns<DisplayEntry, DisplayEntry>({
+        turns: slices as BakaQuietTurnSlice<DisplayEntry, DisplayEntry>[],
         trailingWorkingPlaceholder: atWork() && !headed,
         isGroupExpanded: (groupKey) => quietGroupState(groupKey)(),
         isSingleTurnExpanded: (turnKey) => {
@@ -2400,8 +2558,14 @@ export function Conversation(props: ConversationProps) {
             result.push(item.item);
             break;
           case 'work':
-            if (item.nested && item.item.kind === 'process') {
-              result.push({ ...item.item, nested: true });
+            if (item.item.kind === 'process') {
+              result.push(item.nested ? { ...item.item, nested: true } : item.item);
+            } else if (item.item.kind === 'row') {
+              result.push({
+                ...item.item,
+                work: true,
+                ...(item.nested ? { nested: true } : {}),
+              });
             } else {
               result.push(item.item);
             }
@@ -2409,22 +2573,22 @@ export function Conversation(props: ConversationProps) {
           case 'summary':
           case 'quietSummary':
           case 'quietTurn':
-          case 'botWorking':
+          case 'bakaWorking':
             result.push(item);
             break;
         }
       }
       return result;
     }
-    // Until the Host has said whether this is the Bot, assume it is: showing the model's
-    // own text on the Bot's Chat would publish internal output, while a short blank on an
-    // ordinary conversation only delays it. Reading a Bot never becomes visible by failing.
-    // The Bot's reply to a Turn is what it sent with SendUser during that Turn,
+    // Until the Host has said whether this is the Baka, assume it is: showing the model's
+    // own text on the Baka's Chat would publish internal output, while a short blank on an
+    // ordinary conversation only delays it. Reading a Baka never becomes visible by failing.
+    // The Baka's reply to a Turn is what it sent with SendUser during that Turn,
     // shown after the Turn's own entries.
     let openTurn: string | undefined;
     let workingShown = false;
     // Chat hides the model's own output. Until the running Turn has its own header,
-    // show that the Bot is at work, where that header will appear so it replaces
+    // show that the Baka is at work, where that header will appear so it replaces
     // this row in place instead of arriving above an already shown reply.
     const working = (turnId: string | undefined) => {
       const running = runTurn();
@@ -2437,27 +2601,23 @@ export function Conversation(props: ConversationProps) {
       );
       if (headed) return;
       workingShown = true;
-      result.push({ kind: 'botWorking', key: 'bot/working' });
+      result.push({ kind: 'bakaWorking', key: 'baka/working' });
     };
     const speak = () => {
       if (openTurn !== undefined) {
         working(openTurn);
-        const sent = bot.forTurn(openTurn).length > 0;
-        // A Turn the Bot started because a worker finished carries that worker as the
-        // origin of its opening message; the reply can then link to the worker's record.
-        const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
+        const sent = baka.forTurn(openTurn).length > 0;
         if (sent) {
           result.push({
-            kind: 'bot',
-            key: `bot/${openTurn}`,
+            kind: 'baka',
+            key: `baka/${openTurn}`,
             turnId: openTurn,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(openTurn, sent))
           result.push({
-            kind: 'botNote',
-            key: `bot/${openTurn}/note`,
+            kind: 'bakaNote',
+            key: `baka/${openTurn}/note`,
             turnId: openTurn,
           });
       }
@@ -2509,7 +2669,7 @@ export function Conversation(props: ConversationProps) {
             ? undefined
             : historyTurnKey(row);
       const turn = turnId ? section.turns.get(turnId) : undefined;
-      if (!botChat && turnId !== citationTurn) {
+      if (!bakaChat && turnId !== citationTurn) {
         flushSources();
         citationTurn = turnId;
       }
@@ -2517,10 +2677,10 @@ export function Conversation(props: ConversationProps) {
         turnId !== undefined &&
         hiddenRoomTurns.has(turnId) &&
         row?.role !== 'compaction' &&
-        (!botChat || bot.forTurn(turnId).length === 0)
+        (!bakaChat || baka.forTurn(turnId).length === 0)
       )
         continue;
-      if (botChat && turnId !== openTurn) {
+      if (bakaChat && turnId !== openTurn) {
         speak();
         openTurn = turnId;
       }
@@ -2548,9 +2708,9 @@ export function Conversation(props: ConversationProps) {
         if (!showWork || !turn || !turnExpanded(turn)) continue;
         result.push({ kind: 'process', key: entry.key, group: entry });
       } else if (row) {
-        // Only SendUser publishes for the Bot. Model output and host-authored
+        // Only SendUser publishes for the Baka. Model output and host-authored
         // user messages stay internal in Trajectory; failures remain visible.
-        if (botChat && botChatHidesRow(row)) continue;
+        if (bakaChat && bakaChatHidesRow(row)) continue;
         if (
           entry.processTurnKey &&
           turn &&
@@ -2588,7 +2748,7 @@ export function Conversation(props: ConversationProps) {
       }
     }
     flushSources();
-    if (botChat) {
+    if (bakaChat) {
       speak();
       // The running Turn may not be projected yet (its message is still pending).
       working(undefined);
@@ -2596,22 +2756,62 @@ export function Conversation(props: ConversationProps) {
     return result;
   }
   const expandedByTurn = new Map<string, boolean>();
+  // A turn folds its work by itself once its answer starts. Work the reader opened, or has
+  // stopped at, stays.
+  const seenRunning = new Set<string>();
+  const keepsWorkOpen = (turn: TurnPresentation, work: { key: string }[]) =>
+    platform.idiom !== 'terminal' &&
+    seenRunning.has(turn.turnKey) &&
+    turnState(turn.turnKey).expanded() === null &&
+    (work.some((entry) => groupStates.get(entry.key)?.open()) ||
+      (historyFollowPaused() && visibleTurns().has(turn.turnKey)));
+  // The answer takes its place below the work first, so that folding moves it up from there.
+  let foldedTurn: string | null = null;
+  let foldTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(foldTimer));
+  const foldsInSight = (turn: TurnPresentation) => {
+    if (
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !turn.active ||
+      turnState(turn.turnKey).expanded() !== null ||
+      foldedTurn === turn.turnKey
+    )
+      return false;
+    foldedTurn = turn.turnKey;
+    foldingTurn.set(turn.turnKey);
+    clearTimeout(foldTimer);
+    foldTimer = setTimeout(() => {
+      animateDisclosure();
+      foldingTurn.set(null);
+    }, 80);
+    return true;
+  };
   effect(() => {
     const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
         activeTurns.add(turn.turnKey);
+        if (turn.active) seenRunning.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
-          for (const entry of section.entries)
-            if (entry.kind === 'process' && entry.turnKey === turn.turnKey)
-              groupStates.get(entry.key)?.open.set(false);
+          const work = section.entries.filter(
+            (entry) => entry.kind === 'process' && entry.turnKey === turn.turnKey,
+          );
+          if (untracked(() => keepsWorkOpen(turn, work))) {
+            unfoldTurn(turn);
+            continue;
+          }
+          if (untracked(() => foldsInSight(turn))) continue;
+          for (const entry of work) groupStates.get(entry.key)?.open.set(false);
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
     }
     for (const key of expandedByTurn.keys()) {
-      if (!activeTurns.has(key)) expandedByTurn.delete(key);
+      if (activeTurns.has(key)) continue;
+      expandedByTurn.delete(key);
+      seenRunning.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2732,17 +2932,155 @@ export function Conversation(props: ConversationProps) {
     return list.length ? list.at(list.length - 1) : undefined;
   };
   const displayKeys = () => keySections().flat();
+  const activeBodySegmentMemo = createActiveSegmentMemo();
+  const collectBodyImageEntries = () => {
+    const items: BodyImageMessageInput[] = [];
+    const seenMemoKeys = new Set<string>();
+    for (const section of displaySections()) {
+      for (const entry of section) {
+        if (entry.kind === 'baka') {
+          const turnRows = historyRows().byTurn.get(entry.turnId) ?? [];
+          for (const message of baka.forTurn(entry.turnId)) {
+            if (!isVisibleBakaMessage(message, sessionId)) continue;
+            const ownerKey = `baka:${entry.turnId}:${message.sequence}`;
+            seenMemoKeys.add(ownerKey);
+            const markdownSegments = activeBodySegmentMemo.extract(ownerKey, message.text, {
+              streaming: false,
+              interactiveBlocks: true,
+              roomInvites: false,
+            });
+            const attachments =
+              message.attachments && message.attachments.length > 0
+                ? message.attachments.map((attachment) => ({
+                    key: attachment.id,
+                    name: attachment.name,
+                    mimeType: attachment.mimeType,
+                    kind: attachment.kind,
+                    read: {
+                      sessionId,
+                      offset: 0,
+                      source: {
+                        kind: 'artifact' as const,
+                        id: attachment.id,
+                      },
+                    },
+                  }))
+                : undefined;
+            if (markdownSegments.length === 0 && (!attachments || attachments.length === 0))
+              continue;
+            items.push({
+              ownerKey,
+              sessionId,
+              imageSession: (target) => reportedImageSession(turnRows, target) ?? sessionId,
+              markdownSegments,
+              attachments,
+            });
+          }
+          continue;
+        }
+        if (entry.kind !== 'row') continue;
+        const row = currentRow(entry.rowId);
+        if (!row) continue;
+        if (
+          row.field === 'thinking' ||
+          row.role === 'thinking' ||
+          row.tool ||
+          row.role === 'failure' ||
+          row.role === 'compaction' ||
+          row.sourceCitation
+        )
+          continue;
+        const ownerKey = `row:${entry.rowId}`;
+        let markdownSegments: ReturnType<typeof activeBodySegmentMemo.extract> | undefined;
+        let attachmentsFirst = false;
+        if (row.role === 'assistant' && row.field === 'body' && hasTextPrefix(row)) {
+          seenMemoKeys.add(ownerKey);
+          markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+            streaming: row.closedAt === null || Boolean(row.preview),
+            interactiveBlocks: true,
+          });
+        } else if (isStandardBodyUserRow(row) && hasTextPrefix(row)) {
+          const isAgentSender =
+            !(row.origin?.kind === 'room' && row.origin.rootId) &&
+            senderSession(row.origin) !== null;
+          if (isAgentSender) {
+            seenMemoKeys.add(ownerKey);
+            markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+              streaming: false,
+              interactiveBlocks: true,
+            });
+          } else {
+            attachmentsFirst = true;
+            if (userMessagePresentation(row).kind === 'markdown') {
+              seenMemoKeys.add(ownerKey);
+              markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+                streaming: false,
+                interactiveBlocks: false,
+              });
+            }
+          }
+        }
+        const attachments =
+          row.position &&
+          row.attachments &&
+          row.attachments.length > 0 &&
+          (row.role !== 'user' || isStandardBodyUserRow(row))
+            ? row.attachments.map((attachment, index) => ({
+                key: index,
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                kind: attachment.kind,
+                read: {
+                  sessionId,
+                  offset: 0,
+                  source: {
+                    kind: 'history' as const,
+                    through: row.metadataThrough ?? latestKnown,
+                    position: { ...row.position! },
+                    attachmentIndex: index,
+                  },
+                },
+              }))
+            : undefined;
+        if (
+          (!markdownSegments || markdownSegments.length === 0) &&
+          (!attachments || attachments.length === 0)
+        )
+          continue;
+        items.push({
+          ownerKey,
+          sessionId,
+          attachmentsFirst,
+          markdownSegments,
+          attachments,
+        });
+      }
+    }
+    activeBodySegmentMemo.prune(seenMemoKeys);
+    return buildBodyImageDescriptors(items);
+  };
+  const bodyGallery = createBodyImageGallery({
+    host,
+    collectEntries: collectBodyImageEntries,
+    canOpen: props.visible,
+    onIdle: () => activeBodySegmentMemo.clear(),
+  });
+  effect(() => {
+    if (!props.visible() && untracked(bodyGallery.viewing) !== null) {
+      bodyGallery.close();
+    }
+  });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
-    const view = botView();
+    const view = bakaView();
     const history = historyRows();
-    const botTurns = view === 'bot' ? bot.turns() : undefined;
+    const bakaTurns = view === 'baka' ? baka.turns() : undefined;
     return buildTurnNavigationItems({
       landmarks: landmarks(),
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
       reading: reading(),
-      botView: view,
-      botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
+      bakaView: view,
+      bakaMessagesForTurn: bakaTurns ? (turnKey) => bakaTurns.get(turnKey) ?? [] : undefined,
       onInvalidLandmark: () => {
         throw new UiError('A history landmark has no source turn identity.');
       },
@@ -2751,9 +3089,9 @@ export function Conversation(props: ConversationProps) {
   const turnOf = (entry: DisplayEntry) => {
     if (entry.kind === 'process') return entry.group.turnKey;
     if (entry.kind === 'quietSummary')
-      return entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? null;
+      return entry.followedByBakaTurnId ?? entry.turnKeys.at(-1) ?? null;
     if (entry.kind === 'quietTurn') return entry.turnKey;
-    if (entry.kind === 'bot') return entry.turnId;
+    if (entry.kind === 'baka') return entry.turnId;
     if ('turnKey' in entry) return entry.turnKey ?? null;
     return null;
   };
@@ -2778,7 +3116,7 @@ export function Conversation(props: ConversationProps) {
     key: (entry: DisplayEntry) => entry.key,
     turn: turnOf,
     time: (entry: DisplayEntry) => {
-      if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
+      if (entry.kind === 'baka') return baka.forTurn(entry.turnId)[0]?.at;
       if (entry.kind === 'quietSummary') {
         for (const key of entry.turnKeys) {
           const at =
@@ -2800,7 +3138,7 @@ export function Conversation(props: ConversationProps) {
       return undefined;
     },
     rows: entryRowIds,
-    skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
+    skip: (entry: DisplayEntry) => entry.kind === 'bakaWorking' || ownEntry(entry),
   };
   // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
   const sectionHeads = new WeakMap<
@@ -2814,8 +3152,8 @@ export function Conversation(props: ConversationProps) {
     for (const head of heads) {
       if (head.at !== undefined) head.day = dayKey(head.at, timeZone);
     }
-    // Bot reply times load after the section is built.
-    if (complete && !entries.some((entry) => entry.kind === 'bot'))
+    // Baka reply times load after the section is built.
+    if (complete && !entries.some((entry) => entry.kind === 'baka'))
       sectionHeads.set(entries, { zone: timeZone, heads });
     return heads;
   };
@@ -2842,14 +3180,44 @@ export function Conversation(props: ConversationProps) {
     const sections = displaySections();
     if (boundary.kind === 'reply')
       return unreadReplyTurn(sections, entryAccess, (entry) =>
-        entry.kind !== 'bot'
+        entry.kind !== 'baka'
           ? null
-          : bot.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
+          : baka.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
             ? 'unread'
             : 'read',
       );
     return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
   });
+  const isBakaMessageVisibleInChat = (message: BakaTranscriptMessage) =>
+    isVisibleBakaMessage(message, sessionId);
+  const mergedSummaryHeaders = computed(() =>
+    resolveMergedSummaryHeaders(display(), {
+      enabled: bakaMainChat(),
+      hasVisibleBakaReply: (turnId) =>
+        firstVisibleBakaGroupHeader(baka.forTurn(turnId), isBakaMessageVisibleInChat) !== null,
+      isSummaryMergeable: (turnKey) => {
+        const turn = projectedTurn(turnKey);
+        if (!turn) return false;
+        return isTurnSummaryMergeable({
+          foldable: workFold(turn) !== 'unavailable',
+          outcome: turnOutcome(turn),
+        });
+      },
+      hasBoundaryBeforeEntry: (entryKey) => dayDividers().has(entryKey) || unreadKey() === entryKey,
+    }),
+  );
+  const mergedBakaHeaderFor = (summaryKey: string) => {
+    const turnId = mergedSummaryHeaders().summaryToBakaTurnId.get(summaryKey);
+    if (!turnId) return undefined;
+    return createMergedBakaHeaderProps({
+      messages: () => baka.forTurn(turnId),
+      sessionId,
+      paneWidth: () => readingSize().width,
+      highlighted: (firstSeq) =>
+        highlightedAnchor() === `baka/${turnId}` ||
+        (firstSeq !== null && highlightedBakaSequence() === firstSeq),
+    });
+  };
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
     if (!timelineMarks) {
@@ -2867,13 +3235,15 @@ export function Conversation(props: ConversationProps) {
     } catch {
       // Without the previous position the visit shows no line.
     }
-    await bot.whenIdentified;
-    if (alive && ticket === chatVisits && bot.identity() === 'bot') {
+    await baka.whenIdentified;
+    if (alive && ticket === chatVisits && baka.identity() === 'baka') {
       raw = null;
       try {
-        const outbox = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
-        if (outbox.through > outbox.readThrough)
-          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+        const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
+        if (!alive || ticket !== chatVisits) return;
+        if (outbox.readThrough > bakaReadThrough()) localBakaReadThrough.set(outbox.readThrough);
+        const through = bakaReadThrough();
+        if (outbox.through > through) raw = { kind: 'reply', through, latest: outbox.through };
       } catch {
         // Without the outbox position the visit shows no line.
       }
@@ -2881,7 +3251,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive || ticket !== chatVisits) return;
     chatVisit.set(raw ? { phase: 'settling', raw } : { phase: 'reading', boundary: null });
   };
-  // Bot Chat acknowledges replies through markBotRead, which waits for the replies to load; the
+  // Baka Chat acknowledges replies through markBakaRead, which waits for the replies to load; the
   // session's own read position only needs the snapshot taken.
   const sessionReadHeld = () => {
     const visit = chatVisit();
@@ -2918,11 +3288,34 @@ export function Conversation(props: ConversationProps) {
       reading() === 'trajectory'
         ? displayKeys().indexOf(trajectoryTurnKey(turnKey))
         : displayKeys().findIndex((key) => entryTurn(key) === turnKey);
-    if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
+    if (index >= 0)
+      list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
   };
-  const showAnchor = (key: string, highlight: boolean) => {
-    const index = displayKeys().indexOf(key);
+  const recordJumpDirection = (targetIndex: number) => {
+    const keys = displayKeys();
+    const visible = visibleRows();
+    const currentIndex = keys.findIndex((entryKey) => visible.has(entryKey));
+    if (currentIndex < 0 || targetIndex === currentIndex) return;
+    if (targetIndex < currentIndex) {
+      historyDirection = 'before';
+      deferOlderUntilScroll = false;
+    } else {
+      historyDirection = 'after';
+    }
+  };
+  const showAnchor = (
+    key: string,
+    highlight: boolean,
+    options?: { preserveDirection?: boolean },
+  ) => {
+    const scrollKey = resolveMergedScrollTargetKey(key, mergedSummaryHeaders(), (turnId) => {
+      const turn = projectedTurn(turnId);
+      return turn !== undefined && turnExpanded(turn);
+    });
+    const index = displayKeys().indexOf(scrollKey);
     if (index < 0 || !list) return false;
+    if (options?.preserveDirection) pendingJump.clear();
+    else recordJumpDirection(index);
     historyScrollInput = 'idle';
     batch(() => {
       historyFollowPaused.set(true);
@@ -2934,7 +3327,7 @@ export function Conversation(props: ConversationProps) {
     list.scrollToIndex({
       index,
       viewPosition: 0,
-      viewOffset: platform.idiom === 'terminal' ? 0 : ANCHOR_INSET,
+      viewOffset: platform.idiom === 'terminal' ? 0 : ANCHOR_INSET + historyInset(),
       // A distant row can still have estimated geometry. Resolve its native
       // reading pin before drawing the destination rather than traversing it.
       animated: false,
@@ -3016,7 +3409,7 @@ export function Conversation(props: ConversationProps) {
   let pendingTrajectoryAnchor: string | null = null;
   const selectTrajectory = (key: string) => {
     if (selectedTrajectory() === null && !trajectorySideBySide()) pendingTrajectoryAnchor = key;
-    if (inspectorOpen()) inspectorOpen.set(false);
+    if (inspectorOpen()) setInspectorOpen(false);
     trajectorySelection.set(key);
   };
   const openTrajectoryRequestExpanded = (key: string) => {
@@ -3170,7 +3563,6 @@ export function Conversation(props: ConversationProps) {
   const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
   const opensAwayFromTail = !readingPositionKnown || Boolean(peekedRestore);
   let pendingRestore: ConversationReadingPosition | null = null;
-  let degradedToTail = false;
   let initialScrollDone = props.side === true;
   // Mirrors initialScrollDone for the New line, which waits for the first scroll to settle.
   const initialScrolled = signal(initialScrollDone);
@@ -3282,7 +3674,7 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     if (visualReadySettled()) return;
     if (!isActiveOrStaging()) return;
-    if (transcriptStatus() === 'failed') {
+    if (transcriptStatus().kind === 'failed') {
       untracked(notifyVisualReady);
       return;
     }
@@ -3296,7 +3688,6 @@ export function Conversation(props: ConversationProps) {
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
-    degradedToTail = false;
     markInitialScrollDone();
   };
   const cancelScrollSave = () => {
@@ -3312,7 +3703,6 @@ export function Conversation(props: ConversationProps) {
   const canOpenAtUnread = () =>
     !props.side &&
     pendingRestore === null &&
-    !degradedToTail &&
     !historyFollowPaused() &&
     atHistoryTail() &&
     navigation() === null &&
@@ -3336,12 +3726,19 @@ export function Conversation(props: ConversationProps) {
       const step = stepUnreadPlacing(state, {
         index,
         canOpen: canOpenAtUnread(),
-        viewport: start && frame ? { ...start, height: frame.bounds.size.height } : null,
+        viewport:
+          start && frame
+            ? {
+                index: start.index,
+                offset: start.offset + historyInset(),
+                height: frame.bounds.size.height - historyInset(),
+              }
+            : null,
         count: keys.length,
         height: (row) => rowHeights.get(keys[row]!),
         inset: ANCHOR_INSET,
         tolerance: historyFollowThreshold,
-        padding: platform.idiom === 'terminal' && !props.compact ? 0 : HISTORY_PADDING,
+        padding: historyPadding,
         endTolerance: historyEndTolerance,
       });
       if (step.kind === 'done') {
@@ -3349,7 +3746,7 @@ export function Conversation(props: ConversationProps) {
         break;
       }
       if (step.kind === 'jump') {
-        if (!anchor || !showAnchor(anchor, false)) {
+        if (!anchor || !showAnchor(anchor, false, { preserveDirection: true })) {
           resumeFollowing = false;
           break;
         }
@@ -3365,13 +3762,13 @@ export function Conversation(props: ConversationProps) {
     if (resumeFollowing) resumeHistoryFollowing();
     if (chatVisit() === visit) chatVisit.set({ phase: 'reading', boundary: visit.boundary });
   };
-  // Once history and, in Bot Chat, the unread replies are on screen, open at the New line when it
+  // Once history and, in Baka Chat, the unread replies are on screen, open at the New line when it
   // sits above what the list shows at its end. A saved reading position wins.
   effect(() => {
     const visit = chatVisit();
     if (visit.phase !== 'settling' || !ready() || visibleRows().size === 0) return;
     const raw = visit.raw;
-    if (raw.kind === 'reply' && (bot.latest()?.sequence ?? 0) < raw.latest) return;
+    if (raw.kind === 'reply' && (baka.latest()?.sequence ?? 0) < raw.latest) return;
     if (!initialScrolled()) return;
     untracked(() => {
       const boundary = readBoundary(raw);
@@ -3390,15 +3787,36 @@ export function Conversation(props: ConversationProps) {
     if (!read) return null;
     return { kind: 'after', rowId: stableRowId(read), turn: read.turnId ?? undefined };
   };
-  const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
+  const resumeHistoryFollowing = (animated = false) => {
     cancelPendingRestore();
     cancelScrollSave();
     cancelPlacing();
-    if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
+    pendingJump.clear();
+    if (!props.compact) clearSessionReadingPosition(sessionId);
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
     list?.scrollToEnd({ animated: animated && !reduceMotion() });
+  };
+  // What the reader opened while the list followed its end. The end stays put until all of it
+  // is closed again, unless they have scrolled since.
+  const opened = new Set<string>();
+  let openedAt = 0;
+  const holdWhileOpen = (key: string, open: boolean) => {
+    const here = historyEnd.offset;
+    if (open) {
+      if (!historyFollowPaused()) {
+        opened.clear();
+        openedAt = here;
+      }
+      if (!historyFollowPaused() || opened.size > 0) opened.add(key);
+      historyFollowPaused.set(true);
+      // Replace the source reading anchor before the opened rows come in.
+      list?.scrollToOffset({ offset: here, animated: false });
+    } else if (opened.delete(key) && opened.size === 0) {
+      if (historyFollowPaused() && Math.abs(here - openedAt) <= historyEndTolerance)
+        resumeHistoryFollowing();
+    }
   };
   const latestActivity = (turnId = runTurn()) =>
     reading() === 'chat'
@@ -3417,7 +3835,7 @@ export function Conversation(props: ConversationProps) {
   };
   const resumeHistoryAtEnd = (offset: number) => {
     if (
-      historyMaxOffset - offset > historyFollowThreshold ||
+      historyEnd.maxOffset - offset > historyFollowThreshold ||
       (!historyFollowPaused() && innerReader() === null) ||
       (reading() === 'trajectory' && trajectoryResolvedRange() !== null) ||
       !atHistoryTail()
@@ -3428,8 +3846,6 @@ export function Conversation(props: ConversationProps) {
   };
   let alive = true;
   let subscription: Subscription | null = null;
-  let transcriptTask: Promise<void> | null = null;
-  let wakeReconnect: (() => void) | null = null;
   let readFailure: { stream: Subscription; reason: unknown } | null = null;
   let refreshFrom: { position: HistoryRowAddress; order: HistoryOrder; field: string } | null =
     null;
@@ -3440,8 +3856,9 @@ export function Conversation(props: ConversationProps) {
   let followTask: Promise<void> | null = null;
   let followAgain = false;
   let historyIdentity: object = {};
-  let measuredHistory: object | null = null;
-  let historyScrolled = false;
+  let historyDirection: 'before' | 'after' | null = null;
+  const pendingJump = createHistoryPagingJump();
+  let pendingJumpToken = 0;
   let deferOlderUntilScroll = false;
   let windowTask: Promise<boolean> | null = null;
   let windowTaskView: HistoryListView | null = null;
@@ -3461,9 +3878,11 @@ export function Conversation(props: ConversationProps) {
     messageId: string;
     exposure: object;
   } | null = null;
-  const landmarkEligibility = (): LandmarkEligibility => (botView() === 'bot' ? 'bot' : 'ordinary');
+  const landmarkEligibility = (): LandmarkEligibility =>
+    bakaView() === 'baka' ? 'baka' : 'ordinary';
   const landmarkRefresh = createLandmarkRefreshState(landmarkEligibility());
   let draftRevision = 0;
+  let persistedDraftText = '';
   let draftReload = 0;
   let draftReloadTask: Promise<void> | null = null;
   let pendingDraft: ComposerDraftEdit | null = null;
@@ -3563,7 +3982,7 @@ export function Conversation(props: ConversationProps) {
     if (refreshFrom === null || order(next, refreshFrom) < 0) refreshFrom = next;
     followAgain = true;
   };
-  const publishMetadata = (chunks: AgentHistoryChunk[], through: number) => {
+  const publishMetadata = (chunks: AgentHistoryChunk[], through: number): boolean => {
     const current = historyRows();
     const changed = new Map<string, Row>();
     for (const chunk of chunks) {
@@ -3580,11 +3999,12 @@ export function Conversation(props: ConversationProps) {
       mergeInspectorRows(updated);
     }
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
+    return changed.size > 0;
   };
   const chatHistoryView = (): HistoryListView =>
     platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
-  const syncBotOutboxCoverage = () => {
-    if (botView() !== 'bot') return;
+  const syncBakaOutboxCoverage = () => {
+    if (bakaView() !== 'baka') return;
     let oldest: number | null = null;
     for (const row of historyRows().ordered) {
       const start = rowStartTimestamp(row);
@@ -3592,11 +4012,11 @@ export function Conversation(props: ConversationProps) {
         oldest = start;
       }
     }
-    if (oldest !== null) void bot.ensureCoveredBefore(oldest);
+    if (oldest !== null) void baka.ensureCoveredBefore(oldest);
   };
   effect(() => {
-    if (stableBotView() === 'bot') {
-      untracked(() => syncBotOutboxCoverage());
+    if (stableBakaView() === 'baka') {
+      untracked(() => syncBakaOutboxCoverage());
     }
   });
   const historyPageChars = (page: CachedHistoryPage): number => {
@@ -3611,32 +4031,34 @@ export function Conversation(props: ConversationProps) {
     thought?: HistoryCursor,
     workThrough?: number,
   ) => {
+    const read = async () => {
+      const page = await host.query('agent', 'history', {
+        sessionId,
+        through,
+        position,
+        includeThinking: true,
+        view,
+        ...(thought ? { thought } : {}),
+        ...(workThrough !== undefined ? { workThrough } : {}),
+      });
+      if (page.kind !== 'ready') throw new Error('Expected conversation history.');
+      if (page.through === null || (through !== null && page.through !== through))
+        throw new UiError('History changed its requested fence.');
+      return { ...page, through: page.through };
+    };
     if (
+      props.historyCache &&
       through === null &&
       position.kind === 'tail' &&
       thought === undefined &&
       workThrough === undefined &&
       (view === 'chat' || view === 'conversation')
     ) {
-      const inflight = props.historyCache?.getInFlight(sessionId, view);
-      if (inflight) {
-        const prefetched = await inflight;
-        if (prefetched !== null) return prefetched;
-      }
+      const page = await props.historyCache.readTail(sessionId, view, read);
+      if (page !== null) return page;
+      if (!alive) throw new Error('agent_observation_cancelled');
     }
-    const page = await host.query('agent', 'history', {
-      sessionId,
-      through,
-      position,
-      includeThinking: true,
-      view,
-      ...(thought ? { thought } : {}),
-      ...(workThrough !== undefined ? { workThrough } : {}),
-    });
-    if (page.kind !== 'ready') throw new Error('Expected conversation history.');
-    if (page.through === null || (through !== null && page.through !== through))
-      throw new UiError('History changed its requested fence.');
-    return { ...page, through: page.through };
+    return read();
   };
   const ownsWindow = (identity: object) => alive && historyIdentity === identity;
   // Tail, recall, Home and turn navigation open the same bidirectional window.
@@ -3663,7 +4085,8 @@ export function Conversation(props: ConversationProps) {
       return false;
     };
     historyIdentity = identity;
-    historyScrolled = false;
+    historyDirection = null;
+    pendingJump.clear();
     for (const state of groupStates.values()) {
       if (state.revealRow !== undefined) {
         state.revealRow = undefined;
@@ -3764,7 +4187,7 @@ export function Conversation(props: ConversationProps) {
         )
           loadTurnWork(key);
       }
-      syncBotOutboxCoverage();
+      syncBakaOutboxCoverage();
       if (position.kind === 'tail' && page.after === null && cacheGeneration !== undefined) {
         props.historyCache?.setIfGeneration(
           sessionId,
@@ -4156,6 +4579,9 @@ export function Conversation(props: ConversationProps) {
     if (!owner || !ownsWindow(owner.identity)) return Promise.resolve();
     const stream = subscription;
     const task = (async () => {
+      let previousThrough: number | null = null;
+      let nextThrough: number | null = null;
+      let metadataChanged = false;
       do {
         followAgain = false;
         const fence = latestKnown;
@@ -4163,7 +4589,8 @@ export function Conversation(props: ConversationProps) {
         refreshFrom = null;
         const currentWindow = historyWindow();
         if (currentWindow?.after === null) {
-          const tail = historyFollowTail(rows(), owner.view, botView() !== 'ordinary');
+          if (previousThrough === null) previousThrough = currentWindow.through;
+          const tail = historyFollowTail(rows(), owner.view, bakaView() !== 'ordinary');
           const changedRows = [...executorTextChanges].flatMap((id) => {
             const row = historyRows().byMessage.get(id);
             return row && row !== tail && row.position?.kind === 'live' ? [row] : [];
@@ -4241,6 +4668,7 @@ export function Conversation(props: ConversationProps) {
               }
             }
           });
+          nextThrough = fence;
           toolSettlements.prune(fence, true);
           if (reconcilePendingOnTail) {
             reconcilePendingOnTail = false;
@@ -4282,7 +4710,7 @@ export function Conversation(props: ConversationProps) {
             for (;;) {
               const page = await history(fence, cursor, owner.view);
               if (!ownsWindow(owner.identity)) return;
-              publishMetadata(page.chunks, page.through);
+              if (publishMetadata(page.chunks, page.through)) metadataChanged = true;
               // Metadata beyond the loaded viewport grants no reason to fetch
               // the rest of an anchored history window.
               if (
@@ -4304,13 +4732,16 @@ export function Conversation(props: ConversationProps) {
           }
         }
       } while (ownsWindow(owner.identity) && followAgain);
+      if (stream !== null && subscription === stream) {
+        transcriptRecovery.noteHistoryFollow({ previousThrough, nextThrough, metadataChanged });
+      }
     })()
       .catch((reason) => {
         if (!ownsWindow(owner.identity)) return;
         followAgain = false;
         if (stream !== null && subscription === stream) {
           readFailure = { stream, reason };
-          transcriptStatus.set('closing');
+          transcriptStatus.set({ kind: 'closing' });
           void stream.close().catch(report);
         }
         throw reason;
@@ -4324,26 +4755,28 @@ export function Conversation(props: ConversationProps) {
     return task;
   };
 
-  const deliver = (page: any) => {
+  const deliver = (page: any): { advanced: boolean; changed: boolean } => {
     if (page.kind === 'queue') {
       if (page.queue.revision >= (queued()?.revision ?? -1)) queued.set(page.queue);
-      return;
+      return { advanced: false, changed: false };
     }
     if (page.kind === 'interactions') {
       interactionsFromStream = true;
       if (page.pending.revision >= interactions().revision) interactions.set(page.pending);
-      return;
+      return { advanced: false, changed: false };
     }
     if (page.kind === 'preview') {
       overlay.page(page.page);
       publishOverlay();
-      return;
+      return { advanced: false, changed: false };
     }
-    if (page.kind !== 'events') return;
+    if (page.kind !== 'events') return { advanced: false, changed: false };
     latestKnown = Math.max(latestKnown, page.through);
     let changed = false;
+    let advanced = false;
     for (const event of page.events) {
       if (event.sequence <= watchLast) continue;
+      advanced = true;
       const fact = event.fact;
       overlay.event(event);
       switch (fact.kind) {
@@ -4431,6 +4864,7 @@ export function Conversation(props: ConversationProps) {
     publishOverlay();
     watchLast = Math.max(watchLast, page.nextAfter);
     if (changed) void follow().catch(report);
+    return { advanced, changed };
   };
 
   const rowAnchor = (
@@ -4484,15 +4918,17 @@ export function Conversation(props: ConversationProps) {
       case 'trajectory-request':
         return turnAnchor(entry.turnKey);
       case 'quietSummary':
-        return turnAnchor(entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? entry.turnKeys[0]!);
+        return turnAnchor(
+          entry.followedByBakaTurnId ?? entry.turnKeys.at(-1) ?? entry.turnKeys[0]!,
+        );
       case 'trajectory-record':
         return (
           rowAnchor(currentRow(entry.rowId)) ?? (entry.turnKey ? turnAnchor(entry.turnKey) : null)
         );
-      case 'bot':
-      case 'botNote':
+      case 'baka':
+      case 'bakaNote':
         return turnAnchor(entry.turnId);
-      case 'botWorking':
+      case 'bakaWorking':
         return null;
     }
   };
@@ -4528,30 +4964,23 @@ export function Conversation(props: ConversationProps) {
         );
       case 'trajectory-record':
         return matchesRowId(entry.rowId);
-      case 'bot':
-      case 'botNote':
+      case 'baka':
+      case 'bakaNote':
         return (
           historyRows()
             .byTurn.get(entry.turnId)
             ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
           false
         );
-      case 'botWorking':
+      case 'bakaWorking':
         return false;
     }
   };
   const awayFromHistoryEnd = () =>
     !atHistoryTail() ||
-    (historyFollowPaused() && historyMaxOffset - historyOffset > historyEndTolerance);
+    (historyFollowPaused() && historyEnd.maxOffset - historyEnd.offset > historyEndTolerance);
   const captureScrollPosition = async (): Promise<void> => {
-    if (
-      props.compact ||
-      !alive ||
-      !ready() ||
-      !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
-    )
+    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
       return;
     cancelScrollSave();
     if (!historyLayoutMeasured && historyFollowPaused()) return;
@@ -4561,15 +4990,7 @@ export function Conversation(props: ConversationProps) {
     }
     if (!list) return;
     const measured = await list.measureScrollPosition().catch(() => null);
-    if (
-      !alive ||
-      !measured ||
-      !ready() ||
-      !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
-    )
-      return;
+    if (!alive || !measured || !ready() || !initialScrollDone || pendingRestore !== null) return;
     if (!awayFromHistoryEnd()) {
       clearSessionReadingPosition(sessionId);
       return;
@@ -4615,8 +5036,7 @@ export function Conversation(props: ConversationProps) {
       !props.visible() ||
       !ready() ||
       !initialScrollDone ||
-      pendingRestore !== null ||
-      degradedToTail
+      pendingRestore !== null
     )
       return;
     if (!awayFromHistoryEnd()) {
@@ -4641,7 +5061,7 @@ export function Conversation(props: ConversationProps) {
       viewOffset: -resolved.offset,
       animated: false,
     });
-    if (resolved.index === 0 && pagingOwner('before') !== null) prefetchOlder();
+    fillReadingViewport();
   };
   const resolveRestoredIndex = (
     saved: ConversationReadingPosition,
@@ -4674,7 +5094,7 @@ export function Conversation(props: ConversationProps) {
       markInitialScrollDone();
       return;
     }
-    await bot.whenIdentified;
+    await baka.whenIdentified;
     if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
       return;
     if (hasMissingAssistantPrefix() && historyWindow()?.before != null) {
@@ -4772,7 +5192,7 @@ export function Conversation(props: ConversationProps) {
     resumeHistoryFollowing(false);
   };
 
-  const openTranscript = async () => {
+  const openTranscript = async (recoveryRun: TranscriptRecoveryRun) => {
     if (followTask) await followTask.catch(() => {});
     if (!alive) return;
     // A turn may have ended while its watch was offline. Earlier accepted
@@ -4821,7 +5241,7 @@ export function Conversation(props: ConversationProps) {
         historyFollowPaused.set(false);
         innerReader.set(null);
       });
-      syncBotOutboxCoverage();
+      syncBakaOutboxCoverage();
       if (finalizeTailScroll) markInitialScrollDone();
       if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
         fillMissingAssistantPrefixes();
@@ -4884,6 +5304,7 @@ export function Conversation(props: ConversationProps) {
             list?.scrollToEnd({ animated: false });
           }
         } else {
+          historyDestination.failed = false;
           opening = resetHistory(historyDestination.position, null).then((opened) =>
             finishInitialScroll(opened),
           );
@@ -4945,30 +5366,23 @@ export function Conversation(props: ConversationProps) {
           try {
             opened = await resetHistory(savedDestination.position, observed.through);
           } catch (reason) {
-            const missingAnchor = isMissingHistoryAnchorError(reason);
             if (
-              openingRow &&
-              alive &&
-              !historyDestination.explicit &&
-              (missingAnchor ||
-                (!isObservationCancelled(reason) && !isTransientHistoryReadError(reason)))
-            ) {
-              historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
-              try {
-                opened = await resetHistory(historyDestination.position, observed.through);
-              } catch {
-                if (!historyDestination.explicit) {
-                  historyDestination = { ...savedDestination, failed: false };
-                }
-                throw reason;
-              }
-              if (opened && alive && !historyDestination.explicit) {
-                resumeHistoryFollowing(false, missingAnchor);
-                degradedToTail = !missingAnchor;
-              }
-            } else {
+              !openingRow ||
+              !alive ||
+              historyDestination.explicit ||
+              !isMissingHistoryAnchorError(reason)
+            )
               throw reason;
+            historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+            try {
+              opened = await resetHistory(historyDestination.position, observed.through);
+            } catch (tailError) {
+              if (!historyDestination.explicit) {
+                historyDestination = { ...savedDestination, failed: false };
+              }
+              throw tailError;
             }
+            if (opened && alive && !historyDestination.explicit) resumeHistoryFollowing();
           }
           if (opened) {
             await finishInitialScroll(true, observed.through);
@@ -4977,17 +5391,20 @@ export function Conversation(props: ConversationProps) {
       }
       if (!alive) return;
       if (!preserveNavigationError && !historyDestination.failed) error.set('');
-      transcriptStatus.set('live');
+      transcriptStatus.set({ kind: 'live' });
       // Replay from the older of the observed fence and the first visible page.
       for (;;) {
         const page = await stream.next();
         if (!alive) return;
         if (page === null)
-          throw immediateTranscriptRetry
+          throw recoveryRun.retryBudget() === 'immediate'
             ? new Error('client subscription cancelled')
             : new UiError('Live updates ended.');
-        immediateTranscriptRetry = true;
-        batch(() => deliver(page));
+        let outcome = { advanced: false, changed: false };
+        batch(() => {
+          outcome = deliver(page);
+        });
+        recoveryRun.noteWatchPage(page.kind, outcome.advanced, outcome.changed);
       }
     } catch (reason) {
       failure = {
@@ -4995,7 +5412,7 @@ export function Conversation(props: ConversationProps) {
       };
       throw failure.reason;
     } finally {
-      if (alive) transcriptStatus.set('closing');
+      if (alive) transcriptStatus.set({ kind: 'closing' });
       try {
         await stream.close();
       } catch (reason) {
@@ -5009,56 +5426,29 @@ export function Conversation(props: ConversationProps) {
       }
     }
   };
-  let immediateTranscriptRetry = true;
-  const startTranscript = () => {
-    if (!alive || transcriptTask !== null) return;
-    transcriptStatus.set('loading');
-    error.set('');
-    const task: Promise<void> = (async () => {
-      for (;;) {
-        if (!alive) return;
-        transcriptStatus.set('loading');
-        try {
-          await openTranscript();
-          return;
-        } catch (reason) {
-          if (!alive) return;
-          overlay.disconnect();
-          publishOverlay();
-          if (immediateTranscriptRetry && isObservationCancelled(reason)) {
-            immediateTranscriptRetry = false;
-            continue;
-          }
-          report(reason);
-          // Match the desktop catalog's quiet two-second reconnect pause.
-          // Only observations repeat; original mutations remain in the journal.
-          transcriptStatus.set('failed');
-          await new Promise<void>((resolve) => {
-            const done = () => {
-              wakeReconnect = null;
-              resolve();
-            };
-            const timer = setTimeout(done, 2000);
-            wakeReconnect = () => {
-              clearTimeout(timer);
-              done();
-            };
-          });
-          if (!alive) return;
-        }
-      }
-    })().finally(() => {
-      if (transcriptTask !== task) return;
-      transcriptTask = null;
-      if (alive) transcriptStatus.set('failed');
-    });
-    transcriptTask = task;
-  };
+  const transcriptRecovery = createTranscriptRecovery<UiText>({
+    open: openTranscript,
+    onStatus: (state) => {
+      if (alive) transcriptStatus.set(state);
+    },
+    onDisconnect: () => {
+      overlay.disconnect();
+      publishOverlay();
+    },
+    onStart: () => {
+      if (alive) error.set('');
+    },
+    onFailure: (message) => {
+      if (alive) error.set(message);
+    },
+    isCancelled: isObservationCancelled,
+    formatError: (reason) => errorText(reason, 'Could not load conversation history.'),
+    endedMessage: () => ({ key: 'Live updates ended.' }),
+  });
+  const startTranscript = () => transcriptRecovery.start();
   const retryTranscript = (owner: string) => {
-    if (!alive || owner !== sessionId || transcriptStatus() !== 'failed') return;
-    // Retry wakes the sole observer task; it never starts a parallel loop.
-    if (wakeReconnect) wakeReconnect();
-    else if (transcriptTask === null) startTranscript();
+    if (!alive || owner !== sessionId) return;
+    transcriptRecovery.retry();
   };
 
   const extendHistory = (direction: 'before' | 'after'): Promise<boolean> => {
@@ -5078,7 +5468,7 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
-          if (direction === 'before') syncBotOutboxCoverage();
+          if (direction === 'before') syncBakaOutboxCoverage();
           if (historyWindow()?.after === null && latestKnown > page.through) {
             if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
@@ -5108,7 +5498,11 @@ export function Conversation(props: ConversationProps) {
     // once the loaded window already reaches the snapshot boundary.
     if (edge === 'before' && props.side && historyRows().ordered[0]?.position?.kind !== 'live')
       return null;
-    return (edge === 'before' ? !deferOlderUntilScroll : historyScrolled) &&
+    const direction = props.compact
+      ? 'before'
+      : (historyDirection ?? historyEnd.fillEdge(Boolean(owner?.after)));
+    return edge === direction &&
+      (edge !== 'before' || !deferOlderUntilScroll) &&
       owner?.[edge] &&
       ownsWindow(owner.identity) &&
       props.visible() &&
@@ -5118,7 +5512,7 @@ export function Conversation(props: ConversationProps) {
       : null;
   };
   const nearHistoryStart = () =>
-    historyOffset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
+    historyEnd.offset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
   const olderHistory = createHistoryPrefetch({
     owner: () => pagingOwner('before'),
     nearEdge: nearHistoryStart,
@@ -5126,16 +5520,24 @@ export function Conversation(props: ConversationProps) {
   });
   const prefetchOlder = () => void olderHistory().catch(report);
   const nearHistoryEnd = () =>
-    historyMaxOffset - historyOffset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
+    historyEnd.maxOffset - historyEnd.offset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
   const newerHistory = createHistoryPrefetch({
     owner: () => pagingOwner('after'),
     nearEdge: nearHistoryEnd,
     loadPage: loadNewer,
   });
   const prefetchNewer = () => void newerHistory().catch(report);
+  const fillReadingViewport = () => {
+    if (historyDirection !== null) return;
+    if (pagingOwner('after')) prefetchNewer();
+    else if (pagingOwner('before')) prefetchOlder();
+  };
   let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
+    pendingBakaReplyRefine = null;
+    clearTimeout(bakaReplyRefineTimer);
+    bakaReplyJumpSeq += 1;
     cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
@@ -5154,6 +5556,8 @@ export function Conversation(props: ConversationProps) {
   };
   const navigateStart = async () => {
     if (!alive) return;
+    cancelNavigation();
+    returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
     const target: HistoryNavigation = { kind: 'start' };
@@ -5167,14 +5571,19 @@ export function Conversation(props: ConversationProps) {
       if (!(await resetHistory({ kind: 'start' }, null, undefined, () => navigation() === target)))
         return;
       if (navigation() === target)
-        list?.scrollToIndex({ index: 0, viewPosition: 0, animated: false });
+        list?.scrollToIndex({
+          index: 0,
+          viewPosition: 0,
+          viewOffset: historyInset(),
+          animated: false,
+        });
     } finally {
       if (navigation() === target) navigation.set(null);
     }
   };
   const revealRow = (row: Row) => {
     const id = stableRowId(row);
-    const isBotChat = botView() !== 'ordinary';
+    const isBakaChat = bakaView() !== 'ordinary';
     const revealInTrajectory = () => {
       const previous = reading();
       innerReader.set(null);
@@ -5186,7 +5595,7 @@ export function Conversation(props: ConversationProps) {
       }
       jumpTrajectoryEntry(key);
     };
-    if (isBotChat && botChatHidesRow(row)) {
+    if (isBakaChat && bakaChatHidesRow(row)) {
       revealInTrajectory();
       return;
     }
@@ -5195,7 +5604,7 @@ export function Conversation(props: ConversationProps) {
       rowTurn !== undefined &&
       row.role !== 'compaction' &&
       chatTurnVisibility(historyRows().byTurn.get(rowTurn) ?? [row]) === 'room' &&
-      (!isBotChat || bot.forTurn(rowTurn).length === 0)
+      (!isBakaChat || baka.forTurn(rowTurn).length === 0)
     ) {
       revealInTrajectory();
       return;
@@ -5242,12 +5651,15 @@ export function Conversation(props: ConversationProps) {
     list?.scrollToIndex({
       index: displayKeys().indexOf(entry.key),
       viewPosition: 0,
+      viewOffset: historyInset(),
       animated: false,
     });
   };
   const reveal = async (anchor: RecallAnchor, current: () => boolean) => {
     if (!alive) throw new UiError('This conversation is closed.');
     if (!current()) throw new UiError('History navigation was cancelled.');
+    cancelNavigation();
+    returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
     const target: HistoryNavigation = { kind: 'message', anchor };
@@ -5286,7 +5698,7 @@ export function Conversation(props: ConversationProps) {
           () => navigation() === target && current(),
           'conversation',
         ),
-        bot.whenIdentified,
+        baka.whenIdentified,
       ]);
       if (!opened || !alive || navigation() !== target || !current())
         throw new UiError('History navigation was cancelled.');
@@ -5315,7 +5727,7 @@ export function Conversation(props: ConversationProps) {
     resolveLoadedNavigationAnchorKey({
       item,
       reading: reading(),
-      botView: botView(),
+      bakaView: bakaView(),
       resolveTrajectoryKey: (turnKey) => {
         const key = trajectoryTurnKey(turnKey);
         return trajectoryByKey().has(key) ? key : null;
@@ -5354,9 +5766,9 @@ export function Conversation(props: ConversationProps) {
     navigation.set(target);
     try {
       const isNavActive = () => alive && navigation() === target;
-      const botLoad =
-        botView() === 'bot' && item.botReply && bot.forTurn(item.turnKey).length === 0
-          ? bot.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
+      const bakaLoad =
+        bakaView() === 'baka' && item.bakaReply && baka.forTurn(item.turnKey).length === 0
+          ? baka.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
           : null;
       if (
         !(await resetHistory(
@@ -5370,9 +5782,9 @@ export function Conversation(props: ConversationProps) {
         ))
       )
         return;
-      if (botLoad) {
-        await botLoad;
-      } else if (botView() === 'bot' && bot.forTurn(item.turnKey).length === 0) {
+      if (bakaLoad) {
+        await bakaLoad;
+      } else if (bakaView() === 'baka' && baka.forTurn(item.turnKey).length === 0) {
         let targetStart: number | null = null;
         for (const row of historyRows().byTurn.get(item.turnKey) ?? []) {
           const start = rowStartTimestamp(row);
@@ -5381,7 +5793,7 @@ export function Conversation(props: ConversationProps) {
           }
         }
         if (targetStart !== null) {
-          await bot.ensureCoveredBefore(targetStart, { isActive: isNavActive });
+          await baka.ensureCoveredBefore(targetStart, { isActive: isNavActive });
         }
       }
       if (!isNavActive()) return;
@@ -5416,36 +5828,66 @@ export function Conversation(props: ConversationProps) {
   cleanup(() => props.onTurnNavActive?.(false));
   const persistDraft = async (edit: ComposerDraftEdit) => {
     const saved = await saveDraft(client, draftRevision, edit);
-    if (!alive) return;
     draftRevision = saved.revision;
+    persistedDraftText = saved.text;
+    draftWriteQueue.clear(host, sessionId);
+    if (!alive) return;
     attachments.saved(edit);
+  };
+  const hasQueuedDraftWrite = () =>
+    saveTask !== null || draftWriteQueue.hasPending(host, sessionId);
+  const enqueuePendingDraft = (allowUnmounted = false) => {
+    if (pendingDraft === null || savingFailed()) return;
+    if (draftReloading() || saveTask !== null) return;
+    if (!allowUnmounted && !alive) return;
+    const edit = pendingDraft;
+    pendingDraft = null;
+    void draftWriteQueue.enqueue(host, sessionId, {
+      baseRevision: draftRevision,
+      baseText: persistedDraftText,
+      edit,
+      save: (revision, nextEdit) => saveDraft(client, revision, nextEdit),
+      savedRevision: (saved) => saved.revision,
+      savedText: (saved) => saved.text,
+      onSaved: (saved, nextEdit) => {
+        draftRevision = saved.revision;
+        persistedDraftText = saved.text;
+        if (!alive) return;
+        attachments.saved(nextEdit);
+      },
+      onError: (reason) => {
+        report(reason, 'Could not save the draft.');
+      },
+    });
   };
   // A slow disk retains one in-flight snapshot and one replaceable latest
   // edit, rather than one complete draft and Promise closure per keystroke.
   const startSave = () => {
-    if (draftReloading() || saveTask || pendingDraft === null || !alive || savingFailed()) return;
-    saveTask = (async () => {
-      while (alive && pendingDraft !== null) {
-        const edit = pendingDraft;
-        pendingDraft = null;
-        await persistDraft(edit);
-      }
-    })()
-      .catch((reason) => {
-        if (alive) savingFailed.set(true);
-        report(reason, 'Could not save the draft.');
-      })
-      .finally(() => {
-        saveTask = null;
-        if (alive && pendingDraft !== null) startSave();
-      });
+    enqueuePendingDraft(false);
   };
-  const flushDraft = async () => {
-    if (draftReloadTask) await draftReloadTask;
-    while (alive && !savingFailed() && (saveTask || pendingDraft !== null)) {
-      startSave();
-      await saveTask;
-    }
+  const flushDraft = () =>
+    flushQueuedDraft<ComposerDraftEdit>({
+      queue: draftWriteQueue,
+      scope: host,
+      sessionId,
+      awaitReload: async () => {
+        if (draftReloadTask) await draftReloadTask;
+      },
+      hasPendingLocal: () => pendingDraft !== null,
+      hasDirectSave: () => saveTask !== null,
+      startLocalSave: startSave,
+      awaitDirectSave: async () => {
+        if (saveTask) await saveTask;
+      },
+      restorePendingFromFailed: (retained) => {
+        pendingDraft = retained;
+      },
+      isAlive: () => alive,
+      isLocked: () => savingFailed(),
+    });
+  const flushDraftBackground = () => {
+    if (!draftReady() || savingFailed()) return;
+    enqueuePendingDraft(true);
   };
   const queueDraft = (edit: ComposerDraftEdit) => {
     if (holding) {
@@ -5480,6 +5922,337 @@ export function Conversation(props: ConversationProps) {
     changeDraft(draft());
     props.focusComposer();
     return true;
+  };
+  const replyBakaMessage = (turnId: string, message: BakaTranscriptMessage): boolean => {
+    if (!canEditDraft()) return false;
+    const built = replyToBakaMessage(message, sessionId, tr('Baka'), Date.now());
+    if (!built) return false;
+    const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
+    const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
+    if (!result) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
+    quotes.set(result.quotes);
+    changeDraft(draft());
+    props.focusComposer();
+    return true;
+  };
+  const resolveUserReplyTarget = (messageId: string) => {
+    const msgKey = `${messageId}/body`;
+    const found =
+      liveRows().byMessage.get(msgKey) ??
+      historyRows().byMessage.get(msgKey) ??
+      rows().find((row) => row.role === 'user' && row.messageId === messageId);
+    if (!found) {
+      return {
+        label: tr('You'),
+        excerpt: tr('Original message'),
+        available: false,
+      };
+    }
+    const textExcerpt = summarizeTextExcerpt(found.text);
+    const attachmentFallback =
+      found.attachments && found.attachments.length > 0
+        ? found.attachments.length === 1
+          ? `[${found.attachments[0]!.name}]`
+          : `[${found.attachments[0]!.name} +${found.attachments.length - 1}]`
+        : '';
+    return {
+      label: tr('You'),
+      excerpt: textExcerpt || attachmentFallback || tr('Original message'),
+      available: true,
+    };
+  };
+  const findLoadedBakaSequence = (sequence: number): string | null => {
+    for (const [turnId, list] of baka.turns()) {
+      if (list.some((item) => item.sequence === sequence)) return turnId;
+    }
+    return null;
+  };
+  const captureReturnJumpTarget = async (): Promise<ReturnJumpTarget | null> => {
+    if (!awayFromHistoryEnd() || !list) {
+      return { wasAtTail: true, entryKey: null, offset: 0, anchor: null };
+    }
+    const measured = await list.measureScrollPosition().catch(() => null);
+    const keys = displayKeys();
+    if (!measured || keys.length === 0) {
+      return null;
+    }
+    const clampedIndex = Math.max(0, Math.min(measured.index, keys.length - 1));
+    const entryKey = keys[clampedIndex]!;
+    let anchor = entryAnchor(displayEntry(entryKey));
+    if (!anchor) {
+      for (let i = clampedIndex + 1; i < keys.length && !anchor; i++)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+      for (let i = clampedIndex - 1; i >= 0 && !anchor; i--)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+    }
+    return { wasAtTail: false, entryKey, offset: measured.offset, anchor };
+  };
+  const restoreReturnJumpTarget = async () => {
+    const saved = returnJumpTarget();
+    returnJumpTarget.set(null);
+    if (!alive || !saved) return;
+    cancelNavigation();
+    if (saved.wasAtTail) {
+      ownHandle.jumpLatest(null);
+      return;
+    }
+    const keys = displayKeys();
+    let idx = saved.entryKey ? keys.indexOf(saved.entryKey) : -1;
+    if (idx < 0 && saved.anchor) {
+      idx = keys.findIndex((key) => {
+        const entry = displayEntry(key);
+        return entry !== undefined && entryMatchesAnchor(entry, saved.anchor!.position);
+      });
+    }
+    if (idx >= 0 && list) {
+      historyScrollInput = 'idle';
+      batch(() => {
+        historyFollowPaused.set(true);
+        innerReader.set(null);
+      });
+      list.scrollToIndex({
+        index: idx,
+        viewPosition: 0,
+        viewOffset: -saved.offset,
+        animated: !reduceMotion(),
+      });
+      return;
+    }
+    if (saved.anchor) {
+      const jumpSeq = ++bakaReplyJumpSeq;
+      const opened = await resetHistory(
+        { kind: 'row', position: saved.anchor.position, field: saved.anchor.field },
+        null,
+        undefined,
+        () => alive && jumpSeq === bakaReplyJumpSeq,
+        'conversation',
+      ).catch(() => false);
+      if (!opened || !alive || jumpSeq !== bakaReplyJumpSeq) return;
+      const nextKeys = displayKeys();
+      let restoredIdx = saved.entryKey ? nextKeys.indexOf(saved.entryKey) : -1;
+      if (restoredIdx < 0) {
+        restoredIdx = nextKeys.findIndex((key) => {
+          const entry = displayEntry(key);
+          return entry !== undefined && entryMatchesAnchor(entry, saved.anchor!.position);
+        });
+      }
+      if (restoredIdx >= 0 && list) {
+        historyScrollInput = 'idle';
+        batch(() => {
+          historyFollowPaused.set(true);
+          innerReader.set(null);
+        });
+        list.scrollToIndex({
+          index: restoredIdx,
+          viewPosition: 0,
+          viewOffset: -saved.offset,
+          animated: false,
+        });
+      }
+    }
+  };
+  let previousReadingMode = reading();
+  effect(() => {
+    const currentReading = reading();
+    if (currentReading !== previousReadingMode) {
+      previousReadingMode = currentReading;
+      returnJumpTarget.set(null);
+    }
+  });
+  effect(() => {
+    const saved = returnJumpTarget();
+    if (saved?.wasAtTail && !awayFromLatest()) {
+      returnJumpTarget.set(null);
+    }
+  });
+  const findUserDisplayKey = (messageId: string): string | null => {
+    const msgKey = `${messageId}/body`;
+    const row =
+      liveRows().byMessage.get(msgKey) ??
+      historyRows().byMessage.get(msgKey) ??
+      rows().find((item) => item.role === 'user' && item.messageId === messageId);
+    if (!row) return null;
+    const id = stableRowId(row);
+    const keys = displayKeys();
+    if (keys.includes(id)) return id;
+    const entry = display().find(
+      (item) => item.kind === 'row' && (item.rowId === id || item.key === id),
+    );
+    return entry ? entry.key : null;
+  };
+  const jumpToUserMessageById = async (messageId: string) => {
+    if (!alive || !messageId) return;
+    cancelNavigation();
+    const jumpSeq = ++bakaReplyJumpSeq;
+    const isActive = () => alive && jumpSeq === bakaReplyJumpSeq;
+    const savedTarget = await captureReturnJumpTarget();
+    if (!isActive()) return;
+    let targetKey = findUserDisplayKey(messageId);
+    while (!targetKey && isActive() && historyWindow()?.before) {
+      const loaded = await loadOlder();
+      if (!loaded) break;
+      targetKey = findUserDisplayKey(messageId);
+    }
+    if (!isActive()) return;
+    if (!targetKey || !showAnchor(targetKey, true)) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    returnJumpTarget.set(savedTarget);
+  };
+  const measureAndScrollBakaMessage = async (
+    node: ViewRef,
+    jumpSeq: number,
+    fallbackAnchor: string | null,
+  ): Promise<boolean> => {
+    if (!alive || jumpSeq !== bakaReplyJumpSeq || !list) return false;
+    const [viewportBounds, messageBounds] = await Promise.all([
+      list.measure().catch(() => null),
+      node.measure().catch(() => null),
+    ]);
+    if (!alive || jumpSeq !== bakaReplyJumpSeq || !list) return false;
+    // Guard against recycled or unmeasured cells (zero height) pulling the viewport to the top.
+    const validBounds =
+      viewportBounds !== null &&
+      messageBounds !== null &&
+      viewportBounds.bounds.size.height > 0 &&
+      messageBounds.bounds.size.height > 0 &&
+      Number.isFinite(viewportBounds.pagePosition.y) &&
+      Number.isFinite(messageBounds.pagePosition.y);
+    const viewport = validBounds ? historyViewport(viewportBounds) : null;
+    const offset =
+      viewport && messageBounds
+        ? computeChoiceScrollOffset({
+            currentOffset: historyEnd.offset,
+            maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
+            viewportTop: viewport.top,
+            viewportHeight: viewport.height,
+            cardTop: messageBounds.pagePosition.y,
+          })
+        : null;
+    if (offset !== null) {
+      historyScrollInput = 'idle';
+      batch(() => {
+        historyFollowPaused.set(true);
+        innerReader.set(null);
+      });
+      if (Math.abs(offset - historyEnd.offset) > 4) {
+        list.scrollToOffset({ offset, animated: !reduceMotion() });
+      }
+      return true;
+    }
+    return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
+  };
+  const registerBakaMessageRef = (
+    sequence: number,
+    node: ViewRef | null,
+    previous?: ViewRef | null,
+  ) => {
+    if (node) {
+      bakaMessageNodes.set(sequence, node);
+      if (untracked(unreadWorker)?.sequence === sequence) scheduleChoiceVisibilityMeasure();
+      if (
+        pendingBakaReplyRefine !== null &&
+        pendingBakaReplyRefine.sequence === sequence &&
+        pendingBakaReplyRefine.jumpSeq === bakaReplyJumpSeq
+      ) {
+        const refine = pendingBakaReplyRefine;
+        pendingBakaReplyRefine = null;
+        clearTimeout(bakaReplyRefineTimer);
+        bakaReplyRefineTimer = setTimeout(() => {
+          void measureAndScrollBakaMessage(node, refine.jumpSeq, null);
+        }, 40);
+      }
+    } else if (!previous || bakaMessageNodes.get(sequence) === previous) {
+      bakaMessageNodes.delete(sequence);
+    }
+  };
+  const jumpToQuoteTarget = async (quote: QuoteRef | HistoryQuote) => {
+    if (!alive) return;
+    const sourceSessionId =
+      'source' in quote ? quote.source?.sessionId : (quote as HistoryQuote).sourceSessionId;
+    if (sourceSessionId && sourceSessionId !== sessionId) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    const sourceMessageId = quote.sourceMessageId;
+    const seq = parseBakaMessageSequence(sourceMessageId);
+    if (seq !== null) {
+      cancelNavigation();
+      const jumpSeq = ++bakaReplyJumpSeq;
+      const isActive = () => alive && jumpSeq === bakaReplyJumpSeq;
+      const savedTarget = await captureReturnJumpTarget();
+      if (!isActive()) return;
+      let targetTurnId = findLoadedBakaSequence(seq);
+      if (!targetTurnId && quote.sourceTurnId) {
+        await baka.ensureTurnLoaded(quote.sourceTurnId, { isActive });
+        targetTurnId = findLoadedBakaSequence(seq);
+      }
+      while (!targetTurnId && isActive() && baka.hasMoreBefore()) {
+        const loaded = await baka.loadOlder();
+        if (!loaded) break;
+        targetTurnId = findLoadedBakaSequence(seq);
+      }
+      if (!isActive()) return;
+      if (!targetTurnId) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      // Verify the exact sequence exists in that turn (never jump to a sibling message).
+      const exactExists = baka.forTurn(targetTurnId).some((item) => item.sequence === seq);
+      if (!exactExists) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      const turnAnchor = `baka/${targetTurnId}`;
+      while (!displayKeys().includes(turnAnchor) && isActive() && historyWindow()?.before) {
+        const loaded = await loadOlder();
+        if (!loaded) break;
+      }
+      if (!isActive()) return;
+      if (!displayKeys().includes(turnAnchor)) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      pendingBakaReplyRefine = null;
+      clearTimeout(bakaReplyRefineTimer);
+      const mountedNode = bakaMessageNodes.get(seq);
+      let jumped = false;
+      if (mountedNode) {
+        jumped = await measureAndScrollBakaMessage(mountedNode, jumpSeq, turnAnchor);
+      } else {
+        pendingBakaReplyRefine = { sequence: seq, jumpSeq };
+        jumped = showAnchor(turnAnchor, false);
+        if (jumped) {
+          const newlyMounted = bakaMessageNodes.get(seq);
+          if (newlyMounted) {
+            pendingBakaReplyRefine = null;
+            clearTimeout(bakaReplyRefineTimer);
+            bakaReplyRefineTimer = setTimeout(() => {
+              void measureAndScrollBakaMessage(newlyMounted, jumpSeq, null);
+            }, 40);
+          }
+        }
+      }
+      if (!isActive()) return;
+      if (!jumped) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      clearTimeout(bakaSequenceHighlight);
+      highlightedBakaSequence.set(seq);
+      bakaSequenceHighlight = setTimeout(() => {
+        if (alive) highlightedBakaSequence.set(null);
+      }, 1800);
+      returnJumpTarget.set(savedTarget);
+      return;
+    }
+    if (sourceMessageId) {
+      await jumpToUserMessageById(sourceMessageId);
+    }
   };
   const commentDraft = (quote: QuoteRef) => {
     if (!canEditDraft() || !quote.text.trim()) return false;
@@ -5741,7 +6514,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !ready() ||
       archived() ||
-      transcriptStatus() !== 'live' ||
+      transcriptStatus().kind !== 'live' ||
       props.connectionLost() ||
       runnableQueued() ||
       runId() !== null ||
@@ -5887,10 +6660,15 @@ export function Conversation(props: ConversationProps) {
     if (
       outcome?.kind === 'returned' &&
       outcome.result.kind === 'success' &&
-      outcome.result.value?.kind === 'rejected' &&
-      outcome.result.value.reason === 'workspace_unavailable'
-    )
-      void refreshWorkspace().catch(report);
+      outcome.result.value?.kind === 'rejected'
+    ) {
+      if (outcome.result.value.reason === 'workspace_unavailable')
+        void refreshWorkspace().catch(report);
+      else if (outcome.result.value.reason === 'mcp_trust_required')
+        void projectMcp.check().catch((reason) => {
+          report(reason, 'Could not load project MCP servers.');
+        });
+    }
     const accepted = acceptedSend(reply, sessionId);
     if (!accepted) return;
     if (
@@ -5945,12 +6723,14 @@ export function Conversation(props: ConversationProps) {
     };
   };
 
+  const transcriptError = () => {
+    const failure = transcriptErrorMessage(transcriptStatus());
+    return failure === null ? null : renderText(failure);
+  };
   const sendBlockFor = (includeAutoSend: boolean): ComposerSendBlock | null => {
-    if (
-      transcriptStatus() === 'closing' ||
-      transcriptStatus() === 'failed' ||
-      (ready() && transcriptStatus() !== 'live')
-    )
+    const failure = transcriptError();
+    if (failure !== null) return { kind: 'transcript', message: failure };
+    if (transcriptStatus().kind === 'closing' || (ready() && transcriptStatus().kind !== 'live'))
       return { kind: 'transcript', message: tr('Reconnecting updates… Your draft is kept.') };
     if (!ready())
       return {
@@ -5961,7 +6741,7 @@ export function Conversation(props: ConversationProps) {
     // A live 'opened' event names the Run before observe() reports its backend.
     if (runId() !== null && runBackend() === null)
       return { kind: 'draft', message: tr('Connecting…'), transient: true };
-    if (archived() && formerBot())
+    if (archived() && formerBaka())
       return {
         kind: 'draft',
         message: tr(
@@ -6022,7 +6802,12 @@ export function Conversation(props: ConversationProps) {
     activeSends.set(new Map(activeSends()).set(id, frozen));
     try {
       let sent;
-      if (frozen.selection.backend?.kind === 'model') {
+      if (
+        sendRequiresProjectMcpCheck(frozen.selection, {
+          isBaka: props.bakaSession?.() === sessionId,
+          readOnly: permissions.snapshot()?.permissions.access === 'read_only',
+        })
+      ) {
         const result = await confirmAfterProjectMcp(
           projectMcp.check,
           async () => {
@@ -6048,12 +6833,17 @@ export function Conversation(props: ConversationProps) {
         sendError(
           id,
           new UiError(
-            props.botSession?.() === sessionId
+            props.bakaSession?.() === sessionId
               ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
               : 'Not sent. Choose a workspace, then retry.',
           ),
         );
         void refreshWorkspace().catch(report);
+      } else if (alive && errorMessage(reason) === 'agent_mcp_trust_required') {
+        sendError(id, new UiError('Approve workspace connections, then retry this message.'));
+        void projectMcp.check().catch((probeError) => {
+          report(probeError, 'Could not load project MCP servers.');
+        });
       } else {
         sendError(id, reason);
       }
@@ -6097,12 +6887,15 @@ export function Conversation(props: ConversationProps) {
           savingFailed.set(false);
           pendingDraft = frozen.edit;
         }
-        await flushDraft();
+        const flushed = await flushDraft();
         if (!ownsReservation()) return false;
-        if (savingFailed())
+        if (!flushed || savingFailed()) {
+          savingFailed.set(true);
           throw new UiError('The draft could not be saved; it has not been sent.');
+        }
         frozen.revision = draftRevision;
         operation = await reserveSend(client, draftRevision, frozen.selection);
+        draftWriteQueue.clear(host, sessionId);
       }
       if (!ownsReservation()) return false;
       releaseHeld();
@@ -6373,15 +7166,17 @@ export function Conversation(props: ConversationProps) {
       restoringQuotes = sourceDraft.quotes ?? [];
       holding = true;
       try {
-        await flushDraft();
-        if (!alive || savingFailed()) {
+        const flushed = await flushDraft();
+        if (!alive || !flushed || savingFailed()) {
           if (alive)
             sendError(targetId, new UiError('The draft could not be saved; it has not been sent.'));
           return false;
         }
         const restored = await restoreSend(client, targetId, draftRevision);
+        draftWriteQueue.clear(host, sessionId);
         if (!alive) return false;
         draftRevision = restored.revision;
+        persistedDraftText = restored.text;
         if (heldDraft === null) {
           attachments.restore(restored.attachments);
           quotes.set(restored.quotes ?? []);
@@ -6452,17 +7247,28 @@ export function Conversation(props: ConversationProps) {
               ? 'Too many quotes'
               : 'Forwarded messages exceed the draft limit. Remove a card or select fewer messages.',
           );
-        holding = false;
-        heldDraft = null;
-        attachments.restore(merged.attachments);
-        quotes.set(merged.quotes);
-        draft.set(merged.text);
-        pendingDraft = merged;
-        startSave();
-        await flushDraft();
-        if (!alive || savingFailed()) return;
-        freezeState.set({ kind: 'idle' });
-        props.focusComposer();
+        await handoffFrozenSendToComposer({
+          releaseToComposer: () => {
+            batch(() => {
+              holding = false;
+              heldDraft = null;
+              freezeState.set({ kind: 'idle' });
+              attachments.restore(merged.attachments);
+              quotes.set(merged.quotes);
+              draft.set(merged.text);
+            });
+            pendingDraft = merged;
+            startSave();
+          },
+          flush: flushDraft,
+          isAlive: () => alive,
+          onFlushFailed: () => {
+            report(new UiError('Could not save the draft.'));
+          },
+          onComplete: () => {
+            props.focusComposer();
+          },
+        });
       } catch (reason) {
         sendError(id, reason);
       } finally {
@@ -6500,6 +7306,7 @@ export function Conversation(props: ConversationProps) {
     if (freezing.kind !== 'idle' && freezing.frozen.id === id) {
       if (freezing.kind === 'reserving') return;
       savingFailed.set(false);
+      draftWriteQueue.clear(host, sessionId);
       releaseHeld();
       freezeState.set({ kind: 'idle' });
       return;
@@ -6518,9 +7325,9 @@ export function Conversation(props: ConversationProps) {
         ?.entries.filter((entry) => entry.kind === 'followup')
         .map((entry) => entry.messageId),
     );
-    const isBot = props.botSession?.() === sessionId;
+    const isBaka = props.bakaSession?.() === sessionId;
     for (const original of unresolved()) {
-      const receiptFailure = sendReceiptFailure(original.receipt, { isBot });
+      const receiptFailure = sendReceiptFailure(original.receipt, { isBaka });
       const cancelled = sendDeliveries().get(original.id) === 'cancelled';
       const canRetry = cancelled || original.abandoned || receiptFailure?.retryable === true;
       const failed = canRetry || receiptFailure !== null;
@@ -6623,7 +7430,7 @@ export function Conversation(props: ConversationProps) {
       queue?.revision,
       accepted.map((item) => item.id),
       [...activeSends().keys()],
-      transcriptStatus(),
+      transcriptStatus().kind,
       props.connectionLost(),
     ]);
     if (key === checkedDeliveryKey) return;
@@ -6786,7 +7593,7 @@ export function Conversation(props: ConversationProps) {
     if (props.compact || (pausedAtUnread && atHistoryTail())) resumeHistoryFollowing();
     return 'sent';
   };
-  const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
+  const connected = () => transcriptStatus().kind === 'live' && !props.connectionLost();
   const canRetrySpec = () => ready() && connected() && !archived();
   const retrySpecBusy = () => sending() || activeSends().size > 0;
   const sendSpecRetry = (prompt: string, quote?: QuoteRef): boolean => {
@@ -6813,13 +7620,13 @@ export function Conversation(props: ConversationProps) {
       return sendSpecRetry(prompt, quote);
     },
   });
-  const botRetrySpec = (turnId: string) => ({
+  const bakaRetrySpec = (turnId: string) => ({
     canSend: canRetrySpec,
     busy: retrySpecBusy,
-    send: (prompt: string, message: BotTranscriptMessage) =>
+    send: (prompt: string, message: BakaTranscriptMessage) =>
       sendSpecRetry(
         prompt,
-        buildBotQuote(
+        buildBakaQuote(
           turnId,
           message,
           specReplyExcerpt(message.text, tr('Could not display this interface.')),
@@ -6878,8 +7685,8 @@ export function Conversation(props: ConversationProps) {
     !confirmingContinuation();
   const capabilityHintContext = (): ComposerHintContext | null => {
     if (parentSessionId() !== null || !isSessionEmpty()) return null;
-    const identity = botView();
-    if (identity === 'bot') return 'makabot';
+    const identity = bakaView();
+    if (identity === 'baka') return 'makabaka';
     if (identity === 'ordinary') return 'workspace';
     return null;
   };
@@ -6986,32 +7793,46 @@ export function Conversation(props: ConversationProps) {
   const executionWaitMessage = computed(() => {
     if (!connected()) return '';
     const state = execution()?.state;
-    if (state?.kind === 'waiting' && state.authorityUnavailable && !interactions().entries.length)
+    if (
+      state?.kind === 'waiting' &&
+      state.authorityUnavailable &&
+      !interactions().entries.length &&
+      !projectMcp.proposal()
+    )
       return tr('Waiting for access to be restored');
     return '';
   });
   const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
   const SCAN_PUBLISH_THROTTLE_MS = 250;
-  const inspectorOpen = signal(false);
+  const standaloneInspector = signal(false);
+  const panel = () => (floatingBaka() ? props.bakaPanel : undefined);
+  const inspectorOpen = () => (panel() ? panel()!.current() === 'details' : standaloneInspector());
+  const inspectorVisible = () => props.visible() || panel()?.current() === 'details';
+  const setInspectorOpen = (open: boolean) => {
+    const owner = panel();
+    if (!owner) standaloneInspector.set(open);
+    else if (open) owner.select('details');
+    else if (owner.current() === 'details') owner.close();
+  };
   const inspectorMounted = signal(false);
   const assetsFocusTick = signal(0);
   const olderScanComplete = signal(false);
   const assetsScanError = createText();
   const inspectorLinks = signal<readonly SessionLink[]>([]);
   const assetIndex = new SessionAssetIndex();
-  const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
-  const botMessageRefTokens = new WeakMap<object, object>();
+  const parsedTargets = new WeakMap<object, { text: string; targets: readonly DocumentTarget[] }>();
+  const bakaMessageRefTokens = new WeakMap<object, object>();
   const assetSourceOrder = new Map<string, number>();
   const deferredStreamingRows = new Map<string, Row>();
   const indexedRowCoverage = new Map<string, RowCoverageSummary>();
   const workerReportsByTurn = new Map<string, Map<string, WorkerReportSummary>>();
-  const turnFallbackPositions = new Map<string, BotTurnFallbackPosition>();
-  const botTurnReportState = new Map<string, string>();
+  const turnFallbackPositions = new Map<string, BakaTurnFallbackPosition>();
+  const bakaTurnReportState = new Map<string, string>();
   let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
   let nextAssetSourceOrder = 0;
   let assetJumpSeq = 0;
   let indexedHistoryRef: HistoryRows | null = null;
-  let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
+  let indexedBakaView: 'unknown' | 'baka' | 'ordinary' | null = null;
   let indexedWorkspace: string | undefined;
 
   const commitAssetIndexBatch = (fn: () => void, forcePublish = false) => {
@@ -7044,7 +7865,7 @@ export function Conversation(props: ConversationProps) {
     indexedRowCoverage.clear();
     workerReportsByTurn.clear();
     turnFallbackPositions.clear();
-    botTurnReportState.clear();
+    bakaTurnReportState.clear();
     assetIndex.clear();
   });
 
@@ -7058,11 +7879,10 @@ export function Conversation(props: ConversationProps) {
   };
 
   const targetsForText = (owner: object, text: string) => {
-    let targets = parsedTargets.get(owner);
-    if (!targets) {
-      targets = documentTargets(TextView.parse(text));
-      parsedTargets.set(owner, targets);
-    }
+    const cached = parsedTargets.get(owner);
+    if (cached && cached.text === text) return cached.targets;
+    const targets = sharedDocumentTargetsCache.get(text, (source) => TextView.parse(source));
+    parsedTargets.set(owner, { text, targets });
     return targets;
   };
 
@@ -7070,11 +7890,11 @@ export function Conversation(props: ConversationProps) {
 
   const extractRowAssets = (
     row: Row,
-    botChat: boolean,
+    bakaChat: boolean,
     workspacePath: string | undefined,
     coverage: RowTextCoverage,
   ) => {
-    if (!isScanEligibleHistoryRow(row, { botChat })) return [];
+    if (!isScanEligibleHistoryRow(row, { bakaChat })) return [];
     const rowId = stableRowId(row);
     const sourceKey = `row:${row.key}`;
     const anchor: SessionAssetAnchor = {
@@ -7121,7 +7941,7 @@ export function Conversation(props: ConversationProps) {
     const normalizedField: HistoryField = field === 'thinking' ? 'thinking' : 'body';
     turnFallbackPositions.set(
       turnKey,
-      preferBotTurnFallback(turnFallbackPositions.get(turnKey), {
+      preferBakaTurnFallback(turnFallbackPositions.get(turnKey), {
         position,
         through,
         field: normalizedField,
@@ -7165,14 +7985,14 @@ export function Conversation(props: ConversationProps) {
     return recordWorkerReportSummaries(turnKey, summaries);
   };
 
-  type BotWindowCoverage = {
+  type BakaWindowCoverage = {
     scanDone: boolean;
     windowBefore: unknown | null | undefined;
     windowAfter: unknown | null | undefined;
     turnBounds: TurnWindowBounds | null;
   };
 
-  const buildBotWindowCoverage = (known: HistoryRows): BotWindowCoverage => {
+  const buildBakaWindowCoverage = (known: HistoryRows): BakaWindowCoverage => {
     const scanDone = olderScanComplete();
     const win = historyWindow();
     const wholeWindow = win?.before === null && win?.after === null;
@@ -7187,7 +8007,7 @@ export function Conversation(props: ConversationProps) {
     };
   };
 
-  const botTurnReportSignature = (
+  const bakaTurnReportSignature = (
     reports: readonly WorkerReportSummary[],
     ready: boolean,
   ): string => {
@@ -7198,16 +8018,16 @@ export function Conversation(props: ConversationProps) {
     return sig;
   };
 
-  const syncBotTurn = (
+  const syncBakaTurn = (
     turn: string,
-    messages: readonly BotTranscriptMessage[],
+    messages: readonly BakaTranscriptMessage[],
     known: HistoryRows,
     workspacePath: string | undefined,
-    coverage: BotWindowCoverage,
+    coverage: BakaWindowCoverage,
     forceAll = false,
   ): boolean => {
     const reports = [...(workerReportsByTurn.get(turn)?.values() ?? [])];
-    const reportsReady = isBotTurnReportsReady({
+    const reportsReady = isBakaTurnReportsReady({
       turn,
       olderScanComplete: coverage.scanDone,
       windowBefore: coverage.windowBefore,
@@ -7215,17 +8035,17 @@ export function Conversation(props: ConversationProps) {
       knownHasTurn: known.byTurn.has(turn),
       turnBounds: coverage.turnBounds,
     });
-    const sig = botTurnReportSignature(reports, reportsReady);
-    const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
-    botTurnReportState.set(turn, sig);
+    const sig = bakaTurnReportSignature(reports, reportsReady);
+    const forceTurn = forceAll || bakaTurnReportState.get(turn) !== sig;
+    bakaTurnReportState.set(turn, sig);
     const fallbackPos = turnFallbackPositions.get(turn);
     let changed = false;
     for (const message of messages) {
-      const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
-      let messageToken = botMessageRefTokens.get(message);
+      const sourceKey = `baka:${turn}:${message.sequence}:${message.index}`;
+      let messageToken = bakaMessageRefTokens.get(message);
       if (!messageToken) {
         messageToken = {};
-        botMessageRefTokens.set(message, messageToken);
+        bakaMessageRefTokens.set(message, messageToken);
       }
       const updated = assetIndex.upsertSource(
         sourceKey,
@@ -7233,14 +8053,14 @@ export function Conversation(props: ConversationProps) {
         () => {
           const anchor: SessionAssetAnchor = {
             anchorSessionId: sessionId,
-            entryKey: `bot/${turn}`,
+            entryKey: `baka/${turn}`,
             sourceKey,
             turnId: turn,
-            sourceKind: 'bot',
+            sourceKind: 'baka',
             at: message.at,
             order: orderForAssetSource(sourceKey),
-            botSequence: message.sequence,
-            botIndex: message.index,
+            bakaSequence: message.sequence,
+            bakaIndex: message.index,
             ...(fallbackPos
               ? {
                   position: fallbackPos.position,
@@ -7270,30 +8090,30 @@ export function Conversation(props: ConversationProps) {
     return changed;
   };
 
-  const syncBotAssets = (
+  const syncBakaAssets = (
     known: HistoryRows,
     workspacePath: string | undefined,
     forceAll = false,
   ): boolean => {
-    if (stableBotView() !== 'bot') {
-      botTurnReportState.clear();
-      return assetIndex.pruneSources(new Set(), 'bot:');
+    if (stableBakaView() !== 'baka') {
+      bakaTurnReportState.clear();
+      return assetIndex.pruneSources(new Set(), 'baka:');
     }
-    const coverage = buildBotWindowCoverage(known);
-    const activeBotKeys = new Set<string>();
+    const coverage = buildBakaWindowCoverage(known);
+    const activeBakaKeys = new Set<string>();
     const activeTurns = new Set<string>();
     return assetIndex.batch(() => {
-      for (const [turn, messages] of bot.turns()) {
+      for (const [turn, messages] of baka.turns()) {
         activeTurns.add(turn);
         for (const message of messages) {
-          activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
+          activeBakaKeys.add(`baka:${turn}:${message.sequence}:${message.index}`);
         }
-        syncBotTurn(turn, messages, known, workspacePath, coverage, forceAll);
+        syncBakaTurn(turn, messages, known, workspacePath, coverage, forceAll);
       }
-      for (const turn of [...botTurnReportState.keys()]) {
-        if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
+      for (const turn of [...bakaTurnReportState.keys()]) {
+        if (!activeTurns.has(turn)) bakaTurnReportState.delete(turn);
       }
-      assetIndex.pruneSources(activeBotKeys, 'bot:');
+      assetIndex.pruneSources(activeBakaKeys, 'baka:');
     });
   };
 
@@ -7308,15 +8128,15 @@ export function Conversation(props: ConversationProps) {
     clearStreamingFlushTimer();
     streamingFlushTimer = setTimeout(() => {
       streamingFlushTimer = undefined;
-      if (alive && inspectorOpen() && props.visible()) flushDeferredStreamingRows();
+      if (alive && inspectorOpen() && inspectorVisible()) flushDeferredStreamingRows();
     }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
   const upsertRowsIntoAssetIndex = (
     rowsToMerge: readonly Row[],
-    botChat: boolean,
+    bakaChat: boolean,
     workspacePath: string | undefined,
-    options?: { flushStreaming?: boolean; affectedBotTurns?: Set<string> },
+    options?: { flushStreaming?: boolean; affectedBakaTurns?: Set<string> },
   ): boolean => {
     const activeTurn = runTurn();
     let deferredAny = false;
@@ -7324,7 +8144,7 @@ export function Conversation(props: ConversationProps) {
       for (const row of rowsToMerge) {
         const sourceKey = `row:${row.key}`;
         if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
-          if (isScanEligibleHistoryRow(row, { botChat })) {
+          if (isScanEligibleHistoryRow(row, { bakaChat })) {
             stageDeferredStreamingRow(row);
             deferredAny = true;
           }
@@ -7333,8 +8153,8 @@ export function Conversation(props: ConversationProps) {
         if (!options?.flushStreaming) deferredStreamingRows.delete(row.key);
         const cov = rowTextCoverage(row);
         const updatedTurn = recordWorkerReportRow(row, cov);
-        if (updatedTurn !== undefined) options?.affectedBotTurns?.add(updatedTurn);
-        if (!isScanEligibleHistoryRow(row, { botChat })) {
+        if (updatedTurn !== undefined) options?.affectedBakaTurns?.add(updatedTurn);
+        if (!isScanEligibleHistoryRow(row, { bakaChat })) {
           indexedRowCoverage.delete(row.key);
           assetIndex.removeSource(sourceKey);
           continue;
@@ -7347,7 +8167,7 @@ export function Conversation(props: ConversationProps) {
         assetIndex.upsertSource(
           sourceKey,
           summary,
-          () => extractRowAssets(row, botChat, workspacePath, cov),
+          () => extractRowAssets(row, bakaChat, workspacePath, cov),
           { force: existingCov !== undefined },
         );
         indexedRowCoverage.set(row.key, summary);
@@ -7360,7 +8180,7 @@ export function Conversation(props: ConversationProps) {
   const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
     if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
     const known = historyRows();
-    const botChat = stableBotView() !== 'ordinary';
+    const bakaChat = stableBakaView() !== 'ordinary';
     const ws = workspace() || undefined;
     const ready: Row[] = [];
     for (const [key, pending] of [...deferredStreamingRows.entries()]) {
@@ -7373,15 +8193,15 @@ export function Conversation(props: ConversationProps) {
     if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
     if (ready.length > 0) {
       commitAssetIndexBatch(() => {
-        upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true });
+        upsertRowsIntoAssetIndex(ready, bakaChat, ws, { flushStreaming: true });
       });
     }
   };
 
   mergeInspectorRows = (changedRows: readonly Row[]) => {
     if (!inspectorOpen() || changedRows.length === 0) return;
-    const view = stableBotView();
-    const botChat = view !== 'ordinary';
+    const view = stableBakaView();
+    const bakaChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
     const known = historyRows();
@@ -7389,7 +8209,7 @@ export function Conversation(props: ConversationProps) {
     let deferredAny = false;
     for (const row of changedRows) {
       if (isActiveStreamingRow(row, activeTurn)) {
-        if (isScanEligibleHistoryRow(row, { botChat })) {
+        if (isScanEligibleHistoryRow(row, { bakaChat })) {
           stageDeferredStreamingRow(row);
           deferredAny = true;
         }
@@ -7399,17 +8219,17 @@ export function Conversation(props: ConversationProps) {
       readyRows.push(fromKnown && fromKnown !== row ? preferMoreCompleteRow(fromKnown, row) : row);
     }
     if (deferredAny) scheduleStreamingFlush();
-    const affectedBotTurns = new Set<string>();
+    const affectedBakaTurns = new Set<string>();
     commitAssetIndexBatch(() => {
       if (readyRows.length > 0) {
-        upsertRowsIntoAssetIndex(readyRows, botChat, ws, { affectedBotTurns });
+        upsertRowsIntoAssetIndex(readyRows, bakaChat, ws, { affectedBakaTurns });
       }
-      if (view === 'bot' && affectedBotTurns.size > 0) {
-        const coverage = buildBotWindowCoverage(known);
-        for (const turn of affectedBotTurns) {
-          const messages = bot.forTurn(turn);
+      if (view === 'baka' && affectedBakaTurns.size > 0) {
+        const coverage = buildBakaWindowCoverage(known);
+        for (const turn of affectedBakaTurns) {
+          const messages = baka.forTurn(turn);
           if (messages.length > 0) {
-            syncBotTurn(turn, messages, known, ws, coverage);
+            syncBakaTurn(turn, messages, known, ws, coverage);
           }
         }
       }
@@ -7418,15 +8238,15 @@ export function Conversation(props: ConversationProps) {
 
   const syncWindowIntoAssetIndex = (fullReset: boolean) => {
     const known = historyRows();
-    const view = stableBotView();
-    const botChat = view !== 'ordinary';
+    const view = stableBakaView();
+    const bakaChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
     indexedHistoryRef = known;
-    indexedBotView = view;
+    indexedBakaView = view;
     indexedWorkspace = ws;
     if (fullReset) {
-      botTurnReportState.clear();
+      bakaTurnReportState.clear();
       indexedRowCoverage.clear();
       workerReportsByTurn.clear();
       assetIndex.clear();
@@ -7454,12 +8274,12 @@ export function Conversation(props: ConversationProps) {
       scheduleStreamingFlush();
     }
     commitAssetIndexBatch(() => {
-      upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+      upsertRowsIntoAssetIndex(known.ordered, bakaChat, ws);
       if (readyFromDeferred.length > 0) {
-        upsertRowsIntoAssetIndex(readyFromDeferred, botChat, ws, { flushStreaming: true });
+        upsertRowsIntoAssetIndex(readyFromDeferred, bakaChat, ws, { flushStreaming: true });
       }
-      if (fullReset || view === 'bot') {
-        syncBotAssets(known, ws, fullReset);
+      if (fullReset || view === 'baka') {
+        syncBakaAssets(known, ws, fullReset);
       }
     }, fullReset);
   };
@@ -7472,12 +8292,12 @@ export function Conversation(props: ConversationProps) {
     indexedRowCoverage.clear();
     workerReportsByTurn.clear();
     turnFallbackPositions.clear();
-    botTurnReportState.clear();
+    bakaTurnReportState.clear();
     assetIndex.clear();
     assetSourceOrder.clear();
     nextAssetSourceOrder = 0;
     indexedHistoryRef = null;
-    indexedBotView = null;
+    indexedBakaView = null;
     indexedWorkspace = undefined;
     assetsScanError.set('');
     inspectorLinks.set([]);
@@ -7490,14 +8310,14 @@ export function Conversation(props: ConversationProps) {
       if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
-    if (!props.visible()) {
+    if (!inspectorVisible()) {
       clearStreamingFlushTimer();
       return;
     }
     const known = historyRows();
-    const view = stableBotView();
+    const view = stableBakaView();
     const ws = workspace() || undefined;
-    const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
+    const modeChanged = indexedBakaView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
       untracked(() => syncWindowIntoAssetIndex(modeChanged));
     } else if (deferredStreamingRows.size > 0 && streamingFlushTimer === undefined) {
@@ -7506,18 +8326,18 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen() || !props.visible()) return;
+    if (!inspectorOpen() || !inspectorVisible()) return;
     const activeTurn = runTurn();
     untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
-    if (!inspectorOpen() || !props.visible() || stableBotView() !== 'bot') return;
-    void stableBotTurns();
+    if (!inspectorOpen() || !inspectorVisible() || stableBakaView() !== 'baka') return;
+    void stableBakaTurns();
     void olderScanComplete();
     untracked(() => {
       commitAssetIndexBatch(() => {
-        syncBotAssets(historyRows(), workspace() || undefined);
+        syncBakaAssets(historyRows(), workspace() || undefined);
       });
     });
   });
@@ -7528,8 +8348,8 @@ export function Conversation(props: ConversationProps) {
       olderScanComplete.set(false);
       return;
     }
-    if (!props.visible()) return;
-    const view = stableBotView();
+    if (!inspectorVisible()) return;
+    const view = stableBakaView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
     const scanKey = `${view}\0${ws ?? ''}`;
@@ -7542,7 +8362,7 @@ export function Conversation(props: ConversationProps) {
       if (completedOlderScanKey !== scanKey) olderScanComplete.set(false);
     });
     void (async () => {
-      const botChat = view !== 'ordinary';
+      const bakaChat = view !== 'ordinary';
       const pendingScanRows = new Map<string, Row>();
       const scanPublisher = createScanPublishScheduler(assetIndex, {
         throttleMs: SCAN_PUBLISH_THROTTLE_MS,
@@ -7556,11 +8376,11 @@ export function Conversation(props: ConversationProps) {
           const page = await history(fence, position, 'chat');
           if (!current) return;
           fence = page.through;
-          const foldedAffectedBotTurns = new Set<string>();
+          const foldedAffectedBakaTurns = new Set<string>();
           for (const chunk of page.chunks) {
             const chunkTurn = historyTurnKey(chunk);
             recordTurnFallback(chunkTurn, chunk.position, fence, chunk.field);
-            if (view === 'bot' && (chunk.work || chunk.foldedWork)) {
+            if (view === 'baka' && (chunk.work || chunk.foldedWork)) {
               const foldedSummaries = extractFoldedWorkerReportSummaries({
                 key: historyRowKey(chunk.position, chunk.work ? 'work' : chunk.field),
                 metadataThrough: fence,
@@ -7568,7 +8388,7 @@ export function Conversation(props: ConversationProps) {
                 foldedWork: chunk.foldedWork,
               });
               const updatedTurn = recordWorkerReportSummaries(chunkTurn, foldedSummaries);
-              if (updatedTurn !== undefined) foldedAffectedBotTurns.add(updatedTurn);
+              if (updatedTurn !== undefined) foldedAffectedBakaTurns.add(updatedTurn);
             }
           }
           const pageChanged = mergeHistoryPage(
@@ -7593,20 +8413,20 @@ export function Conversation(props: ConversationProps) {
               pendingScanRows.set(row.key, row);
             }
           }
-          if (pageReady.length > 0 || foldedAffectedBotTurns.size > 0) {
-            const affectedBotTurns = new Set<string>(foldedAffectedBotTurns);
+          if (pageReady.length > 0 || foldedAffectedBakaTurns.size > 0) {
+            const affectedBakaTurns = new Set<string>(foldedAffectedBakaTurns);
             assetIndex.batch(
               () => {
                 if (pageReady.length > 0) {
-                  upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
+                  upsertRowsIntoAssetIndex(pageReady, bakaChat, ws, { affectedBakaTurns });
                 }
-                if (view === 'bot' && affectedBotTurns.size > 0) {
+                if (view === 'baka' && affectedBakaTurns.size > 0) {
                   const known = historyRows();
-                  const coverage = buildBotWindowCoverage(known);
-                  for (const turn of affectedBotTurns) {
-                    const messages = bot.forTurn(turn);
+                  const coverage = buildBakaWindowCoverage(known);
+                  for (const turn of affectedBakaTurns) {
+                    const messages = baka.forTurn(turn);
                     if (messages.length > 0) {
-                      syncBotTurn(turn, messages, known, ws, coverage);
+                      syncBakaTurn(turn, messages, known, ws, coverage);
                     }
                   }
                 }
@@ -7625,17 +8445,17 @@ export function Conversation(props: ConversationProps) {
         if (leftovers.length > 0) {
           assetIndex.batch(
             () => {
-              upsertRowsIntoAssetIndex(leftovers, botChat, ws);
+              upsertRowsIntoAssetIndex(leftovers, bakaChat, ws);
             },
             { deferPublish: true },
           );
         }
         completedOlderScanKey = scanKey;
         olderScanComplete.set(true);
-        if (view === 'bot') {
+        if (view === 'baka') {
           assetIndex.batch(
             () => {
-              syncBotAssets(known, ws);
+              syncBakaAssets(known, ws);
             },
             { deferPublish: true },
           );
@@ -7681,7 +8501,7 @@ export function Conversation(props: ConversationProps) {
   const jumpToAsset = (link: SessionLink) => {
     if (!alive) return;
     const anchor = link.latestAnchor;
-    const isFloating = floatingInspector();
+    const isFloating = panel()?.floating() ?? floatingInspector();
     const scanDone = olderScanComplete();
     const notifyUnavailable = () => {
       toast.show({
@@ -7693,14 +8513,14 @@ export function Conversation(props: ConversationProps) {
       });
     };
 
-    if (anchor.sourceKind === 'bot') {
+    if (anchor.sourceKind === 'baka') {
       const turnId = anchor.turnId;
       const navItem = turnId
         ? navigationItems().find((item) => item.turnKey === turnId)
         : undefined;
       // Read fallback positions before closing a floating inspector, whose cleanup clears them synchronously.
       const turnFallback = turnId ? turnFallbackPositions.get(turnId) : undefined;
-      const resolved = resolveBotTurnJumpTarget({
+      const resolved = resolveBakaTurnJumpTarget({
         anchor,
         loadedEntryKeys: displayKeys(),
         hasLandmark: navItem !== undefined,
@@ -7717,7 +8537,7 @@ export function Conversation(props: ConversationProps) {
       turnToc.cancelPendingJump();
       const seq = ++assetJumpSeq;
       const isCurrent = () => alive && seq === assetJumpSeq;
-      if (isFloating) inspectorOpen.set(false);
+      if (isFloating) setInspectorOpen(false);
       reading.set('chat');
       if (resolved.kind === 'loaded') {
         showAnchor(resolved.entryKey, true);
@@ -7786,7 +8606,7 @@ export function Conversation(props: ConversationProps) {
     turnToc.cancelPendingJump();
     const seq = ++assetJumpSeq;
     const isCurrent = () => alive && seq === assetJumpSeq;
-    if (isFloating) inspectorOpen.set(false);
+    if (isFloating) setInspectorOpen(false);
     if (loaded) {
       if (reading() === 'chat' && showAnchor(anchor.entryKey, true)) return;
       try {
@@ -7865,8 +8685,8 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
-  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(
-    () => props.botOpenChoices?.() ?? [],
+  const bakaOpenChoices = computed<readonly BakaOpenChoiceLike[]>(
+    () => props.bakaOpenChoices?.() ?? [],
   );
   const highlightedChoiceKey = signal<string | null>(null);
   const lastFocusedChoiceKey = signal<string | null>(null);
@@ -7881,9 +8701,14 @@ export function Conversation(props: ConversationProps) {
   };
 
   const choiceCardNodes = new Map<string, ViewRef>();
+  const localBakaReadThrough = signal(0);
+  const bakaReadThrough = computed(() => Math.max(localBakaReadThrough(), baka.readThrough()));
+  const unreadWorker = computed(() =>
+    bakaView() === 'baka' ? nextWorkerReply(stableBakaTurns(), bakaReadThrough()) : undefined,
+  );
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
-  const measuredChoicePlacement = signal<ReadonlyMap<string, BotChoiceViewportPlacement>>(
+  const measuredChoicePlacement = signal<ReadonlyMap<string, BakaChoiceViewportPlacement>>(
     new Map(),
   );
   let choiceMeasureSeq = 0;
@@ -7923,26 +8748,27 @@ export function Conversation(props: ConversationProps) {
       cardNode.measure().catch(() => null),
     ]);
     if (!alive || seq !== choiceJumpSeq || !list) return;
+    const viewport = viewportBounds && historyViewport(viewportBounds);
     const offset =
-      viewportBounds && cardBounds
+      viewport && cardBounds
         ? computeChoiceScrollOffset({
-            currentOffset: historyOffset,
-            maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
-            viewportTop: viewportBounds.pagePosition.y,
-            viewportHeight: viewportBounds.bounds.size.height,
+            currentOffset: historyEnd.offset,
+            maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
+            viewportTop: viewport.top,
+            viewportHeight: viewport.height,
             cardTop: cardBounds.pagePosition.y,
           })
         : null;
     if (offset !== null) {
       const alreadyVisible =
         fallbackIndex === null &&
-        viewportBounds !== null &&
+        viewport !== null &&
         cardBounds !== null &&
         isChoiceCardRectVisible(
           { top: cardBounds.pagePosition.y, height: cardBounds.bounds.size.height },
-          { top: viewportBounds.pagePosition.y, height: viewportBounds.bounds.size.height },
+          viewport,
         );
-      if (!alreadyVisible || Math.abs(offset - historyOffset) > 8) {
+      if (!alreadyVisible || Math.abs(offset - historyEnd.offset) > 8) {
         historyScrollInput = 'idle';
         list.scrollToOffset({ offset, animated: !reduceMotion() });
       }
@@ -7992,8 +8818,9 @@ export function Conversation(props: ConversationProps) {
       }
       return;
     }
-    const open = untracked(botOpenChoices).filter((item) => !item.choices.resolution);
-    if (open.length === 0) {
+    const open = untracked(bakaOpenChoices).filter((item) => !item.choices.resolution);
+    const pending = untracked(unreadWorker);
+    if (open.length === 0 && !pending) {
       if (untracked(measuredChoicePlacement).size > 0) {
         measuredChoicePlacement.set(new Map());
       }
@@ -8001,10 +8828,16 @@ export function Conversation(props: ConversationProps) {
     }
     const visible = untracked(visibleRows);
     const targets: Array<{ key: string; node: ViewRef }> = [];
+    // A single visible turn can contain multiple long results. Reuse the throttled
+    // card measurement to acknowledge only the worker message actually on screen.
+    if (pending?.turnId && visible.has(bakaTurnRowKey(pending.turnId))) {
+      const node = bakaMessageNodes.get(pending.sequence);
+      if (node) targets.push({ key: `worker/${pending.sequence}`, node });
+    }
     for (const item of open) {
       const turnId = item.turnId?.trim();
-      if (!turnId || !visible.has(botChoiceEntryKey(turnId))) continue;
-      const key = botChoiceItemKey(item.sequence, item.choices.id);
+      if (!turnId || !visible.has(bakaChoiceEntryKey(turnId))) continue;
+      const key = bakaChoiceItemKey(item.sequence, item.choices.id);
       const node = choiceCardNodes.get(key);
       if (node) targets.push({ key, node });
     }
@@ -8021,11 +8854,8 @@ export function Conversation(props: ConversationProps) {
       ...targets.map((target) => target.node.measure().catch(() => null)),
     ]).then(([viewportBounds, ...cardBounds]) => {
       if (!alive || seq !== choiceMeasureSeq || !viewportBounds) return;
-      const viewportRect = {
-        top: viewportBounds.pagePosition.y,
-        height: viewportBounds.bounds.size.height,
-      };
-      const next = new Map<string, BotChoiceViewportPlacement>();
+      const viewportRect = historyViewport(viewportBounds);
+      const next = new Map<string, BakaChoiceViewportPlacement>();
       for (let i = 0; i < targets.length; i += 1) {
         const bounds = cardBounds[i];
         if (!bounds) continue;
@@ -8065,11 +8895,12 @@ export function Conversation(props: ConversationProps) {
   };
 
   effect(() => {
-    botOpenChoices();
+    bakaOpenChoices();
     visibleRows();
     readingSize();
     reading();
     choiceCardNodesVersion();
+    unreadWorker();
     choiceScrollTick();
     scheduleChoiceVisibilityMeasure();
   });
@@ -8099,8 +8930,8 @@ export function Conversation(props: ConversationProps) {
       if (!entry) continue;
       const turn = turnOf(entry);
       if (turn) loadedTurnKeys.add(turn);
-      if (entry.kind === 'bot') {
-        for (const msg of bot.forTurn(entry.turnId)) {
+      if (entry.kind === 'baka') {
+        for (const msg of baka.forTurn(entry.turnId)) {
           if (msg.sequence < minSeq) minSeq = msg.sequence;
           if (msg.sequence > maxSeq) maxSeq = msg.sequence;
           if (msg.at < minAt) minAt = msg.at;
@@ -8120,7 +8951,7 @@ export function Conversation(props: ConversationProps) {
       timeRange: Number.isFinite(minAt) ? [minAt, maxAt] : null,
     };
   });
-  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => {
+  const bakaChoiceVisibility = computed<BakaChoiceVisibilitySnapshot>(() => {
     const win = historyWindow();
     const hasNewerHistory = win !== null && win.after !== null;
     const bounds = hasNewerHistory ? loadedChoiceWindowBounds() : null;
@@ -8139,8 +8970,8 @@ export function Conversation(props: ConversationProps) {
     };
   });
 
-  const dismissAllBotChoices = async (): Promise<BotChoiceDismissAllResult> => {
-    if (!alive || formerBot()) {
+  const dismissAllBakaChoices = async (): Promise<BakaChoiceDismissAllResult> => {
+    if (!alive || formerBaka()) {
       return {
         total: 0,
         dismissed: 0,
@@ -8149,13 +8980,13 @@ export function Conversation(props: ConversationProps) {
         firstError: null,
       };
     }
-    const result = await dismissAllBotChoicesCore({
+    const result = await dismissAllBakaChoicesCore({
       sessionId,
-      openChoices: untracked(botOpenChoices),
-      dispatcher: botChoiceActions,
+      openChoices: untracked(bakaOpenChoices),
+      dispatcher: bakaChoiceActions,
       onSettled: (item, resolution) => {
         if (!alive) return;
-        patchBotChoiceSettlement(item.sequence, item.choices.id, resolution, item.turnId ?? null);
+        patchBakaChoiceSettlement(item.sequence, item.choices.id, resolution, item.turnId ?? null);
       },
     });
     if (alive && result.failed > 0) {
@@ -8202,9 +9033,9 @@ export function Conversation(props: ConversationProps) {
     scrollToLoadedChoice(pending.entryKey, pending.cardKey, pending.seq);
   };
 
-  const jumpToBotChoice = async (choice: BotOpenChoiceLike): Promise<void> => {
+  const jumpToBakaChoice = async (choice: BakaOpenChoiceLike): Promise<void> => {
     if (!alive) return;
-    const cardKey = botChoiceItemKey(choice.sequence, choice.choices.id);
+    const cardKey = bakaChoiceItemKey(choice.sequence, choice.choices.id);
     lastFocusedChoiceKey.set(cardKey);
     const seq = ++choiceJumpSeq;
     const isCurrent = () => alive && seq === choiceJumpSeq;
@@ -8218,7 +9049,7 @@ export function Conversation(props: ConversationProps) {
 
     const turnId = choice.turnId?.trim();
     if (!turnId) return;
-    const entryKey = botChoiceEntryKey(turnId);
+    const entryKey = bakaChoiceEntryKey(turnId);
 
     if (displayKeys().includes(entryKey)) {
       if (switchingFromTrajectory) {
@@ -8302,12 +9133,13 @@ export function Conversation(props: ConversationProps) {
     }
     if (!isCurrent()) return;
     toast.show({
-      id: 'bot-choice.jump-unavailable',
+      id: 'baka-choice.jump-unavailable',
       tone: 'info',
       message: tr('Original message is not yet loaded.'),
     });
   };
 
+  const inspectorTab = signal<InspectorTab>('assets');
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -8315,19 +9147,32 @@ export function Conversation(props: ConversationProps) {
     const item = displayEntry(key);
     return (item?.kind === 'row' || item?.kind === 'sources') && item.sources ? item.sources : [];
   };
+  const isAnswerSourcesOpen = (key: string) => {
+    if (!inspectorOpen() || inspectorTab() !== 'assets') return false;
+    const selectedKey = selectedSourceKey();
+    if (selectedKey !== null) return selectedKey === key;
+    const item = displayEntry(key);
+    if (item?.kind !== 'row' && item?.kind !== 'sources') return false;
+    return Boolean(item.sources?.length) && item.sources === latestAnswerSources();
+  };
   const openAnswerSources = (key: string) => {
     const item = displayEntry(key);
     if (item?.kind !== 'row' && item?.kind !== 'sources') return;
+    if (isAnswerSourcesOpen(key)) {
+      selectedSourceKey.set(null);
+      setInspectorOpen(false);
+      return;
+    }
     selectedSourceKey.set(item.sources === latestAnswerSources() ? null : key);
     assetsFocusTick.set(assetsFocusTick() + 1);
-    inspectorOpen.set(true);
+    setInspectorOpen(true);
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
-  const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  const floatingInspector = () => !panel() && inspectorOpen() && !inspectorSideBySide();
   type OrderedExportableItem =
     | { kind: 'row'; rowId: string; row: Row }
-    | { kind: 'bot'; message: BotTranscriptMessage };
+    | { kind: 'baka'; message: BakaTranscriptMessage };
   const isExportableConversationRow = (row: Row) =>
     isHistoryRowExportable(row, {
       allowAssistant: isReplyWithActions(row) && Boolean(row.position),
@@ -8338,7 +9183,7 @@ export function Conversation(props: ConversationProps) {
     if (selectedIds.size === 0 || reading() !== 'chat') return 0;
     const durable = historyRows().byId;
     let count = 0;
-    let hasBotSelection = false;
+    let hasBakaSelection = false;
     for (const id of selectedIds) {
       const rowId = parseHistorySelectionId(id);
       if (rowId !== null) {
@@ -8348,17 +9193,17 @@ export function Conversation(props: ConversationProps) {
           shownPending().find((candidate) => stableRowId(candidate) === rowId) ??
           liveRows().byId.get(rowId);
         if (row && isExportableConversationRow(row)) count += 1;
-      } else if (parseBotSelectionId(id) !== null) {
-        hasBotSelection = true;
+      } else if (parseBakaSelectionId(id) !== null) {
+        hasBakaSelection = true;
       }
     }
-    if (hasBotSelection) {
-      for (const [turnId, messages] of bot.turns()) {
-        if (displayEntry(`bot/${turnId}`)?.kind !== 'bot') continue;
+    if (hasBakaSelection) {
+      for (const [turnId, messages] of baka.turns()) {
+        if (displayEntry(`baka/${turnId}`)?.kind !== 'baka') continue;
         for (const message of messages) {
           if (
-            selectedIds.has(botSelectionId(message.sequence)) &&
-            isBotMessageExportable(message)
+            selectedIds.has(bakaSelectionId(message.sequence)) &&
+            isBakaMessageExportable(message)
           ) {
             count += 1;
           }
@@ -8382,12 +9227,12 @@ export function Conversation(props: ConversationProps) {
           if (!row || !isExportableConversationRow(row)) continue;
           seen.add(id);
           chosen.push({ kind: 'row', rowId: entry.rowId, row });
-        } else if (entry.kind === 'bot') {
-          for (const message of bot.forTurn(entry.turnId)) {
-            const id = botSelectionId(message.sequence);
-            if (!selectedIds.has(id) || seen.has(id) || !isBotMessageExportable(message)) continue;
+        } else if (entry.kind === 'baka') {
+          for (const message of baka.forTurn(entry.turnId)) {
+            const id = bakaSelectionId(message.sequence);
+            if (!selectedIds.has(id) || seen.has(id) || !isBakaMessageExportable(message)) continue;
             seen.add(id);
-            chosen.push({ kind: 'bot', message });
+            chosen.push({ kind: 'baka', message });
           }
         }
         if (seen.size === selectedIds.size) return chosen;
@@ -8407,10 +9252,10 @@ export function Conversation(props: ConversationProps) {
       const resolved: ExportMessage[] = [];
       for (const item of chosen) {
         if (!stillAlive()) return null;
-        if (item.kind === 'bot') {
+        if (item.kind === 'baka') {
           resolved.push(
-            exportMessageFromBotMessage(item.message, {
-              botLabel: tr('Baka'),
+            exportMessageFromBakaMessage(item.message, {
+              bakaLabel: tr('Baka'),
               conversationTitle,
             }),
           );
@@ -8433,7 +9278,7 @@ export function Conversation(props: ConversationProps) {
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
   const supportsForwarding = () =>
-    platform.desktop && !props.compact && stableBotView() === 'ordinary';
+    platform.desktop && !props.compact && stableBakaView() === 'ordinary';
   const canReceiveForward = () =>
     alive &&
     supportsForwarding() &&
@@ -8444,8 +9289,10 @@ export function Conversation(props: ConversationProps) {
     !holding;
   const reloadForwardDraft = async () => {
     const stored = await loadDraft(client);
+    draftWriteQueue.clear(host, sessionId);
     if (!alive) return;
     draftRevision = stored.revision;
+    persistedDraftText = stored.text;
     const restored = pendingDraft
       ? mergeRestoredIntoHeldDraft({ ...pendingDraft, quotes: [] }, stored)
       : stored;
@@ -8456,8 +9303,8 @@ export function Conversation(props: ConversationProps) {
     if (pendingDraft) changeDraft(restored.text);
   };
   const forwardDraftQuotes: ForwardTarget['forwardDraftQuotes'] = async (incoming) => {
-    await flushDraft();
-    if (!canReceiveForward() || saveTask || pendingDraft)
+    if (!(await flushDraft())) throw new UiError('Could not save the draft.');
+    if (!canReceiveForward() || hasQueuedDraftWrite() || pendingDraft)
       throw new UiError('This conversation action is no longer current.');
     const next = restoredDraftQuotes(quotes(), [incoming]);
     const limit = draftQuoteLimit(restoredDraftQuotes(next, restoringQuotes));
@@ -8480,7 +9327,8 @@ export function Conversation(props: ConversationProps) {
     } finally {
       saveTask = null;
       savingForward.set(false);
-      startSave();
+      if (alive) startSave();
+      else if (pendingDraft !== null && !savingFailed()) enqueuePendingDraft(true);
     }
   };
   // Keep SessionInspector mutually exclusive with the trajectory detail inspector.
@@ -8498,7 +9346,7 @@ export function Conversation(props: ConversationProps) {
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
     if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
-      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+      return keymap.bind('escape', () => setInspectorOpen(false), { when: 'always' });
     }
   });
   effect(() => {
@@ -8576,17 +9424,17 @@ export function Conversation(props: ConversationProps) {
     return dedupePromptHistory(texts);
   });
   const replyPageLimit = 24;
-  const botReplyText = async (ordinal: number, current: () => boolean) => {
-    const find = recentBotReply(ordinal);
+  const bakaReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentBakaReply(ordinal);
     let before: number | undefined;
     for (let i = 0; i < replyPageLimit; i++) {
-      const page = await host.query('agent', 'botOutbox', {
+      const page = await host.query('agent', 'bakaOutbox', {
         sessionId,
         ...(before === undefined ? { tail: true } : { before }),
       });
-      if (!current() || !page.isBot) return null;
+      if (!current() || !page.isBaka) return null;
       const message = find(page.messages);
-      if (message) return formatBotMessagePlainText(message);
+      if (message) return formatBakaMessagePlainText(message);
       if (page.nextBefore == null || (before !== undefined && page.nextBefore >= before)) break;
       before = page.nextBefore;
     }
@@ -8622,19 +9470,72 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     if (!props.visible()) copyRequest++;
   });
+  const appliedRole = () => {
+    const snapshot = permissions.snapshot();
+    const role = snapshot?.appliedRole;
+    return role && props.openRole
+      ? { name: role.name, open: () => props.openRole!(role, snapshot.backend) }
+      : undefined;
+  };
+  const toggleInspector = () => {
+    selectedSourceKey.set(null);
+    setInspectorOpen(!inspectorOpen());
+  };
+  const backToChat = () => chooseReading({ owner: sessionId, mode: 'chat' });
+  const capsuleActions: BakaChatActions = {
+    empty: isSessionEmpty,
+    reading,
+    trajectory: () => chooseReading({ owner: sessionId, mode: 'trajectory' }),
+    backToChat,
+  };
+  const renderInspector = (embedded: boolean) => (
+    <SessionInspector
+      embedded={embedded}
+      sessionId={sessionId}
+      workspacePath={isBakaHeader() ? undefined : workspace() || undefined}
+      visible={inspectorVisible}
+      floating={!inspectorSideBySide()}
+      assetsFocusTick={assetsFocusTick}
+      activeWorktree={isBakaHeader() ? undefined : props.activeWorktree}
+      selectWorktree={isBakaHeader() ? undefined : props.selectWorktree}
+      sources={isBakaHeader() ? undefined : props.sources}
+      answerSources={inspectorSources}
+      links={inspectorLinks}
+      scanError={assetsScanError}
+      openSessionLink={props.openLink}
+      openHistoryAttachment={openHistoryAttachment}
+      jumpToAsset={jumpToAsset}
+      openLink={openLink}
+      openChanges={
+        isBakaHeader()
+          ? undefined
+          : (props.openChangesWithWorktree ?? (props.changes ? () => props.changes!() : undefined))
+      }
+      openFiles={isBakaHeader() ? undefined : props.files}
+      openLaunchpad={isBakaHeader() ? undefined : props.openLaunchpad}
+      openPullRequest={isBakaHeader() ? undefined : props.openPullRequest}
+      onTabChange={(tab) => inspectorTab.set(tab)}
+    />
+  );
   const ownHandle: ConversationHandle = {
+    details: () => renderInspector(true),
+    bakaCapsule: () => (floatingBaka() && !floatingInspector() ? capsuleActions : null),
     navigateAdjacentTurn,
-    botChoiceVisibility,
-    lastFocusedBotChoiceKey: lastFocusedChoiceKey,
-    jumpToBotChoice,
-    dismissAllBotChoices,
+    newDiscovery: () => {
+      const latest = baka.latest();
+      return Boolean(latest?.discovery && latest.sequence > bakaReadThrough());
+    },
+    bakaChoiceVisibility,
+    lastFocusedBakaChoiceKey: lastFocusedChoiceKey,
+    jumpToBakaChoice,
+    dismissAllBakaChoices,
     inspectorInset: () => {
       if (ownHandle.empty()) return 0;
       if (reading() === 'trajectory' && selectedTrajectory() !== null) {
         const layout = trajectoryContainerLayout();
         if (layout.kind === 'docked') return layout.width;
       }
-      return inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
+      return !panel() && inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
     },
     inspectorSideBySide: () =>
       (reading() === 'trajectory' &&
@@ -8668,8 +9569,7 @@ export function Conversation(props: ConversationProps) {
     queue: queueSession,
     interactions,
     executionWaitMessage,
-    reconnecting: () =>
-      transcriptStatus() === 'failed' && !props.connectionLost() && !appUpdater.isInstalling(),
+    transcriptError,
     reconnect: () => retryTranscript(sessionId),
     attachmentMetadataFailed,
     retryAttachmentMetadata: () => retryAttachmentMetadata(sessionId),
@@ -8686,6 +9586,7 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
+    jumpToQuote: (quote) => void jumpToQuoteTarget(quote),
     selectionAskMode,
     selectingMessages: exportSelectionActive,
     canReceiveForward,
@@ -8776,10 +9677,23 @@ export function Conversation(props: ConversationProps) {
       return group?.kind === 'process' ? group.turnKey : null;
     },
     hasUnsavedDraft: () =>
-      saveTask !== null || pendingDraft !== null || heldDraft !== null || savingFailed(),
+      saveTask !== null ||
+      pendingDraft !== null ||
+      heldDraft !== null ||
+      savingFailed() ||
+      draftWriteQueue.hasFailed(host, sessionId),
+    needsLeaveFlush: () =>
+      needsConversationLeaveFlush({
+        hasHeldDraft: heldDraft !== null,
+        hasDirectSaveTask: saveTask !== null,
+        hasPendingDraft: pendingDraft !== null,
+        draftReloading: draftReloading(),
+      }),
+    flushDraftBackground,
     async flushDraft() {
       if (!draftReady()) return true;
-      await flushDraft();
+      const flushed = await flushDraft();
+      if (!flushed) return false;
       // Edits can arrive while the saved draft is being flushed. Held edits
       // must survive until the send reserves them, before this view is disposed.
       if (heldDraft !== null) {
@@ -8815,7 +9729,7 @@ export function Conversation(props: ConversationProps) {
           (entry) => entry.kind === 'row' && historyTurnKey(currentRow(entry.rowId)) === turnId,
         );
         if (index >= 0) {
-          list?.scrollToIndex({ index, viewPosition: 0 });
+          list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset() });
           list?.focus();
         }
         return;
@@ -8833,7 +9747,7 @@ export function Conversation(props: ConversationProps) {
       state.open.set(true);
       if (opening) loadGroupSteps(group.key, group.closed ? 'start' : 'end');
       const index = displayKeys().indexOf(group.key);
-      if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0 });
+      if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset() });
       state.requestFocus = true;
       if (state.list) {
         state.requestFocus = false;
@@ -8842,23 +9756,23 @@ export function Conversation(props: ConversationProps) {
     },
     async copyReply(argument) {
       const request = ++copyRequest;
-      let view: ReturnType<typeof botView> | undefined;
+      let view: ReturnType<typeof bakaView> | undefined;
       const current = () =>
         alive &&
         props.visible() &&
         request === copyRequest &&
-        (view === undefined || view === botView());
+        (view === undefined || view === bakaView());
       try {
         const ordinal = argument ? Number(argument) : 1;
         if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
           throw new UiError('Use /copy or /copy followed by a positive integer.');
-        await bot.whenIdentified;
+        await baka.whenIdentified;
         if (!current()) return false;
-        view = botView();
+        view = bakaView();
         if (view === 'unknown') throw new UiError('Conversation history is unavailable');
         const text =
-          view === 'bot'
-            ? await botReplyText(ordinal, current)
+          view === 'baka'
+            ? await bakaReplyText(ordinal, current)
             : await assistantReplyText(ordinal, current);
         if (!current()) return false;
         if (text === null) throw new UiError('No matching reply found in recent messages.');
@@ -8872,6 +9786,8 @@ export function Conversation(props: ConversationProps) {
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
+      cancelNavigation();
+      returnJumpTarget.set(null);
       cancelPendingRestore();
       cancelScrollSave();
       cancelPlacing();
@@ -8974,13 +9890,13 @@ export function Conversation(props: ConversationProps) {
       (reading() === 'chat' &&
         tailTurn !== undefined &&
         chatTurnVisibility(historyRows().byTurn.get(tailTurn)) === 'room' &&
-        (botView() === 'ordinary' || bot.forTurn(tailTurn).length === 0))
+        (bakaView() === 'ordinary' || baka.forTurn(tailTurn).length === 0))
     ) {
       if (
         reading() !== 'chat' ||
         innerReader() !== null ||
         historyBelow() ||
-        (botView() !== 'ordinary' && bot.outboxStatus() !== 'ready')
+        (bakaView() !== 'ordinary' && baka.outboxStatus() !== 'ready')
       )
         return null;
       const entries = display();
@@ -9002,15 +9918,15 @@ export function Conversation(props: ConversationProps) {
     );
     if (!entry) {
       if (
-        botView() !== 'bot' ||
+        bakaView() !== 'baka' ||
         reading() !== 'chat' ||
-        !botChatHidesRow(tail) ||
+        !bakaChatHidesRow(tail) ||
         innerReader() !== null ||
         historyBelow() ||
-        bot.outboxStatus() !== 'ready'
+        baka.outboxStatus() !== 'ready'
       )
         return null;
-      const anchorKey = resolveBotHiddenTailAnchorKey(tail, entries);
+      const anchorKey = resolveBakaHiddenTailAnchorKey(tail, entries);
       if (anchorKey !== null && !visibleRows().has(anchorKey)) return null;
       return {
         kind: 'row' as const,
@@ -9182,11 +10098,14 @@ export function Conversation(props: ConversationProps) {
     unsubscribePredictionPrefs();
     unsubscribeHintStore();
     messagePrediction.dispose();
+    if (draftReady() && pendingDraft !== null && !savingFailed()) {
+      enqueuePendingDraft(true);
+    }
     alive = false;
-    bot.close();
+    baka.close();
     historyIdentity = {};
     navigation.set(null);
-    wakeReconnect?.();
+    transcriptRecovery.dispose();
     modelGeneration += 1;
     modelRead = null;
     overlay.disconnect();
@@ -9207,14 +10126,26 @@ export function Conversation(props: ConversationProps) {
         .catch(report);
       startTranscript();
       void (async () => {
-        const stored = await loadDraft(client);
+        const loaded = await draftWriteQueue.load<
+          Awaited<ReturnType<typeof loadDraft>>,
+          ComposerDraftEdit
+        >(host, sessionId, () => loadDraft(client));
         if (!alive) return;
+        const stored = loaded.saved;
         draftRevision = stored.revision;
-        draft.set(stored.text);
-        quotes.set(stored.quotes ?? []);
-        attachments.restore(stored.attachments);
+        persistedDraftText = stored.text;
+        const resolved = resolveMountedDraftLoad(loaded);
+        draft.set(resolved.text);
+        quotes.set(resolved.quotes);
+        attachments.restore(resolved.attachments);
+        if (resolved.pendingDraft) {
+          pendingDraft = resolved.pendingDraft;
+        }
+        if (resolved.recoveredFailedEdit && resolved.failedError !== undefined) {
+          report(resolved.failedError, 'Could not save the draft.');
+        }
         draftReady.set(true);
-        const empty = !hasComposerContent(stored.text, stored.attachments, stored.quotes);
+        const empty = !hasComposerContent(draft(), attachments.files(), quotes());
         const prefill = props.takePrefill?.(empty) ?? null;
         if (!empty || !prefill?.send) opening.set(null);
         if (prefill) {
@@ -9255,7 +10186,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !alive ||
       draftReloading() ||
-      saveTask !== null ||
+      hasQueuedDraftWrite() ||
       pendingDraft !== null ||
       holding ||
       heldDraft !== null
@@ -9267,11 +10198,23 @@ export function Conversation(props: ConversationProps) {
     const task = (async () => {
       try {
         const stored = await loadDraft(client);
-        if (!alive || generation !== draftReload) return;
-        const decision = decideDraftReload(draftRevision, stored.revision, pendingDraft !== null);
+        if (generation !== draftReload) return;
+        if (!alive) {
+          if (pendingDraft !== null) {
+            draftRevision = stored.revision;
+            persistedDraftText = stored.text;
+          }
+          return;
+        }
+        const decision = decideDraftReload(
+          draftRevision,
+          stored.revision,
+          pendingDraft !== null || draftWriteQueue.hasFailed(host, sessionId),
+        );
         if (decision === 'ignore') return;
         if (decision === 'advance') {
           draftRevision = stored.revision;
+          persistedDraftText = stored.text;
           const { quotes: next, limit } = reloadedDraftQuotes(
             previousQuotes,
             quotes(),
@@ -9289,8 +10232,10 @@ export function Conversation(props: ConversationProps) {
           changeDraft(draft());
           return;
         }
+        draftWriteQueue.clear(host, sessionId);
         batch(() => {
           draftRevision = stored.revision;
+          persistedDraftText = stored.text;
           draft.set(stored.text);
           quotes.set(stored.quotes ?? []);
           attachments.restore(stored.attachments);
@@ -9301,9 +10246,11 @@ export function Conversation(props: ConversationProps) {
       } finally {
         if (generation === draftReload) {
           draftReloadTask = null;
+          draftReloading.set(false);
           if (alive) {
-            draftReloading.set(false);
             if (pendingDraft !== null) startSave();
+          } else if (pendingDraft !== null && !savingFailed()) {
+            enqueuePendingDraft(true);
           }
         }
       }
@@ -9326,23 +10273,53 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  let botReadThrough = 0;
-  let botReadInFlight = 0;
-  let botReadFailedThrough = 0;
-  let botReadVisit = 0;
+  const workerVisible = (sequence: number) =>
+    platform.idiom === 'terminal' ||
+    measuredChoicePlacement().get(`worker/${sequence}`) === 'visible';
+  const workerJump = () => {
+    const message = unreadWorker();
+    if (
+      !message?.turnId ||
+      reading() !== 'chat' ||
+      (visibleRows().has(bakaTurnRowKey(message.turnId)) && workerVisible(message.sequence))
+    )
+      return;
+    return {
+      visible: true,
+      label: `${tr('Agent')} · ${summarizeTextExcerpt(message.workerResult!.title || tr('Task'), 18)}`,
+      result: true,
+      activate: () => {
+        const target = replyToBakaMessage(message, sessionId, tr('Agent'), Date.now());
+        if (target) void jumpToQuoteTarget(target);
+      },
+    };
+  };
+  const bakaReadTarget = computed(() =>
+    nextBakaReadTarget(
+      stableBakaTurns(),
+      bakaReadThrough(),
+      unreadWorker(),
+      baka.latest(),
+      baka.firstUnreadWorker(),
+      baka.continuousFrom(),
+    ),
+  );
+  let bakaReadInFlight = 0;
+  let bakaReadFailedThrough = 0;
+  let bakaReadVisit = 0;
   effect(() => {
-    if (botView() !== 'bot') return;
+    if (bakaView() !== 'baka') return;
     if (!props.visible() || !props.foreground()) {
-      botReadVisit += 1;
-      botReadFailedThrough = 0;
+      bakaReadVisit += 1;
+      bakaReadFailedThrough = 0;
       return;
     }
-    const latest = bot.latest();
+    const latest = bakaReadTarget();
     if (
       latest === null ||
-      latest.sequence <= botReadThrough ||
-      latest.sequence <= botReadInFlight ||
-      latest.sequence === botReadFailedThrough ||
+      latest.sequence <= bakaReadThrough() ||
+      latest.sequence <= bakaReadInFlight ||
+      latest.sequence === bakaReadFailedThrough ||
       chatVisit().phase !== 'reading'
     )
       return;
@@ -9352,8 +10329,9 @@ export function Conversation(props: ConversationProps) {
       latest.turnId !== undefined &&
       (historyRows().byTurn.has(latest.turnId) || projection().turns.has(latest.turnId));
     if (
-      !shouldAcknowledgeBotReply({
+      !shouldAcknowledgeBakaReply({
         latest,
+        workerVisible: latest.workerResult ? workerVisible(latest.sequence) : undefined,
         displayKeys: displayKeys(),
         visibleRows: visibleRows(),
         reading: reading(),
@@ -9364,7 +10342,7 @@ export function Conversation(props: ConversationProps) {
         historyBelow: historyBelow(),
         navigating: navigation() !== null,
         running: runId() !== null,
-        outboxReady: bot.outboxStatus() === 'ready',
+        outboxReady: baka.outboxStatus() === 'ready',
         hasTurnInHistory,
         hasOlderHistory: historyWindow()?.before != null,
         earliestRowTimestamp,
@@ -9372,35 +10350,36 @@ export function Conversation(props: ConversationProps) {
     )
       return;
     const through = latest.sequence;
-    const visit = botReadVisit;
-    botReadInFlight = through;
+    const visit = bakaReadVisit;
+    bakaReadInFlight = through;
     void (async () => {
-      const attempt = await host.control('markBotRead', { sessionId, through });
+      const attempt = await host.control('markBakaRead', { sessionId, through });
       const reply = attempt.reply as OperationReply;
       if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > botReadThrough) botReadThrough = through;
-      if (botReadFailedThrough <= through) botReadFailedThrough = 0;
+      if (through > bakaReadThrough()) localBakaReadThrough.set(through);
+      if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
-        if (visit === botReadVisit && through > botReadThrough) botReadFailedThrough = through;
+        if (visit === bakaReadVisit && through > bakaReadThrough()) bakaReadFailedThrough = through;
         report(reason, 'Could not mark conversations as read.');
       })
       .finally(() => {
-        if (botReadInFlight === through) botReadInFlight = 0;
+        if (bakaReadInFlight === through) bakaReadInFlight = 0;
       });
   });
 
   const historyWidth = signal(0);
-  // Whether the history list has content scrolled out above or below it.
   const historyAbove = signal(false);
-  const historyBelow = signal(false);
-  const historyAwayFromEnd = signal(false);
   // Show "Latest" only when the reader paused following or content sits genuinely
   // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
   const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
+  const showHistoryLatest = () =>
+    platform.idiom === 'desktop' && atHistoryTail() && !trajectoryRangeEscape()
+      ? historyEnd.historyZone() === 'showLatest'
+      : awayFromLatest();
   // At the end of a paused group there is nothing below to reach, only
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
@@ -9425,8 +10404,8 @@ export function Conversation(props: ConversationProps) {
       visible={visibleTurns}
       busy={navigatingTurn}
       reply={(item) => {
-        if (botView() === 'bot') return botNavigationCardReply(item, bot.forTurn(item.turnKey));
-        if (botView() !== 'ordinary') return undefined;
+        if (bakaView() === 'baka') return bakaNavigationCardReply(item, baka.forTurn(item.turnKey));
+        if (bakaView() !== 'ordinary') return undefined;
         const turn = projectedTurn(item.turnKey);
         const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
         return id ? currentRow(id)?.text : undefined;
@@ -9468,8 +10447,8 @@ export function Conversation(props: ConversationProps) {
     isTerminal: () => platform.idiom === 'terminal',
     rowTurnKey: entryTurn,
     turnOutputRowKeys: (turnKey) => {
-      if (botView() === 'bot') {
-        return bot.forTurn(turnKey).length > 0 ? [`bot/${turnKey}`] : [];
+      if (bakaView() === 'baka') {
+        return baka.forTurn(turnKey).length > 0 ? [bakaTurnRowKey(turnKey)] : [];
       }
       const turn = projectedTurn(turnKey);
       if (!turn) return [];
@@ -9477,9 +10456,9 @@ export function Conversation(props: ConversationProps) {
       return ids.filter((id) => !currentRow(id)?.sourceCitation);
     },
     rowOutputSources: (rowKey) => {
-      if (rowKey.startsWith('bot/')) {
-        const turnKey = rowKey.slice(4);
-        return botOutlineSources(bot.forTurn(turnKey));
+      const bakaSources = bakaRowOutputSources(rowKey, (turnKey) => baka.forTurn(turnKey));
+      if (bakaSources !== null) {
+        return bakaSources;
       }
       if (rowStates.get(rowKey)?.sourceMode()) return [];
       const row = currentRow(rowKey);
@@ -9504,27 +10483,56 @@ export function Conversation(props: ConversationProps) {
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);
       if (index < 0 || !list) return false;
-      list.scrollToIndex({ index, viewPosition: 0, animated: false });
+      recordJumpDirection(index);
+      list.scrollToIndex({ index, viewPosition: 0, viewOffset: historyInset(), animated: false });
       return true;
     },
     onBeforeJump: () => {
       cancelPendingRestore();
       cancelNavigation();
       cancelPlacing();
+      pendingJumpToken = pendingJump.begin(historyEnd.offset);
       historyScrollInput = 'idle';
       batch(() => {
         historyFollowPaused.set(true);
         innerReader.set(null);
       });
     },
+    onAfterJump: (settled) => {
+      if (!settled) {
+        pendingJump.clear();
+        return;
+      }
+      const token = pendingJumpToken;
+      if (!pendingJump.active()) return;
+      const direction = pendingJump.resolve(historyEnd.offset);
+      if (direction !== null) {
+        historyDirection = direction;
+        if (direction === 'before') {
+          deferOlderUntilScroll = false;
+          if (nearHistoryStart()) prefetchOlder();
+        } else if (nearHistoryEnd()) {
+          prefetchNewer();
+        }
+        return;
+      }
+      // Non-animated scrollToBlock updates core offset before the native Scroll ACK arrives.
+      // Keep the origin across one frame so a delta.y === 0 ACK still records direction,
+      // then clear it if no offset change occurred.
+      requestAnimationFrame(() =>
+        setTimeout(() => {
+          pendingJump.clear(token);
+        }, 0),
+      );
+    },
   });
   const sections = {
     items: turnToc.itemsForTurn,
     active: (key: string) => (turnToc.turnKey() === key ? turnToc.activeId() : null),
     select: (key: string, id: string) => {
-      // The Bot outbox spans history pages; its synthetic row exists only on the
+      // The Baka outbox spans history pages; its synthetic row exists only on the
       // page containing this turn. Hold the full part/block ID across the load.
-      if (botView() === 'bot' && !displayKeys().includes('bot/' + key)) {
+      if (bakaView() === 'baka' && !displayKeys().includes('baka/' + key)) {
         const anchor = navigationItems().find((item) => item.turnKey === key);
         if (anchor) void navigateTurn(anchor, 'select', id).catch(report);
       } else turnToc.jumpTo(id, key);
@@ -9550,798 +10558,527 @@ export function Conversation(props: ConversationProps) {
     return !turnHasSummaryRow(key);
   };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
-  const entryRow = (key: () => string, index: () => number) => (
-    <Each of={[key()]} key={(id: string) => id}>
-      {(ownedKey) => {
-        const rowId = ownedKey();
-        const tocRow = !props.compact ? turnToc.bindRow(rowId) : undefined;
-        if (tocRow) cleanup(tocRow.dispose);
-        cleanup(() => rowHeights.delete(rowId));
-        const renderEntryBody = () => {
-          const initial = displayEntry(ownedKey());
-          if (!initial) return <View />;
-          const entry = () => displayEntry(ownedKey()) ?? initial;
-          if (initial.kind === 'trajectory-turn') {
-            return (
-              <TrajectoryTurn
-                turn={() => projectedTurn(initial.turnKey) ?? initial.turn}
-                turnIndex={() => {
-                  const latest = entry();
-                  return latest.kind === 'trajectory-turn' ? latest.turnIndex : initial.turnIndex;
-                }}
-                recordCount={() => {
-                  const latest = entry();
-                  return latest.kind === 'trajectory-turn'
-                    ? latest.recordCount
-                    : initial.recordCount;
-                }}
-                opening={() => currentRow(initial.rowId)}
-                collapsed={() =>
-                  !trajectoryFiltering() && trajectoryCollapsed().has(initial.turnKey)
-                }
-                canFold={() => !trajectoryFiltering()}
-                active={() => selectedTrajectory()?.turnKey === initial.turnKey}
-                dimmed={() =>
-                  trajectoryRangeTurns() !== null && !trajectoryRangeTurns()!.has(initial.turnKey)
-                }
-                toggle={inputAction(toggleTrajectoryTurn, initial.turnKey)}
-              />
+  const entryRow = (ownedKey: () => string, index: () => number) => {
+    // NSH <List> reuses cells across entries; read ownedKey() reactively in every branch.
+    const rowNode = signal<ViewRef | null>(null);
+    const tocRow = computed(() => {
+      if (props.compact) return undefined;
+      const bound = turnToc.bindRow(ownedKey());
+      cleanup(bound.dispose);
+      return bound;
+    });
+    effect(() => {
+      const bound = tocRow();
+      const node = rowNode();
+      if (bound && node) bound.onRef(node);
+    });
+    effect(() => {
+      const id = ownedKey();
+      cleanup(() => rowHeights.delete(id));
+    });
+    const currentEntry = () => displayEntry(ownedKey());
+    const entryKind = computed(() => currentEntry()?.kind ?? null);
+    const trajectoryTurnEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'trajectory-turn' ? current : null;
+    };
+    const trajectoryRequestEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'trajectory-request' ? current : null;
+    };
+    const trajectoryRecordEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'trajectory-record' ? current : null;
+    };
+    const sourcesEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'sources' ? current : null;
+    };
+    const quietSummaryEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'quietSummary' ? current : null;
+    };
+    const quietTurnEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'quietTurn' ? current : null;
+    };
+    const summaryEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'summary' ? current : null;
+    };
+    const processEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'process' ? current : null;
+    };
+    const bakaEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'baka' ? current : null;
+    };
+    const rowEntry = () => {
+      const current = currentEntry();
+      return current?.kind === 'row' ? current : null;
+    };
+    const liveDoingFor = (
+      targetTurnKey: string | null,
+      activeGroups: () => readonly ProcessGroup[],
+      allowPlaceholder = false,
+    ) => {
+      const running = runTurn();
+      const isTargetRunning =
+        (targetTurnKey !== null && targetTurnKey === running) || (allowPlaceholder && atWork());
+      if (!isTargetRunning) return null;
+      const live = activity();
+      const activeTools = toolActivity().filter(
+        (item) => (!runId() || item.runId === runId()) && (!running || item.turnId === running),
+      );
+      if (live.kind !== 'waiting_for_user' && live.kind !== 'retrying' && activeTools.length > 1) {
+        return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
+      }
+      const tool = latestToolActivity(toolActivity(), runId(), running);
+      if (live.kind === 'working' && !tool) {
+        const open = activeGroups().findLast((group) => !group.closed);
+        if (open && groupLatestIsThought(open, currentRow)) return tr('Analyzing the request');
+      }
+      return liveActivityTitle(
+        live,
+        tool,
+        tool ? canonicalCallForTool(tool, activeGroups(), currentRow) : undefined,
+        plugins,
+      );
+    };
+    const liveLoaderStateFor = (
+      targetTurnKey: string | null,
+      activeGroups: () => readonly ProcessGroup[],
+      allowPlaceholder = false,
+    ) => {
+      const running = runTurn();
+      const isTargetRunning =
+        (targetTurnKey !== null && targetTurnKey === running) || (allowPlaceholder && atWork());
+      if (!isTargetRunning) return 'thinking' as const;
+      const live = activity();
+      if (live.kind === 'waiting_for_user' || live.kind === 'retrying') return 'waiting' as const;
+      const tool = latestToolActivity(toolActivity(), runId(), running);
+      if (tool) return 'working' as const;
+      if (live.kind === 'thinking') return 'thinking' as const;
+      const open = activeGroups().findLast((group) => !group.closed);
+      if (open && groupLatestIsThought(open, currentRow)) return 'thinking' as const;
+      return 'working' as const;
+    };
+    const renderQuietSummary = () => (
+      <If when={quietSummaryEntry()}>
+        {(currentGroup) => {
+          const groupTurns = computed(() =>
+            currentGroup()
+              .turnKeys.map((turnKey) => projectedTurn(turnKey))
+              .filter((turn): turn is TurnPresentation => turn !== undefined),
+          );
+          const groupsForTurn = (turnKey: string) =>
+            (projectedSection(turnKey)?.entries ?? []).filter(
+              (item): item is ProcessGroup => item.kind === 'process' && item.turnKey === turnKey,
             );
-          }
-          if (initial.kind === 'trajectory-request') {
-            return (
-              <TrajectoryRequest
-                request={() => {
-                  const latest = entry();
-                  return latest.kind === 'trajectory-request' ? latest.request : initial.request;
-                }}
-                requestIndex={() => {
-                  const latest = entry();
-                  return latest.kind === 'trajectory-request'
-                    ? latest.requestIndex
-                    : initial.requestIndex;
-                }}
-                selected={() => trajectorySelection() === initial.key}
-                activeTurn={() => selectedTrajectory()?.turnKey === initial.turnKey}
-                dimmed={() =>
-                  trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(initial.key)
-                }
-                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
-                select={inputAction(selectTrajectory, initial.key)}
-                onDoubleSelect={inputAction(openTrajectoryRequestExpanded, initial.key)}
-              />
-            );
-          }
-          if (initial.kind === 'trajectory-record') {
-            const first = currentRow(initial.rowId);
-            if (!first) return <View />;
-            const row = () => currentRow(initial.rowId) ?? first;
-            return (
-              <TrajectoryRecord
-                row={row}
-                timing={() => trajectoryData()?.toolTiming.get(initial.rowId)}
-                selected={() => trajectorySelection() === initial.key}
-                activeTurn={() =>
-                  initial.turnKey !== null && selectedTrajectory()?.turnKey === initial.turnKey
-                }
-                dimmed={() =>
-                  trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(initial.key)
-                }
-                progress={() => (row().tool ? toolProgress(row().tool!.toolUseId) : null)}
-                select={inputAction(selectTrajectory, initial.key)}
-                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
-                canFold={() =>
-                  !trajectoryFiltering() &&
-                  initial.toolKey !== undefined &&
-                  trajectoryParents().has(initial.toolKey)
-                }
-                folded={() =>
-                  initial.toolKey !== undefined && trajectoryCollapsedTools().has(initial.toolKey)
-                }
-                subcallCount={() => {
-                  const latest = entry();
-                  return latest.kind === 'trajectory-record'
-                    ? latest.subcallCount
-                    : initial.subcallCount;
-                }}
-                toggle={
-                  initial.toolKey ? inputAction(toggleTrajectoryTool, initial.toolKey) : undefined
-                }
-              />
-            );
-          }
-          if (initial.kind === 'sources') {
-            const label = tr('Sources');
-            if (platform.idiom !== 'terminal')
-              return (
-                <View style={{ alignItems: 'flex-start' }}>
-                  <IconButton
-                    label={label}
-                    icon="globe"
-                    onPress={() => openAnswerSources(initial.key)}
-                  />
-                </View>
-              );
-            const open = rowState(initial.key).expanded;
-            const sources = () => {
-              const latest = entry();
-              return latest.kind === 'sources' ? latest.sources : initial.sources;
-            };
-            return (
-              <View style={{ gap: 4 }}>
-                <Disclosure
-                  label={label}
-                  open={open()}
-                  onPress={() => {
-                    animateDisclosure();
-                    open.set(!open());
-                  }}
-                >
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{label}</Text>
-                </Disclosure>
-                <If when={open()}>
-                  <AnswerSourceList sources={sources} openLink={openLink} />
-                </If>
-              </View>
-            );
-          }
-          const liveDoingFor = (
-            targetTurnKey: string | null,
-            activeGroups: () => readonly ProcessGroup[],
-            allowPlaceholder = false,
-          ) => {
+          const activeTurnKey = computed(() => {
             const running = runTurn();
-            const isTargetRunning =
-              (targetTurnKey !== null && targetTurnKey === running) ||
-              (allowPlaceholder && atWork());
-            if (!isTargetRunning) return null;
-            const live = activity();
-            const activeTools = toolActivity().filter(
-              (item) =>
-                (!runId() || item.runId === runId()) && (!running || item.turnId === running),
+            const keys = currentGroup().turnKeys;
+            if (running !== null && keys.includes(running)) return running;
+            return (
+              groupTurns().findLast((turn) => turn.active && turnOutcome(turn) === null)?.turnKey ??
+              null
             );
-            if (
-              live.kind !== 'waiting_for_user' &&
-              live.kind !== 'retrying' &&
-              activeTools.length > 1
-            ) {
-              return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
-            }
-            const tool = latestToolActivity(toolActivity(), runId(), running);
-            if (live.kind === 'working' && !tool) {
-              const open = activeGroups().findLast((group) => !group.closed);
-              if (open && groupLatestIsThought(open, currentRow))
-                return tr('Analyzing the request');
-            }
-            return liveActivityTitle(
-              live,
-              tool,
-              tool ? canonicalCallForTool(tool, activeGroups(), currentRow) : undefined,
-              plugins,
-            );
+          });
+          const activeGroups = () => {
+            const turnKey = activeTurnKey();
+            return turnKey ? groupsForTurn(turnKey) : [];
           };
-          const liveLoaderStateFor = (
-            targetTurnKey: string | null,
-            activeGroups: () => readonly ProcessGroup[],
-            allowPlaceholder = false,
-          ) => {
-            const running = runTurn();
-            const isTargetRunning =
-              (targetTurnKey !== null && targetTurnKey === running) ||
-              (allowPlaceholder && atWork());
-            if (!isTargetRunning) return 'thinking' as const;
-            const live = activity();
-            if (live.kind === 'waiting_for_user' || live.kind === 'retrying')
-              return 'waiting' as const;
-            const tool = latestToolActivity(toolActivity(), runId(), running);
-            if (tool) return 'working' as const;
-            if (live.kind === 'thinking') return 'thinking' as const;
-            const open = activeGroups().findLast((group) => !group.closed);
-            if (open && groupLatestIsThought(open, currentRow)) return 'thinking' as const;
-            return 'working' as const;
-          };
-          if (initial.kind === 'quietSummary') {
-            const currentGroup = () => {
-              const latest = entry();
-              return latest.kind === 'quietSummary' ? latest : initial;
-            };
-            const groupTurns = computed(() =>
-              currentGroup()
-                .turnKeys.map((key) => projectedTurn(key))
-                .filter((turn): turn is TurnPresentation => turn !== undefined),
-            );
-            const groupsForTurn = (turnKey: string) =>
-              (projectedSection(turnKey)?.entries ?? []).filter(
-                (item): item is ProcessGroup => item.kind === 'process' && item.turnKey === turnKey,
-              );
-            const activeTurnKey = computed(() => {
-              const running = runTurn();
-              const keys = currentGroup().turnKeys;
-              if (running !== null && keys.includes(running)) return running;
+          const joinsNext = computed(() => {
+            const list = historyList();
+            const nextIndex = index() + 1;
+            if (nextIndex >= list.length) return false;
+            const next = displayEntry(list.at(nextIndex));
+            if (next?.kind === 'baka') {
               return (
-                groupTurns().findLast((turn) => turn.active && turnOutcome(turn) === null)
-                  ?.turnKey ?? null
+                next.turnId === currentGroup().followedByBakaTurnId ||
+                currentGroup().turnKeys.includes(next.turnId)
               );
-            });
-            const activeGroups = () => {
-              const key = activeTurnKey();
-              return key ? groupsForTurn(key) : [];
-            };
-            const joinsNext = computed(() => {
-              const list = historyList();
-              const nextIndex = index() + 1;
-              if (nextIndex >= list.length) return false;
-              const next = displayEntry(list.at(nextIndex));
-              if (next?.kind === 'bot') {
-                return (
-                  next.turnId === currentGroup().followedByBotTurnId ||
-                  currentGroup().turnKeys.includes(next.turnId)
-                );
-              }
-              return false;
-            });
-            return (
-              <QuietRunSummary
-                groupKey={initial.key}
-                joinsNext={joinsNext()}
-                turns={groupTurns}
-                groupsForTurn={groupsForTurn}
-                row={currentRow}
-                activePlaceholder={() => Boolean(currentGroup().activePlaceholder)}
-                expanded={() => quietGroupState(initial.key)()}
-                doing={() =>
-                  liveDoingFor(
-                    activeTurnKey(),
-                    activeGroups,
-                    Boolean(currentGroup().activePlaceholder),
-                  )
-                }
-                waiting={() =>
-                  (activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)) &&
-                  activity().kind === 'waiting_for_user'
-                }
-                recovery={() =>
-                  activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)
-                    ? liveRecoveryLabel()
-                    : null
-                }
-                loaderState={() =>
-                  liveLoaderStateFor(
-                    activeTurnKey(),
-                    activeGroups,
-                    Boolean(currentGroup().activePlaceholder),
-                  )
-                }
-                toggle={(open) => {
-                  if (open) {
-                    historyFollowPaused.set(true);
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
-                  } else {
-                    for (const key of currentGroup().turnKeys) {
-                      if (turnStates.get(key)?.expanded() === true) {
-                        turnStates.get(key)?.expanded.set(false);
-                      }
-                      for (const group of groupsForTurn(key)) {
-                        groupStates.get(group.key)?.open.set(false);
-                      }
-                    }
-                  }
-                  animateDisclosure();
-                  quietGroupState(initial.key).set(open);
-                }}
-                onOpenTrajectory={() => {
-                  const target =
-                    currentGroup().turnKeys[0] ??
-                    currentGroup().followedByBotTurnId ??
-                    currentGroup().turnKeys.at(-1);
-                  if (target) openTurnInTrajectory(target);
-                }}
-              />
-            );
-          }
-          if (initial.kind === 'quietTurn') {
-            const first = projectedTurn(initial.turnKey);
-            if (!first) return <View />;
-            const turn = () => projectedTurn(initial.turnKey) ?? first;
-            const currentItem = () => {
-              const latest = entry();
-              return latest.kind === 'quietTurn' ? latest : initial;
-            };
-            const groups = computed(() =>
-              (projectedSection(initial.turnKey)?.entries ?? []).filter(
-                (item): item is ProcessGroup =>
-                  item.kind === 'process' && item.turnKey === initial.turnKey,
-              ),
-            );
-            const isTurnRunning = () => {
-              const currentTurn = turn();
-              return currentTurn.active && turnOutcome(currentTurn) === null;
-            };
-            return (
-              <QuietTurnRow
-                turn={turn}
-                groups={groups}
-                row={currentRow}
-                index={() => currentItem().index}
-                total={() => currentItem().total}
-                replied={() => currentItem().replied}
-                running={isTurnRunning}
-                doing={() => liveDoingFor(initial.turnKey, groups)}
-                expanded={() => turnState(initial.turnKey).expanded() === true}
-                canFold={() => workFold(turn()) !== 'unavailable'}
-                toggle={(open) => {
-                  if (open) {
-                    for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                    historyFollowPaused.set(true);
-                    if (turn().foldedWork) loadTurnWork(initial.turnKey);
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
-                  }
-                  animateDisclosure();
-                  turnState(initial.turnKey).expanded.set(open);
-                }}
-              />
-            );
-          }
-          if (initial.kind === 'summary') {
-            const first = projectedTurn(initial.turnKey);
-            if (!first) return <View />;
-            const turn = () => projectedTurn(initial.turnKey) ?? first;
-            const joinsNext = computed(() => {
-              const list = historyList();
-              const nextIndex = index() + 1;
-              if (nextIndex >= list.length) return false;
-              const next = displayEntry(list.at(nextIndex));
-              if (next?.kind === 'bot') return next.turnId === initial.turnKey;
-              if (next?.kind === 'quietSummary') return !quietGroupState(next.key)();
-              if (next?.kind !== 'summary') return false;
-              const nextTurn = projectedTurn(next.turnKey);
-              return nextTurn !== undefined && !turnExpanded(nextTurn);
-            });
-            const groups = computed(() =>
-              (projectedSection(initial.turnKey)?.entries ?? []).filter(
-                (item): item is ProcessGroup =>
-                  item.kind === 'process' && item.turnKey === initial.turnKey,
-              ),
-            );
-            const work = computed(() =>
-              groups().flatMap((group) => {
-                const work = groupWork(group, currentRow);
-                return work ? [work] : [];
-              }),
-            );
-            const images = computed(() => {
-              const recorded =
-                turn().foldedWork?.images ??
-                (work().length ? work().flatMap((work) => work.images) : undefined);
-              return recorded
-                ? recorded.slice(-4).map(({ position, image }) => ({
-                    key: `${historyRowKey(position)}/${image ?? 'content'}`,
-                    position,
-                    image: image ?? undefined,
-                  }))
-                : turnImages(
-                    projectedSection(initial.turnKey)?.rowsById.values() ?? [],
-                    initial.turnKey,
-                  );
-            });
-            const isBotChat = () => reading() === 'chat' && botView() !== 'ordinary';
-            return (
-              <TurnSummary
-                turn={turn}
-                state={turnState(initial.turnKey)}
-                joinsNext={joinsNext()}
-                groups={groups}
-                row={currentRow}
-                expanded={() => turnExpanded(turn())}
-                canFold={() => workFold(turn()) !== 'unavailable'}
-                hideCollapsedUsage={isBotChat()}
-                onOpenTrajectory={
-                  isBotChat() ? () => openTurnInTrajectory(initial.turnKey) : undefined
-                }
-                doing={() => liveDoingFor(initial.turnKey, groups)}
-                waiting={() =>
-                  initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
-                }
-                recovery={() => (initial.turnKey === runTurn() ? liveRecoveryLabel() : null)}
-                loaderState={() => liveLoaderStateFor(initial.turnKey, groups)}
-                images={{
-                  sessionId,
-                  through: () => latestKnown,
-                  refs: images,
-                  total: () =>
-                    turn().foldedWork?.imageCount ??
-                    (work().length
-                      ? work().reduce((total, work) => total + work.imageCount, 0)
-                      : undefined),
-                  all: () => turnImageTools(initial.turnKey),
-                }}
-                toggle={(open) => {
-                  if (open) {
-                    // Reopened work starts from its group rows again.
-                    for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                    historyFollowPaused.set(true);
-                    if (turn().foldedWork) loadTurnWork(initial.turnKey);
-                    // Replace the source reading anchor before the folded rows return.
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
-                  }
-                  animateDisclosure();
-                  turnState(initial.turnKey).expanded.set(open);
-                }}
-                toc={({ iconOnly }) => (
-                  <If when={turnHasInlineSections(initial.turnKey)}>
-                    <InlineSections
-                      turnKey={() => initial.turnKey}
-                      sections={sections}
-                      align="end"
-                      iconOnly={iconOnly}
-                    />
-                  </If>
-                )}
-              />
-            );
-          }
-          if (initial.kind === 'process') {
-            const group = () => {
-              const latest = entry();
-              return latest.kind === 'process' ? latest.group : initial.group;
-            };
-            const first = projectedTurn(initial.group.turnKey);
-            if (!first) return <View />;
-            const turn = () => projectedTurn(initial.group.turnKey) ?? first;
-            const tool = () =>
-              activeGroupToolActivity(
-                group(),
-                toolActivity(),
-                runId(),
-                group().turnKey === runTurn() ? runTurn() : null,
-                currentRow,
-              );
-            effect(() => {
-              const id = group().workRowId;
-              if (id && groupState(initial.group.key).open() && currentRow(id))
-                loadGroupSteps(initial.group.key);
-            });
-            const liveTools = computed(() =>
-              toolActivity().filter((item) =>
-                group().members.some(
-                  (member) =>
-                    member.kind === 'activity' &&
-                    member.toolUseId === item.toolUseId &&
-                    group().toolIds.includes(item.toolUseId),
-                ),
-              ),
-            );
-            return (
-              <TurnPanel
-                nested={initial.nested}
-                group={group}
-                turn={turn}
-                toolActivity={tool}
-                liveTools={liveTools}
-                toolProgress={toolProgress}
-                inspectTool={inspectToolInTrajectory}
-                state={groupState(initial.group.key)}
-                row={currentRow}
-                rowState={rowState}
-                sessionId={sessionId}
-                through={() => latestKnown}
-                previewImage={props.previewImage}
-                previewTerminal={props.previewTerminal}
-                openLink={openLink}
-                senders={senders}
-                userScroll={() => {
-                  cancelNavigation();
-                  const id = group().workRowId;
-                  const window = id && stepWindows.get(id);
-                  if (window) window.seek = undefined;
-                }}
-                pageSteps={(direction) => loadGroupSteps(group().key, direction)}
-                hasMoreAfter={() => hasMoreGroupStepsAfter(group())}
-                revealTerminalGroup={
-                  platform.idiom === 'terminal'
-                    ? () =>
-                        list?.scrollToIndex({
-                          index: displayKeys().indexOf(ownedKey()),
-                          viewPosition: 0,
-                          animated: false,
-                        })
-                    : undefined
-                }
-                activity={activity}
-                viewport={readingSize}
-                reading={(away) => {
-                  changedReadExposure();
-                  if (away) innerReader.set(initial.group.key);
-                  else if (innerReader() === initial.group.key) innerReader.set(null);
-                }}
-                resumed={() => {
-                  if (historyFollowPaused() && latestActivity()?.key === initial.group.key)
-                    resumeHistoryAtEnd(historyOffset);
-                }}
-                settled={(atEnd) => {
-                  if (atEnd) readerAtEnd.set(initial.group.key);
-                  else if (readerAtEnd() === initial.group.key) readerAtEnd.set(null);
-                }}
-              />
-            );
-          }
-          if (initial.kind === 'botWorking')
-            return (
-              <BotWorking
-                state={() => {
-                  if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
-                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  return tool ? 'working' : 'thinking';
-                }}
-                detail={() => {
-                  const recovery = liveRecoveryLabel();
-                  if (run() === 'waiting' && retrying(quietWaits(execution())))
-                    return recovery ?? tr('Waiting to retry');
-                  if (props.compact && !ordinaryChat()) return recovery ?? '';
-                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  return tool ? `${tool.name}` : (recovery ?? '');
-                }}
-              />
-            );
-          if (initial.kind === 'botNote')
-            return <BotNote text={() => tr('Baka did not reply this time')} />;
-          if (initial.kind === 'bot') {
-            const worker = () => {
-              const latest = entry();
-              return latest.kind === 'bot' ? latest.worker : initial.worker;
-            };
-            return (
-              <BotReply
-                retrySpec={botRetrySpec(initial.turnId)}
-                highlighted={() => highlightedAnchor() === initial.key}
-                conversationTitle={() => displayTitle() ?? undefined}
-                multiSelect={batchExport.selection}
-                bindToc={tocRow?.bindTextView}
-                metrics={
-                  props.compact
-                    ? (at) => {
-                        const model = historyRows()
-                          .byTurn.get(initial.turnId)
-                          ?.findLast(
-                            (row) =>
-                              row.model && row.timestamp !== undefined && row.timestamp <= at,
-                          )?.model;
-                        return replyMetrics({
-                          model,
-                          timing: projectedTurn(initial.turnId)?.timing ?? undefined,
-                        });
-                      }
-                    : undefined
-                }
-                quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
-                comment={(message, text) =>
-                  commentDraft(buildBotQuote(initial.turnId, message, text))
-                }
-                askBeside={
-                  sideActions && sideActions.canAskBot(initial.turnId)
-                    ? (message, passage, anchorTop) =>
-                        sideActions.askBot(initial.turnId, message, passage, anchorTop)
-                    : undefined
-                }
-                sideMarks={(message) => {
-                  const messageId = `bot/${message.sequence}`;
-                  const sideList = sideActions
-                    ? sideActions
-                        .marksForBotMessage(initial.turnId, messageId)
-                        .map(({ item, quotes }) => ({
-                          id: item.id as string,
-                          title: item.title as string,
-                          quotes,
-                          open: sideActions.shown() === item.id,
-                        }))
-                    : [];
-                  const pendingTexts = pendingSideQuotesForBotMessage(
-                    props.pendingSideQuotes?.() ?? [],
-                    sessionId,
-                    initial.turnId,
-                    message.sequence,
-                  );
-                  const pendingList =
-                    pendingTexts.length > 0
-                      ? [
-                          {
-                            id: 'pending-side',
-                            title: tr('Ask a side question'),
-                            quotes: pendingTexts,
-                            open: true,
-                          },
-                        ]
-                      : [];
-                  const draftList = quotes()
-                    .map((quote, index) => ({ quote, index }))
-                    .filter(
-                      ({ quote }) =>
-                        quoteFromSession(quote, sessionId) &&
-                        (quote.sourceMessageId
-                          ? quote.sourceMessageId === messageId
-                          : !!quote.sourceTurnId && quote.sourceTurnId === initial.turnId),
-                    )
-                    .map(({ quote, index }) => ({
-                      id: `draft-quote:${index}`,
-                      title: quote.note ?? tr('Quoted passage'),
-                      quotes: [quote.text],
-                      open: focusedQuote() === index,
-                    }));
-                  return [...sideList, ...pendingList, ...draftList];
-                }}
-                openSide={(id) => {
-                  if (id === 'pending-side') return;
-                  if (id.startsWith('draft-quote:')) {
-                    const idx = Number(id.slice('draft-quote:'.length));
-                    if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
-                      focusedQuote.set(idx);
-                    }
-                    return;
-                  }
-                  sideActions?.open(id);
-                }}
-                replyNotes={
-                  sideActions
-                    ? (marked) => (
-                        <SideNotes
-                          questions={() =>
-                            visibleSideNotes(
-                              sideActions.askedForTurn(initial.turnId),
-                              marked(),
-                              sideActions.shown(),
-                            )
-                          }
-                          shown={sideActions.shown}
-                          open={sideActions.open}
-                        />
-                      )
-                    : undefined
-                }
-                scrollTick={selectionScrollTick}
-                openInvestigation={openWorker}
-                worker={
-                  worker() !== undefined && canOpenWorker()
-                    ? {
-                        title: () => {
-                          const id = worker();
-                          return id !== undefined ? (senders.session(id)?.title ?? '') : '';
-                        },
-                        exists: () => {
-                          const id = worker();
-                          return id !== undefined && senders.session(id) !== null;
-                        },
-                        open: () => {
-                          const id = worker();
-                          if (id !== undefined) openWorker(id);
-                        },
-                      }
-                    : undefined
-                }
-                imageSession={(target) =>
-                  reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
-                  sessionId
-                }
-                messages={() => bot.forTurn(initial.turnId)}
-                sessionId={sessionId}
-                onSubmitChoice={
-                  formerBot()
-                    ? undefined
-                    : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
-                        const result = await botChoiceActions.submit(input);
-                        if (result.kind === 'resolved' || result.kind === 'already_resolved') {
-                          patchBotChoiceSettlement(
-                            result.sequence,
-                            result.choiceId,
-                            result.resolution,
-                            initial.turnId,
-                          );
-                        }
-                        return result;
-                      }
-                }
-                onDismissChoice={
-                  formerBot()
-                    ? undefined
-                    : async (input: BotChoiceDismissInput): Promise<BotChoiceDismissResultLike> => {
-                        const result = await botChoiceActions.dismiss(input);
-                        if (result.kind === 'dismissed' || result.kind === 'already_resolved') {
-                          patchBotChoiceSettlement(
-                            result.sequence,
-                            result.choiceId,
-                            result.resolution,
-                            initial.turnId,
-                          );
-                        }
-                        return result;
-                      }
-                }
-                openChoices={formerBot() ? undefined : botOpenChoices}
-                highlightedChoiceKey={formerBot() ? undefined : highlightedChoiceKey}
-                onNavigateChoice={
-                  formerBot() ? undefined : (target) => void jumpToBotChoice(target)
-                }
-                registerChoiceCardRef={formerBot() ? undefined : registerChoiceCardRef}
-                previewImage={props.previewImage}
-                openAttachment={props.openAttachment}
-                openLink={openLink}
-                userScroll={() => cancelNavigation()}
-              />
-            );
-          }
-          const first = currentRow(initial.rowId);
-          if (!first) return <View />;
-          const row = () => currentRow(initial.rowId) ?? first;
-          const bindToc =
-            tocRow &&
-            first.role === 'assistant' &&
-            first.field === 'body' &&
-            !first.tool &&
-            !first.sourceCitation
-              ? tocRow.bindTextView
-              : undefined;
+            }
+            return false;
+          });
           return (
-            <MessageRow
-              item={row}
-              retrySpec={rowRetrySpec(row)}
-              isLive={() => liveMotion.consumeEntrance(initial.rowId)}
-              fillingPrefix={pendingPrefixFill}
+            <QuietRunSummary
+              groupKey={currentGroup().key}
+              joinsNext={joinsNext()}
+              turns={groupTurns}
+              groupsForTurn={groupsForTurn}
+              row={currentRow}
+              activePlaceholder={() => Boolean(currentGroup().activePlaceholder)}
+              expanded={() => quietGroupState(currentGroup().key)()}
+              doing={() =>
+                liveDoingFor(
+                  activeTurnKey(),
+                  activeGroups,
+                  Boolean(currentGroup().activePlaceholder),
+                )
+              }
+              waiting={() =>
+                (activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)) &&
+                activity().kind === 'waiting_for_user'
+              }
+              recovery={() =>
+                activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)
+                  ? liveRecoveryLabel()
+                  : null
+              }
+              loaderState={() =>
+                liveLoaderStateFor(
+                  activeTurnKey(),
+                  activeGroups,
+                  Boolean(currentGroup().activePlaceholder),
+                )
+              }
+              toggle={(open) => {
+                holdWhileOpen(currentGroup().key, open);
+                if (!open) {
+                  for (const turnKey of currentGroup().turnKeys) {
+                    if (turnStates.get(turnKey)?.expanded() === true) {
+                      turnStates.get(turnKey)?.expanded.set(false);
+                    }
+                    for (const group of groupsForTurn(turnKey)) {
+                      groupStates.get(group.key)?.open.set(false);
+                    }
+                  }
+                }
+                animateDisclosure();
+                quietGroupState(currentGroup().key).set(open);
+              }}
+              onOpenTrajectory={() => {
+                const target =
+                  currentGroup().turnKeys[0] ??
+                  currentGroup().followedByBakaTurnId ??
+                  currentGroup().turnKeys.at(-1);
+                if (target) openTurnInTrajectory(target);
+              }}
+            />
+          );
+        }}
+      </If>
+    );
+    const renderQuietTurn = () => (
+      <If when={quietTurnEntry()}>
+        {(currentItem) => {
+          const resolvedTurn = () => projectedTurn(currentItem().turnKey);
+          return (
+            <If when={resolvedTurn()} else={<View />}>
+              {(turn) => {
+                const groups = computed(() =>
+                  (projectedSection(currentItem().turnKey)?.entries ?? []).filter(
+                    (item): item is ProcessGroup =>
+                      item.kind === 'process' && item.turnKey === currentItem().turnKey,
+                  ),
+                );
+                const isTurnRunning = () => {
+                  const currentTurn = turn();
+                  return currentTurn.active && turnOutcome(currentTurn) === null;
+                };
+                return (
+                  <QuietTurnRow
+                    turn={turn}
+                    groups={groups}
+                    row={currentRow}
+                    index={() => currentItem().index}
+                    total={() => currentItem().total}
+                    replied={() => currentItem().replied}
+                    running={isTurnRunning}
+                    doing={() => liveDoingFor(currentItem().turnKey, groups)}
+                    expanded={() => turnState(currentItem().turnKey).expanded() === true}
+                    canFold={() => workFold(turn()) !== 'unavailable'}
+                    toggle={(open) => {
+                      const turnKey = currentItem().turnKey;
+                      if (open) {
+                        for (const group of groups()) groupStates.get(group.key)?.open.set(false);
+                        if (turn().foldedWork) loadTurnWork(turnKey);
+                      }
+                      holdWhileOpen(turnKey, open);
+                      animateDisclosure();
+                      turnState(turnKey).expanded.set(open);
+                    }}
+                  />
+                );
+              }}
+            </If>
+          );
+        }}
+      </If>
+    );
+    const renderSummary = () => (
+      <If when={summaryEntry()}>
+        {(currentSummary) => {
+          const resolvedTurn = () => projectedTurn(currentSummary().turnKey);
+          return (
+            <If when={resolvedTurn()} else={<View />}>
+              {(turn) => {
+                const joinsNext = computed(() => {
+                  const list = historyList();
+                  const nextIndex = index() + 1;
+                  if (nextIndex >= list.length) return false;
+                  const next = displayEntry(list.at(nextIndex));
+                  if (next?.kind === 'baka') return next.turnId === currentSummary().turnKey;
+                  if (next?.kind === 'quietSummary') return !quietGroupState(next.key)();
+                  if (next?.kind !== 'summary') return false;
+                  const nextTurn = projectedTurn(next.turnKey);
+                  return nextTurn !== undefined && !turnExpanded(nextTurn);
+                });
+                const groups = computed(() =>
+                  (projectedSection(currentSummary().turnKey)?.entries ?? []).filter(
+                    (item): item is ProcessGroup =>
+                      item.kind === 'process' && item.turnKey === currentSummary().turnKey,
+                  ),
+                );
+                const work = computed(() =>
+                  groups().flatMap((group) => {
+                    const work = groupWork(group, currentRow);
+                    return work ? [work] : [];
+                  }),
+                );
+                const images = computed(() => {
+                  const turnKey = currentSummary().turnKey;
+                  const recorded =
+                    turn().foldedWork?.images ??
+                    (work().length ? work().flatMap((work) => work.images) : undefined);
+                  return recorded
+                    ? recorded.slice(-4).map(({ position, image }) => ({
+                        key: `${historyRowKey(position)}/${image ?? 'content'}`,
+                        position,
+                        image: image ?? undefined,
+                      }))
+                    : turnImages(projectedSection(turnKey)?.rowsById.values() ?? [], turnKey);
+                });
+                const isBakaChat = () => reading() === 'chat' && bakaView() !== 'ordinary';
+                const mergedHeader = computed(() => mergedBakaHeaderFor(currentSummary().key));
+                return (
+                  <TurnSummary
+                    turn={turn}
+                    state={turnState(currentSummary().turnKey)}
+                    joinsNext={joinsNext()}
+                    mergedHeader={mergedHeader}
+                    groups={groups}
+                    row={currentRow}
+                    expanded={() => turnExpanded(turn())}
+                    canFold={() => workFold(turn()) !== 'unavailable'}
+                    hideCollapsedUsage={isBakaChat()}
+                    onOpenTrajectory={
+                      isBakaChat()
+                        ? () => openTurnInTrajectory(currentSummary().turnKey)
+                        : undefined
+                    }
+                    doing={() => liveDoingFor(currentSummary().turnKey, groups)}
+                    waiting={() =>
+                      currentSummary().turnKey === runTurn() &&
+                      activity().kind === 'waiting_for_user'
+                    }
+                    recovery={() =>
+                      currentSummary().turnKey === runTurn() ? liveRecoveryLabel() : null
+                    }
+                    loaderState={() => liveLoaderStateFor(currentSummary().turnKey, groups)}
+                    images={{
+                      sessionId,
+                      through: () => latestKnown,
+                      refs: images,
+                      total: () =>
+                        turn().foldedWork?.imageCount ??
+                        (work().length
+                          ? work().reduce((total, work) => total + work.imageCount, 0)
+                          : undefined),
+                      all: () => turnImageTools(currentSummary().turnKey),
+                    }}
+                    toggle={(open) => {
+                      const turnKey = currentSummary().turnKey;
+                      if (open) {
+                        // Reopened work starts from its group rows again.
+                        for (const group of groups()) groupStates.get(group.key)?.open.set(false);
+                        if (turn().foldedWork) loadTurnWork(turnKey);
+                      }
+                      holdWhileOpen(turnKey, open);
+                      animateDisclosure();
+                      turnState(turnKey).expanded.set(open);
+                    }}
+                    hasToc={() => turnHasInlineSections(currentSummary().turnKey)}
+                    toc={({ iconOnly }) => (
+                      <If when={turnHasInlineSections(currentSummary().turnKey)}>
+                        <InlineSections
+                          turnKey={() => currentSummary().turnKey}
+                          sections={sections}
+                          align="end"
+                          iconOnly={iconOnly}
+                        />
+                      </If>
+                    )}
+                  />
+                );
+              }}
+            </If>
+          );
+        }}
+      </If>
+    );
+    const renderProcess = () => (
+      <If when={processEntry()}>
+        {(currentProcess) => {
+          const group = () => currentProcess().group;
+          const resolvedTurn = () => projectedTurn(group().turnKey);
+          return (
+            <If when={resolvedTurn()} else={<View />}>
+              {(turn) => {
+                const tool = () =>
+                  activeGroupToolActivity(
+                    group(),
+                    toolActivity(),
+                    runId(),
+                    group().turnKey === runTurn() ? runTurn() : null,
+                    currentRow,
+                  );
+                effect(() => {
+                  const currentGroup = group();
+                  const id = currentGroup.workRowId;
+                  if (id && groupState(currentGroup.key).open() && currentRow(id))
+                    loadGroupSteps(currentGroup.key);
+                });
+                const liveTools = computed(() =>
+                  toolActivity().filter((item) =>
+                    group().members.some(
+                      (member) =>
+                        member.kind === 'activity' &&
+                        member.toolUseId === item.toolUseId &&
+                        group().toolIds.includes(item.toolUseId),
+                    ),
+                  ),
+                );
+                return (
+                  <TurnPanel
+                    nested={currentProcess().nested}
+                    group={group}
+                    turn={turn}
+                    toolActivity={tool}
+                    liveTools={liveTools}
+                    toolProgress={toolProgress}
+                    inspectTool={inspectToolInTrajectory}
+                    state={groupState(group().key)}
+                    row={currentRow}
+                    rowState={rowState}
+                    sessionId={sessionId}
+                    through={() => latestKnown}
+                    previewImage={props.previewImage}
+                    previewTerminal={props.previewTerminal}
+                    openLink={openLink}
+                    senders={senders}
+                    userScroll={() => {
+                      cancelNavigation();
+                      const id = group().workRowId;
+                      const window = id && stepWindows.get(id);
+                      if (window) window.seek = undefined;
+                    }}
+                    pageSteps={(direction) => loadGroupSteps(group().key, direction)}
+                    hasMoreAfter={() => hasMoreGroupStepsAfter(group())}
+                    revealTerminalGroup={
+                      platform.idiom === 'terminal'
+                        ? () =>
+                            list?.scrollToIndex({
+                              index: displayKeys().indexOf(ownedKey()),
+                              viewPosition: 0,
+                              animated: false,
+                            })
+                        : undefined
+                    }
+                    activity={activity}
+                    viewport={readingSize}
+                    reading={(away) => {
+                      changedReadExposure();
+                      const groupKey = group().key;
+                      if (away) innerReader.set(groupKey);
+                      else if (innerReader() === groupKey) innerReader.set(null);
+                    }}
+                    resumed={() => {
+                      if (historyFollowPaused() && latestActivity()?.key === group().key)
+                        resumeHistoryAtEnd(historyEnd.offset);
+                    }}
+                    settled={(atEnd) => {
+                      const groupKey = group().key;
+                      if (atEnd) readerAtEnd.set(groupKey);
+                      else if (readerAtEnd() === groupKey) readerAtEnd.set(null);
+                    }}
+                  />
+                );
+              }}
+            </If>
+          );
+        }}
+      </If>
+    );
+    const renderBaka = () => (
+      <If when={bakaEntry()}>
+        {(currentBaka) => {
+          const turnId = () => currentBaka().turnId;
+          return (
+            <BakaReply
+              bakaChat={bakaMainChat}
+              galleryOwner={(sequence) => `baka:${turnId()}:${sequence}`}
+              hideFirstGroupHeader={() =>
+                mergedSummaryHeaders().bakaTurnIdToSummaryKey.has(turnId())
+              }
+              mergedHeaderCollapsed={() => {
+                const turn = projectedTurn(turnId());
+                return turn !== undefined && !turnExpanded(turn);
+              }}
+              paneWidth={() => readingSize().width}
+              retrySpec={bakaRetrySpec(turnId())}
+              highlighted={() => highlightedAnchor() === currentBaka().key}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
-              multiSelectId={() => historySelectionId(initial.rowId)}
-              compactChat={props.compact}
-              beside={props.side}
-              bindToc={bindToc}
-              hasSources={() => {
-                const item = entry();
-                return item.kind === 'row' && Boolean(item.sources?.length);
-              }}
-              openSources={() => openAnswerSources(initial.key)}
-              citations={() => {
-                const current = entry();
-                return current.kind === 'row' ? current.citations : undefined;
-              }}
-              highlighted={() => highlightedAnchor() === initial.key}
-              repeats={() => {
-                const item = displayEntry(initial.rowId);
-                return item?.kind === 'row' ? (item.repeats ?? 1) : 1;
-              }}
-              toolMaxHeight={() => readingSize().height}
-              toolProgress={toolProgress}
-              inspectTool={inspectToolInTrajectory}
-              ownerKey={() => initial.rowId}
-              viewState={rowState(initial.rowId)}
-              sessionId={sessionId}
-              through={() => latestKnown}
-              previewImage={props.previewImage}
-              openAttachment={props.openAttachment}
-              previewTerminal={props.previewTerminal}
-              openLink={openLink}
-              openSession={canOpenWorker() ? openWorker : undefined}
-              senders={senders}
-              userScroll={() => cancelNavigation()}
-              onToolReading={(key) => {
-                if (
-                  !alive ||
-                  key !== initial.rowId ||
-                  displayEntry(key)?.kind !== 'row' ||
-                  !rowStates.get(key)?.expanded()
-                )
-                  return;
-                innerReader.set(key);
-              }}
-              sideMarks={(row) => {
+              bindToc={tocRow()?.bindTextView}
+              metrics={
+                props.compact
+                  ? (at) => {
+                      const currentTurnId = turnId();
+                      const model = historyRows()
+                        .byTurn.get(currentTurnId)
+                        ?.findLast(
+                          (row) => row.model && row.timestamp !== undefined && row.timestamp <= at,
+                        )?.model;
+                      return replyMetrics({
+                        model,
+                        timing: projectedTurn(currentTurnId)?.timing ?? undefined,
+                      });
+                    }
+                  : undefined
+              }
+              quote={(message, text) => quoteDraft(buildBakaQuote(turnId(), message, text))}
+              reply={(message) => replyBakaMessage(turnId(), message)}
+              highlightedSequence={highlightedBakaSequence}
+              resolveReplyTarget={resolveUserReplyTarget}
+              onJumpToUserMessage={(messageId) => void jumpToUserMessageById(messageId)}
+              comment={(message, text) => commentDraft(buildBakaQuote(turnId(), message, text))}
+              askBeside={
+                sideActions && sideActions.canAskBaka(turnId())
+                  ? (message, passage, anchorTop) =>
+                      sideActions.askBaka(turnId(), message, passage, anchorTop)
+                  : undefined
+              }
+              sideMarks={(message) => {
+                const currentTurnId = turnId();
+                const messageId = `baka/${message.sequence}`;
                 const sideList = sideActions
-                  ? sideActions.marks(row).map(({ item, quotes }) => ({
-                      id: item.id as string,
-                      title: item.title as string,
-                      quotes,
-                      open: sideActions.shown() === item.id,
-                    }))
+                  ? sideActions
+                      .marksForBakaMessage(currentTurnId, messageId)
+                      .map(({ item, quotes }) => ({
+                        id: item.id as string,
+                        title: item.title as string,
+                        quotes,
+                        open: sideActions.shown() === item.id,
+                      }))
                   : [];
-                const pendingTexts = pendingSideQuotesForRow(
+                const pendingTexts = pendingSideQuotesForBakaMessage(
                   props.pendingSideQuotes?.() ?? [],
                   sessionId,
-                  row,
+                  currentTurnId,
+                  message.sequence,
                 );
                 const pendingList =
                   pendingTexts.length > 0
@@ -10358,10 +11095,11 @@ export function Conversation(props: ConversationProps) {
                   .map((quote, index) => ({ quote, index }))
                   .filter(
                     ({ quote }) =>
+                      !quote.isReply &&
                       quoteFromSession(quote, sessionId) &&
                       (quote.sourceMessageId
-                        ? row.messageId === quote.sourceMessageId
-                        : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId),
+                        ? quote.sourceMessageId === messageId
+                        : !!quote.sourceTurnId && quote.sourceTurnId === currentTurnId),
                   )
                   .map(({ quote, index }) => ({
                     id: `draft-quote:${index}`,
@@ -10371,11 +11109,6 @@ export function Conversation(props: ConversationProps) {
                   }));
                 return [...sideList, ...pendingList, ...draftList];
               }}
-              onSideMarksMatch={
-                sideActions
-                  ? (ids) => reportRowMarks(untracked(row).turnId, initial.rowId, ids)
-                  : undefined
-              }
               openSide={(id) => {
                 if (id === 'pending-side') return;
                 if (id.startsWith('draft-quote:')) {
@@ -10387,252 +11120,637 @@ export function Conversation(props: ConversationProps) {
                 }
                 sideActions?.open(id);
               }}
-              quoteMessage={quoteDraft}
-              commentMessage={commentDraft}
-              askSelection={
-                sideActions
-                  ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
-                  : undefined
-              }
-              canAskSelection={sideActions ? (row) => sideActions.canAsk(row) : undefined}
-              scrollTick={selectionScrollTick}
               replyNotes={
                 sideActions
-                  ? (row, marked) => (
+                  ? (marked) => (
                       <SideNotes
-                        questions={() => {
-                          const current = row();
-                          const position = current.position;
-                          return position
-                            ? visibleSideNotes(
-                                sideActions.asked(position),
-                                markedInTurn(current.turnId, marked()),
-                                sideActions.shown(),
-                              )
-                            : [];
-                        }}
+                        questions={() =>
+                          visibleSideNotes(
+                            sideActions.askedForTurn(turnId()),
+                            marked(),
+                            sideActions.shown(),
+                          )
+                        }
                         shown={sideActions.shown}
                         open={sideActions.open}
                       />
                     )
                   : undefined
               }
-              finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
-                <FinalActions
-                  compact={props.compact}
-                  exporter={exporter}
-                  conversationTitle={() => displayTitle() ?? undefined}
-                  row={row}
-                  ownerKey={ownerKey}
-                  sessionId={sessionId}
-                  through={() => latestKnown}
-                  fork={props.side ? undefined : props.fork}
-                  menu={menu}
-                  selection={selection}
-                  quote={quoteDraft}
-                  comment={commentDraft}
-                  side={sideActions}
-                  trailingIcons={trailingIcons}
-                  extra={
-                    platform.idiom !== 'terminal' && props.regenerate ? (
-                      <RegenerateInFork
-                        menuOnly={props.compact}
-                        row={() => loadedOpening(historyTurnKey(row()))}
-                        sessionId={sessionId}
-                        through={() => latestKnown}
-                        menu={menu}
-                        regenerate={props.regenerate!}
-                      />
-                    ) : undefined
-                  }
-                />
-              )}
-              failureActions={
-                platform.idiom === 'terminal'
+              scrollTick={selectionScrollTick}
+              openInvestigation={openWorker}
+              imageSession={(target) =>
+                reportedImageSession(historyRows().byTurn.get(turnId()) ?? [], target) ?? sessionId
+              }
+              messages={() => baka.forTurn(turnId())}
+              sessionId={sessionId}
+              onSubmitChoice={
+                formerBaka()
                   ? undefined
-                  : (row) => (
-                      // Only where the conversation ends in this failure.
-                      <If when={run() !== 'running' && lastDisplayKey() === initial.rowId}>
-                        <TurnRetry
-                          row={() => loadedOpening(historyTurnKey(row()))}
-                          sessionId={sessionId}
-                          through={() => latestKnown}
-                          blocked={() =>
-                            hasComposerContent(draft().trim(), attachments.files(), quotes())
-                              ? tr('Send or clear the draft first.')
-                              : (sendBlock()?.message ?? '')
-                          }
-                          send={async (text) => {
-                            await send(text);
-                          }}
-                        />
-                      </If>
-                    )
+                  : async (input: BakaChoiceRespondInput): Promise<BakaChoiceRespondResultLike> => {
+                      const currentTurnId = turnId();
+                      const result = await bakaChoiceActions.submit(input);
+                      if (result.kind === 'resolved' || result.kind === 'already_resolved') {
+                        patchBakaChoiceSettlement(
+                          result.sequence,
+                          result.choiceId,
+                          result.resolution,
+                          currentTurnId,
+                        );
+                      }
+                      return result;
+                    }
               }
-              editMessage={
-                platform.idiom !== 'terminal' && !props.side
-                  ? (row, ownerKey, menu) => (
-                      <MessageEdit
-                        archived={archived}
-                        menuOnly={props.compact}
-                        row={row}
-                        ownerKey={ownerKey}
-                        sessionId={sessionId}
-                        through={() => latestKnown}
-                        menu={menu}
-                        inline={rowState(initial.rowId).edit!}
-                      />
-                    )
-                  : undefined
+              onDismissChoice={
+                formerBaka()
+                  ? undefined
+                  : async (input: BakaChoiceDismissInput): Promise<BakaChoiceDismissResultLike> => {
+                      const currentTurnId = turnId();
+                      const result = await bakaChoiceActions.dismiss(input);
+                      if (result.kind === 'dismissed' || result.kind === 'already_resolved') {
+                        patchBakaChoiceSettlement(
+                          result.sequence,
+                          result.choiceId,
+                          result.resolution,
+                          currentTurnId,
+                        );
+                      }
+                      return result;
+                    }
               }
-              messageEditor={
-                platform.idiom !== 'terminal' && !props.side
-                  ? (row, ownerKey) => (
-                      <MessageEditor
-                        row={row}
-                        ownerKey={ownerKey}
-                        sessionId={sessionId}
-                        through={() => latestKnown}
-                        correct={(text, quote) => {
-                          if (!props.visible()) return uiMessage('Could not send the message.');
-                          const failure = submitExternalPrompt(text, [quote]);
-                          if (failure) return failure.reason;
-                          ownHandle.jumpLatest(null);
-                          return null;
-                        }}
-                        state={rowState(initial.rowId).edit!}
-                      />
-                    )
-                  : undefined
+              openChoices={formerBaka() ? undefined : bakaOpenChoices}
+              highlightedChoiceKey={formerBaka() ? undefined : highlightedChoiceKey}
+              onNavigateChoice={
+                formerBaka() ? undefined : (target) => void jumpToBakaChoice(target)
               }
+              registerChoiceCardRef={formerBaka() ? undefined : registerChoiceCardRef}
+              registerMessageRef={registerBakaMessageRef}
+              previewImage={props.previewImage}
+              openAttachment={props.openAttachment}
+              openLink={openLink}
+              userScroll={() => cancelNavigation()}
             />
           );
-        };
-        const body = renderEntryBody();
-        return (
-          <View
-            ref={tocRow ? tocRow.onRef : undefined}
-            style={readingColumn}
-            onLayout={({ bounds }) => {
-              rowHeights.set(rowId, bounds.size.height);
-              if (transcriptSize) transcriptSize.measure(rowId, bounds.size.height);
-              tocRow?.onHeight(bounds.size.height);
-            }}
-          >
-            <If when={dayDividers().has(rowId)}>
-              <DayDivider
-                label={() => dayLabel(dayDividers().get(rowId) ?? 0)}
-                tight={unreadKey() === rowId}
-              />
+        }}
+      </If>
+    );
+    const renderRow = () => (
+      <If when={rowEntry()}>
+        {(currentRowEntry) => {
+          const resolvedRow = () => currentRow(currentRowEntry().rowId);
+          return (
+            <If when={resolvedRow()} else={<View />}>
+              {(row) => {
+                const rowId = () => currentRowEntry().rowId;
+                const bindToc = computed(() => {
+                  const bound = tocRow();
+                  const current = row();
+                  return bound &&
+                    current.role === 'assistant' &&
+                    current.field === 'body' &&
+                    !current.tool &&
+                    !current.sourceCitation
+                    ? bound.bindTextView
+                    : undefined;
+                });
+                return (
+                  <MessageRow
+                    bakaChat={bakaMainChat}
+                    paneWidth={readingRowWidth}
+                    item={row}
+                    retrySpec={rowRetrySpec(row)}
+                    isLive={() => liveMotion.consumeEntrance(rowId())}
+                    fillingPrefix={pendingPrefixFill}
+                    conversationTitle={() => displayTitle() ?? undefined}
+                    multiSelect={batchExport.selection}
+                    multiSelectId={() => historySelectionId(rowId())}
+                    compactChat={props.compact}
+                    beside={props.side}
+                    bindToc={bindToc()}
+                    hasSources={() => Boolean(currentRowEntry().sources?.length)}
+                    sourcesOpen={() => isAnswerSourcesOpen(currentRowEntry().key)}
+                    openSources={() => openAnswerSources(currentRowEntry().key)}
+                    citations={() => currentRowEntry().citations}
+                    highlighted={() => highlightedAnchor() === currentRowEntry().key}
+                    repeats={() => {
+                      const item = displayEntry(rowId());
+                      return item?.kind === 'row' ? (item.repeats ?? 1) : 1;
+                    }}
+                    toolMaxHeight={() => readingSize().height}
+                    toolProgress={toolProgress}
+                    inspectTool={inspectToolInTrajectory}
+                    ownerKey={rowId}
+                    galleryOwner={() => `row:${rowId()}`}
+                    viewState={rowState(rowId())}
+                    sessionId={sessionId}
+                    through={() => latestKnown}
+                    previewImage={props.previewImage}
+                    openAttachment={props.openAttachment}
+                    previewTerminal={props.previewTerminal}
+                    openLink={openLink}
+                    openSession={canOpenWorker() ? openWorker : undefined}
+                    senders={senders}
+                    userScroll={() => cancelNavigation()}
+                    onOpen={(open) => holdWhileOpen(rowId(), open)}
+                    onToolReading={(key) => {
+                      if (
+                        !alive ||
+                        key !== rowId() ||
+                        displayEntry(key)?.kind !== 'row' ||
+                        !rowStates.get(key)?.expanded()
+                      )
+                        return;
+                      innerReader.set(key);
+                    }}
+                    sideMarks={(row) => {
+                      const sideList = sideActions
+                        ? sideActions.marks(row).map(({ item, quotes }) => ({
+                            id: item.id as string,
+                            title: item.title as string,
+                            quotes,
+                            open: sideActions.shown() === item.id,
+                          }))
+                        : [];
+                      const pendingTexts = pendingSideQuotesForRow(
+                        props.pendingSideQuotes?.() ?? [],
+                        sessionId,
+                        row,
+                      );
+                      const pendingList =
+                        pendingTexts.length > 0
+                          ? [
+                              {
+                                id: 'pending-side',
+                                title: tr('Ask a side question'),
+                                quotes: pendingTexts,
+                                open: true,
+                              },
+                            ]
+                          : [];
+                      const draftList = quotes()
+                        .map((quote, index) => ({ quote, index }))
+                        .filter(
+                          ({ quote }) =>
+                            !quote.isReply &&
+                            quoteFromSession(quote, sessionId) &&
+                            (quote.sourceMessageId
+                              ? row.messageId === quote.sourceMessageId
+                              : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId),
+                        )
+                        .map(({ quote, index }) => ({
+                          id: `draft-quote:${index}`,
+                          title: quote.note ?? tr('Quoted passage'),
+                          quotes: [quote.text],
+                          open: focusedQuote() === index,
+                        }));
+                      return [...sideList, ...pendingList, ...draftList];
+                    }}
+                    onSideMarksMatch={
+                      sideActions
+                        ? (ids, owner) =>
+                            reportRowMarks(
+                              owner?.turnId ?? untracked(row).turnId,
+                              owner?.rowKey ?? rowId(),
+                              ids,
+                            )
+                        : undefined
+                    }
+                    openSide={(id) => {
+                      if (id === 'pending-side') return;
+                      if (id.startsWith('draft-quote:')) {
+                        const idx = Number(id.slice('draft-quote:'.length));
+                        if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
+                          focusedQuote.set(idx);
+                        }
+                        return;
+                      }
+                      sideActions?.open(id);
+                    }}
+                    quoteMessage={quoteDraft}
+                    commentMessage={commentDraft}
+                    onJumpToQuote={(quote) => void jumpToQuoteTarget(quote)}
+                    askSelection={
+                      sideActions
+                        ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
+                        : undefined
+                    }
+                    canAskSelection={sideActions ? (row) => sideActions.canAsk(row) : undefined}
+                    scrollTick={selectionScrollTick}
+                    replyNotes={
+                      sideActions
+                        ? (row, marked) => (
+                            <SideNotes
+                              questions={() => {
+                                const current = row();
+                                const position = current.position;
+                                return position
+                                  ? visibleSideNotes(
+                                      sideActions.asked(position),
+                                      markedInTurn(current.turnId, marked()),
+                                      sideActions.shown(),
+                                    )
+                                  : [];
+                              }}
+                              shown={sideActions.shown}
+                              open={sideActions.open}
+                            />
+                          )
+                        : undefined
+                    }
+                    finalActions={(
+                      row,
+                      ownerKey,
+                      menu,
+                      selection,
+                      exporter,
+                      trailingIcons,
+                      onActionMenuOpenChange,
+                    ) => (
+                      <FinalActions
+                        compact={props.compact}
+                        exporter={exporter}
+                        onMenuOpenChange={onActionMenuOpenChange}
+                        conversationTitle={() => displayTitle() ?? undefined}
+                        row={row}
+                        ownerKey={ownerKey}
+                        sessionId={sessionId}
+                        through={() => latestKnown}
+                        fork={props.side ? undefined : props.fork}
+                        menu={menu}
+                        selection={selection}
+                        quote={quoteDraft}
+                        comment={commentDraft}
+                        side={sideActions}
+                        trailingIcons={trailingIcons}
+                        extra={
+                          platform.idiom !== 'terminal' && props.regenerate ? (
+                            <RegenerateInFork
+                              menuOnly={props.compact}
+                              row={() => loadedOpening(historyTurnKey(row()))}
+                              sessionId={sessionId}
+                              through={() => latestKnown}
+                              menu={menu}
+                              regenerate={props.regenerate!}
+                            />
+                          ) : undefined
+                        }
+                      />
+                    )}
+                    failureActions={
+                      platform.idiom === 'terminal'
+                        ? undefined
+                        : (row) => (
+                            // Only where the conversation ends in this failure.
+                            <If when={run() !== 'running' && lastDisplayKey() === rowId()}>
+                              <TurnRetry
+                                row={() => loadedOpening(historyTurnKey(row()))}
+                                sessionId={sessionId}
+                                through={() => latestKnown}
+                                blocked={() =>
+                                  hasComposerContent(draft().trim(), attachments.files(), quotes())
+                                    ? tr('Send or clear the draft first.')
+                                    : (sendBlock()?.message ?? '')
+                                }
+                                send={async (text) => {
+                                  await send(text);
+                                }}
+                              />
+                            </If>
+                          )
+                    }
+                    editMessage={
+                      platform.idiom !== 'terminal' && !props.side
+                        ? (row, ownerKey, menu) => (
+                            <MessageEdit
+                              archived={archived}
+                              menuOnly={props.compact}
+                              row={row}
+                              ownerKey={ownerKey}
+                              sessionId={sessionId}
+                              through={() => latestKnown}
+                              menu={menu}
+                              inline={rowState(ownerKey()).edit!}
+                            />
+                          )
+                        : undefined
+                    }
+                    messageEditor={
+                      platform.idiom !== 'terminal' && !props.side
+                        ? (row, ownerKey) => (
+                            <MessageEditor
+                              row={row}
+                              ownerKey={ownerKey}
+                              sessionId={sessionId}
+                              through={() => latestKnown}
+                              correct={(text, quote) => {
+                                if (!props.visible())
+                                  return uiMessage('Could not send the message.');
+                                const failure = submitExternalPrompt(text, [quote]);
+                                if (failure) return failure.reason;
+                                ownHandle.jumpLatest(null);
+                                return null;
+                              }}
+                              state={rowState(ownerKey()).edit!}
+                            />
+                          )
+                        : undefined
+                    }
+                  />
+                );
+              }}
             </If>
-            <If when={unreadKey() === rowId}>
-              <NewDivider />
-            </If>
-            <If when={inlineSections(rowId)}>
-              <View
-                style={
-                  platform.idiom === 'terminal' ? undefined : { marginRight: -8, marginBottom: 4 }
-                }
-              >
-                <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} align="end" />
-              </View>
-            </If>
-            {body}
-          </View>
-        );
-      }}
-    </Each>
-  );
-  if (props.compact)
+          );
+        }}
+      </If>
+    );
     return (
       <View
-        onFocusIn={() => focused.set(true)}
-        onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
-        style={{
-          flexShrink: 1,
-          minHeight: 0,
-          borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.lineSoft,
+        ref={(node) => {
+          rowNode.set(node);
+        }}
+        style={readingColumn}
+        onLayout={({ bounds }) => {
+          const id = ownedKey();
+          rowHeights.set(id, bounds.size.height);
+          if (transcriptSize) transcriptSize.measure(id, bounds.size.height);
+          tocRow()?.onHeight(bounds.size.height);
         }}
       >
-        <List
-          ref={list}
-          each={historyList()}
-          alignment="bottom"
-          estimatedItemSize={96}
-          maintainVisibleContentPosition={
-            historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
-          }
+        <If when={dayDividers().has(ownedKey())}>
+          <DayDivider
+            label={() => dayLabel(dayDividers().get(ownedKey()) ?? 0)}
+            tight={unreadKey() === ownedKey()}
+          />
+        </If>
+        <If when={unreadKey() === ownedKey()}>
+          <NewDivider />
+        </If>
+        <If when={inlineSections(ownedKey())}>
+          <View
+            style={platform.idiom === 'terminal' ? undefined : { marginRight: -8, marginBottom: 4 }}
+          >
+            <InlineSections
+              turnKey={() => entryTurn(ownedKey())!}
+              sections={sections}
+              align="end"
+            />
+          </View>
+        </If>
+        <If when={entryKind() === 'trajectory-turn'}>
+          <If when={trajectoryTurnEntry()}>
+            {(current) => (
+              <TrajectoryTurn
+                turn={() => projectedTurn(current().turnKey) ?? current().turn}
+                turnIndex={() => current().turnIndex}
+                recordCount={() => current().recordCount}
+                opening={() => currentRow(current().rowId)}
+                collapsed={() =>
+                  !trajectoryFiltering() && trajectoryCollapsed().has(current().turnKey)
+                }
+                canFold={() => !trajectoryFiltering()}
+                active={() => selectedTrajectory()?.turnKey === current().turnKey}
+                dimmed={() =>
+                  trajectoryRangeTurns() !== null && !trajectoryRangeTurns()!.has(current().turnKey)
+                }
+                toggle={inputAction(toggleTrajectoryTurn, current().turnKey)}
+              />
+            )}
+          </If>
+        </If>
+        <If when={entryKind() === 'trajectory-request'}>
+          <If when={trajectoryRequestEntry()}>
+            {(current) => (
+              <TrajectoryRequest
+                request={() => current().request}
+                requestIndex={() => current().requestIndex}
+                selected={() => trajectorySelection() === current().key}
+                activeTurn={() => selectedTrajectory()?.turnKey === current().turnKey}
+                dimmed={() =>
+                  trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(current().key)
+                }
+                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
+                select={inputAction(selectTrajectory, current().key)}
+                onDoubleSelect={inputAction(openTrajectoryRequestExpanded, current().key)}
+              />
+            )}
+          </If>
+        </If>
+        <If when={entryKind() === 'trajectory-record'}>
+          <If when={trajectoryRecordEntry()}>
+            {(current) => {
+              const resolved = () => currentRow(current().rowId);
+              return (
+                <If when={resolved()} else={<View />}>
+                  {(row) => (
+                    <TrajectoryRecord
+                      row={row}
+                      timing={() => trajectoryData()?.toolTiming.get(current().rowId)}
+                      selected={() => trajectorySelection() === current().key}
+                      activeTurn={() =>
+                        current().turnKey !== null &&
+                        selectedTrajectory()?.turnKey === current().turnKey
+                      }
+                      dimmed={() =>
+                        trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(current().key)
+                      }
+                      progress={() => (row().tool ? toolProgress(row().tool!.toolUseId) : null)}
+                      select={inputAction(selectTrajectory, current().key)}
+                      hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
+                      canFold={() =>
+                        !trajectoryFiltering() &&
+                        current().toolKey !== undefined &&
+                        trajectoryParents().has(current().toolKey!)
+                      }
+                      folded={() =>
+                        current().toolKey !== undefined &&
+                        trajectoryCollapsedTools().has(current().toolKey!)
+                      }
+                      subcallCount={() => current().subcallCount}
+                      toggle={
+                        current().toolKey
+                          ? inputAction(toggleTrajectoryTool, current().toolKey!)
+                          : undefined
+                      }
+                    />
+                  )}
+                </If>
+              );
+            }}
+          </If>
+        </If>
+        <If when={entryKind() === 'sources'}>
+          <If when={sourcesEntry()}>
+            {(current) => {
+              const label = tr('Sources');
+              if (platform.idiom !== 'terminal')
+                return (
+                  <View style={{ alignItems: 'flex-start' }}>
+                    <IconButton
+                      label={label}
+                      icon="globe"
+                      selected={isAnswerSourcesOpen(current().key)}
+                      onPress={() => openAnswerSources(current().key)}
+                    />
+                  </View>
+                );
+              const open = () => rowState(current().key).expanded();
+              return (
+                <View style={{ gap: 4 }}>
+                  <Disclosure
+                    label={label}
+                    open={open()}
+                    onPress={() => {
+                      holdWhileOpen(current().key, !open());
+                      animateDisclosure();
+                      rowState(current().key).expanded.set(!open());
+                    }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>{label}</Text>
+                  </Disclosure>
+                  <If when={open()}>
+                    <AnswerSourceList sources={() => current().sources} openLink={openLink} />
+                  </If>
+                </View>
+              );
+            }}
+          </If>
+        </If>
+        <If when={entryKind() === 'quietSummary'}>{renderQuietSummary()}</If>
+        <If when={entryKind() === 'quietTurn'}>{renderQuietTurn()}</If>
+        <If when={entryKind() === 'summary'}>{renderSummary()}</If>
+        <If when={entryKind() === 'process'}>{renderProcess()}</If>
+        <If when={entryKind() === 'bakaWorking'}>
+          <BakaWorking
+            state={() => {
+              if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
+              const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+              return tool ? 'working' : 'thinking';
+            }}
+            detail={() => {
+              const recovery = liveRecoveryLabel();
+              if (run() === 'waiting' && retrying(quietWaits(execution())))
+                return recovery ?? tr('Waiting to retry');
+              if (props.compact && !ordinaryChat()) return recovery ?? '';
+              const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+              return tool ? `${tool.name}` : (recovery ?? '');
+            }}
+          />
+        </If>
+        <If when={entryKind() === 'bakaNote'}>
+          <BakaNote text={() => tr('Baka did not reply this time')} />
+        </If>
+        <If when={entryKind() === 'baka'}>{renderBaka()}</If>
+        <If when={entryKind() === 'row'}>{renderRow()}</If>
+      </View>
+    );
+  };
+  if (props.compact)
+    return (
+      <BodyImageGalleryProvider value={bodyGallery}>
+        <View
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
+          onLayout={({ bounds: frame }) => {
+            readingSize.set(frame.size);
+            readingSizeMeasured.set(true);
+          }}
           style={{
-            height: transcriptSize!.height(historyList().length, historyList().at),
             flexShrink: 1,
             minHeight: 0,
-          }}
-          contentStyle={{ paddingVertical: historyList().length ? HISTORY_PADDING : 0 }}
-          loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
-          onLoadMoreAtStart={prefetchOlder}
-          onScrollDragStart={() => {
-            stopPlacing();
-            historyScrollInput = 'dragging';
-          }}
-          onScrollEnd={({ offset }) => {
-            const next = compactScrollEndState(
-              historyScrollInput,
-              offset.y,
-              historyOffset,
-              placingInterrupted,
-            );
-            historyScrollInput = next.scrollInput;
-            placingInterrupted = next.interrupted;
-          }}
-          onScrollIntent={({ intent, delta }) => {
-            if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
-              cancelPlacing();
-            else stopPlacing();
-            if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
-            else if (intent === 'scroll') {
-              if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-              if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyOffset);
-            }
-            if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
-              deferOlderUntilScroll = false;
-              if (nearHistoryStart()) prefetchOlder();
-            }
-          }}
-          onScroll={(event) => {
-            const movement = event.delta.y;
-            const scrolled = historyScrollInput !== 'idle';
-            historyOffset = event.offset.y;
-            historyMaxOffset = Math.max(0, event.contentSize.height - event.size.height);
-            if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
-            // Until the visit has settled, scrolling up means the user has picked a place.
-            if (scrolled && movement < 0) {
-              pausedAtUnread = false;
-              if (
-                !props.side &&
-                (placingInterrupted || chatVisit().phase !== 'reading') &&
-                historyMaxOffset - historyOffset > historyEndTolerance
-              )
-                historyFollowPaused.set(true);
-            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyOffset);
-            if (scrolled && movement !== 0) placingInterrupted = false;
-            selectionScrollTick.set(selectionScrollTick() + 1);
-            changedReadExposure();
-          }}
-          onViewableItemsChange={(event) => {
-            visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
-            changedReadExposure();
+            borderTopWidth: historyList().length && !props.side ? 1 : 0,
+            borderTopColor: C.lineSoft,
           }}
         >
-          {entryRow}
-        </List>
-        <MessageSelectionBar controller={batchExport} />
-      </View>
+          <List
+            ref={list}
+            each={historyList()}
+            alignment="bottom"
+            estimatedItemSize={96}
+            maintainVisibleContentPosition={
+              historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
+            }
+            style={{
+              height: transcriptSize!.height(historyList().length, historyList().at),
+              flexShrink: 1,
+              minHeight: 0,
+            }}
+            contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
+            loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
+            onLoadMoreAtStart={prefetchOlder}
+            onScrollDragStart={() => {
+              stopPlacing();
+              historyScrollInput = 'dragging';
+            }}
+            onScrollEnd={({ offset }) => {
+              const next = compactScrollEndState(
+                historyScrollInput,
+                offset.y,
+                historyEnd.offset,
+                placingInterrupted,
+              );
+              historyScrollInput = next.scrollInput;
+              placingInterrupted = next.interrupted;
+            }}
+            onScrollIntent={({ intent, delta }) => {
+              if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
+                cancelPlacing();
+              else stopPlacing();
+              if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
+              else if (intent === 'scroll') {
+                if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
+                if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
+              }
+              if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
+                deferOlderUntilScroll = false;
+                if (nearHistoryStart()) prefetchOlder();
+              }
+            }}
+            onScroll={(event) => {
+              const scrolled = historyScrollInput !== 'idle';
+              historyEnd.offset = event.offset.y;
+              historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
+              const movement = historyScrollMovement(
+                event.offset.y,
+                event.delta.y,
+                historyEnd.maxOffset,
+              );
+              if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                historyScrollInput = 'idle';
+              // Until the visit has settled, scrolling up means the user has picked a place.
+              if (scrolled && movement < 0) {
+                pausedAtUnread = false;
+                if (
+                  !props.side &&
+                  (placingInterrupted || chatVisit().phase !== 'reading') &&
+                  historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
+                )
+                  historyFollowPaused.set(true);
+              } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
+              if (scrolled && movement !== 0) placingInterrupted = false;
+              selectionScrollTick.set(selectionScrollTick() + 1);
+              changedReadExposure();
+            }}
+            onViewableItemsChange={(event) => {
+              visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
+              changedReadExposure();
+            }}
+          >
+            {entryRow}
+          </List>
+          <MessageSelectionBar controller={batchExport} />
+          <If when={props.visible() && bodyGallery.viewing() !== null}>
+            <ImageViewer
+              images={bodyGallery.images}
+              start={bodyGallery.viewing()!.id}
+              close={bodyGallery.close}
+            />
+          </If>
+        </View>
+      </BodyImageGalleryProvider>
     );
   const headerWorkspace = computed(() =>
     resolveConversationHeaderWorkspace({
-      isBotHeader: isBotHeader(),
+      isBakaHeader: isBakaHeader(),
       isTerminal: platform.idiom === 'terminal',
       empty: ownHandle.empty(),
       workspace: workspace(),
@@ -10643,7 +11761,7 @@ export function Conversation(props: ConversationProps) {
   );
   let inspectorSlot: ViewRef | undefined;
   const inspectorShown = () =>
-    inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
+    !panel() && inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
   const inspectorDocked = () => inspectorShown() && inspectorSideBySide();
   const inspectorMotion = computed(() =>
     inspectorPanelMotionProps(inspectorSideBySide() ? 'docked' : 'floating'),
@@ -10674,34 +11792,75 @@ export function Conversation(props: ConversationProps) {
     }
     inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
   });
-  return (
-    <View
-      onFocusIn={() => focused.set(true)}
-      onFocusOut={() => focused.set(false)}
-      style={{
-        flex: ownHandle.empty() ? 0 : 1,
-        flexBasis: 'auto',
-        flexShrink: 0,
-        minHeight: 0,
-        backgroundColor: C.panel,
-        opacity: arriving,
-      }}
-    >
+  const headerTitle = () =>
+    displayTitle() === null
+      ? tr('New conversation')
+      : displayTitle() || tr('Untitled conversation');
+  const homeRoom = () => permissions.snapshot()?.homeRoomSessionId;
+  const backToRoom = () =>
+    tr('Back to {name}', { name: permissions.snapshot()?.homeRoomTitle?.trim() || tr('Rooms') });
+  const header = () => {
+    return (
       <Header
-        title={
-          displayTitle() === null
-            ? tr('New conversation')
-            : displayTitle() || tr('Untitled conversation')
-        }
+        backToChat={reading() === 'trajectory' ? backToChat : undefined}
+        title={headerTitle()}
         titleSlot={
-          hasFamilyParent() ? (
+          homeRoom() ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0, gap: 4 }}>
+              <If when={props.openHomeRoom}>
+                <Button
+                  accessibilityLabel={backToRoom()}
+                  onPress={() => props.openHomeRoom!(homeRoom()!)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    minWidth: 0,
+                    flexShrink: 1,
+                  }}
+                  surface="subtle"
+                >
+                  <Icon name="back" size={14} color={C.secondary} />
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      flexShrink: 1,
+                      color: C.secondary,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {backToRoom()}
+                  </Text>
+                </Button>
+              </If>
+              <Text
+                style={{
+                  minWidth: 0,
+                  flexShrink: 1,
+                  color: C.text,
+                  fontWeight: fontWeights.medium,
+                  numberOfLines: 1,
+                }}
+              >
+                {headerTitle()}
+              </Text>
+              <IconButton
+                compact
+                icon="conversation"
+                label={tr('Move to Conversations')}
+                disabled={familyActionsDisabled() || archived()}
+                onPress={() =>
+                  handleFamilyAction(
+                    sessionActionTarget(permissions.snapshot()!),
+                    'move_to_conversations',
+                  )
+                }
+              />
+            </View>
+          ) : hasFamilyParent() ? (
             <SessionFamilyBreadcrumb
               sessionId={sessionId}
-              title={() =>
-                displayTitle() === null
-                  ? tr('New conversation')
-                  : displayTitle() || tr('Untitled conversation')
-              }
+              title={headerTitle}
               parent={() => familyParent()!}
               siblings={familySiblings}
               onOpenChange={(next) => familySiblingsOpen.set(next)}
@@ -10712,42 +11871,30 @@ export function Conversation(props: ConversationProps) {
               visible={props.visible}
             />
           ) : (
-            props.botHeaderSlot?.()
+            props.bakaHeaderSlot?.()
           )
         }
         workspace={headerWorkspace().workspace}
         commands={props.commands}
         browser={props.browser()}
         files={headerWorkspace().files}
-        role={
-          permissions.snapshot()?.appliedRole && props.openRole
-            ? {
-                name: permissions.snapshot()!.appliedRole!.name,
-                open: () =>
-                  props.openRole!(
-                    permissions.snapshot()!.appliedRole!,
-                    permissions.snapshot()?.backend,
-                  ),
-              }
-            : undefined
-        }
+        toggleFiles={headerWorkspace().files ? props.toggleFiles : undefined}
+        filesOpen={Boolean(headerWorkspace().files && props.filesOpen?.())}
+        role={appliedRole()}
         filesOpener={headerWorkspace().filesOpener}
         inspector={
           platform.idiom === 'terminal' || ownHandle.empty()
             ? undefined
             : {
                 open: inspectorOpen(),
-                toggle: () => {
-                  selectedSourceKey.set(null);
-                  inspectorOpen.set(!inspectorOpen());
-                },
+                toggle: toggleInspector,
               }
         }
         stage={headerWorkspace().stage}
         actions={
-          isBotHeader() && props.restartBot ? (
+          isBakaHeader() && props.restartBaka ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
-              <If when={props.openAutomations}>
+              <If when={!bakaMainChat() && props.openAutomations}>
                 <SessionAutomationsBadge
                   sessionId={sessionId}
                   open={() => props.openAutomations?.(sessionId)}
@@ -10760,7 +11907,7 @@ export function Conversation(props: ConversationProps) {
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}
               />
-              <BotRestart restart={props.restartBot} />
+              <BakaRestart restart={props.restartBaka} />
             </View>
           ) : platform.idiom !== 'terminal' ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
@@ -10820,678 +11967,730 @@ export function Conversation(props: ConversationProps) {
           )
         }
       />
+    );
+  };
+  return (
+    <BodyImageGalleryProvider value={bodyGallery}>
       <View
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
         style={{
-          // The desktop's header holds these views.
-          display: ownHandle.empty() || platform.idiom !== 'terminal' ? 'none' : 'flex',
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          paddingHorizontal: 16,
-          gap: 8,
-          paddingVertical: 4,
-          borderBottomWidth: 1,
-          borderBottomColor: C.surface,
-        }}
-      >
-        <Button
-          role="tab"
-          accessibilityLabel={tr('Chat')}
-          selected={reading() === 'chat'}
-          style={toolbarControlStyle()}
-          onPress={inputAction(chooseReading, {
-            owner: sessionId,
-            mode: 'chat',
-          })}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={{ backgroundColor: C.raised }}
-          activeStyle={{ backgroundColor: C.pressed }}
-        >
-          <Text
-            style={{
-              color: reading() === 'chat' ? C.accentText : C.muted,
-              fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
-            }}
-          >
-            {tr('Chat')}
-          </Text>
-        </Button>
-        <Button
-          role="tab"
-          accessibilityLabel={tr('Trajectory')}
-          selected={reading() === 'trajectory'}
-          style={toolbarControlStyle()}
-          onPress={inputAction(chooseReading, {
-            owner: sessionId,
-            mode: 'trajectory',
-          })}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={{ backgroundColor: C.raised }}
-          activeStyle={{ backgroundColor: C.pressed }}
-        >
-          <Text
-            style={{
-              color: reading() === 'trajectory' ? C.accentText : C.muted,
-              fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
-            }}
-          >
-            {tr('Trajectory')}
-          </Text>
-        </Button>
-      </View>
-      <View
-        onLayout={({ bounds }) => {
-          trajectoryContainerWidth.set(bounds.size.width);
-          trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
-          inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
-        }}
-        style={{
-          position: 'relative',
-          display: ownHandle.empty() ? 'none' : 'flex',
-          flex: 1,
-          flexDirection:
-            selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
-              ? 'column'
-              : 'row',
+          flex: ownHandle.empty() ? 0 : 1,
+          flexBasis: 'auto',
+          flexShrink: 0,
           minHeight: 0,
-          width: '100%',
+          backgroundColor: C.panel,
+          opacity: arriving,
         }}
       >
+        <If when={!floatingBaka()}>{header()}</If>
         <View
           style={{
+            // The desktop's header holds these views.
+            display: ownHandle.empty() || platform.idiom !== 'terminal' ? 'none' : 'flex',
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            paddingHorizontal: 16,
+            gap: 8,
+            paddingVertical: 4,
+            borderBottomWidth: 1,
+            borderBottomColor: C.surface,
+          }}
+        >
+          <Button
+            role="tab"
+            accessibilityLabel={tr('Chat')}
+            selected={reading() === 'chat'}
+            style={toolbarControlStyle()}
+            onPress={inputAction(chooseReading, {
+              owner: sessionId,
+              mode: 'chat',
+            })}
+            hoverStyle={{ backgroundColor: C.surface }}
+            focusStyle={{ backgroundColor: C.raised }}
+            activeStyle={{ backgroundColor: C.pressed }}
+          >
+            <Text
+              style={{
+                color: reading() === 'chat' ? C.accentText : C.muted,
+                fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
+              }}
+            >
+              {tr('Chat')}
+            </Text>
+          </Button>
+          <Button
+            role="tab"
+            accessibilityLabel={tr('Trajectory')}
+            selected={reading() === 'trajectory'}
+            style={toolbarControlStyle()}
+            onPress={inputAction(chooseReading, {
+              owner: sessionId,
+              mode: 'trajectory',
+            })}
+            hoverStyle={{ backgroundColor: C.surface }}
+            focusStyle={{ backgroundColor: C.raised }}
+            activeStyle={{ backgroundColor: C.pressed }}
+          >
+            <Text
+              style={{
+                color: reading() === 'trajectory' ? C.accentText : C.muted,
+                fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
+              }}
+            >
+              {tr('Trajectory')}
+            </Text>
+          </Button>
+        </View>
+        <View
+          onLayout={({ bounds }) => {
+            trajectoryContainerWidth.set(bounds.size.width);
+            trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
+            inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
+          }}
+          style={{
+            position: 'relative',
+            display: ownHandle.empty() ? 'none' : 'flex',
             flex: 1,
-            flexDirection: 'column',
+            flexDirection:
+              selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
+                ? 'column'
+                : 'row',
             minHeight: 0,
-            minWidth: 0,
             width: '100%',
           }}
         >
-          <If when={reading() === 'trajectory'}>
-            <TrajectoryToolbar
-              query={trajectoryQuery}
-              search={(value) => trajectoryQuery.set(value)}
-              durationMode={trajectoryDurationMode}
-              toggleDurationMode={() => {
-                trajectoryDurationMode.set(!trajectoryDurationMode());
-                selectTrajectoryRange(null);
-              }}
-              allCollapsed={allTrajectoryTurnsCollapsed}
-              canFold={() => !trajectoryFiltering() && trajectoryTurns().length > 0}
-              toggleAll={() =>
-                trajectoryCollapsed.set(
-                  new Set(allTrajectoryTurnsCollapsed() ? [] : trajectoryTurns()),
-                )
-              }
-              canFoldSubcalls={() => !trajectoryFiltering() && trajectoryParents().size > 0}
-              subcallsCollapsed={allTrajectorySubcallsCollapsed}
-              toggleSubcalls={() =>
-                trajectoryCollapsedTools.set(
-                  new Set(allTrajectorySubcallsCollapsed() ? [] : trajectoryParents()),
-                )
-              }
-              hasOlder={() => historyWindow()?.before != null}
-              loadOlder={loadOlder}
-              hasRange={() => trajectoryResolvedRange() !== null}
-              clearRange={() => selectTrajectoryRange(null)}
-            />
-            <TrajectoryOverview
-              timeline={trajectoryOverview}
-              selection={trajectoryRange}
-              select={selectTrajectoryRange}
-              jump={jumpTrajectoryEntry}
-              selectedKey={trajectorySelection}
-              searchMatches={trajectorySearchKeys}
-            />
-          </If>
           <View
-            onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
             style={{
               flex: 1,
+              flexDirection: 'column',
               minHeight: 0,
-              flexDirection: 'row',
-              paddingLeft: leftTurnRail() ? railInset() : 0,
-              paddingRight: leftTurnRail() ? 0 : railInset(),
+              minWidth: 0,
+              width: '100%',
             }}
           >
-            <List
-              ref={list}
-              onLayout={({ bounds: frame }) => {
-                readingSize.set(frame.size);
-                if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
-                  const index = displayKeys().indexOf(pendingTrajectoryAnchor);
-                  pendingTrajectoryAnchor = null;
-                  if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
-                }
-                flushPendingChatChoiceJump();
-                changedReadExposure();
-                turnToc.onViewportChange();
-              }}
-              each={historyList()}
-              initialScrollAtEnd={!opensAwayFromTail}
-              loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
-              onLoadMoreAtStart={prefetchOlder}
-              onScrollDragStart={({ offset }) => {
-                cancelPendingChoiceJump();
-                cancelPendingRestore();
-                stopPlacing();
-                turnToc.cancelPendingJump();
-                cancelNavigation();
-                historyScrollInput = 'dragging';
-                historyScrolled = true;
-                if (offset.y <= 1) prefetchOlder();
-              }}
-              onScrollEnd={({ offset }) => {
-                // Native scroll-end can arrive ahead of the last offset report.
-                if (historyScrollInput !== 'idle')
-                  historyScrollInput = offset.y === historyOffset ? 'idle' : 'pending';
-                void captureScrollPosition();
-              }}
-              onScrollIntent={(event) => {
-                cancelPendingChoiceJump();
-                cancelPendingRestore();
-                stopPlacing();
-                turnToc.cancelPendingJump();
-                if (event.intent === 'start') void navigateStart().catch(report);
-                else {
-                  cancelNavigation();
-                  if (event.intent === 'scroll') {
-                    if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-                    historyScrolled = true;
-                    if (event.delta === undefined || event.delta < 0) deferOlderUntilScroll = false;
-                    if (nearHistoryStart()) prefetchOlder();
-                    if (nearHistoryEnd()) prefetchNewer();
-                    // At the edge, further downward input may leave the offset unchanged.
-                    if ((event.delta ?? 0) > 0) resumeHistoryAtEnd(historyOffset);
-                  } else if (atHistoryTail()) {
-                    followLatestActivity();
-                    resumeHistoryFollowing();
-                  } else ownHandle.jumpLatest(null);
-                }
-              }}
-              onBlur={() => {
-                // Latest returns to editing immediately; its expected blur does
-                // not revoke the pending history read or later steal focus back.
-                if (navigation()?.kind !== 'tail') cancelNavigation();
-              }}
-              onViewableItemsChange={(event) => {
-                const turns = new Set<string>();
-                const keys = event.viewableItems.map(({ item }) => {
-                  const turn = entryTurn(item);
-                  if (turn !== null) turns.add(turn);
-                  return item;
-                });
-                if (turns.size > 0) {
-                  visibleTurns.set(turns);
-                }
-                visibleRows.set(new Set(keys));
-                changedReadExposure();
-                turnToc.onVisibleRowsChange(keys);
-              }}
-              estimatedItemSize={
-                reading() === 'trajectory' ? (platform.idiom === 'terminal' ? 16 : 32) : 96
-              }
-              maintainVisibleContentPosition={
-                atHistoryTail() &&
-                !historyFollowPaused() &&
-                innerReader() === null &&
-                selectedTrajectory() === null &&
-                (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
-                navigation() === null
-                  ? { autoscrollToBottomThreshold: historyFollowThreshold }
-                  : {}
-              }
-              // The list spans the margins too, so the wheel scrolls it anywhere
-              // beside the reading column; the opposite content inset keeps that
-              // column centered in the window.
-              contentStyle={{
-                paddingLeft: leftTurnRail() ? 0 : railInset(),
-                paddingRight: leftTurnRail() ? railInset() : 0,
-                paddingBottom: platform.idiom === 'terminal' ? 0 : HISTORY_PADDING,
-              }}
-              style={{ flex: 1, minHeight: 0 }}
-              onScroll={(event) => {
-                const offset = event.offset.y;
-                const end = Math.max(0, event.contentSize.height - event.size.height);
-                const distance = end - offset;
-                const movement = event.delta.y;
-                // Programmatic jumps and native prepend corrections must not
-                // change whether the reader is following the live tail.
-                const scrolled = historyScrollInput !== 'idle';
-                historyOffset = offset;
-                historyMaxOffset = end;
-                if (event.size.height > 0) historyLayoutMeasured = true;
-                historyAbove.set(offset > 1);
-                historyBelow.set(distance > 1);
-                historyAwayFromEnd.set(distance > historyFollowThreshold);
-                if (untracked(botOpenChoices).length > 0) {
-                  choiceScrollTick.set(untracked(choiceScrollTick) + 1);
-                }
-                if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
-                if (scrolled && movement < 0) {
-                  pausedAtUnread = false;
-                  deferOlderUntilScroll = false;
-                  if (distance > historyEndTolerance) historyFollowPaused.set(true);
-                } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
-                const owner = pagingOwner('before');
-                if (owner !== null) {
-                  // An underfilled initial viewport needs history before the first gesture.
-                  const firstLayout = measuredHistory !== owner;
-                  measuredHistory = owner;
-                  if ((firstLayout || (scrolled && movement < 0)) && nearHistoryStart())
-                    prefetchOlder();
-                }
-                if (scrolled && movement > 0 && nearHistoryEnd()) prefetchNewer();
-                const reader = innerReader();
-                const row = reader === null ? undefined : currentRow(reader);
-                const toolReader =
-                  reader !== null &&
-                  displayEntry(reader)?.kind === 'row' &&
-                  (row?.tool != null || row?.role === 'tool_call' || row?.role === 'tool_result') &&
-                  rowStates.get(reader)?.expanded() === true;
-                if (
-                  reader !== null &&
-                  !groupStates.get(reader)?.list &&
-                  !toolReader &&
-                  distance <= historyEndTolerance
-                )
-                  innerReader.set(null);
-                selectionScrollTick.set(selectionScrollTick() + 1);
-                changedReadExposure();
-                turnToc.onScroll();
-                scheduleScrollSave();
-              }}
-              empty={
-                <If
-                  when={showHistoryLoading()}
-                  else={
-                    <If when={reading() === 'trajectory'}>
-                      <View style={{ ...readingColumn, paddingVertical: 12 }}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {trajectoryFiltering()
-                            ? tr('No matching execution records')
-                            : tr('No execution records')}
-                        </Text>
-                      </View>
-                    </If>
-                  }
-                >
-                  <ConversationSkeleton delay={0} label={tr('Loading session history…')} />
-                </If>
+            <Presence
+              when={reading() === 'trajectory'}
+              {...readingMotion}
+              style={
+                reading() === 'trajectory'
+                  ? { flexShrink: 0 }
+                  : { position: 'absolute', top: 0, left: 0, right: 0, pointerEvents: 'none' }
               }
             >
-              {entryRow}
-            </List>
-            <If when={platform.idiom !== 'terminal' && historyAbove()}>
-              <HistoryEdgeFade inset={railInset} />
-            </If>
-            <If when={platform.idiom !== 'terminal' && historyBelow()}>
-              <HistoryEdgeFade inset={railInset} bottom />
-            </If>
-            <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
+              <TrajectoryToolbar
+                capsuleInset={capsuleInset()}
+                query={trajectoryQuery}
+                search={(value) => trajectoryQuery.set(value)}
+                durationMode={trajectoryDurationMode}
+                toggleDurationMode={() => {
+                  trajectoryDurationMode.set(!trajectoryDurationMode());
+                  selectTrajectoryRange(null);
+                }}
+                allCollapsed={allTrajectoryTurnsCollapsed}
+                canFold={() => !trajectoryFiltering() && trajectoryTurns().length > 0}
+                toggleAll={() =>
+                  trajectoryCollapsed.set(
+                    new Set(allTrajectoryTurnsCollapsed() ? [] : trajectoryTurns()),
+                  )
+                }
+                canFoldSubcalls={() => !trajectoryFiltering() && trajectoryParents().size > 0}
+                subcallsCollapsed={allTrajectorySubcallsCollapsed}
+                toggleSubcalls={() =>
+                  trajectoryCollapsedTools.set(
+                    new Set(allTrajectorySubcallsCollapsed() ? [] : trajectoryParents()),
+                  )
+                }
+                hasOlder={() => historyWindow()?.before != null}
+                loadOlder={loadOlder}
+                hasRange={() => trajectoryResolvedRange() !== null}
+                clearRange={() => selectTrajectoryRange(null)}
+              />
+              <TrajectoryOverview
+                timeline={trajectoryOverview}
+                selection={trajectoryRange}
+                select={selectTrajectoryRange}
+                jump={jumpTrajectoryEntry}
+                selectedKey={trajectorySelection}
+                searchMatches={trajectorySearchKeys}
+              />
+            </Presence>
+            <View
+              onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
+              style={{
+                flex: 1,
+                minHeight: 0,
+                flexDirection: 'row',
+                paddingLeft: leftTurnRail() ? railInset() : 0,
+                paddingRight: leftTurnRail() ? 0 : railInset(),
+              }}
+            >
+              <List
+                ref={list}
+                onLayout={({ bounds: frame }) => {
+                  historyEnd.onLayout(frame.size);
+                  fillReadingViewport();
+                  if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
+                    const index = displayKeys().indexOf(pendingTrajectoryAnchor);
+                    pendingTrajectoryAnchor = null;
+                    if (index >= 0)
+                      list?.scrollToIndex({ index, viewPosition: 0, animated: false });
+                  }
+                  flushPendingChatChoiceJump();
+                  changedReadExposure();
+                  turnToc.onViewportChange();
+                }}
+                onContentSizeChange={({ size }) => {
+                  historyEnd.onContentSizeChange(size.height);
+                  fillReadingViewport();
+                }}
+                each={historyList()}
+                initialScrollAtEnd={!opensAwayFromTail}
+                loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
+                onLoadMoreAtStart={prefetchOlder}
+                onScrollDragStart={() => {
+                  cancelPendingChoiceJump();
+                  cancelPendingRestore();
+                  stopPlacing();
+                  pendingJump.clear();
+                  turnToc.cancelPendingJump();
+                  cancelNavigation();
+                  historyScrollInput = 'dragging';
+                  historyDirection = null;
+                }}
+                onScrollEnd={({ offset }) => {
+                  // Native scroll-end can arrive ahead of the last offset report.
+                  if (historyScrollInput !== 'idle')
+                    historyScrollInput = offset.y === historyEnd.offset ? 'idle' : 'pending';
+                  void captureScrollPosition();
+                }}
+                onScrollIntent={(event) => {
+                  cancelPendingChoiceJump();
+                  cancelPendingRestore();
+                  stopPlacing();
+                  pendingJump.clear();
+                  turnToc.cancelPendingJump();
+                  if (event.intent === 'start') void navigateStart().catch(report);
+                  else {
+                    cancelNavigation();
+                    if (event.intent === 'scroll') {
+                      if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
+                      if (event.delta === undefined || event.delta === 0) return;
+                      historyDirection = event.delta > 0 ? 'after' : 'before';
+                      if (historyDirection === 'before') {
+                        deferOlderUntilScroll = false;
+                        if (nearHistoryStart()) prefetchOlder();
+                      } else {
+                        if (nearHistoryEnd()) prefetchNewer();
+                        resumeHistoryAtEnd(historyEnd.offset);
+                      }
+                    } else if (atHistoryTail()) {
+                      followLatestActivity();
+                      resumeHistoryFollowing();
+                    } else ownHandle.jumpLatest(null);
+                  }
+                }}
+                onBlur={() => {
+                  // Latest returns to editing immediately; its expected blur does
+                  // not revoke the pending history read or later steal focus back.
+                  if (navigation()?.kind !== 'tail') cancelNavigation();
+                }}
+                onViewableItemsChange={(event) => {
+                  const turns = new Set<string>();
+                  const keys = event.viewableItems.map(({ item }) => {
+                    const turn = entryTurn(item);
+                    if (turn !== null) turns.add(turn);
+                    return item;
+                  });
+                  if (turns.size > 0) {
+                    visibleTurns.set(turns);
+                  }
+                  visibleRows.set(new Set(keys));
+                  changedReadExposure();
+                  turnToc.onVisibleRowsChange(keys);
+                }}
+                estimatedItemSize={
+                  reading() === 'trajectory' ? (platform.idiom === 'terminal' ? 16 : 32) : 96
+                }
+                maintainVisibleContentPosition={
+                  atHistoryTail() &&
+                  !historyFollowPaused() &&
+                  innerReader() === null &&
+                  selectedTrajectory() === null &&
+                  (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
+                  navigation() === null
+                    ? { autoscrollToBottomThreshold: historyFollowThreshold }
+                    : {}
+                }
+                fadingEdgeLength={historyInset() ? { start: 32 } : undefined}
+                // The list spans the margins too, so the wheel scrolls it anywhere
+                // beside the reading column; the opposite content inset keeps that
+                // column centered in the window.
+                contentStyle={{
+                  paddingLeft: leftTurnRail() ? 0 : railInset(),
+                  paddingRight: leftTurnRail() ? railInset() : 0,
+                  paddingTop: historyInset(),
+                  paddingBottom: historyPadding,
+                }}
+                style={{ flex: 1, minHeight: 0 }}
+                onScroll={(event) => {
+                  const offset = event.offset.y;
+                  // Programmatic jumps and native prepend corrections must not
+                  // change whether the reader is following the live tail.
+                  const scrolled = historyScrollInput !== 'idle';
+                  if (event.size.height > 0) historyLayoutMeasured = true;
+                  const previousOffset = historyEnd.offset;
+                  const distance = historyEnd.onScroll(event);
+                  const movement = historyScrollMovement(
+                    offset,
+                    event.delta.y,
+                    historyEnd.maxOffset,
+                  );
+                  historyAbove.set(offset > 1);
+                  if (untracked(bakaOpenChoices).length > 0 || untracked(unreadWorker)) {
+                    choiceScrollTick.set(untracked(choiceScrollTick) + 1);
+                  }
+                  if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                    historyScrollInput = 'idle';
+                  let jumpDirection: 'before' | 'after' | null = null;
+                  if (scrolled) {
+                    pendingJump.clear();
+                  } else {
+                    jumpDirection = pendingJump.resolve(offset);
+                  }
+                  if (scrolled && movement !== 0) {
+                    historyDirection = movement > 0 ? 'after' : 'before';
+                    if (movement < 0) deferOlderUntilScroll = false;
+                  } else if (jumpDirection !== null) {
+                    historyDirection = jumpDirection;
+                    if (jumpDirection === 'before') deferOlderUntilScroll = false;
+                  }
+                  if (scrolled && movement < 0) {
+                    pausedAtUnread = false;
+                    if (distance > historyEndTolerance) historyFollowPaused.set(true);
+                  } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
+                  const effectiveDelta = scrolled ? movement : offset - previousOffset;
+                  if (historyDirection === null) fillReadingViewport();
+                  else if (
+                    (scrolled || historyDirection === 'before') &&
+                    effectiveDelta < 0 &&
+                    nearHistoryStart()
+                  )
+                    prefetchOlder();
+                  else if (
+                    (scrolled || historyDirection === 'after') &&
+                    effectiveDelta > 0 &&
+                    nearHistoryEnd()
+                  )
+                    prefetchNewer();
+                  const reader = innerReader();
+                  const row = reader === null ? undefined : currentRow(reader);
+                  const toolReader =
+                    reader !== null &&
+                    displayEntry(reader)?.kind === 'row' &&
+                    (row?.tool != null ||
+                      row?.role === 'tool_call' ||
+                      row?.role === 'tool_result') &&
+                    rowStates.get(reader)?.expanded() === true;
+                  if (
+                    reader !== null &&
+                    !groupStates.get(reader)?.list &&
+                    !toolReader &&
+                    distance <= historyEndTolerance
+                  )
+                    innerReader.set(null);
+                  selectionScrollTick.set(selectionScrollTick() + 1);
+                  changedReadExposure();
+                  turnToc.onScroll();
+                  scheduleScrollSave();
+                }}
+                empty={
+                  <If
+                    when={showHistoryLoading()}
+                    else={
+                      <If when={ready() && reading() === 'trajectory'}>
+                        <View style={{ ...readingColumn, paddingVertical: 12 }}>
+                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            {trajectoryFiltering()
+                              ? tr('No matching execution records')
+                              : tr('No execution records')}
+                          </Text>
+                        </View>
+                      </If>
+                    }
+                  >
+                    <ConversationSkeleton delay={0} label={tr('Loading session history…')} />
+                  </If>
+                }
+              >
+                {entryRow}
+              </List>
+              <If when={platform.idiom !== 'terminal' && !historyInset() && historyAbove()}>
+                <HistoryEdgeFade inset={railInset} />
+              </If>
+              <If when={platform.idiom !== 'terminal' && historyBelow()}>
+                <HistoryEdgeFade inset={railInset} bottom />
+              </If>
+              <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
+                <View
+                  style={[
+                    {
+                      position: 'absolute',
+                      top: 0,
+                      bottom: 0,
+                      left: 0,
+                    },
+                    { pointerEvents: 'box-none', flexDirection: 'row' },
+                  ]}
+                >
+                  <MarkdownToc
+                    turnKey={turnToc.turnKey}
+                    items={turnToc.items}
+                    active={turnToc.activeId}
+                    mode={turnToc.mode}
+                    select={(item) => turnToc.jumpTo(item.id)}
+                  />
+                </View>
+              </If>
+              <If when={railShown()}>
+                <View
+                  style={[
+                    platform.idiom === 'terminal'
+                      ? { width: railWidth() }
+                      : {
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
+                        },
+                    { pointerEvents: 'box-none', flexDirection: 'row' },
+                  ]}
+                >
+                  {rail()}
+                </View>
+              </If>
               <View
                 style={[
                   {
                     position: 'absolute',
                     top: 0,
                     bottom: 0,
-                    left: 0,
+                    left: railInset(),
+                    right: railInset(),
                   },
-                  { pointerEvents: 'box-none', flexDirection: 'row' },
+                  { pointerEvents: 'box-none' },
                 ]}
               >
-                <MarkdownToc
-                  turnKey={turnToc.turnKey}
-                  items={turnToc.items}
-                  active={turnToc.activeId}
-                  mode={turnToc.mode}
-                  select={(item) => turnToc.jumpTo(item.id)}
+                <ReturnToLatest
+                  visible={
+                    showHistoryLatest() ||
+                    (innerReader() !== null && (!pausedAtEnd() || run() === 'running'))
+                  }
+                  paused={pausedAtEnd()}
+                  activate={inputAction(() => {
+                    returnJumpTarget.set(null);
+                    turnToc.cancelPendingJump();
+                    ownHandle.jumpLatest(null);
+                  }, null)}
+                  returnPrevious={
+                    platform.idiom === 'terminal'
+                      ? undefined
+                      : (workerJump() ?? {
+                          visible: returnJumpTarget() !== null,
+                          label: tr('Return to previous position'),
+                          activate: () => void restoreReturnJumpTarget(),
+                        })
+                  }
                 />
               </View>
-            </If>
-            <If when={railShown()}>
-              <View
-                style={[
-                  platform.idiom === 'terminal'
-                    ? { width: railWidth() }
-                    : {
-                        position: 'absolute',
-                        top: 0,
-                        bottom: 0,
-                        ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
-                      },
-                  { pointerEvents: 'box-none', flexDirection: 'row' },
-                ]}
-              >
-                {rail()}
-              </View>
-            </If>
-            <View
-              style={[
-                {
-                  position: 'absolute',
-                  top: 0,
-                  bottom: 0,
-                  left: railInset(),
-                  right: railInset(),
-                },
-                { pointerEvents: 'box-none' },
-              ]}
-            >
-              <ReturnToLatest
-                visible={
-                  awayFromLatest() ||
-                  (innerReader() !== null && (!pausedAtEnd() || run() === 'running'))
-                }
-                paused={pausedAtEnd()}
-                activate={inputAction(() => {
-                  turnToc.cancelPendingJump();
-                  ownHandle.jumpLatest(null);
-                }, null)}
-              />
             </View>
-          </View>
-          <Each of={compacting() === null ? [] : [compacting()!]} key={(progress) => progress.id}>
-            {(progress) => (
+            <Each of={compacting() === null ? [] : [compacting()!]} key={(progress) => progress.id}>
+              {(progress) => (
+                <View style={{ paddingLeft: railInset() }}>
+                  <View style={[readingColumn, { paddingRight: 16 }]}>
+                    <CompactionDivider state="running" startedAt={() => progress().startedAt} />
+                  </View>
+                </View>
+              )}
+            </Each>
+            <If
+              when={
+                compacting() === null &&
+                liveRecoveryLabel() !== null &&
+                !hasInlineRecoveryIndicator() &&
+                run() !== 'idle' &&
+                run() !== 'loading'
+              }
+            >
               <View style={{ paddingLeft: railInset() }}>
                 <View style={[readingColumn, { paddingRight: 16 }]}>
-                  <CompactionDivider state="running" startedAt={() => progress().startedAt} />
+                  <NoteDivider label={liveRecoveryLabel()!} />
                 </View>
               </View>
-            )}
-          </Each>
-          <If
-            when={
-              compacting() === null &&
-              liveRecoveryLabel() !== null &&
-              !hasInlineRecoveryIndicator() &&
-              run() !== 'idle' &&
-              run() !== 'loading'
-            }
+            </If>
+            <ConversationSelectionBar
+              controller={batchExport}
+              enabled={supportsForwarding() && reading() === 'chat'}
+              sessionId={sessionId}
+              title={displayTitle}
+              through={() => latestKnown}
+              collect={collectSelectedConversationItems}
+              destinations={props.forwardDestinations}
+            />
+          </View>
+          <Each
+            of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
+            key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
           >
-            <View style={{ paddingLeft: railInset() }}>
-              <View style={[readingColumn, { paddingRight: 16 }]}>
-                <NoteDivider label={liveRecoveryLabel()!} />
-              </View>
-            </View>
-          </If>
-          <ConversationSelectionBar
-            controller={batchExport}
-            enabled={supportsForwarding() && reading() === 'chat'}
-            sessionId={sessionId}
-            title={displayTitle}
-            through={() => latestKnown}
-            collect={collectSelectedConversationItems}
-            destinations={props.forwardDestinations}
-          />
-        </View>
-        <Each
-          of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
-          key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
-        >
-          {(item) => {
-            const selected = item();
-            const details =
-              selected.kind === 'trajectory-request' ? (
-                <TrajectoryRequestInspector
-                  sessionId={sessionId}
-                  request={() => {
-                    const current = selectedTrajectory();
-                    return current?.kind === 'trajectory-request'
-                      ? current.request
-                      : selected.request;
-                  }}
-                  requestIndex={() => {
-                    const current = selectedTrajectory();
-                    return current?.kind === 'trajectory-request'
-                      ? current.requestIndex
-                      : selected.requestIndex;
-                  }}
-                  locator={selectedTrajectoryRequestLocator}
-                  contextStore={requestContextStore}
-                  activeTab={trajectoryRequestTab}
-                  onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
-                  expanded={() => trajectoryContainerLayout().kind === 'expanded'}
-                  onToggleExpand={toggleTrajectorySurfaceMode}
-                  previewImage={props.previewImage}
-                  close={closeTrajectoryInspector}
-                />
-              ) : (
-                <TrajectoryInspector
-                  senders={senders}
-                  row={() => currentRow(selected.rowId)!}
-                  rowId={selected.rowId}
-                  timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
-                  sessionId={sessionId}
-                  through={() => latestKnown}
-                  previewImage={props.previewImage}
-                  previewTerminal={props.previewTerminal}
-                  openLink={openLink}
-                  toolProgress={toolProgress}
-                  maxHeight={() => Math.max(32, readingSize().height - 80)}
-                  close={closeTrajectoryInspector}
-                />
-              );
-            return (
-              <If
-                when={trajectoryContainerLayout().kind === 'expanded'}
-                else={
+            {(item) => {
+              const selected = item();
+              const details =
+                selected.kind === 'trajectory-request' ? (
+                  <TrajectoryRequestInspector
+                    sessionId={sessionId}
+                    request={() => {
+                      const current = selectedTrajectory();
+                      return current?.kind === 'trajectory-request'
+                        ? current.request
+                        : selected.request;
+                    }}
+                    requestIndex={() => {
+                      const current = selectedTrajectory();
+                      return current?.kind === 'trajectory-request'
+                        ? current.requestIndex
+                        : selected.requestIndex;
+                    }}
+                    locator={selectedTrajectoryRequestLocator}
+                    contextStore={requestContextStore}
+                    activeTab={trajectoryRequestTab}
+                    onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
+                    expanded={() => trajectoryContainerLayout().kind === 'expanded'}
+                    onToggleExpand={toggleTrajectorySurfaceMode}
+                    previewImage={props.previewImage}
+                    close={closeTrajectoryInspector}
+                  />
+                ) : (
+                  <TrajectoryInspector
+                    senders={senders}
+                    row={() => currentRow(selected.rowId)!}
+                    rowId={selected.rowId}
+                    timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
+                    sessionId={sessionId}
+                    through={() => latestKnown}
+                    previewImage={props.previewImage}
+                    previewTerminal={props.previewTerminal}
+                    openLink={openLink}
+                    toolProgress={toolProgress}
+                    maxHeight={() => Math.max(32, readingSize().height - 80)}
+                    close={closeTrajectoryInspector}
+                  />
+                );
+              return (
+                <If
+                  when={trajectoryContainerLayout().kind === 'expanded'}
+                  else={
+                    <View
+                      style={{
+                        width:
+                          trajectoryContainerLayout().kind === 'docked'
+                            ? (trajectoryContainerLayout() as { kind: 'docked'; width: number })
+                                .width
+                            : '100%',
+                        height:
+                          trajectoryContainerLayout().kind === 'docked'
+                            ? '100%'
+                            : (
+                                trajectoryContainerLayout() as {
+                                  kind: 'sheet';
+                                  height: '48%' | '78%';
+                                }
+                              ).height,
+                        flexDirection:
+                          trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
+                        flexShrink: 0,
+                        minHeight: 0,
+                        borderTopWidth:
+                          trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
+                        borderTopColor: C.lineSoft,
+                      }}
+                    >
+                      <If when={trajectoryContainerLayout().kind === 'docked'}>
+                        <View
+                          {...trajectoryResizePan.panHandlers}
+                          style={{
+                            width: 6,
+                            height: '100%',
+                            flexShrink: 0,
+                            alignItems: 'flex-start',
+                            justifyContent: 'center',
+                            cursor: 'col-resize',
+                            backgroundColor: C.panel,
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: lineWidth(),
+                              height: '100%',
+                              backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
+                            }}
+                          />
+                        </View>
+                      </If>
+                      <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                        {details}
+                      </View>
+                    </View>
+                  }
+                >
                   <View
                     style={{
-                      width:
-                        trajectoryContainerLayout().kind === 'docked'
-                          ? (trajectoryContainerLayout() as { kind: 'docked'; width: number }).width
-                          : '100%',
-                      height:
-                        trajectoryContainerLayout().kind === 'docked'
-                          ? '100%'
-                          : (
-                              trajectoryContainerLayout() as {
-                                kind: 'sheet';
-                                height: '48%' | '78%';
-                              }
-                            ).height,
-                      flexDirection:
-                        trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
-                      flexShrink: 0,
+                      position: 'absolute',
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      left: 0,
+                      flexDirection: 'row',
                       minHeight: 0,
-                      borderTopWidth:
-                        trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
-                      borderTopColor: C.lineSoft,
                     }}
                   >
-                    <If when={trajectoryContainerLayout().kind === 'docked'}>
-                      <View
-                        {...trajectoryResizePan.panHandlers}
-                        style={{
-                          width: 6,
-                          height: '100%',
-                          flexShrink: 0,
-                          alignItems: 'flex-start',
-                          justifyContent: 'center',
-                          cursor: 'col-resize',
-                          backgroundColor: C.panel,
-                        }}
-                      >
-                        <View
-                          style={{
-                            width: lineWidth(),
-                            height: '100%',
-                            backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
-                          }}
-                        />
-                      </View>
-                    </If>
-                    <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                    <View
+                      accessibilityLabel={tr('Return to docked view (Esc)')}
+                      onPress={() => trajectorySurfaceMode.set('docked')}
+                      style={{
+                        flex: 1,
+                        minWidth: 48,
+                        height: '100%',
+                        backgroundColor: 'rgba(0, 0, 0, 0.14)',
+                      }}
+                    />
+                    <View
+                      style={{
+                        width:
+                          trajectoryContainerLayout().kind === 'expanded'
+                            ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
+                                .width
+                            : '100%',
+                        height: '100%',
+                        flexShrink: 0,
+                        flexDirection: 'column',
+                        minHeight: 0,
+                        backgroundColor: C.panel,
+                        borderLeftWidth: lineWidth(),
+                        borderLeftColor: C.lineSoft,
+                      }}
+                    >
                       {details}
                     </View>
                   </View>
-                }
-              >
-                <View
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                    left: 0,
-                    flexDirection: 'row',
-                    minHeight: 0,
-                  }}
-                >
-                  <View
-                    accessibilityLabel={tr('Return to docked view (Esc)')}
-                    onPress={() => trajectorySurfaceMode.set('docked')}
-                    style={{
-                      flex: 1,
-                      minWidth: 48,
-                      height: '100%',
-                      backgroundColor: 'rgba(0, 0, 0, 0.14)',
-                    }}
-                  />
-                  <View
-                    style={{
-                      width:
-                        trajectoryContainerLayout().kind === 'expanded'
-                          ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
-                              .width
-                          : '100%',
-                      height: '100%',
-                      flexShrink: 0,
-                      flexDirection: 'column',
-                      minHeight: 0,
-                      backgroundColor: C.panel,
-                      borderLeftWidth: lineWidth(),
-                      borderLeftColor: C.lineSoft,
-                    }}
-                  >
-                    {details}
-                  </View>
-                </View>
-              </If>
-            );
-          }}
-        </Each>
-        <If when={inspectorShown() && !inspectorSideBySide()}>
-          <View
-            accessibilityElementsHidden
-            onPress={() => inspectorOpen.set(false)}
-            style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
-          />
-        </If>
-        <If when={platform.idiom !== 'terminal'}>
-          <View
-            ref={(node) => {
-              inspectorSlot = node;
+                </If>
+              );
             }}
-            disabled={!inspectorShown()}
-            accessibilityElementsHidden={!inspectorShown()}
-            style={
-              inspectorSideBySide()
-                ? [
-                    {
-                      position: 'relative',
-                      width: inspectorDocked() ? inspectorWidth : 0,
-                      flexShrink: 0,
-                      minHeight: 0,
-                      overflow: 'hidden',
-                    },
-                    { pointerEvents: inspectorDocked() ? 'box-none' : 'none' },
-                  ]
-                : [
-                    { position: 'absolute', top: 0, bottom: 0, right: 0 },
-                    { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
-                  ]
-            }
-          >
-            <Presence
-              when={inspectorShown()}
-              onClose={() => {
-                inspectorMounted.set(false);
-                if (!untracked(inspectorOpen)) clearInspectorAssetIndex();
+          </Each>
+          <If when={inspectorShown() && !inspectorSideBySide()}>
+            <View
+              accessibilityElementsHidden
+              onPress={() => setInspectorOpen(false)}
+              style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+            />
+          </If>
+          <If when={platform.idiom !== 'terminal'}>
+            <View
+              ref={(node) => {
+                inspectorSlot = node;
               }}
-              class={inspectorMotion().class}
-              startingClass={inspectorMotion().startingClass}
-              endingClass={inspectorMotion().endingClass}
+              disabled={!inspectorShown()}
+              accessibilityElementsHidden={!inspectorShown()}
               style={
                 inspectorSideBySide()
                   ? [
                       {
-                        position: 'absolute',
-                        top: 0,
-                        bottom: 0,
-                        left: 0,
-                        width: inspectorWidth,
+                        position: 'relative',
+                        width: inspectorDocked() ? inspectorWidth : 0,
+                        flexShrink: 0,
                         minHeight: 0,
+                        overflow: 'hidden',
                       },
-                      { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      { pointerEvents: inspectorDocked() ? 'box-none' : 'none' },
                     ]
                   : [
-                      { flex: 1, minHeight: 0 },
+                      { position: 'absolute', top: 0, bottom: 0, right: 0 },
                       { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
                     ]
               }
             >
-              <SessionInspector
-                sessionId={sessionId}
-                workspacePath={isBotHeader() ? undefined : workspace() || undefined}
-                visible={props.visible}
-                floating={!inspectorSideBySide()}
-                assetsFocusTick={assetsFocusTick}
-                activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
-                selectWorktree={isBotHeader() ? undefined : props.selectWorktree}
-                sources={isBotHeader() ? undefined : props.sources}
-                answerSources={inspectorSources}
-                links={inspectorLinks}
-                scanError={assetsScanError}
-                openSessionLink={props.openLink}
-                openHistoryAttachment={openHistoryAttachment}
-                jumpToAsset={jumpToAsset}
-                openLink={openLink}
-                openChanges={
-                  isBotHeader()
-                    ? undefined
-                    : (props.openChangesWithWorktree ??
-                      (props.changes ? () => props.changes!() : undefined))
+              <Presence
+                when={inspectorShown()}
+                onClose={() => {
+                  inspectorMounted.set(false);
+                  if (!untracked(inspectorOpen)) clearInspectorAssetIndex();
+                }}
+                class={inspectorMotion().class}
+                startingClass={inspectorMotion().startingClass}
+                endingClass={inspectorMotion().endingClass}
+                style={
+                  inspectorSideBySide()
+                    ? [
+                        {
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          left: 0,
+                          width: inspectorWidth,
+                          minHeight: 0,
+                        },
+                        { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      ]
+                    : [
+                        { flex: 1, minHeight: 0 },
+                        { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      ]
                 }
-                openFiles={isBotHeader() ? undefined : props.files}
-                openLaunchpad={isBotHeader() ? undefined : props.openLaunchpad}
-                openPullRequest={isBotHeader() ? undefined : props.openPullRequest}
+              >
+                {renderInspector(false)}
+              </Presence>
+            </View>
+          </If>
+        </View>
+        <Each of={familyAction() ? [familyAction()!] : []} key={(target) => target}>
+          {(item) => {
+            const target = item();
+            return (
+              <SessionActions
+                session={target.session}
+                action={target.action}
+                current={() => alive && familyAction() === target && props.visible()}
+                close={() => {
+                  if (familyAction() === target) familyAction.set(null);
+                }}
+                notice={(msg) =>
+                  toast.show({
+                    id: 'workbench.session-action-error',
+                    tone: 'danger',
+                    message: renderText(msg),
+                  })
+                }
+                change={async (action) => {
+                  await props.changeSession!(action);
+                }}
+                openSession={openFamilySession}
+                openBeside={
+                  canOpenFamilyBeside(target.session)
+                    ? () => props.openBeside?.(target.session.id)
+                    : undefined
+                }
               />
-            </Presence>
-          </View>
+            );
+          }}
+        </Each>
+        <If when={props.visible() && bodyGallery.viewing() !== null}>
+          <ImageViewer
+            images={bodyGallery.images}
+            start={bodyGallery.viewing()!.id}
+            close={bodyGallery.close}
+          />
         </If>
       </View>
-      <Each of={familyAction() ? [familyAction()!] : []} key={(target) => target}>
-        {(item) => {
-          const target = item();
-          return (
-            <SessionActions
-              session={target.session}
-              action={target.action}
-              current={() => alive && familyAction() === target && props.visible()}
-              close={() => {
-                if (familyAction() === target) familyAction.set(null);
-              }}
-              notice={(msg) =>
-                toast.show({
-                  id: 'workbench.session-action-error',
-                  tone: 'danger',
-                  message: renderText(msg),
-                })
-              }
-              change={async (action) => {
-                await props.changeSession!(action);
-              }}
-              openSession={openFamilySession}
-              openBeside={
-                canOpenFamilyBeside(target.session)
-                  ? () => props.openBeside?.(target.session.id)
-                  : undefined
-              }
-            />
-          );
-        }}
-      </Each>
-    </View>
+    </BodyImageGalleryProvider>
   );
 }
 const historyEdgeFadeHeight = 14;

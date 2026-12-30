@@ -18,22 +18,25 @@
  */
 
 pub mod core;
+pub use core::strip_guest_layout;
 pub mod guest;
 pub mod invite;
+pub mod lifecycle;
 pub mod projection;
 
 use crate::{artifacts::PreparedUpload, store::invalid};
 use maka_agent_facts::{
-    durable::{RunOwner, Terminal, UnixMillis},
+    durable::{BackendSpec, Fact, RunId, RunOwner, StopRequester, Terminal, UnixMillis},
+    executor::{BackendPreference, NativeRuntime, Selection},
     input::MessageInput,
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
         RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
-        RoomSearchMatch, RoomState, is_valid_room_avatar_id,
+        RoomSearchMatch, RoomSharedRoom, RoomState, is_valid_room_avatar_id,
     },
 };
 use maka_event_log::{
-    StoreError,
+    CommitTopic, StoreError,
     connection::Query,
     root_store::DataWriter,
     writeback::{Notification, Prepared, Statement},
@@ -115,6 +118,8 @@ impl RoomStore {
             owner: self.owner.clone(),
             post,
             hop: 0,
+            implicit_guest_target: None,
+            skip_auto_enroll: None,
         }
     }
 
@@ -123,6 +128,26 @@ impl RoomStore {
             owner: self.owner.clone(),
             session,
             topic,
+        }
+    }
+
+    pub fn set_muted_statement(&self, session: String, muted: bool) -> SetMutedStatement {
+        SetMutedStatement {
+            owner: self.owner.clone(),
+            session,
+            muted,
+        }
+    }
+
+    pub fn set_default_responder_statement(
+        &self,
+        session: String,
+        default_responder: Option<String>,
+    ) -> SetDefaultResponderStatement {
+        SetDefaultResponderStatement {
+            owner: self.owner.clone(),
+            session,
+            default_responder,
         }
     }
 
@@ -272,6 +297,24 @@ impl RoomStore {
         }
     }
 
+    pub fn stop_message_statement(
+        &self,
+        session: String,
+        message_id: String,
+        member_session_id: Option<String>,
+        control_seed: Vec<u8>,
+        at: UnixMillis,
+    ) -> StopMessageStatement {
+        StopMessageStatement {
+            owner: self.owner.clone(),
+            session,
+            message_id,
+            member_session_id,
+            control_seed,
+            at,
+        }
+    }
+
     pub async fn exists(&self, session: &str) -> Result<bool, StoreError> {
         self.data
             .query(Exists(self.owner.clone(), session.to_owned()))
@@ -285,6 +328,16 @@ impl RoomStore {
     ) -> Result<Option<RoomMessage>, StoreError> {
         self.data
             .query(Get {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+                message_id: message_id.to_owned(),
+            })
+            .await
+    }
+
+    pub async fn has_message(&self, session: &str, message_id: &str) -> Result<bool, StoreError> {
+        self.data
+            .query(HasMessage {
                 owner: self.owner.clone(),
                 session: session.to_owned(),
                 message_id: message_id.to_owned(),
@@ -312,6 +365,12 @@ impl RoomStore {
             .await
     }
 
+    pub async fn watch_shared_rooms(&self, session: &str) -> Result<Vec<String>, StoreError> {
+        self.data
+            .query(WatchSharedRooms(self.owner.clone(), session.to_owned()))
+            .await
+    }
+
     pub async fn state(&self, session: &str) -> Result<RoomState, StoreError> {
         self.data
             .query(StateQuery {
@@ -319,6 +378,28 @@ impl RoomStore {
                 session: session.to_owned(),
             })
             .await
+    }
+
+    pub async fn active_default_responder(
+        &self,
+        session: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.data
+            .query(DefaultResponderQuery {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+            })
+            .await
+    }
+
+    pub fn is_active_default_responder_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+        target: &str,
+    ) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(active_default_responder_tx(c, &owner, session)?.as_deref() == Some(target))
     }
 
     pub async fn context_snapshot(
@@ -409,11 +490,23 @@ pub struct PostStatement {
     owner: RunOwner,
     post: Post,
     hop: u8,
+    implicit_guest_target: Option<String>,
+    skip_auto_enroll: Option<String>,
 }
 
 impl PostStatement {
     pub fn with_hop(mut self, hop: u8) -> Self {
         self.hop = hop;
+        self
+    }
+
+    pub fn with_implicit_guest_target(mut self, target: Option<String>) -> Self {
+        self.implicit_guest_target = target;
+        self
+    }
+
+    pub fn with_skip_auto_enroll(mut self, target: Option<String>) -> Self {
+        self.skip_auto_enroll = target;
         self
     }
 }
@@ -458,7 +551,11 @@ impl Statement for PostStatement {
             _ => None,
         };
         let existing = get_raw(c, &owner, &session, &message.id)?;
-        for target in &message.mentions {
+        for target in message
+            .mentions
+            .iter()
+            .chain(self.implicit_guest_target.iter())
+        {
             let Some(member) = target.strip_prefix("guest_agent_") else {
                 continue;
             };
@@ -540,6 +637,12 @@ impl Statement for PostStatement {
             "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) VALUES(?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=excluded.last_sequence",
             params![owner, session, integer(message.sequence)?],
         )?;
+        if !matches!(&message.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=unread_count+1 WHERE owner=? AND session=?",
+                params![owner, session],
+            )?;
+        }
         crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
         // Auto-enroll active participants (agent author + accepted mention targets) into the Roster.
         let mut auto_members: Vec<&str> = Vec::new();
@@ -549,21 +652,26 @@ impl Statement for PostStatement {
         for delivery in &message.deliveries {
             if let RoomDelivery::Accepted { session_id, .. } = delivery
                 && !session_id.starts_with("guest_agent_")
+                && self.skip_auto_enroll.as_deref() != Some(session_id.as_str())
             {
                 auto_members.push(session_id);
             }
         }
+        let mut enrolled_members: Vec<String> = Vec::new();
         for member in auto_members {
             if member == session {
                 continue;
             }
-            c.execute(
+            let inserted = c.execute(
                 "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at)
                  SELECT ?1,?2,?3,?4
                  WHERE EXISTS(SELECT 1 FROM session_control s WHERE s.id=?3 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))
                    AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=?3)",
                 params![owner, session, member, at.0],
             )?;
+            if inserted > 0 && !enrolled_members.iter().any(|existing| existing == member) {
+                enrolled_members.push(member.to_owned());
+            }
         }
         if let RoomAuthor::GuestAgent { owner_name, .. } = &mut message.author {
             *owner_name = saved_owner_name;
@@ -571,7 +679,9 @@ impl Statement for PostStatement {
         Ok(Prepared {
             value: message,
             changed: true,
-            notification: Notification::METADATA.with_sessions([session]),
+            notification: Notification::METADATA
+                .with_sessions([session])
+                .with_sessions(enrolled_members),
         })
     }
 
@@ -628,6 +738,9 @@ impl Statement for RemoteMemberStatement {
                 params![owner, self.room, self.root, self.session],
             )?,
         } != 0;
+        if changed {
+            invite::bump_catalog(db)?;
+        }
         Ok(Prepared {
             value: changed,
             changed,
@@ -828,6 +941,172 @@ impl Statement for SetTopicStatement {
     }
 }
 
+pub struct SetMutedStatement {
+    owner: RunOwner,
+    session: String,
+    muted: bool,
+}
+
+impl Statement for SetMutedStatement {
+    type Value = bool;
+    type Output = bool;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        let changed = c.execute(
+            "UPDATE agent_rooms SET muted=?1 WHERE owner=?2 AND session=?3 AND muted<>?1",
+            params![self.muted, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: self.muted,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: bool) -> bool {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct SetDefaultResponderStatement {
+    owner: RunOwner,
+    session: String,
+    default_responder: Option<String>,
+}
+
+fn parse_remote_member_address(address: &str) -> Option<(&str, &str)> {
+    let rest = address.strip_prefix("maka://root/")?;
+    let (root_id, session_id) = rest.split_once("/session/")?;
+    if root_id.is_empty() || session_id.is_empty() || session_id.contains('/') {
+        return None;
+    }
+    Some((root_id, session_id))
+}
+
+pub(super) fn is_active_agent_member(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    target: &str,
+) -> Result<bool, StoreError> {
+    if target.is_empty()
+        || target == room
+        || target == "human"
+        || target.starts_with("guest_human_")
+    {
+        return Ok(false);
+    }
+    if let Some(membership_id) = target.strip_prefix("guest_agent_") {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_chat_members
+                WHERE owner=?1 AND room=?2 AND membership_id=?3
+                  AND status='active' AND mode='collaborate' AND agent_title IS NOT NULL
+            )",
+            params![owner, room, membership_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    if let Some((root_id, session_id)) = parse_remote_member_address(target) {
+        let active: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_room_remote_members
+                WHERE owner=?1 AND session=?2 AND member_root=?3 AND member_session=?4
+            )",
+            params![owner, room, root_id, session_id],
+            |row| row.get(0),
+        )?;
+        return Ok(active);
+    }
+    let active: bool = c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_room_members m
+            JOIN session_control s ON s.id=m.member_session
+            WHERE m.owner=?1 AND m.session=?2 AND m.member_session=?3
+              AND s.archived=0
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+        )",
+        params![owner, room, target],
+        |row| row.get(0),
+    )?;
+    Ok(active)
+}
+
+pub(super) fn active_default_responder_tx(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<Option<String>, StoreError> {
+    let stored: Option<String> = c
+        .query_row(
+            "SELECT default_responder FROM agent_rooms WHERE owner=? AND session=?",
+            params![owner, room],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    match stored {
+        Some(target) if is_active_agent_member(c, owner, room, &target)? => Ok(Some(target)),
+        _ => Ok(None),
+    }
+}
+
+impl Statement for SetDefaultResponderStatement {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Option<String>>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        core::require_chat(c, &owner, &self.session)?;
+        let next = self
+            .default_responder
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(target) = next.as_deref()
+            && !is_active_agent_member(c, &owner, &self.session, target)?
+        {
+            return Err(invalid(
+                "Default responder must be an active agent member in this Room",
+            ));
+        }
+        let changed = c.execute(
+            "UPDATE agent_rooms SET default_responder=?1 WHERE owner=?2 AND session=?3 AND default_responder IS NOT ?1",
+            params![next, owner, &self.session],
+        )? > 0;
+        Ok(Prepared {
+            value: next,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: Option<String>) -> Option<String> {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
 pub struct AddMembersStatement {
     owner: RunOwner,
     session: String,
@@ -870,14 +1149,17 @@ impl Statement for AddMembersStatement {
                 added.push(member.clone());
             }
         }
+        let notification = if changed {
+            Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_sessions(added.iter().cloned())
+        } else {
+            Notification::NONE
+        };
         Ok(Prepared {
             value: added,
             changed,
-            notification: if changed {
-                Notification::METADATA.with_sessions([self.session.clone()])
-            } else {
-                Notification::NONE
-            },
+            notification,
         })
     }
 
@@ -923,10 +1205,17 @@ impl Statement for RemoveMembersStatement {
             notification: if changed {
                 Notification::METADATA
                     .with_sessions([self.session.clone()])
+                    .with_sessions(removed.iter().map(|member| {
+                        match member.strip_prefix("guest_human_") {
+                            Some(id) => core::member_route(id),
+                            None => core::local_member_route(&self.session, member),
+                        }
+                    }))
                     .with_sessions(
                         removed
                             .iter()
-                            .filter_map(|m| m.strip_prefix("guest_human_").map(core::member_route)),
+                            .filter(|m| !m.starts_with("guest_human_"))
+                            .cloned(),
                     )
             } else {
                 Notification::NONE
@@ -1184,6 +1473,14 @@ impl Statement for DeleteMessageStatement {
                 self.message_id,
             ],
         )?;
+        if !matches!(&existing.author, RoomAuthor::Human) {
+            c.execute(
+                "UPDATE agent_catalog_sessions SET unread_count=MAX(unread_count-1,0)
+                 WHERE owner=?1 AND session=?2
+                   AND ?3 > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)",
+                params![owner, self.session, integer(existing.sequence)?],
+            )?;
+        }
         c.execute(
             "DELETE FROM agent_room_pins WHERE owner=? AND session=? AND message=?",
             params![owner, self.session, self.message_id],
@@ -1206,6 +1503,177 @@ impl Statement for DeleteMessageStatement {
     }
 
     fn committed(value: RoomMessage) -> RoomMessage {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+/// Outcome of conservatively stopping one Room message's local member tasks.
+pub struct StoppedRoomMessage {
+    pub message: RoomMessage,
+    pub retracted: Vec<String>,
+    pub stopped: Vec<String>,
+    pub skipped_shared: Vec<String>,
+}
+
+pub struct StopMessageStatement {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+    member_session_id: Option<String>,
+    control_seed: Vec<u8>,
+    at: UnixMillis,
+}
+
+impl Statement for StopMessageStatement {
+    type Value = StoppedRoomMessage;
+    type Output = StoppedRoomMessage;
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<StoppedRoomMessage>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        core::require_chat(c, &owner, &self.session)?;
+        let Some(mut existing) = get_raw(c, &owner, &self.session, &self.message_id)? else {
+            return Err(invalid("Room message was not found"));
+        };
+        let mut changed = false;
+        let mut notification = Notification::NONE;
+        let mut retracted: Vec<String> = Vec::new();
+        let mut stopped: Vec<String> = Vec::new();
+        let mut skipped_shared: Vec<String> = Vec::new();
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for delivery in &existing.deliveries {
+            let RoomDelivery::Accepted {
+                session_id,
+                message_id: delivered_message_id,
+            } = delivery
+            else {
+                continue;
+            };
+            if session_id.starts_with("guest_agent_") {
+                continue;
+            }
+            if let Some(member) = &self.member_session_id
+                && member != session_id
+            {
+                continue;
+            }
+            match resolve_local_delivery(
+                c,
+                &owner,
+                &self.session,
+                &existing,
+                session_id,
+                delivered_message_id,
+            )? {
+                LocalDeliveryResolution::Pending { request } => {
+                    let command_id = crate::queue::derived_fact_id(
+                        b"room-stop-retract",
+                        &[
+                            &self.control_seed,
+                            session_id.as_bytes(),
+                            delivered_message_id.as_bytes(),
+                        ],
+                    );
+                    if crate::queue::retract_pending_request(
+                        c,
+                        session_id,
+                        crate::queue::RequestId(request),
+                        command_id,
+                        self.at,
+                    )? {
+                        changed = true;
+                        affected.insert(session_id.clone());
+                        retracted.push(session_id.clone());
+                    }
+                }
+                LocalDeliveryResolution::Delivered {
+                    run: Some(run),
+                    shared,
+                    live: true,
+                    stopped: false,
+                    ..
+                } => {
+                    // A shared delivery was steered into an already-running Run
+                    // (e.g. a direct chat); stopping that Run is out of scope.
+                    if shared {
+                        skipped_shared.push(session_id.clone());
+                        continue;
+                    }
+                    let stop_id = crate::queue::derived_fact_id(
+                        b"room-stop-run",
+                        &[
+                            &self.control_seed,
+                            session_id.as_bytes(),
+                            delivered_message_id.as_bytes(),
+                        ],
+                    );
+                    // Session-requested stop keeps the Room recorded as requester
+                    // without tripping user-stop session holding; retract_pending
+                    // keeps unrelated queued messages in the target session untouched.
+                    let outcome = crate::store::StopRun {
+                        run,
+                        change: crate::Change {
+                            id: stop_id,
+                            at: self.at,
+                            fact: Fact::StopRequested {
+                                diagnostic: crate::queue::SESSION_STOP.into(),
+                                requester: StopRequester::Session {
+                                    session_id: self.session.clone(),
+                                },
+                            },
+                        },
+                        retract_pending: false,
+                    }
+                    .execute(c)?;
+                    notification = notification.combine(outcome.notification);
+                    if matches!(outcome.value, crate::store::StopOutcome::Requested { .. }) {
+                        changed = true;
+                        affected.insert(session_id.clone());
+                        stopped.push(session_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        enrich_messages(
+            c,
+            &owner,
+            &self.session,
+            std::slice::from_mut(&mut existing),
+        )?;
+        if changed {
+            c.execute(
+                "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
+                params![&owner, &self.session],
+            )?;
+            let mut notice = Notification::METADATA.with_sessions(
+                affected
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(self.session.clone())),
+            );
+            if !retracted.is_empty() {
+                notice = notice.with_topic(CommitTopic::Queue);
+            }
+            notification = notification.combine(notice);
+        }
+        Ok(Prepared {
+            value: StoppedRoomMessage {
+                message: existing,
+                retracted,
+                stopped,
+                skipped_shared,
+            },
+            changed,
+            notification,
+        })
+    }
+
+    fn committed(value: StoppedRoomMessage) -> StoppedRoomMessage {
         value
     }
 
@@ -1275,6 +1743,21 @@ struct Get {
     message_id: String,
 }
 
+struct HasMessage {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+}
+
+impl Query for HasMessage {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(message_sequence(c, &owner, &self.session, &self.message_id)?.is_some())
+    }
+}
+
 struct Capture(RunOwner, String);
 
 impl Query for Capture {
@@ -1298,10 +1781,69 @@ impl Query for WatchMembers {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
         Ok(c.prepare_cached(
-            "SELECT member_session FROM agent_room_members WHERE owner=? AND session=?",
+            "SELECT member_session FROM agent_room_members
+             WHERE owner=? AND session=?
+               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)",
         )?
         .query_map(params![owner, self.1], |row| row.get(0))?
         .collect::<Result<_, _>>()?)
+    }
+}
+
+/// Shared-room SQL shared by the roster projection, the watcher subscription set, and the
+/// watermark fingerprint so all three agree on which peer rooms a member links.
+pub const LOAD_ROOM_SHARED_ROOMS_SQL: &str = "SELECT m.member_session, r.session, COALESCE(NULLIF(TRIM(json_extract(rs.configuration, '$.title')), ''), r.session)
+     FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (
+         SELECT member_session FROM agent_room_members
+         WHERE owner=?1 AND session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+       )
+       AND m.session<>?2
+       AND COALESCE(rs.archived, 0)=0
+       AND COALESCE(json_extract(rs.configuration, '$.incognito'), 0)=0
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.member_session ASC, rs.created_at ASC, r.session ASC";
+
+pub const WATCH_SHARED_ROOMS_SQL: &str = "SELECT DISTINCT m.session FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (
+         SELECT member_session FROM agent_room_members
+         WHERE owner=?1 AND session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+       )
+       AND m.session<>?2
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.session ASC";
+
+pub const WATCH_REVISION_SHARED_ROOMS_SQL: &str = "SELECT m.member_session, r.session, COALESCE(NULLIF(TRIM(json_extract(rs.configuration, '$.title')), ''), r.session)
+     FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (SELECT member_session FROM agent_room_members WHERE owner=?1 AND session=?2)
+       AND m.session<>?2
+       AND COALESCE(rs.archived, 0)=0
+       AND COALESCE(json_extract(rs.configuration, '$.incognito'), 0)=0
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.member_session ASC, m.session ASC";
+
+struct WatchSharedRooms(RunOwner, String);
+impl Query for WatchSharedRooms {
+    type Output = Vec<String>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        // Intentionally keeps archived/incognito peer rooms so unarchiving or toggling
+        // incognito off wakes watchers of the current Room.
+        Ok(c.prepare_cached(WATCH_SHARED_ROOMS_SQL)?
+            .query_map(params![owner, self.1], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -1340,7 +1882,10 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
     let mut stmt = c.prepare_cached(
         "SELECT m.member_session,
                 COALESCE(NULLIF(TRIM(m.display_name), ''), json_extract(s.configuration, '$.title'), s.id),
+                s.id IS NOT NULL,
                 COALESCE(s.archived, 0),
+                COALESCE(json_extract(s.configuration, '$.backend'), ''),
+                COALESCE(json_extract(s.configuration, '$.appliedRole.backendLabel'), ''),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1 AND w.blocked=1),
                 (SELECT COUNT(*) FROM agent_interaction_pending p
@@ -1350,11 +1895,13 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
                     WHERE p.session=m.member_session AND spec.owner=?1 AND r.live=1),
                 COALESCE((SELECT r.admission_sequence FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), 0),
                 COALESCE((SELECT r.stopped FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), 0),
-                COALESCE((SELECT r.terminal FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), '')
+                COALESCE((SELECT r.terminal FROM agent_catalog_runs r WHERE r.owner=?1 AND r.session=m.member_session ORDER BY r.admission_sequence DESC LIMIT 1), ''),
+                COALESCE((SELECT h.revision FROM agent_queue_heads h WHERE h.session=m.member_session), 0)
          FROM agent_room_members m
          LEFT JOIN session_control s ON s.id=m.member_session
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          WHERE m.owner=?1 AND m.session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=m.member_session AND d.remove_session=1)
          ORDER BY m.member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |r| {
@@ -1363,26 +1910,55 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
             r.get::<_, Option<String>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
-            r.get::<_, String>(8)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, i64>(12)?,
         ))
     })?;
     for row in rows {
-        let (id, title, archived, live, blocked, pending, seq, stopped, terminal) = row?;
+        let (
+            id,
+            title,
+            exists,
+            archived,
+            backend,
+            applied_label,
+            live,
+            blocked,
+            pending,
+            seq,
+            stopped,
+            terminal,
+            queue_revision,
+        ) = row?;
         mix_bytes(&mut hash, id.as_bytes());
         if let Some(t) = title {
             mix_bytes(&mut hash, t.as_bytes());
         }
+        mix_u64(&mut hash, exists as u64);
         mix_u64(&mut hash, archived as u64);
+        mix_bytes(&mut hash, backend.as_bytes());
+        mix_bytes(&mut hash, applied_label.as_bytes());
         mix_u64(&mut hash, live as u64);
         mix_u64(&mut hash, blocked as u64);
         mix_u64(&mut hash, pending as u64);
         mix_u64(&mut hash, seq as u64);
         mix_u64(&mut hash, stopped as u64);
         mix_bytes(&mut hash, terminal.as_bytes());
+        mix_u64(&mut hash, queue_revision as u64);
+    }
+    let mut other_rooms = c.prepare_cached(WATCH_REVISION_SHARED_ROOMS_SQL)?;
+    let mut rows = other_rooms.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        mix_bytes(&mut hash, row.get::<_, String>(0)?.as_bytes());
+        mix_bytes(&mut hash, row.get::<_, String>(1)?.as_bytes());
+        mix_bytes(&mut hash, row.get::<_, String>(2)?.as_bytes());
     }
     let mut statement = c.prepare_cached(
         "SELECT member_root, member_session, COALESCE(NULLIF(TRIM(display_name), ''), member_title, '')
@@ -1550,26 +2126,67 @@ impl Query for StateQuery {
 
     fn execute(self, c: &Connection) -> Result<RoomState, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
-        core::require_chat(c, &owner, &self.session)?;
-        let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
-            "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
+        let layout = core::layout(c, &owner, &self.session)?;
+        if !layout
+            .spaces
+            .iter()
+            .any(|space| space.package.as_str() == maka_room_runtime::CHAT_PACKAGE)
+        {
+            return Err(invalid("Chat is not mounted in this Room"));
+        }
+        let (topic, owner_display_name, owner_avatar_id, muted): (
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = c.query_row(
+            "SELECT topic, owner_display_name, owner_avatar_id, muted FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        let default_responder = active_default_responder_tx(c, &owner, &self.session)?;
         let owner_display_name =
             owner_display_name.and_then(|value| invite::non_empty_name(&value));
         let owner_avatar_id = owner_avatar_id.filter(|id| is_valid_room_avatar_id(id));
-        let members = load_members(c, &owner, &self.session)?;
+        let (mut members, configs) = load_members(c, &owner, &self.session)?;
+        let shared = load_room_shared_rooms(c, &owner, &self.session)?;
+        for member in &mut members {
+            if member.root_id.is_some() {
+                continue;
+            }
+            member.shared_rooms = shared.get(&member.session_id).cloned().unwrap_or_default();
+            if let Some(config) = configs.get(&member.session_id) {
+                member.backend_label =
+                    resolve_member_backend_label(c, &self.owner, &member.session_id, config)?;
+            }
+        }
         let mut pinned = load_pinned_messages(c, &owner, &self.session, None)?;
         enrich_messages(c, &owner, &self.session, &mut pinned)?;
         Ok(RoomState {
             session_id: self.session,
             topic,
+            default_responder,
             owner_display_name,
             owner_avatar_id,
+            muted,
             members,
             pinned,
+            layout: Some(layout),
         })
+    }
+}
+
+struct DefaultResponderQuery {
+    owner: RunOwner,
+    session: String,
+}
+
+impl Query for DefaultResponderQuery {
+    type Output = Option<String>;
+
+    fn execute(self, c: &Connection) -> Result<Option<String>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        active_default_responder_tx(c, &owner, &self.session)
     }
 }
 
@@ -1612,7 +2229,7 @@ impl Query for ContextSnapshotQuery {
         for msg in recent.iter().chain(pinned.iter()) {
             collect_message_sessions(msg, &mut member_ids);
         }
-        let roster = load_members(c, &owner, &self.session)?;
+        let (roster, _) = load_members(c, &owner, &self.session)?;
         let mut known_ids: HashSet<String> = roster.iter().map(|m| m.session_id.clone()).collect();
         let mut members = roster;
         let extra: Vec<String> = member_ids
@@ -1620,7 +2237,7 @@ impl Query for ContextSnapshotQuery {
             .filter(|id| known_ids.insert(id.clone()))
             .collect();
         if !extra.is_empty() {
-            members.extend(resolve_participants(c, &owner, &extra, &HashMap::new())?);
+            members.extend(resolve_participants(c, &owner, &extra, &HashMap::new())?.0);
         }
         Ok(RoomContextSnapshot {
             topic,
@@ -1802,7 +2419,7 @@ impl Query for Page {
             .into_iter()
             .filter(|id| !id.starts_with("guest_human_") && !id.starts_with("guest_agent_"))
             .collect();
-        let mut participants = resolve_participants(c, &owner, &ids, &roster_meta)?;
+        let mut participants = resolve_participants(c, &owner, &ids, &roster_meta)?.0;
         participants.extend(load_remote_members(c, &owner, &self.session)?);
         participants.extend(load_page_guests(
             c,
@@ -1829,7 +2446,7 @@ impl Query for Page {
     }
 }
 
-fn collect_message_sessions(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
+pub(crate) fn collect_message_sessions(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
     if let RoomAuthor::Session { execution } = &msg.author {
         ids.insert(execution.session_id.clone());
     }
@@ -1959,6 +2576,8 @@ fn load_remote_members(
             session_id: id,
             role_name: None,
             role_slug: None,
+            backend_label: None,
+            shared_rooms: Vec::new(),
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,
@@ -2081,11 +2700,18 @@ fn load_page_guests(
     Ok(members)
 }
 
-fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMember>, StoreError> {
+fn load_members(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(Vec<RoomMember>, HashMap<String, String>), StoreError> {
     let mut ordered_ids = Vec::new();
     let mut roster_meta = HashMap::new();
     let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
+        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members
+         WHERE owner=? AND session=?
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+         ORDER BY added_at ASC, member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |row| {
         Ok((
@@ -2107,7 +2733,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             },
         );
     }
-    let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
+    let (mut members, configs) = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
     members.extend(load_remote_members(c, owner, session)?);
     let mut guests = c.prepare_cached(
         "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at,human_avatar_id,agent_avatar_id
@@ -2134,7 +2760,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             );
         }
     }
-    Ok(members)
+    Ok((members, configs))
 }
 
 fn resolve_participants(
@@ -2142,11 +2768,12 @@ fn resolve_participants(
     owner: &str,
     ids: &[String],
     roster_meta: &HashMap<String, RosterMeta>,
-) -> Result<Vec<RoomMember>, StoreError> {
+) -> Result<(Vec<RoomMember>, HashMap<String, String>), StoreError> {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let mut result = Vec::with_capacity(ids.len());
+    let mut configs = HashMap::new();
     let mut stmt = c.prepare_cached(
         "SELECT
             COALESCE(json_extract(s.configuration, '$.title'), s.id) AS title,
@@ -2154,6 +2781,7 @@ fn resolve_participants(
             json_extract(s.configuration, '$.appliedRole.slug') AS role_slug,
             COALESCE(json_extract(b.workspace_json, '$.path'), '') AS workspace_path,
             s.archived,
+            s.configuration,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1) AS working,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1 AND w.blocked=1) AS blocked,
             (SELECT COUNT(*) FROM agent_interaction_pending p
@@ -2176,9 +2804,10 @@ fn resolve_participants(
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, bool>(4)?,
-                    r.get::<_, bool>(5)?,
+                    r.get::<_, String>(5)?,
                     r.get::<_, bool>(6)?,
-                    r.get::<_, i64>(7)?,
+                    r.get::<_, bool>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })
             .optional()?;
@@ -2188,6 +2817,7 @@ fn resolve_participants(
             role_slug,
             workspace_path,
             archived,
+            configuration,
             working,
             blocked,
             pending,
@@ -2204,6 +2834,7 @@ fn resolve_participants(
             let display_title = meta
                 .and_then(|entry| entry.display_name.clone())
                 .unwrap_or(title);
+            configs.insert(id.clone(), configuration);
             result.push(RoomMember {
                 root_id: None,
                 root_name: None,
@@ -2212,6 +2843,8 @@ fn resolve_participants(
                 owner_name: None,
                 role_name,
                 role_slug,
+                backend_label: None,
+                shared_rooms: Vec::new(),
                 workspace_path,
                 activity,
                 pending_interactions,
@@ -2231,6 +2864,8 @@ fn resolve_participants(
                 owner_name: None,
                 role_name: None,
                 role_slug: None,
+                backend_label: None,
+                shared_rooms: Vec::new(),
                 workspace_path: String::new(),
                 activity: RoomParticipantActivity::Idle,
                 pending_interactions: 0,
@@ -2241,7 +2876,95 @@ fn resolve_participants(
             });
         }
     }
-    Ok(result)
+    Ok((result, configs))
+}
+
+fn load_room_shared_rooms(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<HashMap<String, Vec<RoomSharedRoom>>, StoreError> {
+    // `+m.owner=?1` disqualifies the covering (owner,session,member_session) primary key,
+    // forcing SQLite to seek the agent_room_members_member index without ANALYZE statistics.
+    let mut stmt = c.prepare_cached(LOAD_ROOM_SHARED_ROOMS_SQL)?;
+    let mut map: HashMap<String, Vec<RoomSharedRoom>> = HashMap::new();
+    let rows = stmt.query_map(params![owner, room], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            RoomSharedRoom {
+                session_id: row.get(1)?,
+                title: row.get(2)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (member, shared) = row?;
+        map.entry(member).or_default().push(shared);
+    }
+    Ok(map)
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_executor_selection(selection: &Selection) -> Option<String> {
+    let runtime_label = non_empty(selection.settings.runtime.as_deref()).map(|rt| {
+        rt.parse::<NativeRuntime>()
+            .map(|n| n.name().to_owned())
+            .unwrap_or_else(|_| rt.to_owned())
+    });
+    if let Some(model) = non_empty(selection.settings.model.as_deref()) {
+        return Some(match runtime_label {
+            Some(label) => format!("{label} · {model}"),
+            None => model,
+        });
+    }
+    if let Some(label) = runtime_label {
+        return Some(label);
+    }
+    non_empty(Some(selection.executor.as_str()))
+}
+
+fn format_backend_preference(pref: &BackendPreference) -> Option<String> {
+    match pref {
+        BackendPreference::Model { model_id, .. } => non_empty(Some(model_id.as_str())),
+        BackendPreference::Executor { selection } => format_executor_selection(selection),
+    }
+}
+
+fn format_backend_spec(spec: &BackendSpec) -> Option<String> {
+    match spec {
+        BackendSpec::Model { binding, .. } => non_empty(Some(binding.model.as_str())),
+        BackendSpec::Executor { selection, .. } => format_executor_selection(selection),
+        BackendSpec::Historical {} => None,
+    }
+}
+
+fn resolve_member_backend_label(
+    c: &Connection,
+    owner: &RunOwner,
+    session_id: &str,
+    config_json: &str,
+) -> Result<Option<String>, StoreError> {
+    let value = serde_json::from_str::<serde_json::Value>(config_json).ok();
+    if let Some(backend_val) = value
+        .as_ref()
+        .and_then(|v| v.get("backend"))
+        .filter(|v| !v.is_null())
+        && let Ok(pref) = serde_json::from_value::<BackendPreference>(backend_val.clone())
+    {
+        return Ok(format_backend_preference(&pref));
+    }
+    if let Some((_, spec)) = crate::store::latest_message_backend(c, owner, session_id)?
+        && let Some(label) = format_backend_spec(&spec)
+    {
+        return Ok(Some(label));
+    }
+    Ok(value.and_then(|v| non_empty(v["appliedRole"]["backendLabel"].as_str())))
 }
 
 fn short_session_label(id: &str) -> String {
@@ -2346,6 +3069,166 @@ fn resolve_guest_authors(
     Ok(())
 }
 
+/// Resolution of one local Room delivery against the queue and its Run chain.
+/// Shared by the read projection and the stop write path so stoppability can
+/// never diverge between what clients see and what StopMessage acts on.
+enum LocalDeliveryResolution {
+    Replied {
+        reply_message_id: String,
+    },
+    Missing,
+    Pending {
+        request: String,
+    },
+    Cancelled,
+    Delivered {
+        run: Option<RunId>,
+        shared: bool,
+        live: bool,
+        blocked: bool,
+        stopped: bool,
+        terminal: Option<Terminal>,
+        pending_count: u32,
+    },
+}
+
+fn resolve_local_delivery(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+    message: &RoomMessage,
+    target_session: &str,
+    delivered_message_id: &str,
+) -> Result<LocalDeliveryResolution, StoreError> {
+    let seq = integer(message.sequence)?;
+    if let Some(reply_message_id) = c
+        .prepare_cached(
+            "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
+             WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
+               AND reply_to=?4
+               AND json_extract(body_json, '$.author.execution.sessionId')=?5
+             ORDER BY sequence ASC
+             LIMIT 1",
+        )?
+        .query_row(params![owner, room, seq, message.id, target_session], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        return Ok(LocalDeliveryResolution::Replied { reply_message_id });
+    }
+    // The handoff CTE walks checkpoint_handoff successors from the delivered
+    // Run so a stopped Room message also covers the Run that took over its
+    // checkpoint; CROSS JOIN keeps SQLite driving from handoff into
+    // agent_queue_items_accepted_run(session, accepted_run) instead of scanning
+    // every historical accepted request for the session.
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+        Option<bool>,
+        Option<String>,
+        i64,
+        bool,
+    )> = c
+        .prepare_cached(
+            "WITH RECURSIVE handoff(run, depth) AS (
+                 SELECT COALESCE(q.accepted_run, q.target_run), 0
+                 FROM agent_queue_items q
+                 WHERE q.session=?1 AND q.message=?2
+                 UNION ALL
+                 SELECT x.run, h.depth + 1
+                 FROM handoff h
+                 JOIN agent_continuation_successors x ON x.source_run = h.run
+                 JOIN agent_run_specs s ON s.run = x.run
+                 JOIN contents b ON b.id = s.spec_content_id
+                 WHERE h.run IS NOT NULL
+                   AND json_extract(maka_content_text(b.payload, b.encoding), '$.trigger.kind') = 'checkpoint_handoff'
+             )
+             SELECT q.state, q.request,
+                    (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1),
+                    r.live, r.blocked, r.stopped, r.terminal,
+                    CASE WHEN q.state = 'delivered' AND COALESCE(r.live, 0) <> 0 THEN
+                        (SELECT COUNT(*) FROM agent_interaction_pending p
+                         JOIN agent_interaction_requests req ON req.request = p.request
+                         WHERE p.session = q.session
+                           AND req.run = (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1))
+                    ELSE 0 END,
+                    CASE WHEN q.state = 'delivered' AND COALESCE(r.live, 0) <> 0 THEN
+                        COALESCE(q.shared, 0) <> 0 OR EXISTS (
+                            SELECT 1 FROM handoff h
+                            CROSS JOIN agent_queue_items o
+                              ON o.session = q.session
+                             AND o.accepted_run = h.run
+                            WHERE h.run IS NOT NULL
+                              AND o.accepted_run IS NOT NULL
+                              AND o.message <> q.message
+                        )
+                    ELSE 0 END
+             FROM agent_queue_items q
+             LEFT JOIN agent_catalog_runs r
+               ON r.run = (SELECT run FROM handoff ORDER BY depth DESC LIMIT 1)
+             WHERE q.session=?1 AND q.message=?2",
+        )?
+        .query_row(params![target_session, delivered_message_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        state,
+        request,
+        resolved_run,
+        live,
+        blocked,
+        stopped,
+        terminal_json,
+        pending_count,
+        shared,
+    )) = row
+    else {
+        return Ok(LocalDeliveryResolution::Missing);
+    };
+    match state.as_str() {
+        "pending" => Ok(LocalDeliveryResolution::Pending { request }),
+        "cancelled" => Ok(LocalDeliveryResolution::Cancelled),
+        _ => {
+            let run = match resolved_run {
+                Some(raw) => Some(
+                    RunId::try_from(
+                        uuid::Uuid::parse_str(&raw)
+                            .map_err(|_| invalid("invalid delivered Run"))?,
+                    )
+                    .map_err(invalid)?,
+                ),
+                None => None,
+            };
+            Ok(LocalDeliveryResolution::Delivered {
+                run,
+                shared,
+                live: live.unwrap_or(false),
+                blocked: blocked.unwrap_or(false),
+                stopped: stopped.unwrap_or(false),
+                terminal: terminal_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Terminal>(s).ok()),
+                pending_count: u32::try_from(pending_count.max(0)).unwrap_or(u32::MAX),
+            })
+        }
+    }
+}
+
 fn enrich_messages(
     c: &Connection,
     owner: &str,
@@ -2370,26 +3253,8 @@ fn enrich_messages(
         "SELECT actor, emoji FROM agent_room_reactions WHERE owner=? AND session=? AND message=? ORDER BY at ASC, actor ASC",
     )?;
     // Claim only explicit reply_to responses so a reply to message m2 never cross-attributes to m1.
-    let mut reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
-         WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
-           AND reply_to=?4
-           AND json_extract(body_json, '$.author.execution.sessionId')=?5
-         ORDER BY sequence ASC
-         LIMIT 1",
-    )?;
-    let mut queue_stmt = c.prepare_cached(
-        "SELECT q.state, r.live, r.blocked, r.stopped, r.terminal,
-                (SELECT COUNT(*) FROM agent_interaction_pending p
-                 JOIN agent_interaction_requests req ON req.request=p.request
-                 WHERE p.session=q.session AND req.run=r.run) AS pending_count
-         FROM agent_queue_items q
-         LEFT JOIN agent_catalog_runs r ON r.run=COALESCE(q.accepted_run, q.target_run)
-         WHERE q.session=?1 AND q.message=?2",
-    )?;
-
     let mut remote_reply_stmt = c.prepare_cached(
-        "SELECT message FROM agent_room_messages
+        "SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
            AND reply_to=?4
            AND json_extract(body_json, '$.author.kind')='remote'
@@ -2507,11 +3372,14 @@ fn enrich_messages(
                                 _ if has_receipt => states.push(RoomDeliveryState::Working {
                                     session_id: qualified,
                                     message_id: delivery_id,
+                                    stoppable: false,
+                                    stopping: false,
                                 }),
                                 _ if next_attempt.is_some() => {
                                     states.push(RoomDeliveryState::Queued {
                                         session_id: qualified,
                                         message_id: delivery_id,
+                                        stoppable: false,
                                     })
                                 }
                                 _ => {}
@@ -2540,7 +3408,7 @@ fn enrich_messages(
                         )> = c
                             .prepare_cached(
                                 "SELECT acknowledged,status='cancelled',terminal,
-                                    (SELECT message FROM agent_room_messages WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
+                                    (SELECT message FROM agent_room_messages INDEXED BY agent_room_messages_reply_to WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
                                         AND body_json->>'$.author.kind'='guest_agent' AND body_json->>'$.author.membershipId'=?4 ORDER BY sequence LIMIT 1)
                                  FROM agent_room_membership_outbox WHERE membership_id=?4 AND op_id=?5",
                             )?
@@ -2584,123 +3452,118 @@ fn enrich_messages(
                                 None if ack => RoomDeliveryState::Working {
                                     session_id,
                                     message_id,
+                                    stoppable: false,
+                                    stopping: false,
                                 },
                                 None => RoomDeliveryState::Queued {
                                     session_id,
                                     message_id,
+                                    stoppable: false,
                                 },
                             }
                         });
                         continue;
                     }
-                    if let Some(reply_id) = reply_stmt
-                        .query_row(params![owner, session, seq, msg.id, target_session], |r| {
-                            r.get::<_, String>(0)
-                        })
-                        .optional()?
-                    {
-                        states.push(RoomDeliveryState::Replied {
-                            session_id: target_session.clone(),
-                            message_id: delivered_message_id.clone(),
-                            reply_message_id: reply_id,
-                        });
-                        continue;
-                    }
-                    let qrow = queue_stmt
-                        .query_row(params![target_session, delivered_message_id], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<bool>>(1)?,
-                                r.get::<_, Option<bool>>(2)?,
-                                r.get::<_, Option<bool>>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                                r.get::<_, Option<i64>>(5)?,
-                            ))
-                        })
-                        .optional()?;
-                    let state = match qrow {
-                        Some((qstate, live, blocked, stopped, terminal_json, pending_count)) => {
-                            match qstate.as_str() {
-                                "pending" => RoomDeliveryState::Queued {
-                                    session_id: target_session.clone(),
-                                    message_id: delivered_message_id.clone(),
-                                },
-                                "cancelled" => RoomDeliveryState::Stopped {
-                                    session_id: target_session.clone(),
-                                    message_id: delivered_message_id.clone(),
-                                },
-                                _ => {
-                                    let is_live = live.unwrap_or(false);
-                                    let is_blocked = blocked.unwrap_or(false);
-                                    let is_stopped = stopped.unwrap_or(false);
-                                    let pending = u32::try_from(pending_count.unwrap_or(0).max(0))
-                                        .unwrap_or(u32::MAX);
-                                    let terminal = terminal_json
-                                        .as_deref()
-                                        .and_then(|s| serde_json::from_str::<Terminal>(s).ok());
-                                    if is_live && (is_blocked || pending > 0) {
-                                        RoomDeliveryState::Waiting {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                            pending_count: pending.max(1),
-                                        }
-                                    } else if is_live {
-                                        RoomDeliveryState::Working {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    } else if matches!(terminal, Some(Terminal::Failed)) {
-                                        RoomDeliveryState::Failed {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                            reason: None,
-                                        }
-                                    } else if is_stopped
-                                        || matches!(terminal, Some(Terminal::Cancelled))
-                                    {
-                                        RoomDeliveryState::Stopped {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    } else if terminal.is_some() {
-                                        if let Some(reacted_emoji) =
-                                            msg.reactions.iter().find_map(|r| {
-                                                r.actors
-                                                    .iter()
-                                                    .any(|a| {
-                                                        matches!(
-                                                            a,
-                                                            RoomActor::Session { session_id }
-                                                                if session_id == target_session
-                                                        )
-                                                    })
-                                                    .then(|| r.emoji.clone())
-                                            })
-                                        {
-                                            RoomDeliveryState::Reacted {
-                                                session_id: target_session.clone(),
-                                                message_id: delivered_message_id.clone(),
-                                                emoji: reacted_emoji,
-                                            }
-                                        } else {
-                                            RoomDeliveryState::Silent {
-                                                session_id: target_session.clone(),
-                                                message_id: delivered_message_id.clone(),
-                                            }
-                                        }
-                                    } else {
-                                        RoomDeliveryState::Queued {
-                                            session_id: target_session.clone(),
-                                            message_id: delivered_message_id.clone(),
-                                        }
-                                    }
-                                }
+                    let state = match resolve_local_delivery(
+                        c,
+                        owner,
+                        session,
+                        msg,
+                        target_session,
+                        delivered_message_id,
+                    )? {
+                        LocalDeliveryResolution::Replied { reply_message_id } => {
+                            RoomDeliveryState::Replied {
+                                session_id: target_session.clone(),
+                                message_id: delivered_message_id.clone(),
+                                reply_message_id,
                             }
                         }
-                        None => RoomDeliveryState::Queued {
+                        LocalDeliveryResolution::Missing => RoomDeliveryState::Queued {
+                            session_id: target_session.clone(),
+                            message_id: delivered_message_id.clone(),
+                            stoppable: false,
+                        },
+                        LocalDeliveryResolution::Pending { .. } => RoomDeliveryState::Queued {
+                            session_id: target_session.clone(),
+                            message_id: delivered_message_id.clone(),
+                            stoppable: true,
+                        },
+                        LocalDeliveryResolution::Cancelled => RoomDeliveryState::Stopped {
                             session_id: target_session.clone(),
                             message_id: delivered_message_id.clone(),
                         },
+                        LocalDeliveryResolution::Delivered {
+                            shared,
+                            live,
+                            blocked,
+                            stopped,
+                            terminal,
+                            pending_count,
+                            ..
+                        } => {
+                            if live {
+                                let stoppable = !shared && !stopped;
+                                let stopping = !shared && stopped;
+                                if blocked || pending_count > 0 {
+                                    RoomDeliveryState::Waiting {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        pending_count: pending_count.max(1),
+                                        stoppable,
+                                        stopping,
+                                    }
+                                } else {
+                                    RoomDeliveryState::Working {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        stoppable,
+                                        stopping,
+                                    }
+                                }
+                            } else if matches!(terminal, Some(Terminal::Failed)) {
+                                RoomDeliveryState::Failed {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                    reason: None,
+                                }
+                            } else if stopped || matches!(terminal, Some(Terminal::Cancelled)) {
+                                RoomDeliveryState::Stopped {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                }
+                            } else if terminal.is_some() {
+                                if let Some(reacted_emoji) = msg.reactions.iter().find_map(|r| {
+                                    r.actors
+                                        .iter()
+                                        .any(|a| {
+                                            matches!(
+                                                a,
+                                                RoomActor::Session { session_id }
+                                                    if session_id == target_session
+                                            )
+                                        })
+                                        .then(|| r.emoji.clone())
+                                }) {
+                                    RoomDeliveryState::Reacted {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                        emoji: reacted_emoji,
+                                    }
+                                } else {
+                                    RoomDeliveryState::Silent {
+                                        session_id: target_session.clone(),
+                                        message_id: delivered_message_id.clone(),
+                                    }
+                                }
+                            } else {
+                                RoomDeliveryState::Queued {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                    stoppable: false,
+                                }
+                            }
+                        }
                     };
                     states.push(state);
                 }

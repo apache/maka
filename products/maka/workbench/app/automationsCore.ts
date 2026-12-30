@@ -31,6 +31,7 @@ import type {
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { pathBasename } from './pathUtils.ts';
+import { formatRoomPreviewText } from './roomMessage.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -79,6 +80,7 @@ export interface EditorDraft {
   maxFires: string;
   expiresDate: string;
   expiresTime: string;
+  mentions: string[];
 }
 
 export type DraftFieldErrorKey =
@@ -98,6 +100,7 @@ export type DraftFieldErrorKey =
 
 export type DraftValidationError =
   | 'Automation message required'
+  | 'Scheduled message required'
   | 'Choose a target conversation'
   | 'Enter a valid date'
   | 'Enter a valid time'
@@ -433,6 +436,43 @@ export function isClearableFinished(
   return isFinishedStatus(task.status) && !task.pendingFire;
 }
 
+export function hasActiveAutomationSearch(query: string): boolean {
+  return query.trim().length > 0;
+}
+
+export function canBulkClearFinishedAutomations(state: {
+  loading: boolean;
+  pending: boolean;
+  tab: AutomationTab;
+  clearableFinished: number;
+  search: string;
+}): boolean {
+  return (
+    !state.loading &&
+    !state.pending &&
+    state.tab !== 'active' &&
+    state.clearableFinished > 0 &&
+    !hasActiveAutomationSearch(state.search)
+  );
+}
+
+export function shouldResetClearFinishedConfirmation(state: {
+  current: { sessionId: string | null } | null;
+  sessionId: string | null;
+  loading: boolean;
+  tab: AutomationTab;
+  clearableFinished: number;
+  search: string;
+}): boolean {
+  return (
+    state.loading ||
+    state.clearableFinished === 0 ||
+    state.tab === 'active' ||
+    hasActiveAutomationSearch(state.search) ||
+    (state.current !== null && state.current.sessionId !== state.sessionId)
+  );
+}
+
 export function countAutomations(
   tasks: readonly AgentScheduledSummary[],
   sessionId: string | null,
@@ -467,6 +507,7 @@ export function filterAutomations(
     const haystacks = [
       task.title,
       task.sessionTitle ?? '',
+      task.homeRoomTitle ?? '',
       workspaceLabel(task.workspacePath),
       task.schedule.kind === 'cron' ? task.schedule.expression : '',
     ];
@@ -609,7 +650,10 @@ export function createEditorDraft(
   return {
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
-    sessionId: effect?.target.sessionId ?? defaultSessionId,
+    sessionId:
+      effect?.kind === 'room_message'
+        ? effect.roomId
+        : (effect?.target.sessionId ?? defaultSessionId),
     deliveryMode,
     busyBehavior,
     triggerKind,
@@ -631,6 +675,7 @@ export function createEditorDraft(
     maxFires: task?.maxFires != null ? String(task.maxFires) : '',
     expiresDate,
     expiresTime,
+    mentions: effect?.kind === 'room_message' ? [...(effect.mentions ?? [])] : [],
   };
 }
 
@@ -691,9 +736,14 @@ export function applyDraftTimeZoneChange(
 }
 
 export function isDraftDirty(current: EditorDraft, initial: EditorDraft): boolean {
-  return (Object.keys(initial) as (keyof EditorDraft)[]).some(
-    (key) => current[key] !== initial[key],
-  );
+  return (Object.keys(initial) as (keyof EditorDraft)[]).some((key) => {
+    if (key === 'mentions') {
+      const next = current.mentions;
+      const prev = initial.mentions;
+      return next.length !== prev.length || next.some((id) => !prev.includes(id));
+    }
+    return current[key] !== initial[key];
+  });
 }
 
 export function buildDraftSchedule(
@@ -874,28 +924,12 @@ export function buildDraftSchedule(
   }
 }
 
-export function validateAndBuildInput(
+function validateTaskLimits(
   draft: EditorDraft,
-  session: AgentSession | undefined,
   existing: AgentScheduledDetail | null,
   nowMs: number,
-): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+): { errors: DraftErrors; maxFires?: number; expiresAt?: number } {
   const errors: DraftErrors = {};
-  if (!draft.intentBody.trim()) {
-    errors.intentBody = 'Automation message required';
-  }
-  const backend = session?.backend;
-  if (!session || !backend) {
-    errors.sessionId = 'Choose a target conversation';
-  }
-
-  const scheduleResult = buildDraftSchedule(
-    draft,
-    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
-    nowMs,
-  );
-  Object.assign(errors, scheduleResult.errors);
-
   let maxFires: number | undefined;
   const rawMax = draft.maxFires.trim();
   if (rawMax) {
@@ -945,6 +979,32 @@ export function validateAndBuildInput(
       }
     }
   }
+  return { errors, maxFires, expiresAt };
+}
+
+export function validateAndBuildInput(
+  draft: EditorDraft,
+  session: AgentSession | undefined,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Automation message required';
+  }
+  const backend = session?.backend;
+  if (!session || !backend) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
 
   if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !session || !backend) {
     return { input: null, errors };
@@ -984,8 +1044,54 @@ export function validateAndBuildInput(
         intentBody: draft.intentBody,
         effect,
         schedule: scheduleResult.schedule,
-        ...(maxFires !== undefined ? { maxFires } : {}),
-        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
+      },
+    },
+    errors: {},
+  };
+}
+
+export function validateAndBuildRoomInput(
+  draft: EditorDraft,
+  roomId: string,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Scheduled message required';
+  }
+  if (!roomId.trim()) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
+  if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !roomId.trim()) {
+    return { input: null, errors };
+  }
+  const mentions = [...new Set(draft.mentions)];
+  return {
+    input: {
+      timezone: draft.timezone.trim(),
+      misfire: draft.misfire,
+      task: {
+        title: deriveAutomationTitle(draft.title, formatRoomPreviewText(draft.intentBody)),
+        intentBody: draft.intentBody,
+        effect: {
+          kind: 'room_message',
+          roomId,
+          ...(mentions.length > 0 ? { mentions } : {}),
+        },
+        schedule: scheduleResult.schedule,
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
       },
     },
     errors: {},

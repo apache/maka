@@ -36,14 +36,21 @@ import { tr } from '../../locale';
 import { cachedRoomAvatarUrl, loadRoomAvatarUrl } from '../../state/roomAvatar';
 import { createTextCopy } from '../../copyText';
 import { sendTransition } from './sendMotion';
-import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
+import {
+  roomDeliveryNotices,
+  roomReply,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
+  roomText,
+  type RoomReply,
+} from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
 import type { MessageDetailsAction } from './ChatQuotes';
 import { messageActions } from './messageActions';
-import { UserMessageBody } from './UserMessageBody';
+import { UserMessageBody, UserText } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
 const target = {
@@ -85,10 +92,12 @@ export function RoomAvatar(props: {
   sessionId?: string;
   avatarId?: string | null;
   size?: number;
+  scope?: string;
+  generation?: () => number | undefined;
 }) {
   const size = props.size ?? 28;
   const url = signal<string | null>(
-    cachedRoomAvatarUrl(props.rootId, props.sessionId, props.avatarId),
+    cachedRoomAvatarUrl(props.rootId, props.sessionId, props.avatarId, props.scope),
   );
   const loaded = signal(false);
   const failed = signal(false);
@@ -106,19 +115,28 @@ export function RoomAvatar(props: {
     const rootId = props.rootId;
     const sessionId = props.sessionId;
     const avatarId = props.avatarId;
+    const scope = props.scope;
+    const generation = props.generation?.();
     failed.set(false);
     if (!rootId || !sessionId || !avatarId) {
       setUrl(null);
       return;
     }
-    const cached = cachedRoomAvatarUrl(rootId, sessionId, avatarId);
+    const cached = cachedRoomAvatarUrl(rootId, sessionId, avatarId, scope);
     if (cached) {
       setUrl(cached);
       return;
     }
     setUrl(null);
-    void loadRoomAvatarUrl(rootId, sessionId, avatarId).then((resolved) => {
-      if (!alive || props.avatarId !== avatarId) return;
+    if (props.generation && generation === undefined) return;
+    void loadRoomAvatarUrl(rootId, sessionId, avatarId, { scope, generation }).then((resolved) => {
+      if (
+        !alive ||
+        props.avatarId !== avatarId ||
+        props.scope !== scope ||
+        (props.generation && props.generation() !== generation)
+      )
+        return;
       if (resolved) setUrl(resolved);
       else failed.set(true);
     });
@@ -345,7 +363,10 @@ export function RoomTranscriptItem(
     rootId?: string;
     sessionId?: string;
     ownerAvatarId?: string | null;
+    avatarScope?: string;
+    avatarGeneration?: () => number | undefined;
     motionKey?: string;
+    onShareFile?: (path: string) => void;
     onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
@@ -361,6 +382,7 @@ export function RoomTranscriptItem(
 ) {
   const sender = () => {
     if (isOwnRoomMessage(props.message, props.membershipId)) return null;
+    if (props.message.author.kind === 'scheduled') return 'scheduled';
     return roomAuthorMember(props.message, !!props.membershipId) ?? 'human';
   };
   const recipient = (id: string) => {
@@ -371,6 +393,7 @@ export function RoomTranscriptItem(
     const id = sender();
     if (!id) return tr('You');
     const author = props.message.author;
+    if (author.kind === 'scheduled') return tr('Scheduled');
     if (author.kind === 'guest_human') return author.displayName;
     if (author.kind === 'guest_agent') {
       const owner = resolveGuestAgentOwner(
@@ -385,6 +408,20 @@ export function RoomTranscriptItem(
       : recipient(id);
   };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
+  const stoppable = computed(() =>
+    !props.membershipId && props.change && props.message.deletedAt == null
+      ? roomStoppableDeliveries(props.message.deliveryStates)
+      : [],
+  );
+  const stopping = computed(() =>
+    !props.membershipId && props.change && props.message.deletedAt == null
+      ? roomStoppingDeliveries(props.message.deliveryStates)
+      : [],
+  );
+  const targetNames = (list: readonly { sessionId: string }[]) =>
+    [...new Set(list.map((s) => recipient(s.sessionId)))].join(', ');
+  const stopTargets = computed(() => targetNames(stoppable()));
+  const stoppingTargets = computed(() => targetNames(stopping()));
   const noticeLabel = (notice: ReturnType<typeof roomDeliveryNotices>[number]) => {
     const name = recipient(notice.sessionId);
     if (notice.kind === 'rejected')
@@ -392,6 +429,7 @@ export function RoomTranscriptItem(
         name,
         reason: tr(notice.reason),
       });
+    if (notice.kind === 'stopped') return name + ' · ' + tr('Stopped');
     return (
       name + ' · ' + (notice.kind === 'waiting' ? tr('Delivery waiting') : tr('Delivery failed'))
     );
@@ -411,6 +449,17 @@ export function RoomTranscriptItem(
   const menu = computed((): MenuButtonItem[] => [
     { id: 'reply', label: tr('Reply'), icon: 'arrowshape.turn.up.left', disabled: props.disabled },
     { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !props.message.content.text },
+    ...(stoppable().length > 0
+      ? [
+          {
+            id: 'stop',
+            label: tr('Stop task'),
+            icon: 'stop.fill',
+            destructive: true,
+            disabled: props.disabled,
+          },
+        ]
+      : []),
     ...(props.change
       ? [
           {
@@ -440,6 +489,7 @@ export function RoomTranscriptItem(
     if (id === 'reply') props.onReply(props.message);
     else if (id === 'pin')
       props.change?.({ kind: props.pinned ? 'unpin' : 'pin', messageId: props.message.id });
+    else if (id === 'stop') props.change?.({ kind: 'stop_message', messageId: props.message.id });
     else react(id);
   };
   const humanText = computed(() => (!sender() ? roomText(props.message.content.text) : ''));
@@ -484,6 +534,8 @@ export function RoomTranscriptItem(
                 name={name()}
                 rootId={props.rootId}
                 sessionId={props.sessionId}
+                scope={props.avatarScope}
+                generation={props.avatarGeneration}
                 avatarId={
                   sender() === 'human'
                     ? (props.ownerAvatarId ?? props.members.get('human')?.avatarId)
@@ -568,6 +620,7 @@ export function RoomTranscriptItem(
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                          onShareFile={props.onShareFile}
                           onLinkPress={({ url }) => props.onLink(url)}
                         />
                       }
@@ -576,7 +629,13 @@ export function RoomTranscriptItem(
                         text={humanText}
                         expanded={props.expanded}
                         onToggle={props.onToggle}
-                      />
+                      >
+                        <UserText
+                          text={props.message.content.text}
+                          plain={humanText()}
+                          onLink={props.onLink}
+                        />
+                      </UserMessageBody>
                     </If>
                   </If>
                   <HistoryAttachments
@@ -593,6 +652,66 @@ export function RoomTranscriptItem(
             />
           </View>
         </View>
+        <If when={stoppable().length > 0 || stopping().length > 0}>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              justifyContent: sender() ? 'flex-start' : 'flex-end',
+              alignItems: 'center',
+              gap: 4,
+              marginTop: 4,
+              maxWidth: sender() ? '100%' : '84%',
+            }}
+          >
+            <If when={stoppable().length > 0}>
+              <Button
+                disabled={props.disabled}
+                accessibilityLabel={
+                  stopTargets() ? tr('Stop task') + ' · ' + stopTargets() : tr('Stop task')
+                }
+                onPress={() =>
+                  props.change?.({ kind: 'stop_message', messageId: props.message.id })
+                }
+                style={{
+                  minHeight: spacing.rowMinHeight,
+                  maxWidth: '100%',
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: spacing.pillRadius,
+                  backgroundColor: token('destructive-tint'),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <Icon name="stop" size={12} color={token('glass-destructive')} />
+                <Text
+                  style={{ ...type.subheadline, ...oneLine, color: token('glass-destructive') }}
+                >
+                  {stopTargets() ? tr('Stop') + ' · ' + stopTargets() : tr('Stop')}
+                </Text>
+              </Button>
+            </If>
+            <If when={stopping().length > 0}>
+              <View
+                style={{
+                  minHeight: spacing.rowMinHeight,
+                  maxWidth: '100%',
+                  paddingHorizontal: 12,
+                  borderRadius: spacing.pillRadius,
+                  backgroundColor: token('inline-card'),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ ...type.subheadline, ...oneLine, color: token('glass-muted') }}>
+                  {(stoppingTargets() ? stoppingTargets() + ' · ' : '') + tr('Stopping…')}
+                </Text>
+              </View>
+            </If>
+          </View>
+        </If>
         <Each of={notices()} key={(notice) => notice.sessionId}>
           {(notice) => (
             <Text
@@ -600,7 +719,13 @@ export function RoomTranscriptItem(
                 ...type.footnote,
                 maxWidth: sender() ? '100%' : '84%',
                 marginTop: 4,
-                color: token(notice().kind === 'waiting' ? 'warning-ink' : 'glass-destructive'),
+                color: token(
+                  notice().kind === 'waiting'
+                    ? 'warning-ink'
+                    : notice().kind === 'stopped'
+                      ? 'glass-muted'
+                      : 'glass-destructive',
+                ),
               }}
             >
               {noticeLabel(notice())}

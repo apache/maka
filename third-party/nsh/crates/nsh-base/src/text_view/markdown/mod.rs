@@ -67,7 +67,7 @@ const MAX_DEPTH: usize = 32;
 /// A whole-source fallback and parsed blocks have different logical owners.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ProjectionKind {
-    LiteralWholeDocument,
+    Unparsed,
     #[default]
     Parsed,
 }

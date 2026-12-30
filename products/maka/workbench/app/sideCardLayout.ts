@@ -35,7 +35,13 @@ export const innerRadius = (outer: number, gap: number) => Math.max(4, outer - g
 export const PAGE_RADIUS = innerRadius(28, CARD_GAP);
 export const CONTROL_RADIUS = innerRadius(PAGE_RADIUS, CARD_GAP);
 
-export function insetLayout(width: number, sidebarWidth: number, sides: number, preview: boolean) {
+export function insetLayout(
+  width: number,
+  sidebarWidth: number,
+  sides: number,
+  preview: boolean,
+  minSidebar = BROWSER_MIN,
+) {
   const compact = width < MOBILE_BREAKPOINT;
   const page = width - 2 * CARD_GAP;
   const slot = SECOND_MIN + CARD_GAP;
@@ -45,7 +51,7 @@ export function insetLayout(width: number, sidebarWidth: number, sides: number, 
   const dockedSides = Math.min(slots, sides);
   const room = width - CARD_GAP - PAGE_MIN;
   const maxSidebar = Math.min(BROWSER_MAX, room - (dockedSides + Number(previewDocked)) * slot);
-  const navigationWidth = Math.min(sidebarWidth, Math.max(BROWSER_MIN, room));
+  const navigationWidth = Math.max(minSidebar, Math.min(sidebarWidth, room));
   const sideOverlay = sides > 0 && slots === 0;
   return {
     canDock:
@@ -58,6 +64,9 @@ export function insetLayout(width: number, sidebarWidth: number, sides: number, 
     sideLimit: compact ? 0 : Math.max(1, slots),
   };
 }
+
+/** How far an edge gives when the hand pulls it `by` points past its limit: less and less. */
+export const edgeGive = (by: number) => Math.sign(by) * 60 * (1 - 1 / (Math.abs(by) / 110 + 1));
 
 export const SIDE_CARD_EDGE_INSET = 12;
 export const SIDE_CARD_MIN_HEIGHT = 280;
@@ -82,6 +91,84 @@ export const sidePaneRoomWidth = (availableWidth: number, browser: boolean, prev
       (availableWidth - (browser ? BROWSER_MIN : 0) - (preview ? PREVIEW_MIN : 0)) / CENTER_MIN,
     ) - 1,
   );
+
+export function sidePaneVisible(index: number, slots: number, preferred: number): boolean {
+  if (index < 0) return false;
+  if (preferred < slots) return index < slots;
+  return index === preferred || index < slots - 1;
+}
+
+/**
+ * Promotes a hidden side pane to index 0 so it enters a visible slot without
+ * closing or resetting other open side panes. Returns `null` when the pane is
+ * already visible, out of bounds, or no slot is available (for example when a
+ * docked preview pins the only slot to a different conversation).
+ */
+export function promoteSidePane<T>(
+  sides: readonly T[],
+  targetIndex: number,
+  visibleSlots: number,
+  preferred: number,
+): T[] | null {
+  if (visibleSlots <= 0 || targetIndex < 0 || targetIndex >= sides.length) return null;
+  if (sidePaneVisible(targetIndex, visibleSlots, preferred)) return null;
+  const target = sides[targetIndex]!;
+  const next = [target, ...sides.slice(0, targetIndex), ...sides.slice(targetIndex + 1)];
+  const nextPreferred =
+    preferred < 0
+      ? -1
+      : preferred === targetIndex
+        ? 0
+        : preferred < targetIndex
+          ? preferred + 1
+          : preferred;
+  if (!sidePaneVisible(0, visibleSlots, nextPreferred)) return null;
+  return next;
+}
+
+export type ExistingSideRevealPlan<T> =
+  | { readonly kind: 'blocked' }
+  | {
+      readonly kind: 'reveal';
+      readonly promoted: T[] | null;
+      readonly exitPreviewFullscreen: boolean;
+    };
+
+/**
+ * Computes whether an already-open side pane at `targetIndex` can actually be
+ * shown in the target (post-fullscreen) workbench layout without mutating hidden
+ * state or exiting fullscreen preview when another surface would still cover it.
+ */
+export function planExistingSideReveal<T>(
+  sides: readonly T[],
+  targetIndex: number,
+  options: {
+    readonly visibleSlots: number;
+    readonly preferred: number;
+    readonly previewFullscreen: boolean;
+    readonly previewOverlay: boolean;
+  },
+): ExistingSideRevealPlan<T> {
+  if (options.previewOverlay || targetIndex < 0 || targetIndex >= sides.length) {
+    return { kind: 'blocked' };
+  }
+  if (sidePaneVisible(targetIndex, options.visibleSlots, options.preferred)) {
+    return {
+      kind: 'reveal',
+      promoted: null,
+      exitPreviewFullscreen: options.previewFullscreen,
+    };
+  }
+  const promoted = promoteSidePane(sides, targetIndex, options.visibleSlots, options.preferred);
+  if (!promoted) {
+    return { kind: 'blocked' };
+  }
+  return {
+    kind: 'reveal',
+    promoted,
+    exitPreviewFullscreen: options.previewFullscreen,
+  };
+}
 
 export function terminalWorkbenchLayout(width: number, sidebar: number, preview: boolean) {
   const canDock = canDockBrowserWidth(width, preview, WORKBENCH_CELL);
@@ -380,4 +467,14 @@ export function createSideCardDragController(options: SideCardDragControllerOpti
       options.setDragging(false);
     },
   };
+}
+
+type SidebarVisibility = { shown(): boolean; set(open: boolean): void };
+
+export function selectSidebarControl(
+  canDock: boolean,
+  preference: SidebarVisibility,
+  drawer: SidebarVisibility,
+) {
+  return canDock ? preference : drawer;
 }

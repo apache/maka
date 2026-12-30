@@ -214,7 +214,11 @@ export type SessionHistoryCache<TPage> = {
   generation(sessionId: string): number;
   invalidate(sessionId: string): void;
   clear(): void;
-  getInFlight(sessionId: string, view: string): Promise<TPage | null> | null;
+  readTail(
+    sessionId: string,
+    view: string,
+    load: () => Promise<TPage | null>,
+  ): Promise<TPage | null>;
   prefetch(
     sessionId: string,
     view: string,
@@ -308,35 +312,31 @@ export function createSessionHistoryCache<TPage>(
     totalChars = 0;
   };
 
-  const getInFlight = (sessionId: string, view: string): Promise<TPage | null> | null =>
-    inFlight.get(keyOf(sessionId, view)) ?? null;
-
-  const prefetch = (
+  const readTail = (
     sessionId: string,
     view: string,
     load: () => Promise<TPage | null>,
-    sizeOf: (page: TPage) => number,
   ): Promise<TPage | null> => {
-    const cached = get(sessionId, view);
-    if (cached !== null) return Promise.resolve(cached);
     const key = keyOf(sessionId, view);
     const running = inFlight.get(key);
     if (running) return running;
-    const expectedGeneration = generation(sessionId);
-    const task = load()
-      .then((page) => {
-        if (generation(sessionId) !== expectedGeneration) return null;
-        if (page !== null) {
-          set(sessionId, view, page, sizeOf(page));
-        }
-        return page;
-      })
-      .catch(() => null)
-      .finally(() => {
-        if (inFlight.get(key) === task) inFlight.delete(key);
-      });
+    const task = load().finally(() => {
+      if (inFlight.get(key) === task) inFlight.delete(key);
+    });
     inFlight.set(key, task);
     return task;
+  };
+
+  const prefetch: SessionHistoryCache<TPage>['prefetch'] = (sessionId, view, load, sizeOf) => {
+    const cached = get(sessionId, view);
+    if (cached !== null) return Promise.resolve(cached);
+    return readTail(sessionId, view, async () => {
+      const expectedGeneration = generation(sessionId);
+      const page = await load();
+      if (generation(sessionId) !== expectedGeneration) return null;
+      if (page !== null) set(sessionId, view, page, sizeOf(page));
+      return page;
+    });
   };
 
   return {
@@ -350,8 +350,178 @@ export function createSessionHistoryCache<TPage>(
     generation,
     invalidate,
     clear,
-    getInFlight,
+    readTail,
     prefetch,
     size: () => entries.size,
+  };
+}
+
+export type TranscriptState<TError = string> =
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'live' }
+  | { readonly kind: 'closing' }
+  | { readonly kind: 'failed'; readonly message: TError };
+
+export type TranscriptRetryBudget = 'immediate' | 'delayed' | 'manual';
+
+export function transcriptErrorMessage<TError>(state: TranscriptState<TError>): TError | null {
+  return state.kind === 'failed' ? state.message : null;
+}
+
+export function nextTranscriptRetryAfterWatchPage(
+  current: TranscriptRetryBudget,
+  pageKind: string,
+  advancedEvents: boolean,
+  needsHistoryFollow: boolean,
+): TranscriptRetryBudget {
+  if (pageKind === 'events' && advancedEvents && !needsHistoryFollow) return 'immediate';
+  return current;
+}
+
+export type HistoryFollowProgress = {
+  readonly previousThrough: number | null;
+  readonly nextThrough: number | null;
+  readonly metadataChanged: boolean;
+};
+
+export function nextTranscriptRetryAfterHistoryFollow(
+  current: TranscriptRetryBudget,
+  progress: HistoryFollowProgress,
+): TranscriptRetryBudget {
+  const advancedThrough =
+    progress.previousThrough !== null &&
+    progress.nextThrough !== null &&
+    progress.nextThrough > progress.previousThrough;
+  if (advancedThrough || progress.metadataChanged) return 'immediate';
+  return current;
+}
+
+export type TranscriptRecoveryRun = {
+  retryBudget(): TranscriptRetryBudget;
+  noteWatchPage(pageKind: string, advancedEvents: boolean, needsHistoryFollow: boolean): void;
+  noteHistoryFollow(progress: HistoryFollowProgress): void;
+};
+
+export type TranscriptRecovery = {
+  start(): void;
+  retry(): void;
+  dispose(): void;
+  noteHistoryFollow(progress: HistoryFollowProgress): void;
+};
+
+export function createTranscriptRecovery<TError = string>(options: {
+  open: (run: TranscriptRecoveryRun) => Promise<void>;
+  onStatus: (state: TranscriptState<TError>) => void;
+  onDisconnect: () => void;
+  onStart?: () => void;
+  onFailure?: (message: TError) => void;
+  isCancelled: (reason: unknown) => boolean;
+  formatError: (reason: unknown) => TError;
+  endedMessage: () => TError;
+  delayMs?: number;
+  scheduleDelay?: (ms: number, onDone: () => void) => () => void;
+}): TranscriptRecovery {
+  let alive = true;
+  let state: TranscriptState<TError> = { kind: 'loading' };
+  let task: Promise<void> | null = null;
+  let wakeReconnect: (() => void) | null = null;
+  let retryBudget: TranscriptRetryBudget = 'immediate';
+
+  const setStatus = (next: TranscriptState<TError>) => {
+    state = next;
+    options.onStatus(next);
+  };
+
+  const delayMs = options.delayMs ?? 2000;
+  const scheduleDelay =
+    options.scheduleDelay ??
+    ((ms, onDone) => {
+      const timer = setTimeout(onDone, ms);
+      return () => clearTimeout(timer);
+    });
+
+  const noteHistoryFollow = (progress: HistoryFollowProgress) => {
+    retryBudget = nextTranscriptRetryAfterHistoryFollow(retryBudget, progress);
+  };
+
+  const run: TranscriptRecoveryRun = {
+    retryBudget: () => retryBudget,
+    noteWatchPage: (pageKind, advancedEvents, needsHistoryFollow) => {
+      retryBudget = nextTranscriptRetryAfterWatchPage(
+        retryBudget,
+        pageKind,
+        advancedEvents,
+        needsHistoryFollow,
+      );
+    },
+    noteHistoryFollow,
+  };
+
+  const start = () => {
+    if (!alive || task !== null) return;
+    retryBudget = 'immediate';
+    options.onStart?.();
+    const current: Promise<void> = (async () => {
+      for (;;) {
+        if (!alive) return;
+        setStatus({ kind: 'loading' });
+        try {
+          await options.open(run);
+          return;
+        } catch (reason) {
+          if (!alive) return;
+          options.onDisconnect();
+          if (retryBudget === 'immediate' && options.isCancelled(reason)) {
+            retryBudget = 'delayed';
+            continue;
+          }
+          const message = options.formatError(reason);
+          options.onFailure?.(message);
+          setStatus({ kind: 'failed', message });
+          if (retryBudget === 'manual') return;
+          retryBudget = 'manual';
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              wakeReconnect = null;
+              resolve();
+            };
+            const cancel = scheduleDelay(delayMs, finish);
+            wakeReconnect = () => {
+              cancel();
+              finish();
+            };
+          });
+          if (!alive) return;
+        }
+      }
+    })().finally(() => {
+      if (task !== current) return;
+      task = null;
+      if (alive && state.kind !== 'failed') {
+        setStatus({ kind: 'failed', message: options.endedMessage() });
+      }
+    });
+    task = current;
+  };
+
+  const retry = () => {
+    if (!alive || state.kind !== 'failed') return;
+    if (wakeReconnect) wakeReconnect();
+    else if (task === null) start();
+  };
+
+  const dispose = () => {
+    alive = false;
+    wakeReconnect?.();
+  };
+
+  return {
+    start,
+    retry,
+    dispose,
+    noteHistoryFollow,
   };
 }

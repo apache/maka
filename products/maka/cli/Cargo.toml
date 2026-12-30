@@ -58,6 +58,9 @@ maka-terminal-shell.workspace = true
 maka-ui-build.workspace = true
 nsh-terminal.workspace = true
 
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 maka-terminal-shell.workspace = true
 maka-ui-build.workspace = true

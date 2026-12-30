@@ -43,14 +43,21 @@ fn response(
     });
     result
 }
-fn requested(input: CheckpointPublish) -> (Capture, Option<CheckpointWorkspaceConsistency>) {
+fn requested(
+    input: CheckpointPublish,
+) -> Result<(Capture, Option<CheckpointWorkspaceConsistency>), String> {
+    let include_git = input.include_git;
+    if include_git && input.workspace_consistency.is_none() {
+        return Err("agent_checkpoint_git_requires_workspace".into());
+    }
     let mode = input.workspace_consistency;
     let mut capture = capture(input);
     capture.workspace = mode.map(|mode| storage::WorkspaceCapture {
         root: Default::default(),
+        include_git,
         consistency: consistency(mode),
     });
-    (capture, mode)
+    Ok((capture, mode))
 }
 
 impl Owner {
@@ -60,13 +67,13 @@ impl Owner {
         workspace: Option<CheckpointWorkspaceConsistency>,
         quiescence: &maka_agent_state::SessionQuiescenceGuard,
     ) -> Result<ContinuationCapture, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
+        self.baka.load().await.map_err(|error| error.to_string())?;
         let reason = if self.store.checkpoint_execution().is_none() {
             Some(ContinuationRejection::Unmanaged)
         } else if workspace.is_none() {
             Some(ContinuationRejection::WorkspaceOmitted)
-        } else if self.bot.is(session) {
-            Some(ContinuationRejection::Bot)
+        } else if self.baka.is(session) {
+            Some(ContinuationRejection::Baka)
         } else if self.todo.has_items(session).await? {
             Some(ContinuationRejection::Checklist)
         } else if self
@@ -75,7 +82,7 @@ impl Owner {
             .await?
             .plans
             .values()
-            .any(|saved| saved.plan.task.effect.target().session_id == session)
+            .any(|saved| saved.plan.task.effect.session_id() == Some(session))
         {
             Some(ContinuationRejection::Schedule)
         } else if self
@@ -107,7 +114,7 @@ impl Owner {
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
                 let publisher = owner.history_checkpoints();
-                let (mut capture, mode) = requested(input);
+                let (mut capture, mode) = requested(input)?;
                 publisher
                     .validate_request(&capture, &operation)
                     .map_err(failure)?;
@@ -130,11 +137,8 @@ impl Owner {
                         let (guard, session) = owner
                             .checkpoint_admission(&capture.session_id, mode.is_some())
                             .await?;
-                        if let Some(workspace_mode) = mode {
-                            capture.workspace = Some(storage::WorkspaceCapture {
-                                root: session.configuration.workspace.path.into(),
-                                consistency: consistency(workspace_mode),
-                            });
+                        if let Some(workspace) = &mut capture.workspace {
+                            workspace.root = session.configuration.workspace.path.into();
                         }
                         let writer = owner.store.data_writer().map_err(failure)?;
                         let metadata = owner
@@ -189,6 +193,7 @@ impl Owner {
                         admission
                             .as_ref()
                             .and_then(|guard| guard.physical.as_deref()),
+                        scope.cancellation.child_token(),
                     )
                     .await
                     .map(|value| response(value, mode, continuation))
@@ -210,7 +215,7 @@ impl Owner {
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
                 let publisher = owner.history_checkpoints();
-                let (capture, mode) = requested(input.input);
+                let (capture, mode) = requested(input.input)?;
                 publisher
                     .validate_request(&capture, &input.reference)
                     .map_err(failure)?;

@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  botPayloadForEntry,
+  bakaPayloadForEntry,
   clearUnpinned,
   deleteEntry,
   isPinned,
@@ -127,6 +127,20 @@ test('re-copying an already-pinned entry preserves pin state and stable id', () 
   assert.equal(history[0].id, 'p1');
   assert.equal(history[0].pinnedAt, 500);
   assert.equal(history[0].copiedAt, 900);
+});
+
+test('re-copying a pin only refreshes metadata that fits the total UTF-8 budget', () => {
+  const pin = textEntry('p1', 'é', 300, { change: 99, pinnedAt: 500 });
+  const other = textEntry('p2', 'other', 200, { pinnedAt: 400 });
+  const history = [pin, other];
+  const bytes = Buffer.byteLength(serializePinnedEntries(history));
+  const copy = textEntry('new-copy', pin.data, 600, { change: 100, preview: 'larger' });
+
+  assert.deepEqual(remember(history, copy, 20, undefined, bytes), history);
+  assert.deepEqual(remember(history, copy, 20, undefined, bytes + 1), [
+    { ...pin, change: 100, copiedAt: 600 },
+    other,
+  ]);
 });
 
 test('total pinned byte budget allows >50 tiny snippets and rolls back Storage.setItem quota failures cleanly', async () => {
@@ -420,16 +434,16 @@ test('deleteEntry removes single entries cleanly including the final remaining i
   assert.deepEqual(deleteEntry(deleteEntry(initial, 'p1'), 'u1'), []);
 });
 
-test('botPayloadForEntry preserves leading code indentation and decodes binary images/PDFs', () => {
-  assert.equal(botPayloadForEntry(textEntry('blank', '   \n\t  ', 1)), null);
+test('bakaPayloadForEntry preserves leading code indentation and decodes binary images/PDFs', () => {
+  assert.equal(bakaPayloadForEntry(textEntry('blank', '   \n\t  ', 1)), null);
 
   const indentedCode = '    def greet():\n        return "hi"';
-  assert.deepEqual(botPayloadForEntry(textEntry('code', indentedCode, 2)), {
+  assert.deepEqual(bakaPayloadForEntry(textEntry('code', indentedCode, 2)), {
     kind: 'text',
     text: indentedCode,
   });
 
-  const pngPayload = botPayloadForEntry({
+  const pngPayload = bakaPayloadForEntry({
     id: 'img1',
     change: 3,
     copiedAt: 3,
@@ -443,7 +457,7 @@ test('botPayloadForEntry preserves leading code indentation and decodes binary i
   assert.deepEqual(pngPayload?.data, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
 
   assert.equal(
-    botPayloadForEntry({
+    bakaPayloadForEntry({
       id: 'pdf-bad',
       change: 4,
       copiedAt: 4,

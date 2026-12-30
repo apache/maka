@@ -47,6 +47,7 @@ mod replay;
 mod runtime;
 mod steering;
 mod tools;
+pub(crate) const TURN_ENDED: &str = "Turn ended. No further tools can be called.";
 const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
@@ -60,9 +61,11 @@ pub(crate) use candidates::{
     AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
 };
 pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
-pub(crate) use history::{HistoryDelivery, Inputs};
+pub(crate) use history::{ExternalHistoryDelivery, HistoryDelivery, Inputs, PreparedHistory};
 pub(crate) use runtime::uses_relative_command_context;
-pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
+pub(crate) use tools::{
+    HostEffects, HostToolReturn, HostTools, RemoteToolProxy, Tools as HostBoundTools,
+};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
 /// permission to submit another prompt or reconstruct a lost process owner.
@@ -1168,6 +1171,7 @@ impl External {
         request: &Request,
         tools: tools::Tools,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<mcp::Bridge>, Error> {
         let runtime = self.require_runtime(request.settings.runtime.as_deref())?;
         let endpoint = self
@@ -1180,7 +1184,7 @@ impl External {
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        endpoint.bind(tools, directory)
+        endpoint.bind(tools, directory, history_delivery)
     }
 
     #[expect(
@@ -1200,6 +1204,7 @@ impl External {
         images: Vec<Value>,
         files: Vec<Value>,
         proxy: tools::RemoteToolProxy,
+        history_delivery: history::HistoryDelivery,
         output: Arc<dyn OutputSink>,
         steering_notify: Arc<tokio::sync::Notify>,
         steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
@@ -1215,7 +1220,7 @@ impl External {
         tokio::fs::create_dir_all(&mcp_dir)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        let bridge = endpoint.bind_remote(proxy, mcp_dir)?;
+        let bridge = endpoint.bind_remote(proxy, mcp_dir, history_delivery)?;
         let command_basis = runtime::command_basis(config, launch_cwd)?;
         let synthetic_request = Request {
             task_id: maka_agent_facts::durable::ExternalTaskId::new(),
@@ -1714,7 +1719,7 @@ impl Call {
             )
             .await?;
             let command_basis = runtime::command_basis(config, cwd)?;
-            let journal = journal::ProtocolSession::load(
+            let mut journal = journal::ProtocolSession::load(
                 owner.sessions.clone(),
                 &request,
                 binding.clone(),
@@ -1726,7 +1731,14 @@ impl Call {
             let _ = root_resources
                 .pipes
                 .set(journal.observation().resources.clone());
-            let history_delivery = history::HistoryDelivery::for_tools(&host_tools);
+            let history_delivery = if matches!(
+                &runtime,
+                ExternalRuntime::Native(NativeRuntime::Antigravity)
+            ) {
+                history::HistoryDelivery::for_antigravity(&host_tools)
+            } else {
+                history::HistoryDelivery::for_tools(&host_tools)
+            };
             let deferred_history = if matches!(runtime, ExternalRuntime::Acp(_)) {
                 Some(runtime::DeferredHistory {
                     delivery: history_delivery,
@@ -1735,7 +1747,7 @@ impl Call {
                     material_root: material_root.clone(),
                 })
             } else {
-                history_delivery
+                if let history::HistoryApplyOutcome::DeferredResource(delivery) = history_delivery
                     .apply(
                         inputs.as_ref(),
                         request.task_id,
@@ -1743,7 +1755,10 @@ impl Call {
                         &material_root,
                         &mut materials.message,
                     )
-                    .await?;
+                    .await?
+                {
+                    journal.defer_delivery_until_completion(delivery);
+                }
                 None
             };
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {
@@ -1768,7 +1783,12 @@ impl Call {
                 is_acp,
             );
             let bridge = owner
-                .bridge(&request, host_tools, material_root.join("mcp"))
+                .bridge(
+                    &request,
+                    host_tools,
+                    material_root.join("mcp"),
+                    history_delivery,
+                )
                 .await?;
             Ok((
                 runtime,

@@ -54,6 +54,7 @@ pub(super) struct ProtocolSession {
     command_basis: String,
     resource: Descriptor,
     snapshot: Option<SnapshotProof>,
+    deferred_history_delivery: Option<history::ExternalHistoryDelivery>,
 }
 impl ProtocolSession {
     pub async fn load(
@@ -91,6 +92,7 @@ impl ProtocolSession {
             command_basis,
             resource: owner.descriptor(),
             snapshot: owner.snapshot().cloned(),
+            deferred_history_delivery: None,
         })
     }
     #[cfg(test)]
@@ -116,6 +118,7 @@ impl ProtocolSession {
             command_basis: "test-basis".into(),
             resource: Descriptor { resource_ref: dir },
             snapshot: None,
+            deferred_history_delivery: None,
         }
     }
     pub fn observation(&self) -> runtime::Observation {
@@ -127,9 +130,33 @@ impl ProtocolSession {
     pub fn run_id(&self) -> RunId {
         self.run
     }
+    pub fn defer_delivery_until_completion(&mut self, delivery: history::ExternalHistoryDelivery) {
+        self.deferred_history_delivery = Some(delivery);
+    }
     pub async fn bind_task(&mut self, task: NativeTask) -> Result<(), Error> {
         self.bind_task_record(task).await?;
-        self.confirm_delivery().await
+        if self.deferred_history_delivery.is_some() {
+            // History was delivered as a task-scoped resource URI; persist
+            // `native_session` so resume stays on the same thread, and defer
+            // advancing `last_delivered_run` until the turn completes cleanly.
+            self.persist_session().await
+        } else {
+            self.confirm_delivery().await
+        }
+    }
+    pub async fn persist_session(&mut self) -> Result<(), Error> {
+        self.revision = Some(self.save(&self.session).await?);
+        Ok(())
+    }
+    pub async fn confirm_deferred_delivery(&mut self) -> Result<(), Error> {
+        if self
+            .deferred_history_delivery
+            .as_ref()
+            .is_some_and(history::ExternalHistoryDelivery::should_confirm_on_completion)
+        {
+            self.confirm_delivery().await?;
+        }
+        Ok(())
     }
     pub async fn bind_task_record(&mut self, task: NativeTask) -> Result<(), Error> {
         self.observation

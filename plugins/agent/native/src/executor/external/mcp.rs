@@ -181,22 +181,33 @@ impl Endpoint {
         self: &Arc<Self>,
         tools: tools::Tools,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(tools::ToolBackend::Local(tools), directory)
+        self.bind_backend(
+            tools::ToolBackend::Local(Box::new(tools)),
+            directory,
+            history_delivery,
+        )
     }
 
     pub fn bind_remote(
         self: &Arc<Self>,
         proxy: tools::RemoteToolProxy,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(tools::ToolBackend::Remote(proxy), directory)
+        self.bind_backend(
+            tools::ToolBackend::Remote(proxy),
+            directory,
+            history_delivery,
+        )
     }
 
     fn bind_backend(
         self: &Arc<Self>,
         tools: tools::ToolBackend,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
         let definitions = tools.definitions();
         let mut state = self.state.lock().expect("MCP endpoint lock poisoned");
@@ -217,13 +228,17 @@ impl Endpoint {
         let sessions_stop = CancellationToken::new();
         let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
+            finish: tools.finish_signal(),
+            finish_acked: CancellationToken::new(),
             tools,
+            history_delivery,
             endpoint: Arc::downgrade(self),
             catalog: definitions,
             state: Mutex::new(Admission {
                 phase: Phase::Opening,
                 pending: 0,
                 requests: 0,
+                completed_calls: 0,
                 handlers: 0,
                 failure: None,
             }),
@@ -321,6 +336,7 @@ struct Admission {
     phase: Phase,
     pending: usize,
     requests: usize,
+    completed_calls: usize,
     handlers: usize,
     failure: Option<Error>,
 }
@@ -342,10 +358,13 @@ impl Drop for RequestGuard {
 }
 pub(super) struct Bridge {
     tools: tools::ToolBackend,
+    history_delivery: history::HistoryDelivery,
     endpoint: Weak<Endpoint>,
     catalog: Vec<Value>,
     state: Mutex<Admission>,
     changed: Notify,
+    pub finish: CancellationToken,
+    pub finish_acked: CancellationToken,
     pub cancelled: CancellationToken,
     pub failed: CancellationToken,
     pub listed: CancellationToken,
@@ -444,30 +463,26 @@ impl Bridge {
         &self.catalog
     }
     pub fn history_delivery(&self) -> history::HistoryDelivery {
-        self.tools.history_delivery()
+        self.history_delivery
     }
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
     }
-    pub async fn finish_turn(&self) {
-        self.tools.finish_signal().cancelled().await;
-        // Let successful calls return before the native interrupt closes their transport.
+    pub async fn wait_idle_after_finish(&self) -> usize {
+        self.finish.cancelled().await;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self
-                .state
-                .lock()
-                .expect("MCP admission lock poisoned")
-                .idle()
             {
-                return;
+                let state = self.state.lock().expect("MCP admission lock poisoned");
+                if state.idle() {
+                    return state.completed_calls;
+                }
             }
             changed.await;
         }
     }
-
     pub fn admit(&self) -> Result<(), Error> {
         let mut state = self.state.lock().expect("MCP admission lock poisoned");
         if state.phase == Phase::Closed {
@@ -555,6 +570,13 @@ impl Bridge {
         let state = self.state.lock().expect("MCP admission lock poisoned");
         state.phase == Phase::Closed && state.idle() && state.handlers == 0
     }
+    #[cfg(test)]
+    pub(super) fn set_call_counts_for_test(&self, pending: usize, completed_calls: usize) {
+        let mut state = self.state.lock().expect("MCP admission lock poisoned");
+        state.pending = pending;
+        state.completed_calls = completed_calls;
+        self.changed.notify_waiters();
+    }
     async fn call(
         self: &Arc<Self>,
         request: CallToolRequestParams,
@@ -568,6 +590,12 @@ impl Bridge {
                     "Host tool admission closed",
                     None,
                 ));
+            }
+            if self.finish.is_cancelled() {
+                state.completed_calls += 1;
+                return Ok(
+                    CallToolResult::error(vec![ContentBlock::text(super::TURN_ENDED)]).into(),
+                );
             }
             state.pending += 1;
             let bridge = self.clone();
@@ -599,6 +627,7 @@ impl Bridge {
                         bridge.cancelled.cancel();
                     }
                     state.pending -= 1;
+                    state.completed_calls += 1;
                 }
                 let _ = send.send(reply);
                 bridge.changed.notify_waiters();
@@ -680,10 +709,13 @@ impl ServerHandler for Handler {
 fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
     match delivery {
         history::HistoryDelivery::File => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools."
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) or use `Session*` tools."
         }
-        history::HistoryDelivery::Inline => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Use available `Session*` or `Recall` tools to inspect `maka://` sessions and earlier history."
+        history::HistoryDelivery::InlineOnly => {
+            "Maka Host tools for workspace files, shell processes, session/Room coordination, presets, goals, and computer automation. Prior context is bounded inline evidence; use only the tools exposed in this session and do not assume an unavailable Read tool."
+        }
+        history::HistoryDelivery::InlineOrResource => {
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. When the prompt provides a `maka://` history resource, pass it to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) and paginate with the returned `next`; otherwise use only tools exposed in this session."
         }
     }
 }
@@ -699,22 +731,37 @@ mod tests {
         let endpoint = Endpoint::open("test-mcp-rotation".into()).await.unwrap();
         let proxy = tools::RemoteToolProxy {
             definitions: vec![json!({
-                "name": "Read",
-                "description": "Read a file",
+                "name": "exec",
+                "description": "Code mode with nested tools",
                 "inputSchema": {"type": "object", "properties": {}}
             })],
-            history_file_delivery: false,
             finish: CancellationToken::new(),
             invoke: Arc::new(|_, _, _| {
                 Box::pin(async { (json!({"isError": false, "content": []}), None) })
             }),
         };
-        let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+        let bridge = endpoint
+            .bind_remote(
+                proxy,
+                dir.path().join("mcp"),
+                history::HistoryDelivery::InlineOrResource,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.history_delivery(),
+            history::HistoryDelivery::InlineOrResource
+        );
 
         let attempt_0 = bridge.initial_discovery_attempt();
         // Simulate an attempt-0 handler that already entered Host handling before rotation.
         let in_flight_handler_0 = Handler::new(bridge.clone(), attempt_0.listed.clone());
 
+        let info = in_flight_handler_0.get_info();
+        assert!(
+            info.instructions
+                .unwrap()
+                .contains("paginate with the returned `next`")
+        );
         let attempt_1 = bridge.rotate_discovery_attempt().unwrap();
         assert_ne!(attempt_0.bearer(), attempt_1.bearer());
 

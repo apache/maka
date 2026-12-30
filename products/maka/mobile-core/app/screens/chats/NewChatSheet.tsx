@@ -32,7 +32,7 @@ import {
   type InputRef,
   type Signal,
 } from 'nsh';
-import { Input, MenuButton, Sheet, type MenuButtonItem } from 'nsh/base';
+import { Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import { hasAgentEndpoint, MutationRejected, type AgentWorkspaceSelection } from '../../bridge';
 import { tr } from '../../locale';
@@ -46,7 +46,8 @@ import {
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import {
   createHostSession,
-  hostSessions,
+  hostBakaWorkItems,
+  roomInviteCandidates,
   spawnRoomMember,
   manageRoom,
   listHostDirectoryRoots,
@@ -58,14 +59,76 @@ import type { RoleSummary } from '../../state/settings/roles';
 import { settingsRpc } from '../../state/settings/rpc';
 import { SettingChoice } from '../settings/SettingsForm';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, StatusDot } from '../../ui';
-import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import {
+  ActionButton,
+  BannerNotice,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  SearchField,
+  StatusDot,
+} from '../../ui';
+import { confirmDiscard } from '../../ui/SheetHeader';
+import { ConversationSheet } from './ChatSheet';
 
-interface WorkspaceOption {
+export interface WorkspaceOption {
   id: string;
   label: string;
   subtitle: string;
   selection: AgentWorkspaceSelection;
+}
+
+export function buildNewChatWorkspaceOptions(
+  projects: readonly { reference: { id: string }; name: string; path: string }[],
+  roots: readonly { name: string; path: string }[],
+): WorkspaceOption[] {
+  const homeRoot = roots.find((root) => root.name === '~' && root.path.length > 0) ?? null;
+  const projectOptions: WorkspaceOption[] = projects.map((project) => ({
+    id: 'proj:' + project.reference.id,
+    label: project.name,
+    subtitle: project.path,
+    selection: { kind: 'project', projectId: project.reference.id, path: project.path },
+  }));
+  const opts: WorkspaceOption[] = [];
+  const seenPaths = new Set<string>();
+  if (homeRoot) {
+    const homeProject = projectOptions.find((option) => option.subtitle === homeRoot.path);
+    opts.push(
+      homeProject ?? {
+        id: 'dir:' + homeRoot.path,
+        label: homeRoot.name,
+        subtitle: homeRoot.path,
+        selection: { kind: 'directory', path: homeRoot.path },
+      },
+    );
+    seenPaths.add(homeRoot.path);
+  }
+  for (const option of projectOptions) {
+    if (!seenPaths.has(option.subtitle)) {
+      opts.push(option);
+      seenPaths.add(option.subtitle);
+    }
+  }
+  for (const root of roots) {
+    if (root.path.length > 0 && !seenPaths.has(root.path)) {
+      opts.push({
+        id: 'dir:' + root.path,
+        label: root.name,
+        subtitle: root.path,
+        selection: { kind: 'directory', path: root.path },
+      });
+      seenPaths.add(root.path);
+    }
+  }
+  return opts;
+}
+
+export async function workspaceOptions(rootId: string, current: () => boolean) {
+  const [projects, roots] = await Promise.all([
+    listHostProjects(rootId, current),
+    listHostDirectoryRoots(rootId),
+  ]);
+  return buildNewChatWorkspaceOptions(projects, roots);
 }
 
 type CreateInput = Omit<Parameters<typeof createHostSession>[0], 'generation' | 'operationId'>;
@@ -73,11 +136,12 @@ type CreateInput = Omit<Parameters<typeof createHostSession>[0], 'generation' | 
 let lastUsedRootId: string | undefined;
 
 export function NewChatSheet(props: {
+  preferredRootId?: string;
+  directTask?: { rootId: string; sessionId: string };
   open: boolean;
   onClose: () => void;
   onCreated: (session: ScopedSession) => void;
 }) {
-  const layout = sheetInsets();
   const targetRootId = signal('');
   let initialRootId = '';
   const modeIndex = signal(0);
@@ -90,6 +154,8 @@ export function NewChatSheet(props: {
   );
   const roles = signal<RoleSummary[]>([]);
   const selectedRoleSlug = signal('');
+  const selectedRole = computed(() => roles().find((role) => role.slug === selectedRoleSlug()));
+  const hasRoleChoice = () => roles().length > 0 || !!selectedRoleSlug();
   const memberIds = signal<string[]>([]);
   const createdRoom = signal<ScopedSession | null>(null);
   let titleInput: InputRef | undefined;
@@ -119,16 +185,25 @@ export function NewChatSheet(props: {
   }
   const changeRoot = edit(targetRootId, hapticSelection);
   const changeMode = edit(modeIndex, hapticSelection);
-  const changeWorkspace = edit(selectedWorkspaceId, hapticSelection);
+  const changeWorkspace = edit(selectedWorkspaceId, () => {
+    selectedRoleSlug.set('');
+    hapticSelection();
+  });
   const changeRole = edit(selectedRoleSlug);
   const changeMembers = edit(memberIds);
   const changeTitle = edit(title);
 
   effect(() => {
     if (!props.open || targetRootId()) return;
+    if (props.directTask) {
+      initialRootId = props.directTask.rootId;
+      targetRootId.set(initialRootId);
+      return;
+    }
     const scope = untracked(selectedScopeRootId);
     const hosts = eligibleHosts();
     const preferred =
+      hosts.find(({ host }) => host.rootId === props.preferredRootId) ??
       hosts.find(({ host }) => host.rootId === scope) ??
       hosts.find(({ host }) => host.rootId === lastUsedRootId) ??
       hosts[0];
@@ -145,32 +220,23 @@ export function NewChatSheet(props: {
       cancelled = true;
     });
     error.set(null);
-    workspaces.set([]);
-    selectedWorkspaceId.set('');
+    if (!props.directTask) {
+      workspaces.set([]);
+      selectedWorkspaceId.set('');
+    }
     loadingWorkspaces.set(true);
     readyGeneration.set(null);
     const current = () => !cancelled && generation === activeHostInfo(rootId)?.generation;
-    void Promise.all([listHostProjects(rootId, current), listHostDirectoryRoots(rootId)])
-      .then(([projects, roots]) => {
+    void workspaceOptions(rootId, current)
+      .then((opts) => {
         if (!current()) return;
-        const opts: WorkspaceOption[] = projects.map((project) => ({
-          id: 'proj:' + project.reference.id,
-          label: project.name,
-          subtitle: project.path,
-          selection: { kind: 'project', projectId: project.reference.id, path: project.path },
-        }));
-        const paths = new Set(opts.map((option) => option.subtitle));
-        for (const root of roots) {
-          if (!paths.has(root.path))
-            opts.push({
-              id: 'dir:' + root.path,
-              label: root.name,
-              subtitle: root.path,
-              selection: { kind: 'directory', path: root.path },
-            });
-        }
-        workspaces.set(opts);
-        selectedWorkspaceId.set(opts[0]?.id ?? '');
+        batch(() => {
+          if (!opts.some((option) => option.id === selectedWorkspaceId())) {
+            selectedRoleSlug.set('');
+            selectedWorkspaceId.set(opts[0]?.id ?? '');
+          }
+          workspaces.set(opts);
+        });
         readyGeneration.set(generation);
       })
       .catch((cause) => {
@@ -184,7 +250,7 @@ export function NewChatSheet(props: {
     const rootId = targetRootId();
     const workspace = selectedWorkspace()?.selection;
     roles.set([]);
-    selectedRoleSlug.set('');
+    if (!props.directTask) selectedRoleSlug.set('');
     memberIds.set([]);
     loadingRoles.set(false);
     if (!props.open || !rootId || !workspace) return;
@@ -219,6 +285,9 @@ export function NewChatSheet(props: {
       singleSelection: true,
       disabled: !eligible(host.rootId),
     }));
+  const invite = roomInviteCandidates(() =>
+    props.open && modeIndex() === 1 ? targetRootId() : undefined,
+  );
   const candidates = computed(() => [
     ...roles().map((role) => ({
       id: 'role:' + role.slug,
@@ -232,19 +301,17 @@ export function NewChatSheet(props: {
             ? tr('Read-only')
             : role.permissions === 'workspace_write'
               ? tr('Workspace write')
-              : null,
+              : tr('This agent will run with full access.'),
           role.workspace === 'worktree' ? tr('Worktree') : null,
         ]
           .filter(Boolean)
           .join(' · ') || undefined,
     })),
-    ...hostSessions(targetRootId())
-      .filter(({ session }) => session.kind === 'agent' && !session.archived)
-      .map(({ session }) => ({
-        id: 'session:' + session.id,
-        title: session.title,
-        subtitle: session.appliedRole?.name ?? undefined,
-      })),
+    ...invite.agents().map((session) => ({
+      id: 'session:' + session.id,
+      title: session.title,
+      subtitle: [session.homeRoomTitle, session.appliedRole?.name].filter(Boolean).join(' · '),
+    })),
   ]);
   const clearForm = () => {
     batch(() => {
@@ -260,6 +327,7 @@ export function NewChatSheet(props: {
       selectedWorkspaceId.set('');
       roles.set([]);
       selectedRoleSlug.set('');
+      invite.query.set('');
       memberIds.set([]);
       readyGeneration.set(null);
       loadingWorkspaces.set(false);
@@ -280,7 +348,6 @@ export function NewChatSheet(props: {
     modeIndex() !== 0 ||
     selectedRoleSlug() !== '' ||
     (!!selectedWorkspaceId() && selectedWorkspaceId() !== workspaces()[0]?.id);
-  const canDismiss = () => !creating() && !createdRoom() && !dirty();
   let discardPending = false;
   const close = async () => {
     if (creating() || discardPending) return;
@@ -302,7 +369,8 @@ export function NewChatSheet(props: {
 
   const createInput = (): CreateInput | null => {
     const isRoom = modeIndex() === 1;
-    const role = isRoom ? null : (roles().find((item) => item.slug === selectedRoleSlug()) ?? null);
+    const role = isRoom ? null : selectedRole();
+    if (!isRoom && selectedRoleSlug() && !role) return null;
     const picked = selectedWorkspace();
     if (!picked) return null;
     const workspace: AgentWorkspaceSelection =
@@ -316,6 +384,7 @@ export function NewChatSheet(props: {
       kind: isRoom ? 'room' : 'agent',
       title: cleanTitle || (isRoom ? tr('New Room') : (role?.name ?? tr('New Chat'))),
       automaticTitle: !isRoom && !cleanTitle,
+      ...(props.directTask ? { bakaWorkMode: 'direct' as const } : {}),
       workspace,
       role: role?.slug ?? null,
       roleLocation: role?.location ?? null,
@@ -323,15 +392,29 @@ export function NewChatSheet(props: {
   };
   const canCreate = () =>
     !creating() &&
+    (!props.directTask ||
+      (targetRootId() === props.directTask.rootId &&
+        hostBakaWorkItems(props.directTask.rootId)?.sessionId === props.directTask.sessionId &&
+        !!title().trim())) &&
     eligible(targetRootId()) &&
     !loadingWorkspaces() &&
     (modeIndex() === 0 || !loadingRoles()) &&
     ready() &&
     (submission() !== null || createInput() !== null);
 
+  const createLabel = () => {
+    if (creating()) return tr('Creating…');
+    if (createdRoom()) return tr('Open Conversation');
+    if (props.directTask) return tr('New Task');
+    if (savedHosts().length <= 1) return modeIndex() === 1 ? tr('Create Room') : tr('Start Chat');
+    return modeIndex() === 1
+      ? tr('Create Room on {name}', { name: selectedHostName() })
+      : tr('Start Chat on {name}', { name: selectedHostName() });
+  };
+
   const handleCreate = async () => {
     if (!canCreate()) return;
-    if (modeIndex() === 1 || advanced()) titleInput?.blur();
+    if (props.directTask || modeIndex() === 1 || advanced()) titleInput?.blur();
     const generation = readyGeneration()!;
     // The journal matches the original input even if the Host's choices reload.
     const attempt = submission() ?? {
@@ -396,46 +479,149 @@ export function NewChatSheet(props: {
     }
   };
 
+  const titleField = () => (
+    <InsetGroup elevated header={props.directTask ? tr('Task name') : tr('Title (optional)')}>
+      <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+        <Input
+          ref={(ref) => (titleInput = ref)}
+          accessibilityLabel={props.directTask ? tr('Task name') : tr('Conversation title')}
+          disabled={creating() || !!createdRoom()}
+          value={title()}
+          placeholder={
+            props.directTask
+              ? undefined
+              : modeIndex() === 1
+                ? tr('Name this room')
+                : tr('Leave blank for automatic title')
+          }
+          onChange={({ value }) => changeTitle(value)}
+          style={{
+            minHeight: spacing.rowMinHeight,
+            ...type.body,
+            color: token('foreground'),
+            placeholderColor: token('glass-muted'),
+            backgroundColor: 'transparent',
+          }}
+        />
+      </View>
+    </InsetGroup>
+  );
   return (
-    <Sheet
+    <ConversationSheet
       open={props.open}
-      accessibilityLabel={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
-      detents={['large']}
-      closeOnSwipe={canDismiss()}
-      closeOnEscape={canDismiss()}
-      closeOnBackdropPress={canDismiss()}
+      title={
+        props.directTask ? tr('New Task') : modeIndex() === 1 ? tr('New Room') : tr('New Chat')
+      }
+      formAction={{ title: tr('Cancel'), onPress: close }}
+      confirm={{
+        title: creating()
+          ? '…'
+          : createdRoom()
+            ? tr('Open')
+            : props.directTask || modeIndex() === 1
+              ? tr('Create')
+              : tr('Start'),
+        accessibilityLabel: createLabel(),
+        disabled: creating() || (!createdRoom() && !canCreate()),
+        onPress: () => {
+          if (creating()) return;
+          const room = createdRoom();
+          if (room) finish(room);
+          else void handleCreate();
+        },
+      }}
+      busy={creating()}
+      preventDismiss={dirty() || !!createdRoom()}
       onCancel={() => {
-        if (props.open && dirty()) void close();
+        if (props.open && !createdRoom() && dirty()) void close();
       }}
-      onOpenChange={({ open }) => {
-        if (!open && canDismiss()) reset();
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{
-        ...layout.extraGutters(),
-        ...layout.keyboardBounds(),
-        backgroundColor: token('grouped-bg'),
-        borderTopLeftRadius: 20,
-        borderTopRightRadius: 20,
-        borderCurve: 'continuous',
-        paddingTop: 4,
-      }}
+      onClose={reset}
     >
-      <SheetHeader
-        title={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
-        action={tr('Cancel')}
-        onPress={() => void close()}
-        disabled={creating()}
-      />
-
       <Scroll
         testID="new-chat-form"
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        contentStyle={{ paddingTop: 8, paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)' }}
+        keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
-        {/* Target Computer */}
-        <If when={savedHosts().length > 1}>
+        <If when={!props.directTask}>
+          <View
+            style={{
+              paddingHorizontal: spacing.pageX,
+              marginBottom: spacing.sectionGap,
+            }}
+          >
+            <If
+              when={platform.os === 'ios'}
+              else={
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    backgroundColor: token('surface-muted'),
+                    borderRadius: 10,
+                    padding: 3,
+                    gap: 4,
+                  }}
+                >
+                  <View
+                    role="button"
+                    accessibilityLabel={tr('Chat')}
+                    onPress={() => changeMode(0)}
+                    style={{
+                      flex: 1,
+                      minHeight: spacing.rowMinHeight,
+                      borderRadius: 8,
+                      backgroundColor: modeIndex() === 0 ? token('surface') : 'transparent',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>
+                      {tr('Chat')}
+                    </Text>
+                  </View>
+                  <View
+                    role="button"
+                    accessibilityLabel={tr('Room')}
+                    onPress={() => changeMode(1)}
+                    style={{
+                      flex: 1,
+                      minHeight: spacing.rowMinHeight,
+                      borderRadius: 8,
+                      backgroundColor: modeIndex() === 1 ? token('surface') : 'transparent',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>
+                      {tr('Room')}
+                    </Text>
+                  </View>
+                </View>
+              }
+            >
+              <SegmentedControl
+                items={[{ title: tr('Chat') }, { title: tr('Room') }]}
+                selectedIndex={modeIndex()}
+                onChange={({ index }) => changeMode(index)}
+                style={{ minHeight: spacing.rowMinHeight }}
+              />
+            </If>
+          </View>
+        </If>
+
+        <If when={props.directTask}>
+          {titleField()}
+          <InsetGroup elevated header={tr('Target computer')}>
+            <GroupRow
+              leading={
+                <StatusDot kind={eligible(targetRootId()) ? 'online' : 'offline'} size={8} />
+              }
+              title={selectedHostName()}
+            />
+          </InsetGroup>
+        </If>
+        <If when={savedHosts().length > 1 && !props.directTask}>
           <InsetGroup elevated header={tr('Target computer')}>
             <MenuButton
               accessibilityLabel={tr('Target computer')}
@@ -458,79 +644,32 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
-        {/* Chat vs Room Segmented Control */}
-        <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 18 }}>
-          <If
-            when={platform.os === 'ios'}
-            else={
-              <View
-                style={{
-                  flexDirection: 'row',
-                  backgroundColor: token('surface-muted'),
-                  borderRadius: 10,
-                  padding: 3,
-                  gap: 4,
-                }}
-              >
-                <View
-                  role="button"
-                  accessibilityLabel={tr('Chat')}
-                  onPress={() => changeMode(0)}
-                  style={{
-                    flex: 1,
-                    minHeight: spacing.rowMinHeight,
-                    borderRadius: 8,
-                    backgroundColor: modeIndex() === 0 ? token('surface') : 'transparent',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>
-                    {tr('Chat')}
-                  </Text>
-                </View>
-                <View
-                  role="button"
-                  accessibilityLabel={tr('Room')}
-                  onPress={() => changeMode(1)}
-                  style={{
-                    flex: 1,
-                    minHeight: spacing.rowMinHeight,
-                    borderRadius: 8,
-                    backgroundColor: modeIndex() === 1 ? token('surface') : 'transparent',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>
-                    {tr('Room')}
-                  </Text>
-                </View>
-              </View>
-            }
-          >
-            <SegmentedControl
-              items={[{ title: tr('Chat') }, { title: tr('Room') }]}
-              selectedIndex={modeIndex()}
-              onChange={({ index }) => changeMode(index)}
-              style={{ minHeight: spacing.rowMinHeight }}
-            />
-          </If>
-        </View>
-
-        {/* Workspace / Project Picker */}
         <InsetGroup elevated header={tr('Workspace')}>
           <If
             when={workspaces().length > 0}
             else={
               <GroupRow
-                title={loadingWorkspaces() ? tr('Loading workspaces…') : tr('Default workspace')}
+                multiline
+                title={
+                  !eligible(targetRootId())
+                    ? tr('Offline')
+                    : loadingWorkspaces()
+                      ? tr('Loading workspaces…')
+                      : tr('Unavailable')
+                }
+                subtitle={
+                  ready() && !submission()
+                    ? tr('Add a project on this computer to get started.')
+                    : undefined
+                }
               />
             }
           >
             <MenuButton
               accessibilityLabel={tr('Workspace')}
-              disabled={workspaces().length < 2 || creating() || !!createdRoom()}
+              disabled={
+                loadingWorkspaces() || workspaces().length < 2 || creating() || !!createdRoom()
+              }
               items={workspaces().map(({ id, label, subtitle }) => ({
                 id,
                 label,
@@ -550,16 +689,17 @@ export function NewChatSheet(props: {
           </If>
         </InsetGroup>
 
-        <If when={modeIndex() === 0}>
+        <If when={modeIndex() === 0 && (!props.directTask || loadingRoles() || hasRoleChoice())}>
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
+              multiline
               value={
-                !advanced()
-                  ? roles().find((role) => role.slug === selectedRoleSlug())?.name
+                !advanced() && !loadingRoles() && selectedRoleSlug()
+                  ? (selectedRole()?.name ?? tr('Unavailable'))
                   : undefined
               }
-              subtitle={!advanced() ? title().trim() || undefined : undefined}
+              subtitle={!props.directTask && !advanced() ? title().trim() || undefined : undefined}
               disabled={creating()}
               trailing={
                 <Icon
@@ -569,12 +709,12 @@ export function NewChatSheet(props: {
                 />
               }
               onPress={() => advanced.update((open) => !open)}
-              divider={advanced() && (loadingRoles() || roles().length > 0)}
+              divider={advanced() && (loadingRoles() || hasRoleChoice())}
             />
             <If when={advanced() && loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
             </If>
-            <If when={advanced() && roles().length > 0}>
+            <If when={advanced() && hasRoleChoice()}>
               <SettingChoice
                 title={tr('Role')}
                 value={selectedRoleSlug()}
@@ -607,30 +747,16 @@ export function NewChatSheet(props: {
           </InsetGroup>
         </If>
 
-        <If when={modeIndex() === 1 || advanced()}>
-          <InsetGroup elevated header={tr('Title (optional)')}>
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-              <Input
-                ref={(ref) => (titleInput = ref)}
-                accessibilityLabel={tr('Conversation title')}
-                disabled={creating() || !!createdRoom()}
-                value={title()}
-                placeholder={
-                  modeIndex() === 1 ? tr('Name this room') : tr('Leave blank for automatic title')
-                }
-                onChange={({ value }) => changeTitle(value)}
-                style={{
-                  minHeight: spacing.rowMinHeight,
-                  ...type.body,
-                  color: token('foreground'),
-                  placeholderColor: token('glass-muted'),
-                  backgroundColor: 'transparent',
-                }}
-              />
-            </View>
-          </InsetGroup>
-        </If>
+        <If when={!props.directTask && (modeIndex() === 1 || advanced())}>{titleField()}</If>
         <If when={modeIndex() === 1}>
+          <SearchField
+            placeholder={tr('Search chats')}
+            value={invite.query()}
+            onChange={invite.query.set}
+          />
+          <If when={invite.error()}>
+            <BannerNotice title={String(invite.error())} tone="destructive" />
+          </If>
           <InsetGroup elevated header={tr('Room members')}>
             <If when={loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
@@ -645,6 +771,7 @@ export function NewChatSheet(props: {
                   selected={memberIds().includes(item().id)}
                   title={item().title}
                   subtitle={item().subtitle}
+                  multiline
                   divider={index() < candidates().length - 1}
                   disabled={creating() || !!createdRoom()}
                   trailing={
@@ -666,6 +793,14 @@ export function NewChatSheet(props: {
         </If>
 
         <View style={{ paddingHorizontal: spacing.pageX, gap: 8 }}>
+          <If
+            when={
+              props.directTask &&
+              hostBakaWorkItems(props.directTask.rootId)?.sessionId !== props.directTask.sessionId
+            }
+          >
+            <BannerNotice tone="destructive" title={tr('Unavailable')} />
+          </If>
           <If when={error()}>
             {(message) => <BannerNotice tone="destructive" title={message()} />}
           </If>
@@ -677,32 +812,8 @@ export function NewChatSheet(props: {
               onPress={() => void handleCreate()}
             />
           </If>
-          <ActionButton
-            variant="glassPrimary"
-            minHeight={46}
-            title={
-              createdRoom() && !creating()
-                ? tr('Open Conversation')
-                : savedHosts().length > 1 && !creating()
-                  ? modeIndex() === 1
-                    ? tr('Create Room on {name}', { name: selectedHostName() })
-                    : tr('Start Chat on {name}', { name: selectedHostName() })
-                  : creating()
-                    ? tr('Creating…')
-                    : modeIndex() === 1
-                      ? tr('Create Room')
-                      : tr('Start Chat')
-            }
-            disabled={creating() || (!createdRoom() && !canCreate())}
-            onPress={() => {
-              if (creating()) return;
-              const room = createdRoom();
-              if (room) finish(room);
-              else void handleCreate();
-            }}
-          />
         </View>
       </Scroll>
-    </Sheet>
+    </ConversationSheet>
   );
 }

@@ -68,6 +68,7 @@ pub enum RoomAuthor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_name: Option<String>,
     },
+    Scheduled,
 }
 
 impl std::fmt::Display for RoomAuthor {
@@ -95,6 +96,7 @@ impl std::fmt::Display for RoomAuthor {
                 ),
                 None => write!(f, "Guest agent {display_name:?} ({membership_id})"),
             },
+            Self::Scheduled => f.write_str("Scheduled"),
         }
     }
 }
@@ -210,15 +212,25 @@ pub enum RoomDeliveryState {
     Queued {
         session_id: String,
         message_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
     },
     Working {
         session_id: String,
         message_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopping: bool,
     },
     Waiting {
         session_id: String,
         message_id: String,
         pending_count: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopping: bool,
     },
     Replied {
         session_id: String,
@@ -287,6 +299,14 @@ pub enum RoomParticipantActivity {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSharedRoom")]
+pub struct RoomSharedRoom {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentRoomMember")]
 pub struct RoomMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +321,10 @@ pub struct RoomMember {
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_rooms: Vec<RoomSharedRoom>,
     pub workspace_path: String,
     pub activity: RoomParticipantActivity,
     #[serde(default)]
@@ -326,6 +350,8 @@ impl RoomMember {
             root_name: None,
             role_name: None,
             role_slug: None,
+            backend_label: None,
+            shared_rooms: Vec::new(),
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,
@@ -426,11 +452,17 @@ pub struct RoomState {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

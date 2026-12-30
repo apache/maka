@@ -36,12 +36,19 @@ import type {
   AgentRoomDeliveryState,
   AgentRoomMember,
   AgentRoomMessage,
+  AgentScheduledSummary,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import type { Host, Output } from './host';
+import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
+import { createHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomInvites } from './RoomInvites';
+import { RoomScheduledPanel } from './RoomSchedules';
+import { changeRoomMember, type RoomMemberChange } from './roomMembership';
+import { scopeRoot } from './rootClient';
+import { toast } from './toastStore';
 import {
   pickRoomAvatarBase64,
   RoomAvatar,
@@ -54,10 +61,13 @@ import { InteractionAction } from './InteractionComposer';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
+  beginRoomSearch,
   formatGuestAgentName,
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
+  type RoomSearchState,
+  resolveRoomSearchSuccess,
   roomDeliveryReasonKey,
   guestMember,
   isHumanRoomMember,
@@ -66,6 +76,8 @@ import {
   roomRootLabel,
   roomSessionId,
   roomResult,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
 } from './roomMessage';
 import { useBreathingStyle } from './roomMotion';
 import {
@@ -82,6 +94,7 @@ import {
   lineWidth,
   motion,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -95,11 +108,10 @@ import {
 } from './ui';
 
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
+import { visibleRoomRoles } from './roleSettingsCore';
 
 function roleUnavailableReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
-    case 'disabled':
-      return tr('Disabled');
     case 'backendUnavailable':
       return tr('Model or runtime unavailable');
     case 'thinkingLevelUnavailable':
@@ -179,6 +191,7 @@ export function RoomHeaderControls(props: {
   link?: () => RoomLink | null;
   reconnecting?: () => boolean;
   inspectorOpen?: () => boolean;
+  connectionOpen?: () => boolean;
   onToggleInspector?: () => void;
   onOpenConnection?: () => void;
   sessionId: string;
@@ -202,7 +215,7 @@ export function RoomHeaderControls(props: {
   const searchOpen = signal(false);
   const avatarGroupHovered = signal(false);
   const hoveredAvatarIndex = signal<number | null>(null);
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
@@ -210,6 +223,7 @@ export function RoomHeaderControls(props: {
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
+  const connectionOpen = () => Boolean(props.connectionOpen?.());
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -302,6 +316,7 @@ export function RoomHeaderControls(props: {
                 ? `${props.hostName} · ${roomLinkLabel(link())}`
                 : roomLinkLabel(link()),
             )}
+            selected={connectionOpen()}
             onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
             style={{
               flexDirection: 'row',
@@ -311,7 +326,12 @@ export function RoomHeaderControls(props: {
               paddingHorizontal: 7,
               marginRight: 2,
               borderRadius: radius(6),
+              backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
             }}
+            hoverStyle={
+              connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+            }
+            activeStyle={quietActiveStyle()}
             focusStyle={quietFocusStyle()}
           >
             <View
@@ -323,7 +343,7 @@ export function RoomHeaderControls(props: {
                 backgroundColor: roomLinkTone(link()),
               }}
             />
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.muted }}>
               {narrow() ? formatRoomLatency(link().rttMs) : roomLinkLabel(link())}
             </Text>
           </Button>
@@ -333,6 +353,7 @@ export function RoomHeaderControls(props: {
         <Button
           accessibilityLabel={tr('Reconnecting…')}
           tooltip={textTooltip(() => props.hostName ?? tr('Reconnecting…'))}
+          selected={connectionOpen()}
           onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
           style={{
             flexDirection: 'row',
@@ -342,7 +363,12 @@ export function RoomHeaderControls(props: {
             paddingHorizontal: 7,
             marginRight: 2,
             borderRadius: radius(6),
+            backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
           }}
+          hoverStyle={
+            connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+          }
+          activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
         >
           <View
@@ -354,7 +380,9 @@ export function RoomHeaderControls(props: {
               backgroundColor: C.warning,
             }}
           />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Reconnecting…')}</Text>
+          <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.secondary }}>
+            {tr('Reconnecting…')}
+          </Text>
         </Button>
       </If>
       {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
@@ -427,6 +455,7 @@ export function RoomHeaderControls(props: {
                     <Button
                       accessibilityLabel={title()}
                       tooltip={textTooltip(tip)}
+                      selected={isInspected()}
                       onPress={() => props.onOpenAgent(roomMemberId(member()))}
                       style={{
                         borderRadius: 11,
@@ -761,6 +790,8 @@ export function roomAuthorName(
       return joined ? name('human') : roomRootLabel([], author.rootId);
     case 'human':
       return joined ? name('human') : tr('You');
+    case 'scheduled':
+      return tr('Scheduled');
     default:
       return name(roomAuthorMember(message, joined)!);
   }
@@ -773,35 +804,41 @@ function RoomSearchPopoverBody(props: {
   onJump(messageId: string): void;
 }) {
   const query = signal('');
-  const results = signal<SearchMatch[]>([]);
-  const loading = signal(false);
-  const error = signal('');
-  const showSearchLoading = delayed(loading, LOADING_DELAY_MS);
+  const searchState = signal<RoomSearchState<SearchMatch>>({ kind: 'idle' });
+  const showSearchLoading = delayed(() => searchState().kind === 'loading', LOADING_DELAY_MS);
+  let alive = true;
   let gen = 0;
+
+  cleanup(() => {
+    alive = false;
+    gen += 1;
+  });
 
   effect(() => {
     const q = query().trim();
     const current = ++gen;
-    if (!q) {
-      results.set([]);
-      loading.set(false);
-      error.set('');
-      return;
-    }
-    loading.set(true);
-    error.set('');
+    const next = beginRoomSearch<SearchMatch>(q);
+    searchState.set(next);
+    if (next.kind !== 'loading') return;
     void props.host
       .query('agent', 'roomSearch', { sessionId: props.sessionId, query: q, limit: 25 })
       .then((res) => {
-        if (current === gen) results.set(res.items);
+        if (alive && current === gen) {
+          searchState.set(resolveRoomSearchSuccess(q, res.items));
+        }
       })
       .catch((reason) => {
-        if (current === gen) error.set(reason instanceof Error ? reason.message : String(reason));
-      })
-      .finally(() => {
-        if (current === gen) loading.set(false);
+        if (alive && current === gen) {
+          const message = (reason instanceof Error ? reason.message : String(reason)).trim();
+          searchState.set({ kind: 'error', query: q, message: message || tr('Search failed') });
+        }
       });
   });
+
+  const visibleResults = () => {
+    const state = searchState();
+    return state.kind === 'results' ? state.items.slice(0, 8) : [];
+  };
 
   return (
     <View style={{ gap: 8 }}>
@@ -843,21 +880,31 @@ function RoomSearchPopoverBody(props: {
         </If>
         <SearchClearButton compact visible={query().length > 0} onPress={() => query.set('')} />
       </View>
-      <If when={Boolean(error())}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+      <If when={searchState().kind === 'error'}>
+        <Text style={{ ...captionTextStyle, color: C.danger }}>
+          {(() => {
+            const state = searchState();
+            return state.kind === 'error' ? state.message : '';
+          })()}
+        </Text>
       </If>
-      <If when={!loading() && Boolean(query().trim()) && results().length === 0}>
+      <If when={searchState().kind === 'empty'}>
         <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 4 }}>
           {tr('No matching messages')}
         </Text>
       </If>
-      <If when={results().length > 0}>
+      <If when={searchState().kind === 'results'}>
         <View style={{ gap: 4 }}>
-          <Each of={results().slice(0, 8)} key={(m) => m.message.id}>
+          <Each of={visibleResults()} key={(m) => m.message.id}>
             {(match) => (
               <Button
                 accessibilityLabel={formatRoomPreviewText(match().snippet)}
-                onPress={() => props.onJump(match().message.id)}
+                onPress={() => {
+                  const state = searchState();
+                  if (state.kind === 'results' && state.query === query().trim()) {
+                    props.onJump(match().message.id);
+                  }
+                }}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -891,15 +938,16 @@ function RoomSearchPopoverBody(props: {
 }
 
 /**
- * Actionable-only delivery alerts on a Room message.
- * Replies and reactions already speak for themselves on the timeline; working/queued
- * belong to member presence. Only waiting / failed / rejected require human attention.
+ * Delivery alerts on a Room message: waiting / failed / non-self rejected need attention,
+ * stopped confirms an applied stop, and a stop pill appears while local deliveries are stoppable.
  */
 export function RoomDeliveryStrip(props: {
   states: readonly AgentRoomDeliveryState[];
   name(id: string): string;
   align?: 'left' | 'right';
   onOpenAgent(id: string): void;
+  onStop?: () => void;
+  stopping?: boolean;
 }) {
   const actionable = () =>
     props.states.filter(
@@ -908,9 +956,21 @@ export function RoomDeliveryStrip(props: {
         s.kind === 'failed' ||
         (s.kind === 'rejected' && s.reason !== 'agent_room_self_mention'),
     );
+  const stopped = () => props.states.filter((s) => s.kind === 'stopped');
+  const stoppable = () => (props.onStop ? roomStoppableDeliveries(props.states) : []);
+  const stoppingDeliveries = () => roomStoppingDeliveries(props.states);
+  const stopTargets = () =>
+    [...new Set(stoppable().map((s) => props.name(s.sessionId)))].join(', ');
 
   return (
-    <If when={actionable().length > 0}>
+    <If
+      when={
+        actionable().length > 0 ||
+        stopped().length > 0 ||
+        stoppable().length > 0 ||
+        stoppingDeliveries().length > 0
+      }
+    >
       <View
         style={{
           flexDirection: 'row',
@@ -971,6 +1031,90 @@ export function RoomDeliveryStrip(props: {
             );
           }}
         </Each>
+        <Each of={stopped()} key={(s) => s.sessionId + ':stopped'}>
+          {(st) => (
+            <Button
+              accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopped')}
+              onPress={() => props.onOpenAgent(st().sessionId)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius(PILL),
+                backgroundColor: C.muted + '14',
+              }}
+              hoverStyle={{ backgroundColor: C.muted + '22' }}
+              activeStyle={{ backgroundColor: C.muted + '30' }}
+              focusStyle={quietFocusStyle()}
+            >
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: C.muted,
+                }}
+              />
+              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                {'@' + props.name(st().sessionId) + ' · ' + tr('Stopped')}
+              </Text>
+            </Button>
+          )}
+        </Each>
+        <Each of={stoppingDeliveries()} key={(s) => s.sessionId + ':stopping'}>
+          {(st) => (
+            <Button
+              accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopping…')}
+              onPress={() => props.onOpenAgent(st().sessionId)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius(PILL),
+                backgroundColor: C.muted + '14',
+              }}
+              hoverStyle={{ backgroundColor: C.muted + '22' }}
+              activeStyle={{ backgroundColor: C.muted + '30' }}
+              focusStyle={quietFocusStyle()}
+            >
+              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
+              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                {'@' + props.name(st().sessionId) + ' · ' + tr('Stopping…')}
+              </Text>
+            </Button>
+          )}
+        </Each>
+        <If when={stoppable().length > 0}>
+          <Button
+            accessibilityLabel={props.stopping ? tr('Stopping…') : tr('Stop')}
+            disabled={props.stopping}
+            tooltip={textTooltip(() => stopTargets())}
+            onPress={() => props.onStop?.()}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: radius(PILL),
+              backgroundColor: props.stopping ? C.muted + '14' : C.danger + '12',
+            }}
+            hoverStyle={{ backgroundColor: props.stopping ? C.muted + '22' : C.danger + '20' }}
+            activeStyle={{ backgroundColor: props.stopping ? C.muted + '30' : C.danger + '2e' }}
+            focusStyle={quietFocusStyle()}
+          >
+            <If when={props.stopping} else={<Icon name="stop" size={10} color={C.danger} />}>
+              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
+            </If>
+            <Text style={{ fontSize: fontSizes.small, color: props.stopping ? C.muted : C.danger }}>
+              {props.stopping ? tr('Stopping…') : tr('Stop')}
+            </Text>
+          </Button>
+        </If>
       </View>
     </If>
   );
@@ -982,7 +1126,8 @@ export function RoomWorkingFooter(props: {
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
-  const working = () => props.members().filter((m) => !m.unavailable && m.activity === 'working');
+  const working = () =>
+    props.members().filter((m) => !m.unavailable && !m.archived && m.activity === 'working');
   const summary = () =>
     tr('Members working', {
       names: working()
@@ -1047,7 +1192,7 @@ export function RoomEmptySeating(props: {
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
 }) {
-  const active = () => props.members().filter((m) => !m.unavailable);
+  const active = () => props.members().filter((m) => !m.unavailable && !m.archived);
   return (
     <View
       style={{
@@ -1133,6 +1278,8 @@ export function RoomMembersModal(props: {
   name(id: string): string;
   ownerAvatarId?(): string | undefined;
   members(): readonly AgentRoomMember[];
+  defaultResponder?(): string | null;
+  onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
   searchSessions(query: string): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
   onChanged(): Promise<void>;
@@ -1160,12 +1307,12 @@ export function RoomMembersModal(props: {
   const renameDraft = signal('');
   const pickingGuestAgent = signal(false);
   const guestAgentQuery = signal('');
-  const guestAgentBot = signal<{ id: string; title: string } | null>(null);
+  const guestAgentBaka = signal<{ id: string; title: string } | null>(null);
   const guestAgentCandidates = signal<AgentSession[]>([]);
   const selectedGuestSession = signal<{ id: string; title: string } | null>(null);
   const guestAgentTitleDraft = signal('');
   let guestAgentGen = 0;
-  let guestBotLoaded = false;
+  let guestBakaLoaded = false;
   let gen = 0;
   let alive = true;
   let roleStream: { close(): Promise<void> } | null = null;
@@ -1191,12 +1338,12 @@ export function RoomMembersModal(props: {
       for (;;) {
         const snapshot = await stream.next();
         if (!alive || snapshot === null) break;
-        roles.set(snapshot.roles.filter((role) => !role.overridden));
+        roles.set(visibleRoomRoles(snapshot.roles));
       }
     } catch {
       try {
         const result = await props.host.query('agent', 'roles', { sessionId: props.sessionId });
-        if (alive) roles.set(result.roles.filter((role) => !role.overridden));
+        if (alive) roles.set(visibleRoomRoles(result.roles));
       } catch {
         // Ignore if role discovery fails.
       }
@@ -1225,23 +1372,25 @@ export function RoomMembersModal(props: {
     if (!props.guest || !pickingGuestAgent()) return;
     const q = guestAgentQuery();
     const current = ++guestAgentGen;
-    if (!guestBotLoaded) {
-      guestBotLoaded = true;
+    if (!guestBakaLoaded) {
+      guestBakaLoaded = true;
       void props.host
-        .query('agent', 'botOutbox', { limit: 0 })
+        .query('agent', 'bakaOutbox', { limit: 0 })
         .then(async (head) => {
           if (!alive || !head.sessionId) return;
           let title = tr('Local Baka');
           try {
-            const observed = await props.host.query('agent', 'observe', {
-              sessionId: head.sessionId,
-            });
-            if (observed.session.title) title = observed.session.title;
+            const meta = (
+              await props.host.query('agent', 'sessionMetadata', {
+                sessionIds: [head.sessionId],
+              })
+            ).sessions[0];
+            if (meta?.title) title = meta.title;
           } catch {
             // Keep fallback label.
           }
           if (alive) {
-            guestAgentBot.set({ id: head.sessionId, title });
+            guestAgentBaka.set({ id: head.sessionId, title });
             if (!selectedGuestSession() && props.guestLocalSessionId?.() === head.sessionId) {
               selectedGuestSession.set({ id: head.sessionId, title });
             }
@@ -1272,7 +1421,7 @@ export function RoomMembersModal(props: {
       });
   });
 
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
   const canManageGuestAgent = () =>
     Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
@@ -1289,14 +1438,14 @@ export function RoomMembersModal(props: {
     guestAgentQuery.set('');
     guestAgentTitleDraft.set(currentAgent?.title ?? '');
     const boundId = props.guestLocalSessionId?.();
-    const bot = guestAgentBot();
-    if (boundId && bot && bot.id === boundId) {
-      selectedGuestSession.set(bot);
+    const baka = guestAgentBaka();
+    if (boundId && baka && baka.id === boundId) {
+      selectedGuestSession.set(baka);
     } else if (boundId) {
       const existing = guestAgentCandidates().find((s) => s.id === boundId);
       selectedGuestSession.set(existing ? { id: existing.id, title: existing.title } : null);
     } else {
-      selectedGuestSession.set(bot);
+      selectedGuestSession.set(baka);
     }
     pickingGuestAgent.set(true);
   };
@@ -1544,34 +1693,53 @@ export function RoomMembersModal(props: {
       .slice(0, 8);
   };
 
-  const changeMember = async (
-    kind: 'add' | 'remove',
-    sessionId: string,
-    rootId?: string | null,
-  ) => {
-    busy.set(true);
-    error.set('');
+  const restoreMember = async (sessionId: string) => {
     try {
-      roomResult(
+      const { session } = await props.host.query('agent', 'observe', { sessionId });
+      const result = roomResult<Output<'agent', 'changeSession'>>(
         (
-          await props.host.control('roomManage', {
-            sessionId: props.sessionId,
-            action: rootId
-              ? {
-                  kind: kind === 'add' ? 'add_remote_member' : 'remove_remote_member',
-                  rootId,
-                  sessionId,
-                }
-              : {
-                  kind: kind === 'add' ? 'add_members' : 'remove_members',
-                  memberSessionIds: [sessionId],
-                },
+          await props.host.control('changeSession', {
+            sessionId,
+            expectedRevision: session.revision,
+            action: 'restore',
           })
         ).reply,
       );
+      if (result.kind !== 'changed') throw new Error(result.kind);
+    } catch (reason) {
+      toast.show({
+        tone: 'danger',
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+    }
+  };
+
+  const changeMember = async (change: RoomMemberChange) => {
+    busy.set(true);
+    error.set('');
+    try {
+      const result = await changeRoomMember(props.host, props.sessionId, change, async (rootId) =>
+        createHost((await scopeRoot(rootId)) as unknown as UiHost),
+      );
+      if (change.kind === 'remove' && result.kind === 'members_removed') {
+        const { sessionId } = change;
+        const title = props.name(sessionId);
+        if (result.archived.includes(sessionId)) {
+          props.onClose();
+          toast.show({
+            message: tr('Archived “{title}”', { title }),
+            actions: [{ label: tr('Undo'), onPress: () => void restoreMember(sessionId) }],
+          });
+        } else if (result.promoted.includes(sessionId)) {
+          props.onClose();
+          toast.show({ message: tr('Moved “{title}” to Conversations', { title }) });
+        }
+      }
       await props.onChanged();
     } catch (reason) {
-      error.set(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      if (alive) error.set(message);
+      else toast.show({ tone: 'danger', message });
     } finally {
       busy.set(false);
     }
@@ -1593,6 +1761,7 @@ export function RoomMembersModal(props: {
           (
             await props.host.control('create', {
               kind: 'agent',
+              homeRoom: { kind: 'local', roomSessionId: props.sessionId },
               title: role.name,
               labels: [],
               role: role.slug,
@@ -1845,21 +2014,130 @@ export function RoomMembersModal(props: {
                   <>
                     <Button
                       accessibilityLabel={memberLabel(member())}
+                      tooltip={textTooltip(() =>
+                        (member().sharedRooms?.length ?? 0) > 0
+                          ? member()
+                              .sharedRooms!.map((r) => r.title)
+                              .join(', ')
+                          : undefined,
+                      )}
                       onPress={() => {
                         props.onClose();
                         props.onOpenAgent(roomMemberId(member()));
                       }}
                       style={{ flex: 1, minWidth: 0 }}
                     >
-                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                        {memberLabel(member())}
-                      </Text>
-                      <If when={Boolean(member().roleName)}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {member().roleName}
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text
+                          style={[
+                            { ...bodyTextStyle, color: C.text, flexShrink: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {memberLabel(member())}
+                        </Text>
+                        <If
+                          when={
+                            !isHumanRoomMember(member()) &&
+                            props.defaultResponder?.() === roomMemberId(member())
+                          }
+                        >
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 1,
+                              borderRadius: radius(PILL),
+                              backgroundColor: stateLayer('selected'),
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: fontSizes.small,
+                                fontWeight: fontWeights.medium,
+                                color: C.accentText,
+                              }}
+                            >
+                              {tr('Default')}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
+                      <If
+                        when={[member().roleName, member().backendLabel].filter(Boolean).length > 0}
+                      >
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {[member().roleName, member().backendLabel].filter(Boolean).join(' · ')}
+                        </Text>
+                      </If>
+                      <If when={(member().sharedRooms?.length ?? 0) > 0}>
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
+                            count: member().sharedRooms!.length,
+                          })}
                         </Text>
                       </If>
                     </Button>
+                    <If
+                      when={
+                        !props.guest &&
+                        !isHumanRoomMember(member()) &&
+                        Boolean(props.onSetDefaultResponder)
+                      }
+                    >
+                      {() => {
+                        const isDefault = () =>
+                          props.defaultResponder?.() === roomMemberId(member());
+                        return (
+                          <Button
+                            testID={`room-member-default-${roomMemberId(member())}`}
+                            accessibilityLabel={
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent')
+                            }
+                            tooltip={textTooltip(() =>
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent'),
+                            )}
+                            disabled={busy()}
+                            onPress={() => {
+                              busy.set(true);
+                              error.set('');
+                              void props.onSetDefaultResponder!(
+                                isDefault() ? null : roomMemberId(member()),
+                              )
+                                .catch((reason) => {
+                                  if (alive)
+                                    error.set(
+                                      reason instanceof Error ? reason.message : String(reason),
+                                    );
+                                })
+                                .finally(() => {
+                                  if (alive) busy.set(false);
+                                });
+                            }}
+                            style={{
+                              ...controlStyle(),
+                              minHeight: 24,
+                              backgroundColor: isDefault() ? stateLayer('selected') : C.raised,
+                            }}
+                            surface="filled"
+                            fill={isDefault() ? stateLayer('selected') : C.raised}
+                          >
+                            <Icon
+                              name="bot"
+                              size={13}
+                              color={isDefault() ? C.accentText : C.muted}
+                            />
+                          </Button>
+                        );
+                      }}
+                    </If>
                     <If when={avatarTarget(member()) !== null}>
                       <If when={platform.idiom !== 'terminal'}>
                         <Button
@@ -1938,7 +2216,11 @@ export function RoomMembersModal(props: {
                         accessibilityLabel={tr('Remove member')}
                         disabled={busy()}
                         onPress={() =>
-                          void changeMember('remove', member().sessionId, member().rootId)
+                          void changeMember({
+                            kind: 'remove',
+                            sessionId: member().sessionId,
+                            rootId: member().rootId,
+                          })
                         }
                         style={{ ...controlStyle(), minHeight: 24 }}
                         surface="filled"
@@ -2038,16 +2320,16 @@ export function RoomMembersModal(props: {
                 {ownGuestAgent() ? tr('Change Agent') : tr('Add my Agent')}
               </Text>
               <View style={{ gap: 4 }}>
-                <If when={guestAgentBot()}>
-                  {(bot) => {
-                    const selected = () => selectedGuestSession()?.id === bot().id;
+                <If when={guestAgentBaka()}>
+                  {(baka) => {
+                    const selected = () => selectedGuestSession()?.id === baka().id;
                     return (
                       <Button
                         accessibilityLabel={tr('Local Baka')}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
                         onPress={() => {
-                          selectedGuestSession.set(bot());
+                          selectedGuestSession.set(baka());
                           error.set('');
                         }}
                         style={{
@@ -2102,7 +2384,7 @@ export function RoomMembersModal(props: {
                   focusStyle={{ borderColor: C.accent }}
                 />
                 <Each
-                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBot()?.id)}
+                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBaka()?.id)}
                   key={(s) => s.id}
                 >
                   {(session) => {
@@ -2111,6 +2393,7 @@ export function RoomMembersModal(props: {
                     return (
                       <Button
                         accessibilityLabel={label()}
+                        accessibilityDescription={session().homeRoomTitle ?? undefined}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
                         onPress={() => {
@@ -2137,6 +2420,7 @@ export function RoomMembersModal(props: {
                         >
                           {label()}
                         </Text>
+                        <RoomHomeLabel title={() => session().homeRoomTitle} />
                         <If when={selected()}>
                           <Icon name="check" size={14} color={C.accentText} />
                         </If>
@@ -2191,8 +2475,109 @@ export function RoomMembersModal(props: {
         </If>
 
         <If when={!props.guest}>
+          <If when={roles().length > 0}>
+            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Text
+                  style={{
+                    ...sectionHeaderTextStyle(),
+                    flex: 1,
+                  }}
+                >
+                  {tr('Add from role')}
+                </Text>
+                <Button
+                  accessibilityLabel={tr('Use isolated worktree')}
+                  onPress={() => useWorktree.set(!useWorktree())}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius(PILL),
+                    backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
+                    borderWidth: lineWidth(),
+                    borderColor: useWorktree() ? C.accent : C.line,
+                  }}
+                >
+                  <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: useWorktree() ? C.accentText : C.muted,
+                    }}
+                  >
+                    {tr('Use isolated worktree')}
+                  </Text>
+                </Button>
+              </View>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {tr('Creates a new agent with its own context')}
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
+                  {(role) => {
+                    const unavailable = () => roleUnavailableReason(role());
+                    const disabled = () => busy() || unavailable() !== null;
+                    const tip = () => {
+                      const reason = unavailable();
+                      if (reason) return `${role().name} · ${reason}`;
+                      const parts = [
+                        role().backendDisplay
+                          ? [role().backendDisplay!.label, role().backendDisplay!.hostName]
+                              .filter(Boolean)
+                              .join(' · ')
+                          : tr('Follow default'),
+                        role().permissions === 'inherit'
+                          ? tr('This agent will run with full access.')
+                          : roomRoleAccess(role().permissions),
+                        role().workspace === 'worktree' ? tr('Worktree') : null,
+                      ].filter(Boolean);
+                      return parts.join(' · ');
+                    };
+                    return (
+                      <Button
+                        accessibilityLabel={
+                          role().name + ' · ' + roomRoleAccess(role().permissions)
+                        }
+                        tooltip={textTooltip(tip)}
+                        disabled={disabled()}
+                        onPress={() => void spawnRole(role())}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: radius(PILL),
+                          backgroundColor: C.raised,
+                          opacity: unavailable() ? 0.5 : 1,
+                        }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Icon
+                          name="plus"
+                          size={12}
+                          color={unavailable() ? C.muted : C.accentText}
+                        />
+                        <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
+                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          {roomRoleAccess(role().permissions)}
+                        </Text>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+          </If>
           <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
-            <Text style={sectionHeaderTextStyle()}>{tr('Add member')}</Text>
+            <Text style={sectionHeaderTextStyle()}>{tr('Add existing conversation')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {tr('Shares context with that conversation')}
+            </Text>
             <If when={remoteRoots().length > 0}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                 <Each
@@ -2265,10 +2650,9 @@ export function RoomMembersModal(props: {
                 return (
                   <Button
                     accessibilityLabel={label()}
+                    accessibilityDescription={candidate().session.homeRoomTitle ?? undefined}
                     disabled={busy()}
-                    onPress={() =>
-                      void changeMember('add', candidate().session.id, candidate().rootId)
-                    }
+                    onPress={() => void changeMember({ kind: 'add', ...candidate() })}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -2284,98 +2668,11 @@ export function RoomMembersModal(props: {
                     >
                       {label()}
                     </Text>
+                    <RoomHomeLabel title={() => candidate().session.homeRoomTitle} />
                   </Button>
                 );
               }}
             </Each>
-          </View>
-        </If>
-        <If when={roles().length > 0}>
-          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text
-                style={{
-                  ...sectionHeaderTextStyle(),
-                  flex: 1,
-                }}
-              >
-                {tr('Add from role')}
-              </Text>
-              <Button
-                accessibilityLabel={tr('Use isolated worktree')}
-                onPress={() => useWorktree.set(!useWorktree())}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius(PILL),
-                  backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: useWorktree() ? C.accent : C.line,
-                }}
-              >
-                <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: useWorktree() ? C.accentText : C.muted,
-                  }}
-                >
-                  {tr('Use isolated worktree')}
-                </Text>
-              </Button>
-            </View>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
-                {(role) => {
-                  const unavailable = () => roleUnavailableReason(role());
-                  const disabled = () => busy() || unavailable() !== null;
-                  const tip = () => {
-                    const reason = unavailable();
-                    if (reason) return `${role().name} · ${reason}`;
-                    const parts = [
-                      role().backendDisplay
-                        ? [role().backendDisplay!.label, role().backendDisplay!.hostName]
-                            .filter(Boolean)
-                            .join(' · ')
-                        : tr('Follow default'),
-                      role().permissions === 'read_only'
-                        ? tr('Read-only')
-                        : role().permissions === 'workspace_write'
-                          ? tr('Workspace write')
-                          : null,
-                      role().workspace === 'worktree' ? tr('Worktree') : null,
-                    ].filter(Boolean);
-                    return parts.join(' · ');
-                  };
-                  return (
-                    <Button
-                      accessibilityLabel={role().name}
-                      tooltip={textTooltip(tip)}
-                      disabled={disabled()}
-                      onPress={() => void spawnRole(role())}
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.raised,
-                        opacity: unavailable() ? 0.5 : 1,
-                      }}
-                      surface="filled"
-                      fill={C.raised}
-                    >
-                      <Icon name="plus" size={12} color={unavailable() ? C.muted : C.accentText} />
-                      <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </View>
           </View>
         </If>
       </Scroll>
@@ -2386,7 +2683,7 @@ export function RoomMembersModal(props: {
   );
 }
 
-export type RoomInspectorTab = 'members' | 'pinned' | 'connection';
+export type RoomInspectorTab = 'members' | 'pinned' | 'connection' | 'scheduled';
 
 /** Collapsible desktop right inspector pane for Room members, pinned messages, and connection info. */
 export function RoomInspectorPane(props: {
@@ -2397,6 +2694,7 @@ export function RoomInspectorPane(props: {
   tab?: () => RoomInspectorTab;
   onSelectTab?: (tab: RoomInspectorTab) => void;
   sessionId: string;
+  host: Host;
   members(): readonly AgentRoomMember[];
   pinned(): readonly AgentRoomMessage[];
   inspecting(): string | null;
@@ -2405,6 +2703,13 @@ export function RoomInspectorPane(props: {
   onOpenMembers(): void;
   onJump(messageId: string): void;
   onUnpin(messageId: string): void;
+  scheduled?: () => readonly AgentScheduledSummary[];
+  scheduledCount?: () => number;
+  scheduledLoading?: () => boolean;
+  scheduledError?: () => string;
+  onRetrySchedules?: () => void;
+  onNewSchedule?: () => void;
+  onEditSchedule?: (taskId: string) => void;
 }) {
   const localTab = signal<RoomInspectorTab>('members');
   const tab = () => props.tab?.() ?? localTab();
@@ -2425,10 +2730,17 @@ export function RoomInspectorPane(props: {
       }}
     />
   );
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const humanMembers = () => activeMembers().filter(isHumanRoomMember);
   const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
+
+  const sharedRoomsLabel = (member: AgentRoomMember) =>
+    tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
+      count: member.sharedRooms!.length,
+    });
+  const sharedRoomsTip = (member: AgentRoomMember) =>
+    member.sharedRooms!.map((r) => r.title).join(', ');
 
   const memberStatusText = (member: AgentRoomMember) => {
     if (member.activity === 'waiting' || (member.pendingInteractions ?? 0) > 0) {
@@ -2437,7 +2749,8 @@ export function RoomInspectorPane(props: {
     if (member.activity === 'working') {
       return tr('Delivery working');
     }
-    if (!isHumanRoomMember(member)) return member.roleName || null;
+    if (!isHumanRoomMember(member))
+      return [member.roleName, member.backendLabel].filter(Boolean).join(' · ') || null;
     return null;
   };
 
@@ -2504,6 +2817,11 @@ export function RoomInspectorPane(props: {
               {status()!}
             </Text>
           </If>
+          <If when={!isHuman() && (member().sharedRooms?.length ?? 0) > 0}>
+            <Text style={[{ fontSize: fontSizes.caption, color: C.muted }, { numberOfLines: 1 }]}>
+              {sharedRoomsLabel(member())}
+            </Text>
+          </If>
         </View>
       </>
     );
@@ -2520,6 +2838,12 @@ export function RoomInspectorPane(props: {
       <If when={!isHuman()} else={<View style={rowStyle}>{content}</View>}>
         <Button
           accessibilityLabel={label()}
+          tooltip={textTooltip(() =>
+            !isHuman() && (member().sharedRooms?.length ?? 0) > 0
+              ? sharedRoomsTip(member())
+              : undefined,
+          )}
+          selected={isInspected()}
           onPress={() => props.onOpenAgent(id())}
           style={rowStyle}
           focusStyle={quietFocusStyle()}
@@ -2563,6 +2887,12 @@ export function RoomInspectorPane(props: {
         {inspectorTab('pinned', () =>
           props.pinned().length > 0 ? `${tr('Pinned')} (${props.pinned().length})` : tr('Pinned'),
         )}
+        <If when={!props.guest && Boolean(props.scheduled)}>
+          {inspectorTab('scheduled', () => {
+            const count = props.scheduledCount?.() ?? 0;
+            return count > 0 ? `${tr('Scheduled')} (${count})` : tr('Scheduled');
+          })}
+        </If>
         <If when={Boolean(props.guest)}>{inspectorTab('connection', () => tr('Connection'))}</If>
       </Tabs>
 
@@ -2727,6 +3057,18 @@ export function RoomInspectorPane(props: {
               </If>
             </View>
           </View>
+        </If>
+
+        <If when={tab() === 'scheduled' && !props.guest && Boolean(props.scheduled)}>
+          <RoomScheduledPanel
+            host={props.host}
+            tasks={() => props.scheduled?.() ?? []}
+            loading={() => props.scheduledLoading?.() ?? false}
+            error={() => props.scheduledError?.() ?? ''}
+            onRetry={() => props.onRetrySchedules?.()}
+            onNew={() => props.onNewSchedule?.()}
+            onEdit={(taskId) => props.onEditSchedule?.(taskId)}
+          />
         </If>
       </Scroll>
     </View>

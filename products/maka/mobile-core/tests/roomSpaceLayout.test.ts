@@ -21,11 +21,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   defaultChatLayout,
+  mountSpaceInLayout,
   type InstalledRoomSpaceOption,
   type RoomLayout,
 } from '../../workbench/app/roomSpacesCore.ts';
 import {
   createRoomSpaceLayoutController,
+  roomSpaceBottomPadding,
   type RoomLayoutUpdateOutcome,
 } from '../app/screens/chats/roomSpaceLayout.ts';
 
@@ -70,7 +72,13 @@ function option(spaceId: string): InstalledRoomSpaceOption {
   };
 }
 
-function harness(opts: { guest?: boolean; generation?: number | undefined } = {}) {
+function harness(
+  opts: {
+    guest?: boolean;
+    generation?: number | undefined;
+    readState?: () => { layout?: RoomLayout | null } | null | undefined;
+  } = {},
+) {
   let generation: number | undefined = 'generation' in opts ? opts.generation : 1;
   let enabled = true;
   let layout: RoomLayout = defaultChatLayout();
@@ -90,6 +98,7 @@ function harness(opts: { guest?: boolean; generation?: number | undefined } = {}
     guest: opts.guest ?? false,
     generation: () => generation,
     isEnabled: () => enabled,
+    readState: opts.readState,
     readCore: () => {
       const d = deferred<RoomLayout | null | undefined>();
       readCoreQueue.push(d);
@@ -324,4 +333,213 @@ test('guest skips catalog and updateLayout, and resets localSpaceId only when re
   await load3;
   assert.equal(h.state().localSpaceId, null);
   assert.equal(h.state().localEscapedToChat, false);
+});
+
+test('roomSpaceBottomPadding avoids double-counting safe area with keyboard and clears inset in fullscreen', () => {
+  // Non-fullscreen, keyboard closed: keep bottom safe area.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 34 }),
+    34,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 21 }),
+    21,
+  );
+  assert.equal(roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 0 }), 0);
+
+  // Non-fullscreen, keyboard open: keyboardHeight already covers the home indicator.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 336, bottomInset: 34 }),
+    336,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 198, bottomInset: 21 }),
+    198,
+  );
+
+  // Non-fullscreen, accessory shorter than safe area: preserve bottomInset.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 20, bottomInset: 34 }),
+    34,
+  );
+
+  // Fullscreen: no bottom safe area when closed, track keyboard when open.
+  assert.equal(roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: 0, bottomInset: 34 }), 0);
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: 336, bottomInset: 34 }),
+    336,
+  );
+
+  // Negative values clamp to 0.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: -10, bottomInset: -5 }),
+    0,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: -10, bottomInset: 34 }),
+    0,
+  );
+});
+
+test('syncInitialLayout seeds once from warm roomState without readCore and uses readCore afterwards', async () => {
+  const warmState = { layout: layoutWith('poker', ['poker']) };
+  const h = harness({ readState: () => warmState });
+
+  // First mount uses warm roomState synchronously without calling readCore.
+  h.controller.syncInitialLayout();
+  assert.equal(h.readCoreQueue.length, 0);
+  assert.equal(h.state().layout.primary, 'poker');
+
+  // Subsequent syncs (for example foreground resume) always query readCore rather than stale seed.
+  h.controller.syncInitialLayout();
+  assert.equal(h.readCoreQueue.length, 1);
+  h.readCoreQueue[0]!.resolve(layoutWith('board', ['poker', 'board']));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(h.state().layout.primary, 'board');
+});
+
+test('plugin-only room without chat mounts primary plugin space via readCore when roomState stays undefined', async () => {
+  const h = harness({ readState: () => undefined });
+  const pluginOnlyLayout: RoomLayout = {
+    primary: 'poker',
+    spaces: [
+      {
+        id: 'poker',
+        package: 'pkg.room.demo',
+        entry: 'poker',
+        config: {},
+        authority: 'home',
+      },
+    ],
+    bindings: [],
+  };
+
+  h.controller.syncInitialLayout();
+  assert.equal(h.readCoreQueue.length, 1);
+
+  h.readCoreQueue[0]!.resolve(pluginOnlyLayout);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(h.state().layout.primary, 'poker');
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['poker'],
+  );
+  assert.equal(h.state().layoutError, null);
+});
+
+test('reopening spaces menu before roomState watch refreshes reads fresh roomCore and preserves newly mounted spaces', async () => {
+  const staleRoomState = { layout: defaultChatLayout() };
+  let serverLayout: RoomLayout = defaultChatLayout();
+  const h = harness({ readState: () => staleRoomState });
+
+  // Initial mount consumes warm roomState without extra readCore roundtrip.
+  h.controller.syncInitialLayout();
+  assert.equal(h.readCoreQueue.length, 0);
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat'],
+  );
+
+  // Add Board: server commits Chat + Board while roomState watch still holds stale Chat.
+  const withBoard = mountSpaceInLayout(h.state().layout, option('board'), false);
+  const addBoard = h.controller.updateLayout(withBoard);
+  assert.equal(h.writeLayoutQueue.length, 1);
+  serverLayout = withBoard;
+  h.writeLayoutQueue[0]!.resolve({ updated: true, layout: serverLayout });
+  assert.equal(await addBoard, true);
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board'],
+  );
+
+  // Reopening the spaces menu calls real readCore to get Chat + Board.
+  const reopen = h.controller.loadLayout();
+  assert.equal(h.readCoreQueue.length, 1);
+  h.readCoreQueue[0]!.resolve(serverLayout);
+  await reopen;
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board'],
+  );
+
+  // Adding Poker builds on Chat + Board -> Chat + Board + Poker.
+  const withPoker = mountSpaceInLayout(h.state().layout, option('poker'), false);
+  const addPoker = h.controller.updateLayout(withPoker);
+  assert.equal(h.writeLayoutQueue.length, 2);
+  serverLayout = withPoker;
+  h.writeLayoutQueue[1]!.resolve({ updated: true, layout: serverLayout });
+  assert.equal(await addPoker, true);
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board', 'poker'],
+  );
+
+  // Confirm staleRoomState was never mutated and still held the pre-watch snapshot.
+  assert.deepEqual(
+    staleRoomState.layout.spaces.map((s) => s.id),
+    ['chat'],
+  );
+});
+
+test('late slow initial roomState response cannot clobber committed layout or invalidate in-flight roomCore', async () => {
+  let roomState: { layout: RoomLayout } | null = null;
+  let serverLayout: RoomLayout = defaultChatLayout();
+  const h = harness({ readState: () => roomState });
+
+  // Initial mount: slow roomState RPC has not resolved yet, so syncInitialLayout fetches roomCore.
+  h.controller.syncInitialLayout();
+  assert.equal(h.readCoreQueue.length, 1);
+  h.readCoreQueue[0]!.resolve(serverLayout);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat'],
+  );
+
+  // User adds Board before the slow initial roomState resolves.
+  const withBoard = mountSpaceInLayout(h.state().layout, option('board'), false);
+  const addBoard = h.controller.updateLayout(withBoard);
+  assert.equal(h.writeLayoutQueue.length, 1);
+  serverLayout = withBoard;
+  h.writeLayoutQueue[0]!.resolve({ updated: true, layout: serverLayout });
+  assert.equal(await addBoard, true);
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board'],
+  );
+
+  // User reopens the spaces menu, starting a fresh in-flight roomCore query.
+  const reopen = h.controller.loadLayout();
+  assert.equal(h.readCoreQueue.length, 2);
+
+  // The slow initial roomState finally returns with a brand-new object reference carrying stale Chat.
+  roomState = { layout: defaultChatLayout() };
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board'],
+  );
+
+  // The latest in-flight roomCore response must still be accepted with Chat + Board.
+  h.readCoreQueue[1]!.resolve(serverLayout);
+  await reopen;
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board'],
+  );
+
+  // Adding Poker must preserve Board and commit Chat + Board + Poker.
+  const withPoker = mountSpaceInLayout(h.state().layout, option('poker'), false);
+  const addPoker = h.controller.updateLayout(withPoker);
+  assert.equal(h.writeLayoutQueue.length, 2);
+  serverLayout = withPoker;
+  h.writeLayoutQueue[1]!.resolve({ updated: true, layout: serverLayout });
+  assert.equal(await addPoker, true);
+  assert.deepEqual(
+    h.state().layout.spaces.map((s) => s.id),
+    ['chat', 'board', 'poker'],
+  );
 });

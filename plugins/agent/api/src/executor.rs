@@ -38,7 +38,7 @@ pub struct ServiceExecutor {
     #[serde(default)]
     pub setup: Option<setup::Binding>,
 }
-pub use maka_agent_facts::executor::Selection;
+pub use maka_agent_facts::executor::{NativeRuntime, Selection};
 /// Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -247,52 +247,6 @@ impl ExternalRuntime {
     }
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "AgentNativeRuntime")]
-pub enum NativeRuntime {
-    Antigravity,
-    Codex,
-    Claude,
-}
-impl NativeRuntime {
-    pub const ALL: [Self; 3] = [Self::Antigravity, Self::Codex, Self::Claude];
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Antigravity => "Antigravity",
-            Self::Codex => "Codex",
-            Self::Claude => "Claude Code",
-        }
-    }
-    pub fn executable(self) -> &'static str {
-        match self {
-            Self::Antigravity => "agy",
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-    pub fn reports_usage_limits(self) -> bool {
-        matches!(self, Self::Antigravity)
-    }
-}
-impl std::str::FromStr for NativeRuntime {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|runtime| runtime.as_str() == value)
-            .ok_or_else(|| format!("unsupported native runtime: {value}"))
-    }
-}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentNativeRuntimeSwitches")]

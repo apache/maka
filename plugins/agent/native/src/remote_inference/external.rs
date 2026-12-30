@@ -228,8 +228,10 @@ impl RemoteExternalCall {
             )
             .await?,
         );
-        // Remote external agents run on a peer Host that cannot read a Work Host tempdir, so
-        // always deliver the bounded inline history tail.
+        // Remote external agents run on a peer Host that cannot read a Work Host tempdir,
+        // and Work Host turns currently pass `last_delivered = None` on every turn; keep
+        // remote delivery on the bounded inline tail (`InlineOnly`, 64 KiB) until remote
+        // cross-turn delivery tracking exists.
         let temp_dir = tempfile::tempdir().map_err(|e| Error::Provider(e.to_string()))?;
         let (artifacts, scope) = self.inputs.artifacts();
         let mut materials = prepare_attachments(
@@ -264,7 +266,8 @@ impl RemoteExternalCall {
             });
             attachment_paths.push(PathBuf::from(&file.path));
         }
-        HistoryDelivery::Inline
+        let history_delivery = HistoryDelivery::for_remote();
+        let _ = history_delivery
             .apply(
                 self.inputs.as_ref(),
                 self.request.task_id,
@@ -335,6 +338,7 @@ impl RemoteExternalCall {
                 workspace_path: self.request.cwd.clone(),
                 tool_definitions: tools.definitions(),
                 attachments: attachments_meta,
+                history_delivery: Some(history_delivery),
                 supports_turn_usage_timing: true,
             },
             attachment_paths,
@@ -491,9 +495,15 @@ impl RemoteExternalCall {
                             let tx = tx.clone();
                             let active_calls = active_calls.clone();
                             let settlement = settlement.clone();
+                            let finish_signal = finish_signal.clone();
                             tokio::spawn(async move {
                                 let (value, fatal) = tools.invoke(name, arguments, call_cancel).await;
                                 active_calls.lock().unwrap().remove(&call_id);
+                                if finish_signal.is_cancelled() {
+                                    let _ = tx
+                                        .send(OutboundFrame::control(ExternalClientFrame::FinishTurn))
+                                        .await;
+                                }
                                 let _ = tx
                                     .send(OutboundFrame::control(ExternalClientFrame::ToolResult {
                                         call_id,
@@ -746,6 +756,7 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
     });
     let parsed: ExternalClientFrame = serde_json::from_value(legacy_start).unwrap();
     let ExternalClientFrame::Start {
+        history_delivery,
         supports_turn_usage_timing,
         ..
     } = parsed
@@ -753,6 +764,7 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
         panic!("expected Start frame");
     };
     assert!(!supports_turn_usage_timing);
+    assert_eq!(history_delivery, None);
 
     #[derive(serde::Deserialize)]
     #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -779,9 +791,17 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
         workspace_path: "/tmp".into(),
         tool_definitions: Vec::new(),
         attachments: Vec::new(),
+        history_delivery: Some(HistoryDelivery::InlineOrResource),
         supports_turn_usage_timing: true,
     };
     let wire = serde_json::to_vec(&modern_start).unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ExternalClientFrame>(&wire).unwrap(),
+        ExternalClientFrame::Start {
+            history_delivery: Some(HistoryDelivery::InlineOrResource),
+            ..
+        }
+    ));
     let LegacyClientFrame::Start {
         session_id,
         runtime,
@@ -942,6 +962,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                history_delivery,
                 supports_turn_usage_timing,
             })) => (
                 session_id,
@@ -953,6 +974,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                history_delivery,
                 supports_turn_usage_timing,
             ),
             _ => return,
@@ -969,6 +991,7 @@ pub(crate) async fn handle_external_stream(
         workspace_path,
         tool_definitions,
         attachments,
+        history_delivery,
         supports_turn_usage_timing,
     ) = start;
 
@@ -1239,7 +1262,6 @@ pub(crate) async fn handle_external_stream(
     let invoke_cancel = turn_cancel.clone();
     let proxy = RemoteToolProxy {
         definitions: tool_definitions,
-        history_file_delivery: false,
         finish: finish_signal,
         invoke: Arc::new(move |name, arguments, call_cancel| {
             let tx = invoke_tx.clone();
@@ -1331,6 +1353,7 @@ pub(crate) async fn handle_external_stream(
             images,
             files,
             proxy,
+            history_delivery.unwrap_or(HistoryDelivery::InlineOnly),
             output_sink.clone(),
             steering_notify,
             steering_queue,

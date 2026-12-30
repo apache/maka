@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod baka_appearance;
+
 use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 use maka_agent_facts::configuration::policy::ChatDefaults;
 use maka_agent_facts::configuration::policy::EnabledPolicy;
@@ -40,6 +42,7 @@ pub struct DictationCatalogSnapshot {
     pub policy_revision: u64,
     pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
     pub connections: Vec<maka_agent_facts::configuration::ConnectionCatalogEntry>,
+    pub default_target: Option<maka_agent_facts::configuration::ConnectionTarget>,
     pub provider_credential_ids: std::collections::BTreeSet<String>,
 }
 
@@ -329,25 +332,25 @@ impl ConfigurationStore {
             .await
     }
 
-    pub async fn set_bot_choice_auto_expire(
+    pub async fn set_baka_choice_auto_expire(
         &self,
         expected_revision: u64,
-        value: maka_agent_facts::configuration::policy::BotChoiceAutoExpire,
+        value: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
     ) -> Result<RuntimePolicyMutationResult> {
         let input =
             maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
                 "expectedRevision": expected_revision,
-                "operation": { "kind": "set_bot_choice_auto_expire", "value": value }
+                "operation": { "kind": "set_baka_choice_auto_expire", "value": value }
             }))
             .map_err(ConfigError::Invalid)?;
-        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBotChoiceAutoExpire {
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBakaChoiceAutoExpire {
             value,
         } = input.operation
         else {
-            unreachable!("normalized set_bot_choice_auto_expire operation")
+            unreachable!("normalized set_baka_choice_auto_expire operation")
         };
         self.update_policy(expected_revision, move |policy| {
-            policy.bot_choice_auto_expire = value
+            policy.baka_choice_auto_expire = value
         })
         .await
     }
@@ -363,6 +366,7 @@ impl ConfigurationStore {
                 policy_revision: runtime.revision,
                 policy: runtime.policy.dictation,
                 connections: catalog.connections,
+                default_target: catalog.default_target,
                 provider_credential_ids,
             })
         })
@@ -393,10 +397,16 @@ impl ConfigurationStore {
         expected_revision: u64,
         change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
+        self.commit_policy(move |connection| update(connection, expected_revision, change))
+            .await
+    }
+
+    async fn commit_policy(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<RuntimePolicyMutationResult> + Send + 'static,
+    ) -> Result<RuntimePolicyMutationResult> {
         let result = self
-            .transaction(TransactionMode::Immediate, move |connection| {
-                update(connection, expected_revision, change)
-            })
+            .transaction(TransactionMode::Immediate, operation)
             .await?;
         if let RuntimePolicyMutationResult::Committed { revision } = result {
             self.notify_runtime_policy_revision(revision);

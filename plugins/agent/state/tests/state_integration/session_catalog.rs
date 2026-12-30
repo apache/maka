@@ -71,6 +71,8 @@ fn step_spec(step: StepId, surface: ContentRef, blob: ContentRef) -> RequestSpec
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -146,6 +148,7 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
 }
 
@@ -218,6 +221,7 @@ async fn catalog_revision_ignores_non_catalog_facts_and_tracks_catalog_transitio
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: empty.reference().clone(),
@@ -749,6 +753,7 @@ async fn establish_pending_interactions(
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: empty.reference().clone(),
@@ -805,6 +810,294 @@ async fn establish_pending_interactions(
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn room_home_hides_only_bound_unpinned_agents_and_surfaces_pending_questions() {
+    use maka_agent_facts::room::RoomParticipantActivity;
+    use maka_agent_state::{
+        room::RoomStore,
+        session_catalog::{ActivityFilter, HomeRoom},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let conversations = Filter {
+        room: Some(false),
+        ..root_filter()
+    };
+    create_session(&root, "s_room", "Team", 100, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+    create_session(&root, "s_existing", "Existing", 110, None).await;
+    for (id, pinned) in [("s_created", false), ("s_pinned", true)] {
+        let cfg = json!({
+            "title": id, "pinned": pinned,
+            "homeRoom": {"kind":"local", "roomSessionId":"s_room"}
+        });
+        root.create_session(id, id, &cfg, 120).await.unwrap();
+    }
+    assert_eq!(
+        profile_ids(&catalog, conversations.clone()).await,
+        ["s_pinned", "s_created", "s_existing"]
+    );
+    data.write(rooms.add_members_statement(
+        "s_room".into(),
+        vec!["s_created".into(), "s_existing".into(), "s_pinned".into()],
+        UnixMillis(130),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, conversations.clone()).await,
+        ["s_pinned", "s_existing"]
+    );
+    let search = CatalogScope::Owned {
+        id_prefix: "s_".into(),
+        selection: maka_event_log::sessions::CatalogSelection::All,
+        title_query: "created".into(),
+    };
+    let found = catalog
+        .page(search, None, Position::Start, conversations.clone(), 1)
+        .await
+        .unwrap();
+    assert_eq!(found.sessions[0].metadata.id, "s_created");
+    let expected = Some(HomeRoom {
+        session_id: "s_room".into(),
+        title: "Team".into(),
+    });
+    assert_eq!(found.sessions[0].home_room, expected);
+    let metadata = catalog
+        .metadata_batch(vec!["s_created".into()])
+        .await
+        .unwrap();
+    assert_eq!(metadata[0].home_room, expected);
+
+    establish_pending_interactions(&store, &owner, "s_created", &["question"], 200).await;
+    let page = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            conversations.clone(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.pending_session_count, 1);
+    assert_eq!(page.sessions.len(), 2);
+    let needs = Filter {
+        activity: ActivityFilter::NeedsYou,
+        ..conversations.clone()
+    };
+    assert_only_needs_you(&catalog, needs, "s_created").await;
+    let room = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(room.room_activity, RoomParticipantActivity::Waiting);
+    assert_eq!(room.room_agents, Some(3));
+    root.set_session_archived::<serde_json::Value>("s_room", true, 300)
+        .await
+        .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, conversations).await,
+        ["s_pinned", "s_created", "s_existing"]
+    );
+    assert_eq!(
+        catalog
+            .record("s_created")
+            .await
+            .unwrap()
+            .unwrap()
+            .home_room,
+        None
+    );
+}
+
+#[tokio::test]
+async fn joined_home_tracks_activity_and_revocation_restores_the_local_conversation() {
+    use maka_agent_facts::room::RoomParticipantActivity;
+    use maka_agent_state::{
+        room::guest::{ActiveRooms, BeginJoin, Change as GuestChange, Home, Update},
+        session_catalog::{ActivityFilter, HomeRoom},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    create_session(&root, "s_existing", "Existing", 100, None).await;
+    create_session(&root, "s_guest", "Guest", 110, None).await;
+    let join = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer".into(),
+                root_id: "remote".into(),
+            },
+            invite_id: "invite".into(),
+            room_id: "team".into(),
+            room_title: "Team".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: "{}".into(),
+            local_session_id: Some("s_guest".into()),
+            human_display_name: "Alice".into(),
+            at: 120,
+        })
+        .await
+        .unwrap();
+    let update = |change, at| Update {
+        membership_id: "seat".into(),
+        change,
+        at,
+    };
+    data.write(update(
+        GuestChange::Activate {
+            new_agent: true,
+            join_id: join.join_id,
+            routes_json: None,
+        },
+        130,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(profile_ids(&catalog, root_filter()).await, ["s_existing"]);
+    let guest = catalog.record("s_guest").await.unwrap().unwrap();
+    assert_eq!(
+        guest.metadata.configuration["homeRoom"],
+        json!({"kind":"joined","membershipId":"seat"})
+    );
+    assert_eq!(
+        guest.home_room,
+        Some(HomeRoom {
+            session_id: "maka://root/remote/session/team".into(),
+            title: "Team".into(),
+        })
+    );
+    let active = || ActiveRooms {
+        owner: owner.clone(),
+        local_session: None,
+    };
+    assert!(data.query(active()).await.unwrap()[0].can_archive_agent);
+    let second = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer".into(),
+                root_id: "remote".into(),
+            },
+            invite_id: "invite2".into(),
+            room_id: "second".into(),
+            room_title: "Other".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: "{}".into(),
+            local_session_id: Some("s_guest".into()),
+            human_display_name: "Alice".into(),
+            at: 131,
+        })
+        .await
+        .unwrap();
+    data.write(Update {
+        membership_id: "second-seat".into(),
+        change: GuestChange::Activate {
+            new_agent: false,
+            join_id: second.join_id,
+            routes_json: None,
+        },
+        at: 132,
+    })
+    .await
+    .unwrap();
+    let shared = data.query(active()).await.unwrap();
+    assert_eq!(shared.len(), 2);
+    assert!(shared.iter().all(|room| !room.can_archive_agent));
+    data.write(Update {
+        membership_id: "second-seat".into(),
+        change: GuestChange::Revoke,
+        at: 133,
+    })
+    .await
+    .unwrap();
+    assert!(data.query(active()).await.unwrap()[0].can_archive_agent);
+    let run = admit_user_message(&store, &owner, "s_guest", "first", 140).await;
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Working
+    );
+    data.write(update(
+        GuestChange::LocalSession(Some("s_existing".into())),
+        142,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        ["s_guest", "s_existing"]
+    );
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Idle
+    );
+    data.write(update(GuestChange::Attach("s_guest".into()), 145))
+        .await
+        .unwrap();
+    assert_eq!(profile_ids(&catalog, root_filter()).await, ["s_existing"]);
+    let claim = store.claim(run).await.unwrap();
+    let head = maka_agent_state::Head::from(&store.frontier(run).await.unwrap());
+    let failed = Fact::RunTerminated {
+        terminal: Terminal::Failed,
+        diagnostic: Some("failed".into()),
+    };
+    store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(failed, UnixMillis(150))],
+            vec![],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Waiting
+    );
+    let needs = Filter {
+        activity: ActivityFilter::NeedsYou,
+        ..root_filter()
+    };
+    assert_only_needs_you(&catalog, needs.clone(), "s_guest").await;
+    let next = admit_user_message(&store, &owner, "s_guest", "second", 160).await;
+    terminate_run(&store, next, 170).await;
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Idle
+    );
+    assert!(profile_ids(&catalog, needs).await.is_empty());
+
+    let before = catalog
+        .structure_revision(CatalogScope::Profile, root_filter())
+        .await
+        .unwrap();
+    let changes = store.subscribe().unwrap();
+    data.write(update(GuestChange::Revoke, 200)).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert_ne!(
+        before,
+        catalog
+            .structure_revision(CatalogScope::Profile, root_filter())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        ["s_guest", "s_existing"]
+    );
+    let restored = catalog.record("s_guest").await.unwrap().unwrap();
+    assert_eq!(restored.home_room, None);
+    assert_eq!(restored.status.latest.unwrap().run, next);
 }
 
 #[tokio::test]
@@ -907,6 +1200,7 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
         side: SideQuestions::Any,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     };
     let reference = catalog
         .page(
@@ -1236,6 +1530,7 @@ fn run_spec(session: &str, owner: &RunOwner, input: ContentRef, empty: &ContentR
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: empty.clone(),
@@ -1263,6 +1558,51 @@ async fn scoped_ids(catalog: &SessionCatalog, scope: CatalogScope, filter: Filte
 
 async fn profile_ids(catalog: &SessionCatalog, filter: Filter) -> Vec<String> {
     scoped_ids(catalog, CatalogScope::Profile, filter).await
+}
+
+#[tokio::test]
+async fn a_list_can_leave_out_the_conversations_a_schedule_started() {
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let (check, worker) = ("s_check".to_owned(), "s_worker".to_owned());
+    create_session(&root, "s_baka", "Baka", 1, None).await;
+    root.create_session(
+        &check,
+        "fp-check",
+        &json!({"title": "Patrol", "parentSessionId": "s_baka", "scheduleId": "task-1"}),
+        2,
+    )
+    .await
+    .unwrap();
+    create_session(&root, &worker, "Worker", 3, Some("s_baka")).await;
+    let children = || CatalogScope::Owned {
+        id_prefix: "s_".into(),
+        selection: maka_event_log::sessions::CatalogSelection::Children("s_baka".into()),
+        title_query: String::new(),
+    };
+    let everything = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            ..root_filter().base
+        },
+        ..root_filter()
+    };
+    let kept = Filter {
+        exclude_scheduled: true,
+        ..everything.clone()
+    };
+    assert_eq!(
+        scoped_ids(&catalog, children(), everything).await,
+        [worker.clone(), check]
+    );
+    let page = catalog
+        .page(children(), None, Position::Start, kept, 20)
+        .await
+        .unwrap();
+    assert_eq!(page.total_count, Some(1));
+    assert_eq!(page.sessions[0].metadata.id, worker);
 }
 
 async fn assert_only_needs_you(catalog: &SessionCatalog, filter: Filter, expected_id: &str) {
@@ -2171,6 +2511,223 @@ async fn mark_read_without_message_id_commits_current_durable_tail_atomically() 
 }
 
 #[tokio::test]
+async fn room_unread_count_excludes_own_and_deleted_messages_and_tracks_mute() {
+    use maka_agent_facts::room::{RoomActor, RoomAuthor};
+    use maka_agent_state::room::{Post, RoomStore};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let catalog = SessionCatalog::new(data.clone(), owner, "s_".into()).unwrap();
+    create_session(&root, "s_room", "Room", 1_000, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+
+    let post = |id: &str, author: RoomAuthor, at: i64| Post {
+        session: "s_room".into(),
+        id: id.into(),
+        at: UnixMillis(at),
+        author,
+        content: serde_json::from_value(json!({"text": id})).unwrap(),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    };
+    let active_or_unread = Filter {
+        activity: maka_agent_state::session_catalog::ActivityFilter::ActiveOrUnread,
+        ..root_filter()
+    };
+
+    struct MarkReadTx {
+        catalog: SessionCatalog,
+        session: String,
+        id: maka_agent_facts::durable::FactId,
+        at: UnixMillis,
+        expected_message_id: Option<String>,
+    }
+    impl maka_event_log::writeback::Statement for MarkReadTx {
+        type Value = Option<(maka_agent_state::session_catalog::Record, bool)>;
+        type Output = Self::Value;
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, maka_event_log::StoreError>
+        {
+            let value = self.catalog.mark_read_in_tx(
+                c,
+                &self.session,
+                self.id,
+                self.at,
+                self.expected_message_id.as_deref(),
+            )?;
+            let changed = value.as_ref().is_some_and(|(_, changed)| *changed);
+            Ok(maka_event_log::writeback::Prepared {
+                value,
+                changed,
+                notification: maka_event_log::writeback::Notification::NONE,
+            })
+        }
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    let initial = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(initial.is_room);
+    assert_eq!(initial.read_state.unread_count, 0);
+    assert!(!initial.read_state.has_unread);
+    assert!(!initial.muted);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("own", RoomAuthor::Human, 1_100)))
+        .await
+        .unwrap();
+    let own = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own.read_state.unread_count, 0);
+    assert!(!own.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post("scheduled", RoomAuthor::Scheduled, 1_200)))
+        .await
+        .unwrap();
+    data.write(rooms.post_statement(post(
+        "deleted",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-1".into(),
+            display_name: "Guest".into(),
+        },
+        1_300,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "deleted".into(),
+        RoomActor::Human,
+        UnixMillis(1_400),
+    ))
+    .await
+    .unwrap();
+    let unread = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(unread.read_state.unread_count, 1);
+    assert!(unread.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    let (read, changed) = data
+        .write(MarkReadTx {
+            catalog: catalog.clone(),
+            session: "s_room".into(),
+            id: maka_agent_facts::durable::FactId::new(),
+            at: UnixMillis(1_500),
+            expected_message_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed);
+    assert_eq!(read.read_state.unread_count, 0);
+    assert!(!read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    // An own message advances last_sequence without unread_count, so the Room
+    // must leave active_or_unread instead of being stuck by stale cursor math.
+    data.write(rooms.post_statement(post("own-after-read", RoomAuthor::Human, 1_600)))
+        .await
+        .unwrap();
+    let own_after_read = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(own_after_read.read_state.unread_count, 0);
+    assert!(!own_after_read.read_state.has_unread);
+    assert!(
+        profile_ids(&catalog, active_or_unread.clone())
+            .await
+            .is_empty()
+    );
+
+    data.write(rooms.post_statement(post(
+        "unread-1",
+        RoomAuthor::GuestHuman {
+            membership_id: "guest-2".into(),
+            display_name: "Guest".into(),
+        },
+        1_700,
+    )))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(post("unread-2", RoomAuthor::Scheduled, 1_800)))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .record("s_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .read_state
+            .unread_count,
+        2
+    );
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "unread-1".into(),
+        RoomActor::Human,
+        UnixMillis(1_900),
+    ))
+    .await
+    .unwrap();
+    let after_delete = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(after_delete.read_state.unread_count, 1);
+    assert!(after_delete.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    catalog.rebuild("s_room".into()).await.unwrap();
+    let rebuilt = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(rebuilt.read_state.unread_count, 1);
+    assert!(rebuilt.read_state.has_unread);
+    assert_eq!(
+        profile_ids(&catalog, active_or_unread.clone()).await,
+        vec!["s_room"]
+    );
+
+    data.write(rooms.set_muted_statement("s_room".into(), true))
+        .await
+        .unwrap();
+    let muted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(muted.muted);
+    assert!(rooms.state("s_room").await.unwrap().muted);
+
+    data.write(rooms.set_muted_statement("s_room".into(), false))
+        .await
+        .unwrap();
+    let unmuted = catalog.record("s_room").await.unwrap().unwrap();
+    assert!(!unmuted.muted);
+    assert!(!rooms.state("s_room").await.unwrap().muted);
+}
+
+#[tokio::test]
 async fn room_guest_member_disambiguation_and_renaming() {
     use maka_agent_facts::room::{RoomAuthor, RoomMember, RoomPosition};
     use maka_agent_state::room::{
@@ -2258,7 +2815,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
                 // Bind an AgentHint on a chat_only invite to independently verify mode != "collaborate" enforcement.
                 agent: Some(AgentHint {
                     session_id: "s_carol_chat_only".into(),
-                    title: "ChatOnlyBot".into(),
+                    title: "ChatOnlyBaka".into(),
                 }),
             },
         )
@@ -2409,12 +2966,12 @@ async fn room_guest_member_disambiguation_and_renaming() {
             "s_room".into(),
             alice_id.clone(),
             Some("  Alice Lin  ".into()),
-            Some("  Design Bot  ".into()),
+            Some("  Design Baka  ".into()),
         ))
         .await
         .unwrap();
     assert_eq!(renamed.human_display_name, "Alice Lin");
-    assert_eq!(renamed.agent_title.as_deref(), Some("Design Bot"));
+    assert_eq!(renamed.agent_title.as_deref(), Some("Design Baka"));
     let rev_after_home = alice_member.watermark(&data).await.unwrap().revision;
     assert!(rev_after_home > rev_before);
 
@@ -2428,7 +2985,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
 
     // ContextSnapshotQuery must resolve updated Guest author names in both recent and pinned slices.
@@ -2439,7 +2996,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
     assert!(matches!(
         &snapshot.pinned[0].author,
@@ -2447,7 +3004,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
 
     // Chat-only member cannot set agent_title.
@@ -2456,7 +3013,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             "s_room".into(),
             carol_id.clone(),
             None,
-            Some("Ghost Bot".into()),
+            Some("Ghost Baka".into()),
         ))
         .await
         .is_err()
@@ -2470,7 +3027,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             RoomRequest::UpdateMemberName {
                 membership_id: Some(bob_id.clone()),
                 human_display_name: Some("Bob Chen".into()),
-                agent_title: Some("Infra Bot".into()),
+                agent_title: Some("Infra Baka".into()),
             },
         )
         .await
@@ -2482,7 +3039,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
         .iter()
         .find(|m| m.id == format!("guest_agent_{bob_id}"))
         .unwrap();
-    assert_eq!(updated_bob_agent.name, "Infra Bot");
+    assert_eq!(updated_bob_agent.name, "Infra Baka");
     assert_eq!(updated_bob_agent.owner_name.as_deref(), Some("Bob Chen"));
 
     // Cross-guest privilege escalation must be rejected by Home.
@@ -2687,7 +3244,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
         .find(|m| m.id == "m_legacy")
         .unwrap();
     assert_eq!(bob_msg.author, format!("guest_agent_{bob_id}"));
-    assert_eq!(bob_msg.author_name.as_deref(), Some("Infra Bot"));
+    assert_eq!(bob_msg.author_name.as_deref(), Some("Infra Baka"));
     assert_eq!(bob_msg.author_owner_name.as_deref(), Some("Bob Chen"));
 
     // 8. Same agent title and owner name must not duplicate as "Alice · Alice".
@@ -3314,7 +3871,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
             "peer_alice",
             &collab_id,
             RoomRequest::UpdateAgentBinding {
-                agent_title: Some("  Alpha Bot  ".into()),
+                agent_title: Some("  Alpha Baka  ".into()),
                 agent_session_hint: Some("s_local_a".into()),
             },
         )
@@ -3325,7 +3882,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         .iter()
         .find(|m| m.id == format!("guest_agent_{collab_id}"))
         .expect("bound guest agent must appear in projection");
-    assert_eq!(bound_proj.name, "Alpha Bot");
+    assert_eq!(bound_proj.name, "Alpha Baka");
     assert_eq!(bound_proj.owner_name.as_deref(), Some("Alice"));
 
     // Guest agent posts a historical message, then Home enqueues an unacknowledged wake.
@@ -3335,7 +3892,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         at: UnixMillis(100),
         author: RoomAuthor::GuestAgent {
             membership_id: collab_id.clone(),
-            display_name: "Alpha Bot".into(),
+            display_name: "Alpha Baka".into(),
             owner_name: Some("Alice".into()),
         },
         content: "hello from alpha".into(),
@@ -3426,7 +3983,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         .iter()
         .find(|m| m.id == "m_guest_history")
         .unwrap();
-    assert_eq!(history_msg.author_name.as_deref(), Some("Alpha Bot"));
+    assert_eq!(history_msg.author_name.as_deref(), Some("Alpha Baka"));
     assert_eq!(history_msg.author_owner_name.as_deref(), Some("Alice"));
 
     // 4. chat_only membership must reject UpdateAgentBinding.
@@ -3461,7 +4018,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
                 "peer_bob",
                 &chat_only_id,
                 RoomRequest::UpdateAgentBinding {
-                    agent_title: Some("Sneaky Bot".into()),
+                    agent_title: Some("Sneaky Baka".into()),
                     agent_session_hint: Some("s_sneaky".into()),
                 },
             )
@@ -3563,6 +4120,7 @@ async fn guest_agent_binding_switch_cancels_pending_wakes_tags_target_and_reject
         Some(SelfAgentBinding {
             session_hint: Some("s_local_a".into()),
             title: Some("Alpha".into()),
+            attached_session_hints: Vec::new(),
         })
     );
     let posted_a = data
@@ -3613,6 +4171,7 @@ async fn guest_agent_binding_switch_cancels_pending_wakes_tags_target_and_reject
         Some(SelfAgentBinding {
             session_hint: Some("s_local_b".into()),
             title: Some("Beta".into()),
+            attached_session_hints: Vec::new(),
         })
     );
     assert_eq!(
@@ -3692,6 +4251,7 @@ async fn guest_agent_binding_switch_cancels_pending_wakes_tags_target_and_reject
     data.write(GuestUpdate {
         membership_id: "m_guest_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         },
@@ -3777,6 +4337,7 @@ async fn unsettled_wake_sessions_skips_queue_when_empty_and_uses_covering_index(
     data.write(GuestUpdate {
         membership_id: "m_unsettled".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         },
@@ -3917,6 +4478,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_leave_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join1.join_id,
             routes_json: None,
         },
@@ -3987,6 +4549,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_other_room".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join2.join_id,
             routes_json: None,
         },
@@ -4033,6 +4596,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_rejoin_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: rejoin_shared_key.join_id,
             routes_json: None,
         },
@@ -4081,4 +4645,1649 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
         .await
         .unwrap();
     assert_ne!(rejoin_fresh_key.key_file, join1.key_file);
+}
+
+#[tokio::test]
+async fn room_hides_retired_orphan_members_and_wakes_watchers_on_archive_toggle() {
+    use maka_agent_state::room::{
+        RoomStore,
+        invite::{Invite, Redemption},
+        projection::RoomRequest,
+    };
+    use maka_event_log::writeback::{Notification, Prepared, Statement};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+
+    create_session(&root, "room_orphan", "Orphan Room", 10, None).await;
+    create_session(&root, "agent_deleted", "Ghost Agent", 11, None).await;
+    create_session(&root, "agent_archived", "Archive Agent", 12, None).await;
+    data.write(rooms.create_statement("room_orphan".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "room_orphan".into(),
+        vec!["agent_deleted".into(), "agent_archived".into()],
+        UnixMillis(20),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.rename_member_statement(
+        "room_orphan".into(),
+        None,
+        "agent_deleted".into(),
+        "Nick Ghost".into(),
+    ))
+    .await
+    .unwrap();
+    let hash = [7u8; 32];
+    rooms
+        .issue_invite(Invite {
+            id: "inv_orphan".into(),
+            room: "room_orphan".into(),
+            hash,
+            label: "orphan".into(),
+            mode: "collaborate".into(),
+            max_uses: 1,
+            expires_at: u64::MAX / 2,
+        })
+        .await
+        .unwrap();
+    let membership_id = rooms
+        .redeem(
+            "inv_orphan".into(),
+            hash,
+            Redemption {
+                peer: "guest_peer".into(),
+                join_id: "join_orphan".into(),
+                name: "Guest".into(),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Simulate legacy upgrade dirty data: session_retirements(remove_session=1) exists
+    // while an orphan row still lingers in agent_room_members.
+    let (_, rev_before_orphan) = rooms.watch_watermark("room_orphan").await.unwrap();
+    struct InsertOrphanRetirement(String);
+    impl Statement for InsertOrphanRetirement {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            db: &rusqlite::Connection,
+        ) -> Result<Prepared<()>, maka_event_log::StoreError> {
+            db.execute(
+                "INSERT INTO session_retirements(session_id, remove_session, completed) VALUES(?1, 1, 1)",
+                [&self.0],
+            )?;
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::METADATA,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    data.write(InsertOrphanRetirement("agent_deleted".into()))
+        .await
+        .unwrap();
+
+    let state = rooms.state("room_orphan").await.unwrap();
+    let member_ids: Vec<&str> = state
+        .members
+        .iter()
+        .map(|m| m.session_id.as_str())
+        .collect();
+    let guest_human_id = format!("guest_human_{membership_id}");
+    assert_eq!(member_ids, vec!["agent_archived", guest_human_id.as_str()]);
+    assert_eq!(
+        rooms.watch_members("room_orphan").await.unwrap(),
+        vec!["agent_archived".to_owned()]
+    );
+    let (_, rev_after_orphan) = rooms.watch_watermark("room_orphan").await.unwrap();
+    assert_ne!(rev_after_orphan, rev_before_orphan);
+
+    // Archiving a member must wake room subscribers, change watch_revision, and hide it
+    // from remote projection active members; unarchiving restores both.
+    let mut room_sub = root.subscribe_session("room_orphan").unwrap();
+    room_sub.borrow_and_update();
+    root.set_session_archived::<serde_json::Value>("agent_archived", true, 30)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), room_sub.changed())
+        .await
+        .expect("room watcher notified on member archive")
+        .unwrap();
+    let (_, rev_archived) = rooms.watch_watermark("room_orphan").await.unwrap();
+    assert_ne!(rev_archived, rev_after_orphan);
+    let archived_state = rooms.state("room_orphan").await.unwrap();
+    let archived_member = archived_state
+        .members
+        .iter()
+        .find(|m| m.session_id == "agent_archived")
+        .expect("archived member still retained in local state");
+    assert!(archived_member.archived);
+    let proj_archived = rooms
+        .project("guest_peer", &membership_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(
+        !proj_archived
+            .members
+            .iter()
+            .any(|m| m.name == "Archive Agent"),
+        "remote projection active roster must hide archived host agent"
+    );
+
+    room_sub.borrow_and_update();
+    root.set_session_archived::<serde_json::Value>("agent_archived", false, 31)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), room_sub.changed())
+        .await
+        .expect("room watcher notified on member unarchive")
+        .unwrap();
+    let (_, rev_restored) = rooms.watch_watermark("room_orphan").await.unwrap();
+    assert_ne!(rev_restored, rev_archived);
+    let restored_state = rooms.state("room_orphan").await.unwrap();
+    let restored_member = restored_state
+        .members
+        .iter()
+        .find(|m| m.session_id == "agent_archived")
+        .expect("restored member still present in local state");
+    assert!(!restored_member.archived);
+    let proj_restored = rooms
+        .project("guest_peer", &membership_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(
+        proj_restored
+            .members
+            .iter()
+            .any(|m| m.name == "Archive Agent"),
+        "remote projection active roster must restore unarchived host agent"
+    );
+}
+
+#[tokio::test]
+async fn room_agent_count_follows_every_agent_that_joins_or_leaves() {
+    use maka_agent_state::room::{
+        RoomStore,
+        core::CoreRequest,
+        invite::{AgentHint, Invite, Redemption},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    create_session(&root, "s_room", "Team", 100, None).await;
+    create_session(&root, "s_chat", "Chat", 101, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+    let agents = async |id: &str| catalog.record(id).await.unwrap().unwrap().room_agents;
+    let revision = async || {
+        catalog
+            .structure_revision(CatalogScope::Profile, root_filter())
+            .await
+            .unwrap()
+    };
+    assert_eq!(agents("s_chat").await, None);
+    assert_eq!(agents("s_room").await, Some(0));
+
+    let hash = [7u8; 32];
+    for mode in ["collaborate", "chat_only"] {
+        rooms
+            .issue_invite(Invite {
+                id: mode.into(),
+                room: "s_room".into(),
+                hash,
+                label: mode.into(),
+                mode: mode.into(),
+                max_uses: 2,
+                expires_at: u64::MAX / 4,
+            })
+            .await
+            .unwrap();
+    }
+    let join = |invite: &str, name: &str, agent: Option<&str>| {
+        rooms.redeem(
+            invite.into(),
+            hash,
+            Redemption {
+                peer: format!("peer_{name}"),
+                join_id: format!("join_{name}"),
+                name: name.into(),
+                agent: agent.map(|session| AgentHint {
+                    session_id: session.into(),
+                    title: "Baka".into(),
+                }),
+            },
+        )
+    };
+    let mut seen = revision().await;
+    let mut expect = async |count: i64| {
+        assert_eq!(agents("s_room").await, Some(count as _));
+        let now = revision().await;
+        assert_ne!(now, seen, "the session list must refresh at {count} Agents");
+        seen = now;
+    };
+
+    let alice = join("collaborate", "alice", Some("s_alice")).await.unwrap();
+    expect(1).await;
+    join("collaborate", "bob", None).await.unwrap();
+    join("chat_only", "carol", None).await.unwrap();
+    expect(1).await;
+    for (session, count) in [("s_alice_2", 2), ("s_alice_3", 3)] {
+        let request = CoreRequest::Attach {
+            session_id: session.into(),
+            title: session.into(),
+        };
+        rooms
+            .guest_core("peer_alice", &alice, request)
+            .await
+            .unwrap();
+        expect(count).await;
+    }
+    for (session, count) in [("s_alice_2", 2), ("s_alice", 1)] {
+        let request = CoreRequest::Detach {
+            session_id: session.into(),
+        };
+        rooms
+            .guest_core("peer_alice", &alice, request)
+            .await
+            .unwrap();
+        expect(count).await;
+    }
+
+    let remote =
+        |at| rooms.remote_member_statement("s_room".into(), "root_2".into(), "s_remote".into(), at);
+    data.write(remote(Some(UnixMillis(200)))).await.unwrap();
+    expect(2).await;
+    data.write(remote(None)).await.unwrap();
+    expect(1).await;
+    rooms.revoke_member(&alice, None).await.unwrap();
+    expect(0).await;
+}
+
+#[tokio::test]
+async fn detach_removed_local_session_cleans_default_and_attached_guest_seats() {
+    use maka_agent_state::room::guest::{
+        BeginJoin, Change as GuestChange, Home, Joined, RemovedGuestBinding, Update as GuestUpdate,
+        detach_removed_local_session_in_tx,
+    };
+    use maka_event_log::{
+        StoreError,
+        connection::Query,
+        writeback::{Notification, Prepared, Statement},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, _owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+
+    create_session(&root, "s_target", "Target", 10, None).await;
+    create_session(&root, "s_keep", "Keep", 11, None).await;
+
+    let j1 = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer_1".into(),
+                root_id: "root_1".into(),
+            },
+            invite_id: "inv_def".into(),
+            room_id: "r_def".into(),
+            room_title: "Default Room".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: Some("s_target".into()),
+            human_display_name: "Alice".into(),
+            at: 100,
+        })
+        .await
+        .unwrap();
+    data.write(GuestUpdate {
+        membership_id: "m_def".into(),
+        change: GuestChange::Activate {
+            new_agent: false,
+            join_id: j1.join_id.clone(),
+            routes_json: None,
+        },
+        at: 101,
+    })
+    .await
+    .unwrap();
+
+    let j2 = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer_2".into(),
+                root_id: "root_2".into(),
+            },
+            invite_id: "inv_att".into(),
+            room_id: "r_att".into(),
+            room_title: "Attached Room".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: Some("s_keep".into()),
+            human_display_name: "Alice".into(),
+            at: 102,
+        })
+        .await
+        .unwrap();
+    data.write(GuestUpdate {
+        membership_id: "m_att".into(),
+        change: GuestChange::Activate {
+            new_agent: false,
+            join_id: j2.join_id.clone(),
+            routes_json: None,
+        },
+        at: 103,
+    })
+    .await
+    .unwrap();
+    data.write(GuestUpdate {
+        membership_id: "m_att".into(),
+        change: GuestChange::Attach("s_target".into()),
+        at: 104,
+    })
+    .await
+    .unwrap();
+
+    struct SeedWakeAndDetach(String);
+    impl Statement for SeedWakeAndDetach {
+        type Value = (bool, Vec<RemovedGuestBinding>);
+        type Output = (bool, Vec<RemovedGuestBinding>);
+        fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
+            db.execute(
+                "INSERT INTO agent_room_guest_wakes(membership_id,op_id,message,settled)
+                 VALUES('m_def','op_wake_1','msg_1',0)",
+                [],
+            )?;
+            let value = detach_removed_local_session_in_tx(db, &self.0, 200)?;
+            Ok(Prepared {
+                value,
+                changed: true,
+                notification: Notification::METADATA,
+            })
+        }
+        fn committed(v: Self::Value) -> Self::Output {
+            v
+        }
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+
+    let (changed, bindings) = data
+        .write(SeedWakeAndDetach("s_target".into()))
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        bindings,
+        vec![
+            RemovedGuestBinding {
+                membership_id: "m_att".into(),
+                is_default: false,
+            },
+            RemovedGuestBinding {
+                membership_id: "m_def".into(),
+                is_default: true,
+            },
+        ]
+    );
+    assert_eq!(
+        data.query(Joined("m_def".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .local_session_id,
+        None
+    );
+    assert_eq!(
+        data.query(Joined("m_att".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .local_session_id
+            .as_deref(),
+        Some("s_keep")
+    );
+    struct CheckClean;
+    impl Query for CheckClean {
+        type Output = (i64, i64, String);
+        fn execute(self, db: &rusqlite::Connection) -> Result<Self::Output, StoreError> {
+            let remaining: i64 = db.query_row(
+                "SELECT COUNT(*) FROM agent_joined_room_actors WHERE local_session_id='s_target'",
+                [],
+                |r| r.get(0),
+            )?;
+            let settled: i64 = db.query_row(
+                "SELECT settled FROM agent_room_guest_wakes WHERE op_id='op_wake_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            let terminal: String = db.query_row(
+                "SELECT terminal FROM agent_room_guest_wakes WHERE op_id='op_wake_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((remaining, settled, terminal))
+        }
+    }
+    let (remaining, settled, terminal) = data.query(CheckClean).await.unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(settled, 1);
+    assert_eq!(terminal, r#""cancelled""#);
+}
+
+#[tokio::test]
+async fn detach_removed_local_session_handles_pending_join_without_membership_id() {
+    use maka_agent_state::room::guest::{
+        BeginJoin, Home, RemovedGuestBinding, detach_removed_local_session_in_tx,
+    };
+    use maka_event_log::{
+        StoreError,
+        connection::Query,
+        writeback::{Notification, Prepared, Statement},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, _owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+
+    create_session(&root, "s_pending_agent", "Pending Agent", 10, None).await;
+
+    // BeginJoin without Activate leaves membership_id = NULL while inserting a default actor row.
+    let pending = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer_pending".into(),
+                root_id: "root_pending".into(),
+            },
+            invite_id: "inv_pending".into(),
+            room_id: "r_pending".into(),
+            room_title: "Pending Room".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: Some("s_pending_agent".into()),
+            human_display_name: "Alice".into(),
+            at: 100,
+        })
+        .await
+        .unwrap();
+    assert!(pending.membership_id.is_none());
+
+    struct DetachPending(String);
+    impl Statement for DetachPending {
+        type Value = (bool, Vec<RemovedGuestBinding>);
+        type Output = (bool, Vec<RemovedGuestBinding>);
+        fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
+            let value = detach_removed_local_session_in_tx(db, &self.0, 200)?;
+            let changed = value.0;
+            Ok(Prepared {
+                value,
+                changed,
+                notification: Notification::METADATA,
+            })
+        }
+        fn committed(v: Self::Value) -> Self::Output {
+            v
+        }
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+
+    let (changed, remote_sync) = data
+        .write(DetachPending("s_pending_agent".into()))
+        .await
+        .unwrap();
+    assert!(changed);
+    assert!(
+        remote_sync.is_empty(),
+        "pending join without membership_id has no remote sync target"
+    );
+
+    struct CheckPendingClean;
+    impl Query for CheckPendingClean {
+        type Output = (i64, i64);
+        fn execute(self, db: &rusqlite::Connection) -> Result<Self::Output, StoreError> {
+            let actors: i64 = db.query_row(
+                "SELECT COUNT(*) FROM agent_joined_room_actors WHERE local_session_id='s_pending_agent'",
+                [],
+                |r| r.get(0),
+            )?;
+            let pending_rooms: i64 = db.query_row(
+                "SELECT COUNT(*) FROM agent_joined_remote_rooms WHERE membership_id IS NULL AND state='pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((actors, pending_rooms))
+        }
+    }
+    let (actors, pending_rooms) = data.query(CheckPendingClean).await.unwrap();
+    assert_eq!(actors, 0, "pending join actor row must be deleted cleanly");
+    assert_eq!(pending_rooms, 1);
+}
+
+#[tokio::test]
+async fn room_archive_advances_remote_watermark_and_preserves_historical_host_agent() {
+    use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_agent_facts::room::{RoomAuthor, RoomPosition, room_avatar_id};
+    use maka_agent_state::room::{
+        HomeAvatarTarget, Post, RoomStore,
+        core::agent_id,
+        invite::{Invite, Redemption},
+        projection::RoomRequest,
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+
+    create_session(&root, "room_hist", "Hist Room", 10, None).await;
+    create_session(&root, "agent_arch", "Raw Session Name", 11, None).await;
+    create_session(
+        &root,
+        "agent_removed_arch",
+        "Private Removed Title",
+        11,
+        None,
+    )
+    .await;
+    data.write(rooms.create_statement("room_hist".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "room_hist".into(),
+        vec!["agent_arch".into(), "agent_removed_arch".into()],
+        UnixMillis(11),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.rename_member_statement(
+        "room_hist".into(),
+        None,
+        "agent_arch".into(),
+        "ArchBot".into(),
+    ))
+    .await
+    .unwrap();
+    let avatar_bytes = b"archived-host-agent-avatar".to_vec();
+    let avatar_id = room_avatar_id(&avatar_bytes);
+    let avatar_upload = maka_agent_state::artifacts::Upload::new(
+        maka_agent_state::artifacts::SessionScope {
+            owner: owner.clone(),
+            session: "room_hist".into(),
+        },
+        avatar_id.clone(),
+        avatar_id.clone(),
+        maka_agent_facts::artifact::Artifact {
+            id: maka_agent_facts::artifact::upload_artifact_id("room_hist", &avatar_id),
+            session_id: "room_hist".into(),
+            turn_id: format!("upload_{avatar_id}"),
+            created_at: 12,
+            name: format!("{avatar_id}.jpg"),
+            kind: maka_agent_facts::artifact::ArtifactKind::Image,
+            size_bytes: avatar_bytes.len() as u64,
+            mime_type: Some("image/jpeg".into()),
+            summary: Some(maka_agent_facts::artifact::content_digest(&avatar_bytes)),
+            source: maka_agent_facts::artifact::ArtifactSource::UserUpload,
+        },
+        avatar_bytes,
+    )
+    .prepare_statement()
+    .unwrap();
+    data.write(rooms.set_home_avatar_statement(
+        "room_hist".into(),
+        HomeAvatarTarget::LocalMember {
+            session_id: "agent_arch".into(),
+        },
+        Some(avatar_id.clone()),
+        Some(avatar_upload),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(Post {
+        session: "room_hist".into(),
+        id: "m_arch_1".into(),
+        at: UnixMillis(20),
+        author: RoomAuthor::Session {
+            execution: ExecutionIdentity {
+                session_id: "agent_arch".into(),
+                turn_id: "t_1".into(),
+                run_id: RunId::new(),
+            },
+        },
+        content: "message before archive".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    }))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(Post {
+        session: "room_hist".into(),
+        id: "m_removed_1".into(),
+        at: UnixMillis(21),
+        author: RoomAuthor::Session {
+            execution: ExecutionIdentity {
+                session_id: "agent_removed_arch".into(),
+                turn_id: "t_2".into(),
+                run_id: RunId::new(),
+            },
+        },
+        content: "message before removal and archive".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    }))
+    .await
+    .unwrap();
+    data.write(
+        rooms.remove_members_statement("room_hist".into(), vec!["agent_removed_arch".into()]),
+    )
+    .await
+    .unwrap();
+    root.set_session_archived::<serde_json::Value>("agent_removed_arch", true, 21)
+        .await
+        .unwrap();
+    data.write(rooms.pin_statement("room_hist".into(), "m_arch_1".into(), true, UnixMillis(22)))
+        .await
+        .unwrap();
+
+    let hash = [8u8; 32];
+    rooms
+        .issue_invite(Invite {
+            id: "inv_hist".into(),
+            room: "room_hist".into(),
+            hash,
+            label: "Guest".into(),
+            mode: "collaborate".into(),
+            max_uses: 2,
+            expires_at: u64::MAX / 2,
+        })
+        .await
+        .unwrap();
+    let membership_id = rooms
+        .redeem(
+            "inv_hist".into(),
+            hash,
+            Redemption {
+                peer: "peer_hist".into(),
+                join_id: "join_hist".into(),
+                name: "Guest Alice".into(),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    let membership = rooms.membership("peer_hist", &membership_id).await.unwrap();
+
+    let wm_before = membership.watermark(&data).await.unwrap();
+
+    // Archiving via metadata.rs path must bump agent_rooms.revision so Stream::View pushes.
+    root.set_session_archived::<serde_json::Value>("agent_arch", true, 30)
+        .await
+        .unwrap();
+    let wm_archived = membership.watermark(&data).await.unwrap();
+    assert!(
+        wm_archived.revision > wm_before.revision,
+        "archiving a Room member must advance Membership::watermark().revision"
+    );
+
+    // No-op re-archive must NOT bump revision again.
+    root.set_session_archived::<serde_json::Value>("agent_arch", true, 31)
+        .await
+        .unwrap();
+    let wm_noop = membership.watermark(&data).await.unwrap();
+    assert_eq!(
+        wm_noop.revision, wm_archived.revision,
+        "no-op archive must not advance agent_rooms.revision"
+    );
+
+    // Guest RoomProjection must hide archived Host Agent from active members while preserving
+    // its custom room nickname and avatar_id in historical_members and message author_avatar_id.
+    let expected_agent_id = agent_id("room_hist", "agent_arch");
+    let page = rooms
+        .project(
+            "peer_hist",
+            &membership_id,
+            RoomRequest::Page {
+                position: RoomPosition::Tail,
+                through: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !page.members.iter().any(|m| m.id == expected_agent_id),
+        "archived host agent must be excluded from active projected members"
+    );
+    let hist_page = page
+        .historical_members
+        .iter()
+        .find(|m| m.id == expected_agent_id)
+        .expect("archived host agent must appear in Page historical_members");
+    assert_eq!(hist_page.name, "ArchBot");
+    assert_eq!(hist_page.avatar_id.as_deref(), Some(avatar_id.as_str()));
+    assert_eq!(
+        page.items[0].author_avatar_id.as_deref(),
+        Some(avatar_id.as_str())
+    );
+    let removed_agent_id = agent_id("room_hist", "agent_removed_arch");
+    assert!(
+        !page
+            .historical_members
+            .iter()
+            .any(|m| m.id == removed_agent_id),
+        "removed-then-archived host agent must not leak into Page historical_members"
+    );
+
+    // State request (preloaded_participants = None) must also preserve pinned archived author.
+    let state = rooms
+        .project("peer_hist", &membership_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(
+        !state.members.iter().any(|m| m.id == expected_agent_id),
+        "archived host agent must stay excluded from State active members"
+    );
+    let hist_state = state
+        .historical_members
+        .iter()
+        .find(|m| m.id == expected_agent_id)
+        .expect("archived host agent with pinned message must appear in State historical_members");
+    assert_eq!(hist_state.name, "ArchBot");
+    assert_eq!(hist_state.avatar_id.as_deref(), Some(avatar_id.as_str()));
+    assert_eq!(
+        state.pinned[0].author_avatar_id.as_deref(),
+        Some(avatar_id.as_str())
+    );
+
+    // Unarchiving must advance Membership::watermark().revision again and restore active membership.
+    root.set_session_archived::<serde_json::Value>("agent_arch", false, 40)
+        .await
+        .unwrap();
+    let wm_restored = membership.watermark(&data).await.unwrap();
+    assert!(
+        wm_restored.revision > wm_archived.revision,
+        "unarchiving a Room member must advance Membership::watermark().revision"
+    );
+    let state_restored = rooms
+        .project("peer_hist", &membership_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(
+        state_restored
+            .members
+            .iter()
+            .any(|m| m.id == expected_agent_id && m.name == "ArchBot"),
+        "restored host agent must reappear in active projected members"
+    );
+}
+
+#[tokio::test]
+async fn room_member_shared_rooms_tracks_cross_room_membership() {
+    use maka_agent_facts::room::RoomSharedRoom;
+    use maka_agent_state::room::{
+        LOAD_ROOM_SHARED_ROOMS_SQL, RoomStore, WATCH_REVISION_SHARED_ROOMS_SQL,
+        WATCH_SHARED_ROOMS_SQL,
+    };
+    use maka_event_log::writeback::{Notification, Prepared, Statement};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    create_session(&root, "room_shared_a", "Shared A", 10, None).await;
+    create_session(&root, "room_shared_b", "Shared B", 11, None).await;
+    create_session(&root, "agent_shared", "Shared Agent", 12, None).await;
+    data.write(rooms.create_statement("room_shared_a".into()))
+        .await
+        .unwrap();
+    data.write(rooms.create_statement("room_shared_b".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "room_shared_a".into(),
+        vec!["agent_shared".into()],
+        UnixMillis(20),
+    ))
+    .await
+    .unwrap();
+
+    let member_shared_rooms = |state: &maka_agent_facts::room::RoomState| {
+        state
+            .members
+            .iter()
+            .find(|m| m.session_id == "agent_shared")
+            .unwrap()
+            .shared_rooms
+            .clone()
+    };
+    assert!(
+        member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()).is_empty(),
+        "single-room member must not carry shared rooms"
+    );
+
+    // Adding the member to Room B wakes the member's own subscription and registers
+    // Room B as a cross-room subscription target for Room A watchers.
+    let mut agent_sub = root.subscribe_session("agent_shared").unwrap();
+    agent_sub.borrow_and_update();
+    let (_, wm_before) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    data.write(rooms.add_members_statement(
+        "room_shared_b".into(),
+        vec!["agent_shared".into()],
+        UnixMillis(21),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent_sub.changed())
+        .await
+        .expect("member subscription must wake when added to Room B")
+        .unwrap();
+    let (_, wm_after_add) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    assert_ne!(
+        wm_after_add, wm_before,
+        "adding the member to Room B must wake Room A watchers"
+    );
+    assert!(
+        rooms
+            .watch_shared_rooms("room_shared_a")
+            .await
+            .unwrap()
+            .contains(&"room_shared_b".to_owned()),
+        "Room A must subscribe to Room B as a shared room"
+    );
+    assert_eq!(
+        member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()),
+        vec![RoomSharedRoom {
+            session_id: "room_shared_b".into(),
+            title: "Shared B".into(),
+        }]
+    );
+    assert_eq!(
+        member_shared_rooms(&rooms.state("room_shared_b").await.unwrap()),
+        vec![RoomSharedRoom {
+            session_id: "room_shared_a".into(),
+            title: "Shared A".into(),
+        }],
+        "Room B must see Room A as the member's shared room"
+    );
+
+    // Incognito peer rooms stay out of shared_rooms and out of the Room A watermark.
+    root.create_session(
+        "room_shared_inc",
+        "fp-room_shared_inc",
+        &json!({"title": "Incognito", "labels": [], "pinned": false, "incognito": true}),
+        14,
+    )
+    .await
+    .unwrap();
+    data.write(rooms.create_statement("room_shared_inc".into()))
+        .await
+        .unwrap();
+    let (_, wm_before_inc) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    data.write(rooms.add_members_statement(
+        "room_shared_inc".into(),
+        vec!["agent_shared".into()],
+        UnixMillis(25),
+    ))
+    .await
+    .unwrap();
+    let (_, wm_after_inc) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    assert_eq!(
+        wm_after_inc, wm_before_inc,
+        "incognito peer rooms must not change Room A watchers"
+    );
+    assert!(
+        !member_shared_rooms(&rooms.state("room_shared_a").await.unwrap())
+            .iter()
+            .any(|r| r.session_id == "room_shared_inc"),
+        "incognito rooms must drop out of shared rooms"
+    );
+
+    create_session(&root, "room_shared_c", "Shared C", 13, None).await;
+    data.write(rooms.create_statement("room_shared_c".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "room_shared_c".into(),
+        vec!["agent_shared".into()],
+        UnixMillis(24),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()),
+        vec![
+            RoomSharedRoom {
+                session_id: "room_shared_b".into(),
+                title: "Shared B".into(),
+            },
+            RoomSharedRoom {
+                session_id: "room_shared_c".into(),
+                title: "Shared C".into(),
+            },
+        ]
+    );
+
+    struct InsertRetirement(String);
+    impl Statement for InsertRetirement {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            db: &rusqlite::Connection,
+        ) -> Result<Prepared<()>, maka_event_log::StoreError> {
+            db.execute(
+                "INSERT INTO session_retirements(session_id, remove_session, completed) VALUES(?1, 1, 1)",
+                [&self.0],
+            )?;
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::METADATA,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    data.write(InsertRetirement("room_shared_c".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()),
+        vec![RoomSharedRoom {
+            session_id: "room_shared_b".into(),
+            title: "Shared B".into(),
+        }],
+        "retired rooms must drop out of shared rooms"
+    );
+
+    // Renaming and archiving Room B wake Room B subscribers and move the Room A watermark.
+    let mut room_b_sub = root.subscribe_session("room_shared_b").unwrap();
+    room_b_sub.borrow_and_update();
+    let room_b = root
+        .get_session::<serde_json::Value>("room_shared_b")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, wm_before_rename) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    root.update_session_metadata::<serde_json::Value, _>("room_shared_b", room_b.revision, |cfg| {
+        cfg["title"] = json!("Renamed B");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), room_b_sub.changed())
+        .await
+        .expect("renaming Room B must wake Room B subscribers")
+        .unwrap();
+    let (_, wm_after_rename) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    assert_ne!(
+        wm_after_rename, wm_before_rename,
+        "renaming Room B must change the Room A watermark"
+    );
+
+    room_b_sub.borrow_and_update();
+    root.set_session_archived::<serde_json::Value>("room_shared_b", true, 26)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), room_b_sub.changed())
+        .await
+        .expect("archiving Room B must wake Room B subscribers")
+        .unwrap();
+    let (_, wm_archived) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    assert_ne!(
+        wm_archived, wm_after_rename,
+        "archiving Room B must change the Room A watermark"
+    );
+    assert!(
+        member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()).is_empty(),
+        "archived rooms must drop out of shared rooms"
+    );
+
+    room_b_sub.borrow_and_update();
+    root.set_session_archived::<serde_json::Value>("room_shared_b", false, 27)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), room_b_sub.changed())
+        .await
+        .expect("unarchiving Room B must wake Room B subscribers")
+        .unwrap();
+    let (_, wm_before_remove) = rooms.watch_watermark("room_shared_a").await.unwrap();
+
+    // Removing the member from Room B wakes the member's own subscription.
+    agent_sub.borrow_and_update();
+    data.write(rooms.remove_members_statement("room_shared_b".into(), vec!["agent_shared".into()]))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent_sub.changed())
+        .await
+        .expect("member subscription must wake when removed from Room B")
+        .unwrap();
+    let (_, wm_after_remove) = rooms.watch_watermark("room_shared_a").await.unwrap();
+    assert_ne!(
+        wm_after_remove, wm_before_remove,
+        "removing the member from Room B must wake Room A watchers"
+    );
+    assert!(member_shared_rooms(&rooms.state("room_shared_a").await.unwrap()).is_empty());
+
+    // Without ANALYZE, `+m.owner` must still drive every shared-room query onto the member index.
+    struct ExplainPlans;
+    impl Statement for ExplainPlans {
+        type Value = Vec<String>;
+        type Output = Vec<String>;
+        fn execute(
+            &self,
+            db: &rusqlite::Connection,
+        ) -> Result<Prepared<Vec<String>>, maka_event_log::StoreError> {
+            let mut plans = Vec::new();
+            for sql in [
+                LOAD_ROOM_SHARED_ROOMS_SQL,
+                WATCH_SHARED_ROOMS_SQL,
+                WATCH_REVISION_SHARED_ROOMS_SQL,
+            ] {
+                let mut plan = String::new();
+                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let mut rows = stmt.query(rusqlite::params!["owner", "room"])?;
+                while let Some(row) = rows.next()? {
+                    plan.push_str(&row.get::<_, String>(3)?);
+                    plan.push('\n');
+                }
+                plans.push(plan);
+            }
+            Ok(Prepared {
+                value: plans.clone(),
+                changed: false,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(value: Vec<String>) -> Vec<String> {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    let plans = data.write(ExplainPlans).await.unwrap();
+    assert_eq!(plans.len(), 3);
+    for plan in &plans {
+        assert!(
+            plan.contains("agent_room_members_member"),
+            "shared-room queries must seek the member index: {plan}"
+        );
+        assert!(
+            !plan.contains("SCAN m"),
+            "shared-room queries must not fully scan agent_room_members: {plan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn room_post_auto_enroll_notifies_shared_rooms() {
+    use maka_agent_facts::room::{RoomAuthor, RoomDelivery};
+    use maka_agent_state::room::{Post, RoomStore};
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    create_session(&root, "room_enroll_a", "Enroll A", 10, None).await;
+    create_session(&root, "room_enroll_b", "Enroll B", 11, None).await;
+    create_session(&root, "agent_enroll", "Enroll Agent", 12, None).await;
+    data.write(rooms.create_statement("room_enroll_a".into()))
+        .await
+        .unwrap();
+    data.write(rooms.create_statement("room_enroll_b".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "room_enroll_a".into(),
+        vec!["agent_enroll".into()],
+        UnixMillis(20),
+    ))
+    .await
+    .unwrap();
+
+    let mut agent_sub = root.subscribe_session("agent_enroll").unwrap();
+    agent_sub.borrow_and_update();
+    let (_, wm_before) = rooms.watch_watermark("room_enroll_a").await.unwrap();
+
+    // A post to Room B that delivers to agent_enroll auto-enrolls the existing Room A member.
+    data.write(rooms.post_statement(Post {
+        session: "room_enroll_b".into(),
+        id: "msg-1".into(),
+        at: UnixMillis(30),
+        author: RoomAuthor::Human,
+        content: serde_json::from_value(json!({"text": "hello"})).unwrap(),
+        reply_to: None,
+        mentions: vec![],
+        deliveries: vec![RoomDelivery::Accepted {
+            session_id: "agent_enroll".into(),
+            message_id: "op-1".into(),
+        }],
+        published_evidence: vec![],
+    }))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent_sub.changed())
+        .await
+        .expect("auto-enrolled member subscription must wake")
+        .unwrap();
+    let (_, wm_after) = rooms.watch_watermark("room_enroll_a").await.unwrap();
+    assert_ne!(
+        wm_after, wm_before,
+        "auto-enrolling into Room B must wake Room A watchers"
+    );
+    let shared = rooms
+        .state("room_enroll_a")
+        .await
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.session_id == "agent_enroll")
+        .unwrap()
+        .shared_rooms
+        .clone();
+    assert!(
+        shared.iter().any(|r| r.session_id == "room_enroll_b"),
+        "Room A must list Room B as the member's shared room: {shared:?}"
+    );
+
+    // A second post to the already-enrolled member must not re-notify it.
+    agent_sub.borrow_and_update();
+    data.write(rooms.post_statement(Post {
+        session: "room_enroll_b".into(),
+        id: "msg-2".into(),
+        at: UnixMillis(31),
+        author: RoomAuthor::Human,
+        content: serde_json::from_value(json!({"text": "again"})).unwrap(),
+        reply_to: None,
+        mentions: vec![],
+        deliveries: vec![RoomDelivery::Accepted {
+            session_id: "agent_enroll".into(),
+            message_id: "op-2".into(),
+        }],
+        published_evidence: vec![],
+    }))
+    .await
+    .unwrap();
+    assert!(
+        !agent_sub.has_changed().unwrap(),
+        "re-posting to an enrolled member must not notify it again"
+    );
+}
+
+#[tokio::test]
+async fn room_member_backend_label_formats_every_backend_shape() {
+    use maka_agent_state::room::RoomStore;
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    create_session(&root, "room_backend", "Backend Room", 10, None).await;
+
+    let agent_config = |title: &str, extra: serde_json::Value| {
+        let mut cfg = json!({
+            "title": title,
+            "labels": [],
+            "pinned": false
+        });
+        if let Some(object) = extra.as_object() {
+            for (key, value) in object {
+                cfg[key.clone()] = value.clone();
+            }
+        }
+        cfg
+    };
+    let cases: Vec<(&str, serde_json::Value, Option<&str>)> = vec![
+        (
+            "agent_be_model",
+            agent_config(
+                "Model Agent",
+                json!({"backend": {"kind": "model", "connectionId": "conn-1", "modelId": "gpt-5.2"}}),
+            ),
+            Some("gpt-5.2"),
+        ),
+        (
+            "agent_be_codex",
+            agent_config(
+                "Codex Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "codex"}}}}),
+            ),
+            Some("Codex"),
+        ),
+        (
+            "agent_be_antigravity",
+            agent_config(
+                "Antigravity Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "antigravity"}}}}),
+            ),
+            Some("Antigravity"),
+        ),
+        (
+            "agent_be_claude",
+            agent_config(
+                "Claude Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "claude"}}}}),
+            ),
+            Some("Claude Code"),
+        ),
+        (
+            "agent_be_acp",
+            agent_config(
+                "ACP Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "deepseek-harness"}}}}),
+            ),
+            Some("deepseek-harness"),
+        ),
+        (
+            "agent_be_codebuddy",
+            agent_config(
+                "Codebuddy Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "codebuddy-code"}}}}),
+            ),
+            Some("codebuddy-code"),
+        ),
+        (
+            "agent_be_codex_model",
+            agent_config(
+                "Codex Model Agent",
+                json!({"backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "codex", "model": "gpt-6.3-astra"}}}}),
+            ),
+            Some("Codex · gpt-6.3-astra"),
+        ),
+        (
+            "agent_be_switched",
+            agent_config(
+                "Switched Agent",
+                json!({
+                    "appliedRole": {"backendLabel": "Stale Label"},
+                    "backend": {"kind": "model", "connectionId": "conn-1", "modelId": "new-model"}
+                }),
+            ),
+            Some("new-model"),
+        ),
+        (
+            "agent_be_runtime_default",
+            agent_config(
+                "Runtime Default Agent",
+                json!({
+                    "appliedRole": {"backendLabel": "Codex · gpt-old"},
+                    "backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "codex"}}}
+                }),
+            ),
+            Some("Codex"),
+        ),
+        (
+            "agent_be_fallback",
+            agent_config(
+                "Fallback Agent",
+                json!({"appliedRole": {"backendLabel": "Legacy Label"}}),
+            ),
+            Some("Legacy Label"),
+        ),
+    ];
+    let mut members = Vec::new();
+    for (id, cfg, _) in &cases {
+        root.create_session(id, &format!("fp-{id}"), cfg, 100)
+            .await
+            .unwrap();
+        members.push(id.to_string());
+    }
+    data.write(rooms.create_statement("room_backend".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement("room_backend".into(), members, UnixMillis(21)))
+        .await
+        .unwrap();
+
+    let state = rooms.state("room_backend").await.unwrap();
+    for (id, _, expected) in &cases {
+        let member = state
+            .members
+            .iter()
+            .find(|m| m.session_id == *id)
+            .unwrap_or_else(|| panic!("member {id} missing from room state"));
+        assert_eq!(
+            member.backend_label.as_deref(),
+            *expected,
+            "backend label mismatch for {id}"
+        );
+    }
+
+    // Sessions without an explicit backend fall back to the backend of their
+    // latest message Run (remembered_backend).
+    async fn admit_run(store: &Store, owner: &RunOwner, session: &str, backend: BackendSpec) {
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let input_text = MessageInput::from("hi".to_string());
+        let source = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{session}"),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: source.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![source],
+        })
+        .unwrap();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session.to_owned(),
+            owner: owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: format!("m-{session}"),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend,
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            work_facts_delta: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: empty.reference().clone(),
+            tool_selection: empty.reference().clone(),
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 1,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        store
+            .admit(Admission::new(spec, UnixMillis(300), vec![empty, input]))
+            .await
+            .unwrap();
+    }
+    let empty_ref = ContentBlob::json(&json!({})).unwrap().reference().clone();
+    create_session(&root, "agent_remember_model", "Remember Model", 200, None).await;
+    create_session(
+        &root,
+        "agent_remember_executor",
+        "Remember Executor",
+        201,
+        None,
+    )
+    .await;
+    admit_run(
+        &_store,
+        &owner,
+        "agent_remember_model",
+        BackendSpec::Model {
+            binding: test_binding(),
+            descriptor: empty_ref.clone(),
+        },
+    )
+    .await;
+    admit_run(
+        &_store,
+        &owner,
+        "agent_remember_executor",
+        BackendSpec::Executor {
+            selection: maka_agent_facts::executor::Selection {
+                host_root_id: None,
+                executor: "external".into(),
+                settings: maka_agent_facts::executor::Settings {
+                    runtime: Some("codex".into()),
+                    model: None,
+                    thinking_level: None,
+                },
+            },
+            descriptor: empty_ref,
+        },
+    )
+    .await;
+    data.write(rooms.add_members_statement(
+        "room_backend".into(),
+        vec![
+            "agent_remember_model".into(),
+            "agent_remember_executor".into(),
+        ],
+        UnixMillis(202),
+    ))
+    .await
+    .unwrap();
+    let state = rooms.state("room_backend").await.unwrap();
+    assert_eq!(
+        state
+            .members
+            .iter()
+            .find(|m| m.session_id == "agent_remember_model")
+            .unwrap()
+            .backend_label
+            .as_deref(),
+        Some("fixture"),
+        "remembered model backend must label the member"
+    );
+    assert_eq!(
+        state
+            .members
+            .iter()
+            .find(|m| m.session_id == "agent_remember_executor")
+            .unwrap()
+            .backend_label
+            .as_deref(),
+        Some("Codex"),
+        "remembered executor backend must label the member"
+    );
+}
+
+#[tokio::test]
+async fn catalog_status_blocked_tracks_only_live_runs() {
+    use maka_agent_facts::{
+        durable::{BlockerId, BlockerKind, ExternalTaskId},
+        executor::Selection as ExecutorSelection,
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_monitor", "Monitor", 1_000, None).await;
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::Message {
+        content: "tick".to_owned().into(),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })
+    .unwrap();
+
+    let admit = |at: i64, external: bool| {
+        let mut spec = run_spec(
+            "s_monitor",
+            &owner,
+            input.reference().clone(),
+            empty.reference(),
+        );
+        if external {
+            spec.backend = BackendSpec::Executor {
+                selection: ExecutorSelection {
+                    host_root_id: None,
+                    executor: "external".into(),
+                    settings: Default::default(),
+                },
+                descriptor: empty.reference().clone(),
+            };
+        }
+        let blobs = vec![empty.clone(), input.clone()];
+        let store = store.clone();
+        async move {
+            let admitted = store
+                .admit(Admission::new(spec, UnixMillis(at), blobs))
+                .await
+                .unwrap();
+            (admitted.facts[0].run, admitted.head)
+        }
+    };
+
+    let (failed_run, failed_head) = admit(2_000, true).await;
+    let failed_claim = store.claim(failed_run).await.unwrap();
+    let task = ExternalTaskId::new();
+    let failed_head = store
+        .append(
+            &failed_claim,
+            failed_head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: empty.reference().clone(),
+                        live_workspace: false,
+                    },
+                    UnixMillis(2_050),
+                ),
+                Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(2_060)),
+                Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis(2_070),
+                ),
+                Change::new(
+                    Fact::Blocked {
+                        blocker: BlockerId::new(),
+                        reason: BlockerKind::ExternalTaskUnobservable {
+                            descriptor: empty.reference().clone(),
+                        },
+                    },
+                    UnixMillis(2_100),
+                ),
+            ],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap()
+        .head;
+
+    let live_blocked = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(live_blocked.status.working);
+    assert!(live_blocked.status.blocked);
+
+    store
+        .append(
+            &failed_claim,
+            failed_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some("external task lost".into()),
+                },
+                UnixMillis(2_200),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let after_failed = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_failed.status.working);
+    assert!(
+        !after_failed.status.blocked,
+        "terminated failed run with unresolved blocker must not keep session status.blocked true"
+    );
+    let latest_failed = after_failed.status.latest.unwrap();
+    assert_eq!(latest_failed.run, failed_run);
+    assert_eq!(latest_failed.terminal, Some(Terminal::Failed));
+    assert!(latest_failed.blocked);
+
+    let (healthy_run, _) = admit(3_000, false).await;
+    terminate_run(&store, healthy_run, 3_100).await;
+
+    let after_healthy = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_healthy.status.working);
+    assert!(!after_healthy.status.blocked);
+    let latest_healthy = after_healthy.status.latest.unwrap();
+    assert_eq!(latest_healthy.run, healthy_run);
+    assert_eq!(latest_healthy.terminal, Some(Terminal::Completed));
+    assert!(!latest_healthy.blocked);
+
+    let (waiting_run, waiting_head) = admit(4_000, false).await;
+    let waiting_claim = store.claim(waiting_run).await.unwrap();
+    store
+        .append(
+            &waiting_claim,
+            waiting_head,
+            vec![Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalTaskUnobservable {
+                        descriptor: empty.reference().clone(),
+                    },
+                },
+                UnixMillis(4_100),
+            )],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap();
+
+    let during_live_block = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(during_live_block.status.working);
+    assert!(
+        during_live_block.status.blocked,
+        "live blocked run must still mark session status.blocked true"
+    );
+
+    terminate_run(&store, waiting_run, 4_200).await;
+    let after_resolved = catalog.record("s_monitor").await.unwrap().unwrap();
+    assert!(!after_resolved.status.working);
+    assert!(!after_resolved.status.blocked);
 }

@@ -23,7 +23,13 @@
 import { cleanup, computed, effect, host, platform, safeArea, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
-import { buildRestartMenuItem, canRestartFromParams } from './desktopMenuCore';
+import {
+  buildRestartMenuItem,
+  canRestartFromParams,
+  routeRootCreation,
+  tryRouteRootCreation,
+} from './desktopMenuCore';
+export { routeRootCreation, tryRouteRootCreation };
 import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
@@ -36,7 +42,7 @@ export const sidebarRowHeight = () =>
     ? 44
     : platform.idiom === 'phone' || platform.idiom === 'pad'
       ? 36
-      : 30;
+      : 32;
 export const sidebarIconSize = () =>
   platform.idiom === 'terminal'
     ? 16
@@ -145,6 +151,14 @@ export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right 
   }
   return { marginLeft: atStart ? toggle - left : 0 };
 }
+export const COMPACT_HEADER_BUTTON_SIZE = 28;
+export const COMPACT_HEADER_BUTTON_RADIUS = 8;
+export const COMPACT_HEADER_DIVIDER_GAP = 6;
+export const compactPanelInsets = (docked: boolean) => ({
+  paddingStart: 4 + 4 * COMPACT_HEADER_BUTTON_SIZE + COMPACT_HEADER_DIVIDER_GAP * 2 + 1,
+  paddingEnd: docked ? 4 : 4 + COMPACT_HEADER_BUTTON_SIZE + 4,
+});
+
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 /** Whether a pane `Header` renders its own `SidebarToggle` button. */
@@ -208,15 +222,6 @@ export function createTopChromeSidebar(options: {
       hovered = current;
       current(true);
     },
-  };
-}
-
-const ROOT_CREATION = Symbol.for('maka.workbench.rootCreation');
-const windowActions = globalThis as typeof globalThis & { [ROOT_CREATION]?: () => boolean };
-export function routeRootCreation(route: () => boolean) {
-  windowActions[ROOT_CREATION] = route;
-  return () => {
-    if (windowActions[ROOT_CREATION] === route) delete windowActions[ROOT_CREATION];
   };
 }
 
@@ -337,7 +342,7 @@ export function applicationMenu(actions: MenuActions) {
             label: tr('New conversation'),
             shortcut: 'mod+n',
             onSelect: () => {
-              if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
+              if (!tryRouteRootCreation()) actions.newConversation();
             },
           },
           { label: `${tr('Choose workspace')}…`, onSelect: actions.chooseWorkspace },

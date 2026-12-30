@@ -25,13 +25,14 @@ import {
   Keyboard,
   platform,
   safeArea,
+  Scroll,
   signal,
   Text,
   token,
   View,
   type ScrollRef,
 } from 'nsh';
-import { AlertDialog, Input } from 'nsh/base';
+import { AlertDialog, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import type { AgentGoalDetail } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
@@ -46,7 +47,7 @@ import {
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, Icon } from '../../ui';
-import { ChatSheet } from './ChatSheet';
+import { ConversationSheet } from './ChatSheet';
 
 type Edit =
   | { kind: 'create'; expected: AgentGoalDetail | null }
@@ -245,6 +246,25 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
           count: current()!.consumed.known,
         });
   const done = () => current() !== null && terminalGoal(current()!);
+  const actions = computed((): MenuButtonItem[] => {
+    const record = current();
+    if (form() || !goal.view()?.enabled || !record || terminalGoal(record)) return [];
+    const items: MenuButtonItem[] = [{ id: 'edit', label: tr('Edit Goal'), icon: 'pencil' }];
+    if (!limited())
+      items.push({ id: 'budget', label: tr('Edit Budget'), icon: 'slider.horizontal.3' });
+    if (!record.pending)
+      items.push({ id: 'complete', label: tr('Mark Complete'), icon: 'checkmark' });
+    items.push({ id: 'cancel', label: tr('Cancel Goal'), icon: 'xmark.circle', destructive: true });
+    // A native menu selection can arrive after the watched goal was replaced.
+    return items.map((item) => ({ ...item, id: item.id + ':' + record.id }));
+  });
+  const selectAction = ({ id }: { id: string }) => {
+    const expected = current();
+    if (!expected || disabled() || !actions().some((item) => item.id === id)) return;
+    const action = id.split(':', 1)[0];
+    if (action === 'edit' || action === 'budget') begin({ kind: action, expected });
+    else if (action === 'complete' || action === 'cancel') void finishGoal(action);
+  };
   const retryTime = () => {
     const record = current();
     return record?.status === 'active' && record.retryAt && record.retryAt > Date.now()
@@ -266,38 +286,66 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
   };
 
   return (
-    <ChatSheet
+    <ConversationSheet
       title={title()}
-      scrollId="chat-goal-sheet-scroll"
-      scrollRef={(ref) => (scroll = ref)}
-      ownHeader
-      detent={{ fraction: 0.9 }}
-      editing={dirty() || confirming()}
+      formAction={{
+        title: form() ? tr('Cancel') : tr('Done'),
+        testID: 'goal-close',
+        onPress: rejectEdit,
+      }}
+      formTrailing={
+        <If when={actions().length > 0}>
+          <MenuButton
+            testID="goal-actions"
+            accessibilityLabel={tr('More') + ' · ' + tr('Goal Details')}
+            disabled={disabled()}
+            items={actions().map((item) =>
+              item.destructive ? { id: 'finish', label: '', inline: true, items: [item] } : item,
+            )}
+            onSelect={selectAction}
+            class="disabled:opacity-40"
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" size={18} color={token('glass-muted')} />
+          </MenuButton>
+        </If>
+      }
+      confirm={
+        creating()
+          ? {
+              title: tr('Start'),
+              accessibilityLabel: submitTitle(),
+              testID: 'goal-save',
+              disabled: disabled() || !valid(),
+              onPress: () => void submit(),
+            }
+          : undefined
+      }
+      busy={closeDisabled()}
+      preventDismiss={dirty()}
+      onCancel={() => {
+        if (dirty()) void rejectEdit();
+      }}
       onClose={props.onClose}
     >
-      <View style={{ gap: spacing.sectionGap, paddingVertical: 8 }}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <Text role="header" style={{ ...type.title2, color: token('foreground'), flexShrink: 1 }}>
-            {title()}
-          </Text>
-          <ActionButton
-            title={form() ? tr('Cancel Editing') : tr('Done')}
-            variant="glassQuiet"
-            testID="goal-close"
-            compact
-            minHeight={spacing.rowMinHeight}
-            disabled={closeDisabled()}
-            onPress={() => void rejectEdit()}
-          />
-        </View>
+      <Scroll
+        ref={(ref) => (scroll = ref)}
+        testID="chat-goal-sheet-scroll"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{
+          gap: spacing.sectionGap,
+          paddingHorizontal: spacing.pageX,
+          paddingTop: 8,
+          paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)',
+        }}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+      >
         <If when={!goal.synced()}>
           <View style={{ gap: 8, alignItems: 'flex-start' }}>
             <GoalHint>{tr('Last synced · Read-only')}</GoalHint>
@@ -337,7 +385,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
               />
             </If>
             <If when={editingObjective() && current()?.pending}>
-              <GoalHint>{tr('The updated objective applies from the next turn.')}</GoalHint>
+              <GoalHint inset>{tr('The updated objective applies from the next turn.')}</GoalHint>
             </If>
             <If when={!editingObjective()}>
               <GoalField
@@ -380,30 +428,36 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 !(form()?.kind === 'resume' && usageMissing())
               }
             >
-              <GoalHint alert>
+              <GoalHint inset alert>
                 {tr('Enter a positive whole number, or leave it blank for no limit.')}
               </GoalHint>
             </If>
             <If when={form()?.kind === 'resume' && sameRecord()}>
-              <GoalHint alert={parsed() === undefined}>{resumeHint()}</GoalHint>
+              <GoalHint inset alert={parsed() === undefined}>
+                {resumeHint()}
+              </GoalHint>
             </If>
             <If when={creating()}>
-              <GoalHint>
+              <GoalHint inset>
                 {tr(
                   'The agent continues automatically in later turns. It checks the budget between turns, so the current turn may go over.',
                 )}
               </GoalHint>
             </If>
             <If when={!busy() && !sameRecord()}>
-              <GoalHint alert>{tr('The goal changed. Close the editor to review it.')}</GoalHint>
+              <GoalHint inset alert>
+                {tr('The goal changed. Close the editor to review it.')}
+              </GoalHint>
             </If>
-            <GoalAction
-              id="save"
-              title={submitTitle()}
-              primary
-              disabled={disabled() || !valid()}
-              onPress={() => void submit()}
-            />
+            <If when={!creating()}>
+              <GoalAction
+                id="save"
+                title={submitTitle()}
+                primary
+                disabled={disabled() || !valid()}
+                onPress={() => void submit()}
+              />
+            </If>
           </View>
         </If>
         <If when={!form() && current()}>
@@ -491,55 +545,20 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 value={tr('{count} s', { count: current()!.elapsedSeconds })}
               />
             </View>
-            <If when={goal.view()?.enabled}>
-              <View style={{ gap: 8 }}>
-                <If when={!done()}>
-                  <GoalAction
-                    id="edit-goal"
-                    title={tr('Edit Goal')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'edit', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !limited()}>
-                  <GoalAction
-                    id="edit-budget"
-                    title={tr('Edit Budget')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'budget', expected: current()! })}
-                  />
-                </If>
-                <If when={!done() && !current()!.pending}>
-                  <GoalAction
-                    id="complete"
-                    title={tr('Mark Complete')}
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('complete')}
-                  />
-                </If>
-                <If when={!done()}>
-                  <GoalAction
-                    id="cancel"
-                    title={tr('Cancel Goal')}
-                    destructive
-                    disabled={disabled()}
-                    onPress={() => void finishGoal('cancel')}
-                  />
-                </If>
-                <If when={done() && !current()!.pending && !current()!.dismissed}>
-                  <GoalAction
-                    id="dismiss"
-                    title={tr('Dismiss Goal Summary')}
-                    disabled={disabled()}
-                    onPress={() => applyToCurrent('dismiss')}
-                  />
-                </If>
-              </View>
+            <If
+              when={goal.view()?.enabled && done() && !current()!.pending && !current()!.dismissed}
+            >
+              <GoalAction
+                id="dismiss"
+                title={tr('Dismiss Goal Summary')}
+                disabled={disabled()}
+                onPress={() => applyToCurrent('dismiss')}
+              />
             </If>
           </View>
         </If>
-      </View>
-    </ChatSheet>
+      </Scroll>
+    </ConversationSheet>
   );
 }
 
@@ -548,16 +567,13 @@ function GoalAction(props: {
   title: string;
   disabled: boolean;
   primary?: boolean;
-  destructive?: boolean;
   onPress: () => void;
 }) {
   return (
     <ActionButton
       testID={'goal-' + props.id}
       title={props.title}
-      variant={
-        props.primary ? 'glassPrimary' : props.destructive ? 'glassDestructive' : 'glassQuiet'
-      }
+      variant={props.primary ? 'glassPrimary' : 'glassQuiet'}
       compact={!props.primary}
       minHeight={spacing.rowMinHeight}
       disabled={props.disabled}
@@ -579,14 +595,23 @@ function GoalField(props: {
 }) {
   return (
     <View style={{ gap: 6 }}>
-      <Text style={{ ...type.footnote, color: token('foreground') }}>{props.label}</Text>
+      <Text
+        style={{
+          ...type.footnote,
+          fontWeight: '500',
+          paddingHorizontal: 16,
+          color: token('muted-foreground'),
+        }}
+      >
+        {props.label}
+      </Text>
       <Input
         testID={props.testID}
         accessibilityLabel={props.label}
         value={props.value}
         multiline={props.multiline}
         ios={{ inputAccessoryViewID: goalAccessory }}
-        placeholder={props.multiline ? undefined : tr('Unlimited')}
+        placeholder={props.multiline ? tr('What should the agent accomplish?') : tr('Unlimited')}
         keyboardType={props.multiline ? 'default' : 'number-pad'}
         readonly={props.readonly}
         onChange={({ value }) => props.onChange(value)}
@@ -594,12 +619,14 @@ function GoalField(props: {
         style={{
           ...type.body,
           minHeight: props.multiline ? spacing.rowMinHeight * 2 : spacing.rowMinHeight,
-          maxHeight: props.multiline ? spacing.rowMinHeight * 3 : undefined,
+          maxHeight: props.multiline && props.value ? spacing.rowMinHeight * 3 : undefined,
           minWidth: spacing.rowMinHeight,
-          backgroundColor: token('surface'),
+          backgroundColor: token('surface-elevated'),
+          placeholderColor: token('glass-muted'),
           color: token('foreground'),
-          borderRadius: spacing.controlRadius,
-          paddingHorizontal: 12,
+          borderRadius: spacing.groupRadius,
+          borderCurve: 'continuous',
+          paddingHorizontal: 16,
           paddingVertical: 10,
         }}
       />
@@ -607,12 +634,13 @@ function GoalField(props: {
   );
 }
 
-function GoalHint(props: { children?: string | null; alert?: boolean }) {
+function GoalHint(props: { children?: string | null; alert?: boolean; inset?: boolean }) {
   return (
     <Text
       style={{
-        ...type.subheadline,
-        color: token(props.alert ? 'glass-destructive' : 'foreground'),
+        ...type.footnote,
+        paddingHorizontal: props.inset ? 16 : undefined,
+        color: token(props.alert ? 'glass-destructive' : 'muted-foreground'),
       }}
     >
       {props.children}

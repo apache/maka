@@ -32,6 +32,10 @@ pub mod fold;
 pub mod interactions;
 pub mod memory;
 mod migrate_v101;
+mod migrate_v115;
+mod migrate_v118;
+mod migrate_v121;
+mod migrate_v124;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -698,7 +702,112 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "replace legacy scoped memory tables with Baka Memory v2",
         include_str!("../migrations/0114_baka_memory_v2.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        115,
+        "rename bot to baka",
+        include_str!("../migrations/0115_rename_bot_to_baka.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v115::migrate),
+    maka_event_log::migration::Migration::sql(
+        116,
+        "remove obsolete worker attribution from Baka outbox messages",
+        include_str!("../migrations/0116_remove_outbox_worker_attribution.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        117,
+        "retire reported Baka watches predating work items",
+        include_str!("../migrations/0117_retire_reported_baka_watches.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        118,
+        "archive retired Baka workers",
+        include_str!("../migrations/0118_archive_retired_baka_workers.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v118::migrate),
+    maka_event_log::migration::Migration::sql(
+        119,
+        "room agent membership and archive ownership",
+        include_str!("../migrations/0119_room_agent_home.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        120,
+        "remove work acceptance",
+        include_str!("../migrations/0120_remove_work_acceptance.sql"),
+    )
+    .with_data(migrate_worker_reports),
+    maka_event_log::migration::Migration::sql(
+        121,
+        "restore scheduled Baka workers and clear retired archive reports",
+        include_str!("../migrations/0121_restore_scheduled_baka_workers.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v121::migrate),
+    maka_event_log::migration::Migration::sql(
+        122,
+        "index agent_queue_items interrupted_run handoffs",
+        include_str!("../migrations/0122_agent_queue_items_interrupted_run.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        123,
+        "room default responder",
+        include_str!("../migrations/0123_room_default_responder.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        124,
+        "record the schedule that opened a conversation",
+        include_str!("../migrations/0124_session_schedule_origin.sql"),
+    )
+    .with_data(migrate_v124::migrate),
+    maka_event_log::migration::Migration::sql(
+        125,
+        "room notification mute",
+        include_str!("../migrations/0125_room_muted.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        126,
+        "room unread count projection",
+        include_str!("../migrations/0126_room_unread_count.sql"),
+    ),
 ];
+
+fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    let mut watches = c.prepare(
+        "SELECT w.key, substr(w.key,instr(w.key,'watch/')+6),
+                w.value_json -> 'notified', b.value_json ->> 'sessionId'
+         FROM plugin_data w JOIN plugin_data b
+           ON b.package_id=w.package_id AND b.scope_id=w.scope_id
+          AND b.key=substr(w.key,1,instr(w.key,'watch/')-1)||'baka'
+         WHERE w.package_id='maka.baka' AND w.scope_id='profile'
+           AND (w.key GLOB 'watch/*' OR w.key GLOB 'ma_*_watch/*')
+           AND w.value_json ->> 'mode'='delegated' AND w.value_json ->> 'notified' IS NOT NULL
+           AND b.value_json ->> 'sessionId' IS NOT NULL
+           AND coalesce(w.value_json ->> '$.remote.snapshot.member.archived', 0)=0
+           AND NOT EXISTS (SELECT 1 FROM session_control s
+               WHERE s.id=substr(w.key,instr(w.key,'watch/')+6) AND s.archived=1)",
+    )?;
+    let mut resume = c.prepare(
+        "UPDATE plugin_data SET value_json=json_set(value_json,'$.report','pending'),revision=revision+1
+         WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1
+           AND EXISTS(SELECT 1 FROM agent_queue_items
+                      WHERE session=?2 AND request IN (?3,?4)
+                        AND (state='pending' OR accepted_run IS NOT NULL))"
+    )?;
+    let mut rows = watches.query([])?;
+    while let Some(row) = rows.next()? {
+        let worker: String = row.get(1)?;
+        let run = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        resume.execute(rusqlite::params![
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(3)?,
+            worker_wake_identity(&worker, run),
+            finished_run_identity(&worker, run)
+        ])?;
+    }
+    Ok(())
+}
 
 fn v87_session_is_quiescent(
     c: &rusqlite::Connection,

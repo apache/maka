@@ -58,6 +58,7 @@ import {
   computeWhatsNewTopRightLayout,
   sanitizeWhatsNewExternalUrl,
   type WhatsNewBannerPlacement,
+  type WhatsNewSidebarSectionLayout,
 } from './whatsNewCore';
 import { type createWhatsNewController, whatsNew } from './whatsNewState';
 
@@ -68,6 +69,7 @@ export type WhatsNewSidebarCardProps = {
   eligible?: () => boolean;
   availableHeight: () => number | null;
   availableWidth?: () => number | null;
+  sectionLayout?: () => WhatsNewSidebarSectionLayout | null;
 };
 
 export type WhatsNewOverlayProps = {
@@ -289,7 +291,11 @@ export function WhatsNewSidebarCard(props: WhatsNewSidebarCardProps) {
     () =>
       platform.idiom !== 'terminal' &&
       (props.eligible?.() ?? true) &&
-      canDockWhatsNewInSidebar(props.availableHeight(), measuredCardHeight()),
+      canDockWhatsNewInSidebar(
+        props.availableHeight(),
+        measuredCardHeight(),
+        props.sectionLayout?.() ?? null,
+      ),
   );
   cleanup(dock.dispose);
 

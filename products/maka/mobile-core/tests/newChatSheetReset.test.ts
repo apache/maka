@@ -134,6 +134,11 @@ const nshStub = [
   '}',
   "export const platform = { os: 'ios' };",
   'export const token = (name) => name;',
+  'export const reduceMotion = () => false;',
+  'export const fontScale = () => 1;',
+  'export const keyboardFrame = () => ({ height: 0 });',
+  'export const windowSize = () => ({ width: 320, height: 640 });',
+  'export const safeArea = () => ({ top: 0, right: 0, bottom: 0, left: 0 });',
   "export const Scroll = 'Scroll';",
   "export const Text = 'Text';",
   "export const View = 'View';",
@@ -142,7 +147,7 @@ const nshStub = [
 const stubSources: Record<string, string> = {
   nsh: nshStub,
   'nsh/base':
-    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet';",
+    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet'; export const Dialog = 'Dialog';",
   'nsh-system-controls': "export const SegmentedControl = 'SegmentedControl';",
   '../../bridge':
     'export class MutationRejected extends Error {} export const hasAgentEndpoint = () => true;',
@@ -159,7 +164,9 @@ const stubSources: Record<string, string> = {
     'export const hapticNotification = (kind) => globalThis.__newChatTest.hapticNotification?.(kind); export const hapticSelection = () => {};',
   '../../state/sessions': [
     'export const createHostSession = (input) => globalThis.__newChatTest.createHostSession(input);',
-    'export const hostSessions = () => [];',
+    'export const hostBakaWorkItems = (rootId) => globalThis.__newChatTest.hostBakaWorkItems(rootId);',
+    "import { signal } from 'nsh';",
+    "export const roomInviteCandidates = () => ({ query: signal(''), agents: () => [], error: () => undefined });",
     'export const spawnRoomMember = (...args) => globalThis.__newChatTest.spawnRoomMember(...args);',
     'export const manageRoom = (...args) => globalThis.__newChatTest.manageRoom(...args);',
     'export const listHostDirectoryRoots = (rootId) => globalThis.__newChatTest.listHostDirectoryRoots(rootId);',
@@ -171,16 +178,16 @@ const stubSources: Record<string, string> = {
   '../../theme/tokens':
     'export const spacing = { pageX: 16, rowMinHeight: 44 }; export const type = { body: {}, subheadlineMedium: {} };',
   '../../ui':
-    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot';",
+    "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot'; export const SearchField = 'SearchField';",
   '../../ui/SheetHeader':
-    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader'; export const sheetInsets = () => ({ extraGutters: () => ({}), keyboardBounds: () => ({}), bottomPadding: () => 0 });",
+    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader';",
 };
 
 async function loadSheet() {
   const bundled = await build({
     stdin: {
       contents: [
-        'export { NewChatSheet } from ' + JSON.stringify(entry) + ';',
+        'export { NewChatSheet, buildNewChatWorkspaceOptions } from ' + JSON.stringify(entry) + ';',
         "export { MutationRejected } from '../../bridge';",
         "export { signal, __mountRoot } from 'nsh';",
       ].join('\n'),
@@ -195,7 +202,12 @@ async function loadSheet() {
     jsxFactory: '__h',
     jsxFragment: '__Frag',
     banner: {
-      js: "const __h = (type, props, ...children) => ({ type, props: props ?? {}, children }); const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';",
+      js: `
+        const __h = (type, props, ...children) => typeof type === 'function'
+          ? type({ ...props, children })
+          : { type, props: props ?? {}, children };
+        const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';
+      `,
     },
     plugins: [
       {
@@ -253,6 +265,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     rootId,
     hostName: rootId.toUpperCase(),
   }));
+  const online = signal(hosts);
+  const bakaSession = signal('baka-a');
   const projectCalls: string[] = [];
   const createCalls: Array<Record<string, any>> = [];
   const haptics: string[] = [];
@@ -271,8 +285,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   (globalThis as any).__newChatTest = {
     activeHostInfo: (id: string) =>
-      hosts.some((h) => h.rootId === id) ? { generation: 1 } : undefined,
-    connectedHosts: () => hosts.map((host) => ({ host, connection: {} })),
+      online().some((h) => h.rootId === id) ? { generation: 1 } : undefined,
+    connectedHosts: () => online().map((host) => ({ host, connection: {} })),
     hostById: (id: string) => hosts.find((h) => h.rootId === id),
     savedHosts: () => hosts,
     selectedScopeRootId: scope,
@@ -297,6 +311,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
         },
       ],
     }),
+    hostBakaWorkItems: (rootId: string) =>
+      rootId === 'host-a' ? { sessionId: bakaSession() } : undefined,
     createHostSession: async (input: Record<string, any>) => {
       createCalls.push(input);
       const fallback = {
@@ -329,6 +345,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   return {
     scope,
+    online,
+    bakaSession,
     projectCalls,
     createCalls,
     haptics,
@@ -344,6 +362,48 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     },
   };
 }
+
+test('New Chat prefers the originating computer only while it is online', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  env.scope.set('host-c');
+  const open = signal(false);
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      preferredRootId: 'host-b',
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: () => {},
+    }),
+  );
+
+  try {
+    const start = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(start);
+    const startChat = async () => {
+      open.set(true);
+      await flushMicrotasks();
+      start.props.onPress();
+      await flushMicrotasks();
+    };
+    await startChat();
+    env.online.set(env.online().filter((host) => host.rootId !== 'host-b'));
+    await startChat();
+
+    assert.deepEqual(
+      env.createCalls.map((call) => call.rootId),
+      ['host-b', 'host-c'],
+    );
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
 
 test('external close resets NewChatSheet fields without calling onClose and re-selects scope default host on reopen', async () => {
   const { NewChatSheet, signal, __mountRoot } = await loadSheet();
@@ -424,9 +484,10 @@ test('external close resets NewChatSheet fields without calling onClose and re-s
     await flushMicrotasks();
     assert.deepEqual(env.projectCalls, ['host-a', 'host-b', 'host-c']);
 
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 0);
 
@@ -466,8 +527,11 @@ test('internal Cancel close invokes onClose exactly once', async () => {
   try {
     open.set(true);
     await flushMicrotasks();
-    const header = findNode(mounted.result, (n) => n.type === 'SheetHeader');
-    assert.ok(header, 'SheetHeader should exist');
+    const header = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.title === 'Cancel',
+    );
+    assert.ok(header, 'Cancel should exist');
     header.props.onPress();
     await flushMicrotasks();
     assert.equal(closeCalls, 1);
@@ -586,11 +650,14 @@ test('stale create resolving after external close and reopen does not pollute ne
 
     // Draft B remains editable and dirty.
     titleInput.props.onChange({ value: 'Draft B Edited' });
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 1);
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
 
     // Submitting draft B succeeds cleanly with a fresh operationId.
     primary.props.onPress();
@@ -655,9 +722,9 @@ test('stale create rejecting after external close and reopen does not pollute ne
       tree,
       (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
     );
-    const header = findNode(tree, (n) => n.type === 'SheetHeader');
+    const header = findNode(tree, (n) => n.type === 'ActionButton' && n.props.title === 'Cancel');
     assert.ok(primary, 'primary ActionButton should exist');
-    assert.ok(header, 'SheetHeader should exist');
+    assert.ok(header, 'Cancel should exist');
 
     // Case 1: stale A1 rejects while reopened draft B1 is idle.
     open.set(true);
@@ -833,6 +900,233 @@ test('stale room spawnRoomMember settling after external close and reopen does n
     assert.equal(closeCalls, 0);
     assert.equal(createdSessions.length, 0);
     assert.deepEqual(env.haptics, []);
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+test('NewChatSheet defaults to target host home directory, supports manual override, and updates home path when switching hosts', async () => {
+  const { NewChatSheet, buildNewChatWorkspaceOptions, signal, __mountRoot } = await loadSheet();
+
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p1' }, name: 'Proj', path: '/repo/host-a' }],
+      [
+        { name: '/', path: '/' },
+        { name: '~', path: '/Users/m4n5ter' },
+      ],
+    ).map((opt: any) => opt.id),
+    ['dir:/Users/m4n5ter', 'proj:p1', 'dir:/'],
+  );
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p-home' }, name: 'Home Project', path: '/Users/m4n5ter' }],
+      [
+        { name: '~', path: '/Users/m4n5ter' },
+        { name: '/', path: '/' },
+      ],
+    ).map((opt: any) => ({ id: opt.id, kind: opt.selection.kind })),
+    [
+      { id: 'proj:p-home', kind: 'project' },
+      { id: 'dir:/', kind: 'directory' },
+    ],
+  );
+  assert.deepEqual(
+    buildNewChatWorkspaceOptions(
+      [{ reference: { id: 'p1' }, name: 'Proj', path: '/repo/host-a' }],
+      [{ name: '/', path: '/' }],
+    ).map((opt: any) => opt.id),
+    ['proj:p1', 'dir:/'],
+  );
+
+  const env = setupEnv(signal);
+  const homeByRoot: Record<string, string> = {
+    'host-a': '/Users/m4n5ter',
+    'host-b': '/home/linux-peer',
+    'host-c': 'C:\\Users\\win-peer',
+  };
+  (globalThis as any).__newChatTest.listHostDirectoryRoots = async (rootId: string) => [
+    { name: '~', path: homeByRoot[rootId] },
+    { name: '/', path: '/' },
+  ];
+
+  const open = signal(false);
+  const createdSessions: Array<Record<string, any>> = [];
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: (session: Record<string, any>) => {
+        createdSessions.push(session);
+      },
+    }),
+  );
+
+  try {
+    const tree = mounted.result;
+    const workspaceMenu = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Workspace',
+    );
+    const hostMenu = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Target computer',
+    );
+    const primary = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(workspaceMenu, 'Workspace MenuButton should exist');
+    assert.ok(hostMenu, 'Target computer MenuButton should exist');
+    assert.ok(primary, 'primary ActionButton should exist');
+
+    open.set(true);
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+    assert.equal(env.createCalls[0].rootId, 'host-a');
+    assert.deepEqual(env.createCalls[0].workspace, {
+      kind: 'directory',
+      path: '/Users/m4n5ter',
+    });
+
+    open.set(true);
+    await flushMicrotasks();
+    hostMenu.props.onSelect({ id: 'host-b' });
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 2);
+    assert.equal(env.createCalls[1].rootId, 'host-b');
+    assert.deepEqual(env.createCalls[1].workspace, {
+      kind: 'directory',
+      path: '/home/linux-peer',
+    });
+
+    open.set(true);
+    await flushMicrotasks();
+    hostMenu.props.onSelect({ id: 'host-b' });
+    await flushMicrotasks();
+    workspaceMenu.props.onSelect({ id: 'proj:p1' });
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 3);
+    assert.equal(env.createCalls[2].rootId, 'host-b');
+    assert.deepEqual(env.createCalls[2].workspace, {
+      kind: 'project',
+      projectId: 'p1',
+      path: '/repo/host-b',
+    });
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+test('direct task creation stays on its Baka host and cancellation or an invalid manager creates nothing', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  env.scope.set('host-c');
+  const host = (globalThis as any).__newChatTest;
+  const { roles } = await host.queryRoles();
+  roles[0].workspace = 'worktree';
+  host.queryRoles = async () => ({ roles });
+  host.listHostDirectoryRoots = async () => [{ name: '~', path: '/home/a' }];
+  const open = signal(false);
+  const created: Array<Record<string, any>> = [];
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      directTask: { rootId: 'host-a', sessionId: 'baka-a' },
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: (item: Record<string, any>) => created.push(item),
+    }),
+  );
+  try {
+    const tree = mounted.result;
+    const create = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    const cancel = findNode(tree, (n) => n.type === 'ActionButton' && n.props.title === 'Cancel');
+    const name = findNode(
+      tree,
+      (n) => n.type === 'Input' && n.props.accessibilityLabel === 'Task name',
+    );
+    assert.ok(create && cancel && name);
+    open.set(true);
+    await flushMicrotasks();
+    create.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 0);
+    cancel.props.onPress();
+    await flushMicrotasks();
+    assert.equal(open(), false);
+    assert.equal(env.createCalls.length, 0);
+
+    open.set(true);
+    await flushMicrotasks();
+    const workspace = findNode(
+      tree,
+      (n) => n.type === 'MenuButton' && n.props.accessibilityLabel === 'Workspace',
+    );
+    const role = findNode(tree, (n) => n.type === 'SettingChoice' && n.props.title === 'Role');
+    assert.ok(workspace && role);
+    workspace.props.onSelect({ id: 'proj:p1' });
+    await flushMicrotasks();
+    role.props.change('coder');
+    name.props.onChange({ value: '  Prepare release  ' });
+    cancel.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.confirmDiscardCalls, 1);
+    assert.equal(open(), true);
+    assert.equal(env.createCalls.length, 0);
+    env.bakaSession.set('another-baka');
+    create.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 0);
+    env.bakaSession.set('baka-a');
+    env.online.set(env.online().filter((host: { rootId: string }) => host.rootId !== 'host-a'));
+    create.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 0);
+    const reload = deferred<{ roles: typeof roles }>();
+    host.queryRoles = () => reload.promise;
+    const online = [{ rootId: 'host-a', hostName: 'HOST-A' }];
+    env.online.set(online);
+    await flushMicrotasks();
+    create.props.onPress();
+    assert.equal(env.createCalls.length, 0, 'do not submit while the selected role is unresolved');
+    reload.reject(new Error('roles unavailable'));
+    await flushMicrotasks();
+    create.props.onPress();
+    assert.equal(env.createCalls.length, 0, 'a failed reload must not drop worktree isolation');
+
+    env.online.set([]);
+    host.queryRoles = async () => ({ roles });
+    env.online.set(online);
+    await flushMicrotasks();
+    create.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+    assert.equal(env.createCalls[0].rootId, 'host-a');
+    assert.equal(env.createCalls[0].kind, 'agent');
+    assert.deepEqual(env.createCalls[0].workspace, { kind: 'isolated_git', path: '/repo/host-a' });
+    assert.equal(env.createCalls[0].role, 'coder');
+    assert.equal(env.createCalls[0].title, 'Prepare release');
+    assert.equal(env.createCalls[0].automaticTitle, false);
+    assert.equal(env.createCalls[0].bakaWorkMode, 'direct');
+    assert.equal(created.length, 1);
   } finally {
     mounted.dispose();
     delete (globalThis as any).__newChatTest;

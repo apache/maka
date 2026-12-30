@@ -160,17 +160,17 @@ impl Owner {
                 .into());
             }
         };
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| RestorationError {
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| RestorationError {
                 stage: Some(AuthorityStage::ToolBindings),
                 cause: RunError::InvalidInput(error.to_string()),
             })?;
         }
-        let is_bot = self.settings.bot && self.bot.is(&view.spec.session_id);
+        let is_baka = self.settings.baka && self.baka.is(&view.spec.session_id);
         let read_only_discovery = self.scheduler.investigation_profile(&view.spec.session_id)
             == Some(DiscoveryWorkerTools::ReadOnly);
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
-        let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
+        let host_tools = !read_only_discovery && !is_baka && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
@@ -333,17 +333,12 @@ impl Owner {
             .map(|definition| definition.name.as_str())
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = [
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
-            bot::SLEEP,
-            super::image_generation::NAME,
-            super::video_view::NAME,
-        ]
-        .into_iter()
-        .chain(discovery::VISIBLE_TOOLS.iter().copied())
-        .filter(|name| catalog.contains(name))
-        .collect();
+        let always_visible: Vec<_> = baka::TOOLS
+            .into_iter()
+            .chain([super::image_generation::NAME, super::video_view::NAME])
+            .chain(discovery::VISIBLE_TOOLS.iter().copied())
+            .filter(|name| catalog.contains(name))
+            .collect();
         catalog
             .with_always_visible(&always_visible)
             .map_err(|error| RunError::InvalidInput(error.to_string()))
@@ -508,9 +503,7 @@ impl Owner {
                         allow_memory_replay: self.is_baka_memory_session(&view.spec.session_id)
                             && view.spec.memory_admission
                                 == maka_agent_facts::memory::MemoryAdmission::Enabled,
-                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id)
-                            || view.spec.memory_admission
-                                == maka_agent_facts::memory::MemoryAdmission::Excluded,
+                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id),
                         state: state.clone(),
                         history: state.session_history(view.spec.owner.clone(), view.spec.session_id.clone()),
                         log: Arc::new(lease.store()),
@@ -527,6 +520,7 @@ impl Owner {
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
                         video_view_enabled: catalog.contains(super::video_view::NAME),
+                        include_user_message_ids: catalog.contains(super::baka::SEND_USER),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -601,10 +595,6 @@ impl Owner {
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
                         let is_baka_memory_session = self.is_baka_memory_session(&view.spec.session_id);
-                        let isolate_excluded_conversation = self
-                            .has_baka_memory_history(&view.spec.session_id)
-                            .await
-                            .map_err(RunError::Internal)?;
                         let memory_block = if is_baka_memory_session
                             && view.spec.memory_admission
                                 == maka_agent_facts::memory::MemoryAdmission::Enabled
@@ -623,7 +613,8 @@ impl Owner {
                             (None, None) => None,
                         };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        let include_user_message_ids = catalog.contains(super::baka::SEND_USER);
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };

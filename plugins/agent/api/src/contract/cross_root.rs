@@ -17,13 +17,78 @@
  * under the License.
  */
 
-use super::{SendDelivery, SessionCreateInput, SessionSendInput};
+use super::{SendDelivery, SessionCreateInput, SessionSendInput, WorkMember};
 use maka_agent_facts::{
-    durable::ExecutionIdentity,
+    durable::{ExecutionIdentity, RunId, Terminal},
     room::{PublishedEvidence, RoomAuthor},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkSnapshot {
+    pub member: WorkMember,
+    pub output_sequence: u64,
+    pub run: Option<RunId>,
+    pub terminal: Option<Terminal>,
+    pub summary: Option<String>,
+    pub interaction: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkUpdate {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<WorkerAnswer>,
+    pub manager_session_id: String,
+    pub binding_id: uuid::Uuid,
+    pub version: u64,
+    pub snapshot: WorkSnapshot,
+    pub user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WorkBinding {
+    DeliverySupport,
+    Bind,
+    Unbind { binding_id: uuid::Uuid },
+    MarkRead { binding_id: uuid::Uuid, run: RunId },
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerDelivery {
+    pub binding_id: uuid::Uuid,
+    pub authorization: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerAnswer {
+    pub original_op_id: uuid::Uuid,
+    pub run_id: RunId,
+    pub outcome: WorkerOutcome,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerOutcome {
+    Deliver {
+        text: String,
+        row: maka_agent_facts::history::HistoryRowAddress,
+        through: u64,
+    },
+    Review {
+        terminal: Terminal,
+    },
+}
 
 pub const ENDPOINT: &str = "agent";
 pub const READ: &str = "readRootResource";
@@ -74,8 +139,20 @@ pub struct Operation {
 pub enum Action {
     Create {
         input: Box<SessionCreateInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manager_session_id: Option<String>,
+    },
+    WorkBinding {
+        manager_session_id: String,
+        worker_session_id: String,
+        binding: WorkBinding,
+    },
+    WorkUpdate {
+        update: Box<WorkUpdate>,
     },
     Send {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_delivery: Option<WorkerDelivery>,
         input: Box<SessionSendInput>,
         caller: Option<ExecutionIdentity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

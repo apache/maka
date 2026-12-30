@@ -73,6 +73,49 @@ Example for a worker whose surrounding environment supplies isolation:
 }
 ```
 
+For a standalone Git project on Unix, add `"includeGit": true` to the initial
+request and every successor. File capture skips Git metadata by default.
+The first inventory read during handoff compares the request with the actual
+checkpoint. Either mismatch stops preparation before reading Git packs,
+populating the target workspace or sending the stimulus. The CLI reports
+`git_checkpoint_requires_include_git` or `checkpoint_does_not_include_git`.
+
+Direct Host callers set `includeGit` on `publishCheckpoint`, `prepareCheckpoint`
+and `restoreSessionCheckpoint` for Git workspaces. Local restore checks both
+mismatches before reading workspace objects or importing history. The Host
+returns `agent_checkpoint_git_not_requested` for a Git checkpoint without
+opt-in and `agent_checkpoint_git_missing` for a file-only checkpoint with opt-in.
+
+For portable checkpoints, supply `--include-git` separately to `maka checkpoint export` and
+`maka checkpoint open`. Treat archives containing repository history as sensitive.
+
+Opt in only for a trusted repository whose complete local branch and tag
+histories, detached HEAD and staged content may be stored in the checkpoint
+repository. Previously committed secrets remain part of Git history even when
+the working copy excludes them. Pause other writers, including background Git
+maintenance. Capture requires Git on PATH, enough scratch space for a full pack,
+and up to 180 seconds per Git command within the activation budget. A cancellation
+or timeout stops the Git child. Restore does not contact a remote.
+
+Use a complete SHA-1 clone with a committed HEAD and a regular stage-zero index.
+A shallow or partial clone, linked worktree, submodule, nested repository in the
+selected tree, unresolved merge, in-progress rebase or unsupported index entry
+prevents publication. Symbolic branch and tag refs, replacement refs and active
+bisection are also unsupported. Git capture rejects a repository containing
+`.git/info/attributes` or a `core.attributesFile` setting in `.git/config`
+(`git_checkpoint_attributes_unsupported`). Losing local conversion rules can
+turn clean files into unstaged changes. Capture does not follow the configured
+path. A tracked `.gitattributes` file remains part of the workspace.
+
+The sanitized config keeps supported repository-local values of `core.filemode`,
+`core.autocrlf` and `core.eol`, defaulting to `true`, `false` and `native`.
+Check for reliance on global configuration or custom filters before capture.
+Only supported HTTPS and SSH fetch addresses are retained. Relative
+`git@host:path` addresses keep their SSH home-relative meaning. Review remote
+names and paths before publishing. Supply credentials, author identity and
+signing policy independently on the target. Reflogs, stashes, remote tracking
+branches, hooks and repository-specific filters are omitted.
+
 `disabled` does not establish OS isolation. The trusted launcher can instead
 supply a restricted `managed` sandbox ceiling. Requested base permissions and
 explicit tools must fit that ceiling after applying the Host's private-path
@@ -204,5 +247,8 @@ The CLI cases cover worker death before commit, loss of the commit response,
 restricted permissions, timeout cleanup, pending interaction, and duplicate input.
 The four-worker test creates, edits and runs a script, then continues with only
 read access. Each predecessor's state and workspace are removed before resume.
+The Git case compares status and both diffs after handoff, commits the staged
+changes with Shell and checks the new commit and remaining edits in a third
+Root. A target that omits Git consent must leave its workspace parent empty.
 The upgrade capsule verifies the original receipt and resumes with a fresh model
-endpoint after upgrade.
+endpoint after upgrade. Git-enabled capsules also verify the restored commit.

@@ -111,7 +111,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
-  | BotChoiceAutoExpire
+  | BakaChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -1431,7 +1431,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
-export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
+export type BakaChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -1986,6 +1986,37 @@ export type PricingMutation =
  */
 export type LanguagePreference = string;
 export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
+export type BakaAvatar =
+  | {
+      kind: 'preset';
+      shape: BakaAvatarShape;
+      color: BakaAvatarColor;
+    }
+  | {
+      kind: 'custom';
+      defaultAsset: string;
+      workingAsset?: string | null;
+      waitingAsset?: string | null;
+      errorAsset?: string | null;
+    };
+export type BakaAvatarShape =
+  | 'classic'
+  | 'cloud'
+  | 'ghost'
+  | 'cat'
+  | 'sprout'
+  | 'pebble'
+  | 'flower'
+  | 'robot';
+export type BakaAvatarColor =
+  | 'sky'
+  | 'coral'
+  | 'mint'
+  | 'amber'
+  | 'grape'
+  | 'teal'
+  | 'berry'
+  | 'slate';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -2005,12 +2036,17 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: DictationProtocol;
-  model?: string | null;
-};
+export type DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'local_native';
+      modelId?: string | null;
+    };
 export type DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -2079,6 +2115,10 @@ export type SettingsPreferencesMutation =
       avatar?: ProfileAvatar | null;
     }
   | {
+      kind: 'baka_appearance';
+      bakaAppearance: BakaAppearance;
+    }
+  | {
       kind: 'memory';
       value: MemoryPolicy;
     }
@@ -2119,8 +2159,8 @@ export type SettingsPreferencesMutation =
       value: DictationPolicy;
     }
   | {
-      kind: 'bot_choice_auto_expire';
-      value: BotChoiceAutoExpire;
+      kind: 'baka_choice_auto_expire';
+      value: BakaChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2863,6 +2903,16 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type AgentHomeRoomRef =
+  | {
+      kind: 'local';
+      roomSessionId: string;
+    }
+  | {
+      kind: 'joined';
+      membershipId: string;
+    };
+export type AgentWorkMode = 'delegated' | 'direct';
 export type SpaceId = string;
 export type PackageRef2 = string;
 export type AuthorityPlacement =
@@ -2990,6 +3040,10 @@ export type AgentScheduleRead =
       cursor?: string | null;
       expectedRevision?: number | null;
       sessionId?: string | null;
+      /**
+       * When true, list Room message schedules instead of ordinary automations.
+       */
+      room?: boolean | null;
     }
   | {
       kind: 'get';
@@ -3030,6 +3084,14 @@ export type AgentScheduledEffect =
       selectedTools?: {
         [k: string]: DiscoveryToolGroup | undefined;
       } | null;
+    }
+  | {
+      kind: 'room_message';
+      roomId: string;
+      /**
+       * Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+       */
+      mentions?: string[];
     };
 export type AutomationDelivery = 'steering' | 'followup';
 export type DiscoveryWorkerTools = 'read_only' | 'session';
@@ -3981,7 +4043,7 @@ export type AgentMetadataResult =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentSessionAction = 'archive' | 'restore' | 'remove';
+export type AgentSessionAction = 'archive' | 'restore' | 'remove' | 'remove_keep_members';
 export type AgentSessionChanged =
   | {
       kind: 'changed';
@@ -4000,7 +4062,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {
@@ -4706,6 +4768,7 @@ export type RoomDelivery =
 export type AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';
@@ -5041,9 +5104,12 @@ export type MessageOrigin =
       objective: string;
     }
   | {
-      kind: 'bot_worker';
+      kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
+    }
+  | {
+      kind: 'work_facts_delta';
     }
   | {
       kind: 'discovery_report';
@@ -5081,6 +5147,9 @@ export type AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliveryPage =
   | {
@@ -5329,17 +5398,22 @@ export type AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -5889,6 +5963,7 @@ export interface ClientDraft {
   quotes?: QuoteRef[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Display metadata for an immutable Host upload in this exact draft owner.
@@ -5907,6 +5982,11 @@ export interface QuoteRef {
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;
+  /**
+   * True when this quote represents a single-target direct reply to a specific message
+   * (distinct from ordinary multi-passage quotes and comments).
+   */
+  isReply?: boolean;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -5947,6 +6027,7 @@ export interface ClientDraftEdit {
   settledUploads?: string[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Stable product owner, independent of endpoint aliases, VM instances and UI nodes.
@@ -6578,10 +6659,10 @@ export interface AgentConfiguration {
    */
   todo?: boolean;
   /**
-   * Enable the Bot mode: one persistent Session that reaches its user only
+   * Enable the Baka mode: one persistent Session that reaches its user only
    * through `SendUser`, with a Host-owned outbox.
    */
-  bot?: boolean;
+  baka?: boolean;
   /**
    * Generate a bounded auxiliary title for automatically named conversations.
    */
@@ -7653,6 +7734,7 @@ export interface SettingsAssistantPreferences {
   revision: number;
   displayName: string;
   avatar?: ProfileAvatar | null;
+  bakaAppearance: BakaAppearance;
   workspaceInstructions: boolean;
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
@@ -7666,7 +7748,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
-  botChoiceAutoExpire?: BotChoiceAutoExpire;
+  bakaChoiceAutoExpire?: BakaChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7681,6 +7763,11 @@ export interface MessagePredictionSettings {
    * Optional native model used for predictions in external executor sessions.
    */
   fallbackModel?: ModelSelection | null;
+}
+export interface BakaAppearance {
+  displayName?: string | null;
+  avatar: BakaAvatar;
+  showCapsuleAvatar: boolean;
 }
 export interface MemoryPolicy {
   enabled: boolean;
@@ -7720,6 +7807,13 @@ export interface DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: DictationPolishPolicy;
+}
+export interface DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -8400,6 +8494,10 @@ export interface AgentList {
    * Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
    */
   rootsOnly?: boolean;
+  /**
+   * Leave out conversations a schedule started. Its run history lists them.
+   */
+  excludeScheduled?: boolean;
   position: AgentSessionPosition;
   scope?: AgentSessionListScope;
   /**
@@ -8408,12 +8506,15 @@ export interface AgentList {
   titleQuery?: string;
 }
 export interface AgentCreate {
+  homeRoom?: AgentHomeRoomRef | null;
+  guestAgent?: boolean;
   hostCapabilities?: HostCapabilities;
   /**
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
   kind?: AgentSessionKind;
+  bakaWorkMode?: AgentWorkMode | null;
   layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
@@ -8568,7 +8669,10 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  room?: boolean;
   sessionTitle?: string | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   workspacePath: string;
   schedule: AgentScheduleSummary;
   timezone: string;
@@ -8577,7 +8681,7 @@ export interface AgentScheduledSummary {
   approved: boolean;
   status: Status;
   /**
-   * A Bot-created one-time discovery that no longer needs approval.
+   * A Baka-created one-time discovery that no longer needs approval.
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
@@ -8701,6 +8805,9 @@ export interface RecallFact {
   updatedAt: number;
 }
 export interface AgentSession {
+  homeRoom?: AgentHomeRoomRef | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   hostCapabilities?: HostCapabilities;
   hostCapabilityCeiling?: HostCapabilities | null;
   incognito?: boolean;
@@ -8738,9 +8845,21 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
+   * Number of unread Room messages for Room sessions; zero for other sessions.
+   */
+  unreadCount?: number;
+  /**
+   * Whether notifications for this Room are muted.
+   */
+  muted?: boolean;
+  /**
    * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
+  /**
+   * How many Agents are in this Room; absent for a conversation.
+   */
+  roomAgents?: number | null;
   /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
@@ -8975,6 +9094,7 @@ export interface AgentDirectory {
 }
 export interface AgentMetadata {
   hostCapabilities?: HostCapabilities | null;
+  moveToConversations?: boolean;
   /**
    * Omission preserves the conversation's position in the catalog.
    */
@@ -9000,6 +9120,7 @@ export interface AgentSelectBackend {
   backend: AgentBackendPreference;
 }
 export interface AgentChangeSession {
+  confirmedMemberIds?: string[];
   sessionId: string;
   expectedRevision: number;
   action: AgentSessionAction;
@@ -9922,6 +10043,7 @@ export interface HistoryQuote {
   truncated: boolean;
   note?: HistoryNote | null;
   forwarded?: HistoryTranscriptRef | null;
+  isReply?: boolean;
 }
 /**
  * Bounded display preview of a user comment attached to a quote.
@@ -10130,6 +10252,8 @@ export interface AgentRoomMember {
   ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
+  backendLabel?: string | null;
+  sharedRooms?: AgentRoomSharedRoom[];
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -10137,6 +10261,10 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+}
+export interface AgentRoomSharedRoom {
+  sessionId: string;
+  title: string;
 }
 export interface AgentHistorySearch {
   sessionId: string;

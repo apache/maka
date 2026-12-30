@@ -18,14 +18,24 @@
  */
 
 //! File text uses the same Markdown presentation as the composer, with ordinary document keys.
+use nsh_base::text_view::{
+    MarkdownOptions, PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view,
+};
+use nsh_core::{PropertyValue, StyleKey, element::Style};
+use serde_json::Value;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Props)]
 pub(crate) struct MarkdownFileEditorProps {
     pub initial_value: Prop<String>,
+    #[prop(default)]
+    pub initial_scroll_y: Prop<f64>,
     pub link_color: Prop<Color>,
     pub accessibility_label: Prop<String>,
     pub styles: Prop<RichEditorStyles>,
+    #[prop(default)]
+    pub preview_styles: Prop<TextViewStyles>,
     pub render_diagram: Prop<Option<Renderer<String>>>,
 }
 
@@ -33,6 +43,8 @@ pub(crate) struct MarkdownFileEditorProps {
 pub(crate) enum MarkdownFileEditorEvent {
     #[args(value)]
     Change(String),
+    #[args(y)]
+    Scroll(f64),
     Save,
     Find,
 }
@@ -73,7 +85,42 @@ impl PluginSpec for FileText {
     }
 }
 
-struct FileParagraph(Prop<Option<Renderer<String>>>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlockPreview {
+    Diagram(String),
+    Table(String),
+    Rule,
+}
+
+fn focus_paragraph(session: &EditorSession, position: &(impl Fn() -> Option<usize> + ?Sized)) {
+    if let Some(at) = position() {
+        let state = session.state();
+        let mut tr = state.tr();
+        tr.set_selection(nsh_base::rich_editor::state::TextSelection::create(
+            state.doc(),
+            at + 1,
+            None,
+        ));
+        session.dispatch(tr).expect("current paragraph selection");
+        session.focus();
+    }
+}
+
+fn resolved_table_styles(mut styles: TextViewStyles, link_color: Color) -> TextViewStyles {
+    if styles.link.is_none() {
+        styles.link = Some(PartStyle(
+            Style::default().with(StyleKey::Color, PropertyValue::Color(Some(link_color))),
+        ));
+    }
+    styles
+}
+
+struct FileParagraph {
+    render_diagram: Prop<Option<Renderer<String>>>,
+    preview_styles: Prop<TextViewStyles>,
+    link_color: Prop<Color>,
+}
+
 impl NodeView for FileParagraph {
     fn editable_content_slot(&self) -> bool {
         true
@@ -85,53 +132,114 @@ impl NodeView for FileParagraph {
         let decorations = cx.decorations();
         let get_pos = cx.get_pos();
         let key = format!("diagram:{}", cx.pos().expect("mounted paragraph"));
-        let diagram = computed(move || {
+        let preview = computed(move || {
+            let pos = get_pos()?;
             decorations.with(|items| {
-                items
-                    .iter()
-                    .find(|d| Some(d.from) == get_pos() && d.spec.contains_key("diagram"))
-                    .and_then(|d| d.spec["diagram"].as_str().map(str::to_owned))
+                items.iter().find_map(|d| {
+                    if d.from != pos {
+                        return None;
+                    }
+                    if let Some(code) = d.spec.get("diagram").and_then(Value::as_str) {
+                        return Some(BlockPreview::Diagram(code.to_owned()));
+                    }
+                    if let Some(table) = d.spec.get("table").and_then(Value::as_str) {
+                        return Some(BlockPreview::Table(table.to_owned()));
+                    }
+                    if d.spec.get("rule").and_then(Value::as_bool) == Some(true) {
+                        return Some(BlockPreview::Rule);
+                    }
+                    None
+                })
             })
         });
-        let renderer = self.0;
+        let renderer = self.render_diagram;
+        let preview_styles = self.preview_styles;
+        let link_color = self.link_color;
         let position = cx.get_pos();
         let session = cx.session.clone();
         view()
             .child(
                 view()
                     .app_class(move || {
-                        diagram
-                            .get()
-                            .is_some()
-                            .then(|| SharedString::from("hidden"))
+                        let hide = match preview.get() {
+                            Some(BlockPreview::Diagram(_)) => renderer.get().is_some(),
+                            Some(BlockPreview::Table(_) | BlockPreview::Rule) => true,
+                            None => false,
+                        };
+                        hide.then(|| SharedString::from("hidden"))
                     })
                     .child(cx.take_content().expect("editable paragraph")),
             )
-            .child(dynamic(move || {
-                if let (Some(source), Some(renderer)) = (diagram.get(), renderer.get()) {
-                    let (session, position) = (session.clone(), position.clone());
+            .child(dynamic(move || match preview.get() {
+                Some(BlockPreview::Diagram(source)) => {
+                    if let Some(renderer) = renderer.get() {
+                        let (session, position) = (session.clone(), position.clone());
+                        view()
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |_: &()| focus_paragraph(&session, position.as_ref()))
+                            .child(renderer.render(key.clone(), source))
+                            .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                }
+                Some(BlockPreview::Table(source)) => {
+                    let (press_session, press_position) = (session.clone(), position.clone());
+                    let (link_session, link_position) = (session.clone(), position.clone());
                     view()
+                        .w_full()
+                        .py(px(6.0))
                         .cursor(Cursor::Pointer)
                         .on_press(move |_: &()| {
-                            if let Some(at) = position() {
-                                let state = session.state();
-                                let mut tr = state.tr();
-                                tr.set_selection(
-                                    nsh_base::rich_editor::state::TextSelection::create(
-                                        state.doc(),
-                                        at + 1,
-                                        None,
-                                    ),
-                                );
-                                session.dispatch(tr).expect("current paragraph selection");
-                                session.focus();
-                            }
+                            focus_paragraph(&press_session, press_position.as_ref())
                         })
-                        .child(renderer.render(key.clone(), source))
+                        .child(
+                            text_view()
+                                .markdown(move || Some(SharedString::from(source.clone())))
+                                .options(MarkdownOptions {
+                                    math: false,
+                                    html: false,
+                                    ..MarkdownOptions::default()
+                                })
+                                .virtualized(Some(false))
+                                .styles(move || {
+                                    resolved_table_styles(preview_styles.get(), link_color.get())
+                                })
+                                .on_link_press(move |event: &TextViewLinkPressEvent| {
+                                    if (event.modifiers.cmd || event.modifiers.ctrl)
+                                        && let Some(url) = markdown::safe_external_url(&event.url)
+                                    {
+                                        drop(nsh_core::element::open_url(url));
+                                    } else {
+                                        focus_paragraph(&link_session, link_position.as_ref());
+                                    }
+                                }),
+                        )
                         .into_element()
-                } else {
-                    view().into_element()
                 }
+                Some(BlockPreview::Rule) => {
+                    let (session, position) = (session.clone(), position.clone());
+                    view()
+                        .w_full()
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |_: &()| focus_paragraph(&session, position.as_ref()))
+                        .child(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(move || nsh_base::theme().border)
+                                .my(px(6.0))
+                                .inline_style(move || {
+                                    preview_styles
+                                        .get()
+                                        .rule
+                                        .map(|style| style.0)
+                                        .unwrap_or_default()
+                                }),
+                        )
+                        .into_element()
+                }
+                None => view().into_element(),
             }))
             .into_element()
     }
@@ -156,7 +264,14 @@ pub(crate) fn MarkdownFileEditor(
     .expect("a file document contains text paragraphs");
     let session = EditorSession::new(
         state,
-        NodeViews::new().with("paragraph", Arc::new(FileParagraph(props.render_diagram))),
+        NodeViews::new().with(
+            "paragraph",
+            Arc::new(FileParagraph {
+                render_diagram: props.render_diagram,
+                preview_styles: props.preview_styles,
+                link_color: props.link_color,
+            }),
+        ),
     );
     let changed = session.clone();
     let set_focus = {
@@ -167,7 +282,17 @@ pub(crate) fn MarkdownFileEditor(
         }
     };
     let blur = set_focus.clone();
+    let editor = component_ref::<RichEditor>();
+    let start = props.initial_scroll_y.get_untracked();
+    if start > 0.0 {
+        effect(move || {
+            if let Some(api) = editor.api::<RichEditorApi>() {
+                api.set_scroll_offset(point(px(0.0), px(start as f32)));
+            }
+        });
+    }
     rich_editor()
+        .component_ref(&editor)
         .editor(session)
         .flex_1()
         .on_focus(move || set_focus(true))
@@ -177,6 +302,11 @@ pub(crate) fn MarkdownFileEditor(
         })
         .accessibility_label(move || Some(props.accessibility_label.get().into()))
         .styles(move || props.styles.get())
+        .on_scroll(move |event: &RichEditorEvent| {
+            if let RichEditorEvent::Scroll(offset, ..) = event {
+                cx.emit(MarkdownFileEditorEvent::Scroll(offset.y.0 as f64));
+            }
+        })
         .on_change(move |_: &_| {
             cx.emit(MarkdownFileEditorEvent::Change(model::source(
                 changed.state().doc(),

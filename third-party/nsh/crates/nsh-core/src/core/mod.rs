@@ -2189,6 +2189,8 @@ pub struct Core<M: TextEngine> {
     parent_lists: Vec<Key>,
     /// Views moved in a tree with such lists: their views are found again.
     outer_moved: bool,
+    /// Frames can move after lists ran (followers), and scroll bounds can change without layout.
+    outer_geometry_changed: bool,
     /// Such a list changed length: the commit lays the page out again.
     extent_changed: bool,
     /// Scroll views cull their content ([`Core::set_content_culling`]).
@@ -2677,6 +2679,7 @@ pub struct Core<M: TextEngine> {
     /// What class variants read from the environment (`dark` as shown:
     /// [`Core::set_appearance`]).
     class_env: ClassEnvironment,
+    window_class_readers: std::collections::BTreeSet<Key>,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
     /// The platform reports dark appearance.

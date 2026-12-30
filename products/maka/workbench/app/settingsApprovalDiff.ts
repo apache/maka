@@ -41,6 +41,7 @@ export interface FormattedQuickToolsChange {
 export interface QuickToolsDiffFormatters {
   readonly translate: (key: string, values?: Record<string, string>) => string;
   readonly formatShortcut?: (shortcut: string) => string;
+  readonly formatInputSource?: (id: string) => string;
   readonly resolveCommandTitle?: (entryKey: string) => string | undefined;
 }
 
@@ -204,7 +205,14 @@ function formatQuickToolsValue(
   value: unknown,
   formatters: QuickToolsDiffFormatters,
 ): { text: string; swatch?: string } {
-  const { translate, formatShortcut } = formatters;
+  const { translate, formatShortcut, formatInputSource } = formatters;
+  if (field === 'defaultInputSource') {
+    if (value === null || value === undefined || value === '') {
+      return { text: translate('Keep current') };
+    }
+    const raw = String(value);
+    return { text: formatInputSource ? formatInputSource(raw) : raw };
+  }
   if (value === null || value === undefined || value === '') {
     return { text: translate('None') };
   }
@@ -242,6 +250,8 @@ function formatQuickToolsFieldLabel(field: string, formatters: QuickToolsDiffFor
       return translate('Quick tools');
     case 'launcherShortcut':
       return translate('Quick launcher shortcut');
+    case 'defaultInputSource':
+      return translate('Default input method');
     case 'clipboardHistoryLimit':
       return translate('Clipboard history limit');
     case 'quickQaSyncQuestions':

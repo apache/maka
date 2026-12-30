@@ -55,6 +55,25 @@ pub use install::{AdoptSnapshot, Adoption};
 pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;
 mod read;
+pub(crate) use read::imported_artifacts;
+#[cfg(test)]
+pub(crate) fn open_adopted_manifest_for_test(
+    c: &rusqlite::Connection,
+    owner: &RunOwner,
+    session: &str,
+    cut: &HistoryCut,
+    target: RunId,
+) -> Result<(SnapshotId, ContentRef, Manifest), StoreError> {
+    let namespace = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let snap = read::TransactionSnapshot::open(c, &namespace, cut, target)?;
+    let manifest = snap.manifest()?;
+    let id = snap.id();
+    let reference = snap.manifest_ref();
+    Ok((id, reference, manifest))
+}
 mod subset;
 pub use subset::{ForkSnapshot, ForkSnapshotSource};
 

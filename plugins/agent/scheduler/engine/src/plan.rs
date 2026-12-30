@@ -42,7 +42,8 @@ pub enum Misfire {
 #[serde(rename_all = "snake_case")]
 pub enum PauseSource {
     User,
-    Bot,
+    Baka,
+    Archived,
 }
 
 /// Persist before submitting to Host. A retry uses these frozen bytes and ID,

@@ -87,6 +87,7 @@ import {
   parseQuickToolsBindingClientId,
   parseSettingsApprovalChanges,
 } from './settingsApprovalDiff';
+import { formatInputSourceLabel } from './inputSourcePreferences';
 import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
@@ -315,6 +316,7 @@ export function InteractionComposer({
     return parseQuickToolsApprovalRows(current.method, {
       translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
       formatShortcut: (value) => keymap.label(value),
+      formatInputSource: (id) => formatInputSourceLabel(id),
       resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
     });
   });

@@ -35,6 +35,71 @@ export async function dictateIntoDraft(
     return { kind: 'changed', text } as const;
 }
 
+/**
+ * Maximum number of composer IDs retained in a polish epoch tracker.
+ */
+export const MAX_TRACKED_POLISH_EPOCHS = 256;
+
+/**
+ * Post-processing only runs on editable-draft paths whose editor preserves
+ * isolated single-step undo back to rawText. Direct send and plain controlled
+ * inputs keep rawText intact.
+ */
+export function shouldPolishDictationOnFinish(
+  sendOnFinish: boolean,
+  undoableReplace = false,
+): boolean {
+  return !sendOnFinish && undoableReplace;
+}
+
+export function createPolishEpochTracker(maxEntries = MAX_TRACKED_POLISH_EPOCHS) {
+  const epochs = new Map<string, number>();
+  let sequence = 0;
+  return {
+    bump(id: string): number {
+      const next = ++sequence;
+      if (epochs.has(id)) epochs.delete(id);
+      epochs.set(id, next);
+      while (epochs.size > maxEntries) {
+        const oldest = epochs.keys().next().value;
+        if (oldest === undefined) break;
+        epochs.delete(oldest);
+      }
+      return next;
+    },
+    isCurrent(id: string, epoch: number): boolean {
+      return epochs.get(id) === epoch;
+    },
+    clear(id: string): void {
+      epochs.delete(id);
+    },
+    size(): number {
+      return epochs.size;
+    },
+  };
+}
+
+export async function applyPolishedSpan(
+  editor: ComposerEditor,
+  expectedBefore: string,
+  range: { start: number; end: number },
+  rawText: string,
+  polishedText: string,
+  current: () => boolean,
+): Promise<boolean> {
+  if (!current()) return false;
+  if (!polishedText.trim() || polishedText === rawText) return false;
+  const withRaw = expectedBefore.slice(0, range.start) + rawText + expectedBefore.slice(range.end);
+  const rawEnd = range.start + rawText.length;
+  return editor.replaceRange({
+    start: range.start,
+    end: rawEnd,
+    expectedText: withRaw,
+    expectedSelection: { start: rawEnd, end: rawEnd },
+    text: polishedText,
+  });
+}
+
 /** The native meter maps -55…0 dB to 0…1. Ignore short clicks before the first phrase. */
 export function speechEndpoint(started: number) {
   let voiceSince: number | undefined;

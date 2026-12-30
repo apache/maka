@@ -49,7 +49,7 @@ import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand
 import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
-import { attachDictation } from './InlineDictation';
+import { attachDictation, DictationLivePreview } from './InlineDictation';
 import { holdDictation, HoldDictationOverlay, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
@@ -73,7 +73,7 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
-  type QuickBotDraftInput,
+  type QuickBakaDraftInput,
   type QuickFallback,
   type QuickIcon,
   type QuickInlineScope,
@@ -86,7 +86,7 @@ import {
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
 import { loadDraft, saveDraft, type Output } from './host';
-import { createNavigationGuard, stageBotDraft } from './quick-bot-draft';
+import { createNavigationGuard, stageBakaDraft } from './quick-baka-draft';
 import { roomResult } from './roomMessage';
 import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -127,25 +127,24 @@ import {
 } from './QuickTools';
 import {
   createFrontmostTracker,
+  createUsagePersistence,
+  deduplicateHomeTools,
   entryRecommendedAt,
   entryTrailing,
-  hasLegacyLibraryItemUsage,
   homeRecommendations,
-  LEGACY_LIBRARY_ITEMS_KEY,
+  resolveEntryAliasTag,
+  resolveRowPluginName,
   selectedRowIndex,
   selectionAfterAction,
   type RowSelection,
   isFrequent,
-  migrateUsage,
-  parseLibraryToolKinds,
-  parseUsage,
   ranked,
   recommended,
-  recordUse,
   type Usage,
   type UsageContext,
 } from './quick-results';
 import { errorText, renderText } from './text';
+import { inputSourcePreferences } from './inputSourcePreferences';
 import { shouldSuppressTrayLauncherReopen } from './trayMenuCore';
 import type { TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
@@ -216,63 +215,27 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
-  let saving: Promise<void> = Promise.resolve();
-  let initialized = false;
-  const pendingRecords: Array<{ key: string; at: number; context?: UsageContext }> = [];
-  const initPromise = Promise.resolve(prepare ? prepare() : undefined)
-    .catch(() => undefined)
-    .then(() => Storage.getItem(USAGE_KEY))
-    .then(async (stored) => {
-      const parsed = parseUsage(stored);
-      let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
-      if (hasLegacyLibraryItemUsage(parsed)) {
-        try {
-          libraryKinds = parseLibraryToolKinds(await Storage.getItem(LEGACY_LIBRARY_ITEMS_KEY));
-        } catch {
-          libraryKinds = null;
-        }
-      }
-      const { value, migrated } = migrateUsage(parsed, libraryKinds);
-      let merged = value;
-      for (const entry of pendingRecords) {
-        merged = recordUse(merged, entry.key, entry.at, entry.context);
-      }
-      const hadPending = pendingRecords.length > 0;
-      pendingRecords.length = 0;
-      initialized = true;
-      batch(() => {
-        usage.set(merged);
-        loaded.set(true);
-      });
-      if (migrated || hadPending) {
-        const serialized = JSON.stringify(merged);
-        saving = saving
-          .then(() => Storage.setItem(USAGE_KEY, serialized))
-          .then(() => failure.set(null), report);
-      }
-    })
-    .catch((reason) => {
-      initialized = true;
-      pendingRecords.length = 0;
-      report(reason);
-    });
-  saving = initPromise;
+  const persistence = createUsagePersistence({
+    storage: Storage,
+    usageKey: USAGE_KEY,
+    prepare,
+    onChange(next) {
+      usage.set(next);
+    },
+    onLoaded() {
+      loaded.set(true);
+    },
+    onSaved() {
+      failure.set(null);
+    },
+    onError: report,
+  });
   return {
     current: usage,
     loaded,
     failure,
     record(key, context) {
-      const at = Date.now();
-      const next = recordUse(usage(), key, at, context);
-      usage.set(next);
-      if (!initialized) {
-        pendingRecords.push({ key, at, context });
-        return;
-      }
-      const value = JSON.stringify(next);
-      saving = saving
-        .then(() => Storage.setItem(USAGE_KEY, value))
-        .then(() => failure.set(null), report);
+      persistence.record(key, context);
     },
   };
 }
@@ -288,6 +251,8 @@ type Row = {
   pluginName?: string | undefined;
   detail?: string | undefined;
   trailing?: string | undefined;
+  shortcutLabel?: string | undefined;
+  alias?: string | undefined;
   badge?: string | undefined;
   section?: string | undefined;
   pinned?: boolean | undefined;
@@ -321,8 +286,9 @@ function LauncherRow(props: {
       title={props.row.title}
       pluginName={props.row.pluginName}
       detail={props.select ? undefined : props.row.detail}
+      tag={props.select || props.shortcut ? undefined : (props.row.alias ?? props.row.badge)}
+      keycap={props.shortcut ?? (props.select ? undefined : props.row.shortcutLabel)}
       trailing={props.select || props.shortcut ? undefined : props.row.trailing}
-      badge={props.shortcut ?? props.row.badge}
       icon={props.row.icon}
       image={props.row.image?.()}
       pinned={props.row.pinned === true}
@@ -624,7 +590,7 @@ export function Launcher(props: {
             icon: item.icon,
             image: item.image,
             title: item.title,
-            pluginName,
+            pluginName: resolveRowPluginName(item.title, pluginName),
             detail: item.detail,
             badge: item.badge,
             section: item.section,
@@ -659,27 +625,28 @@ export function Launcher(props: {
     quick.entries().map((item) => {
       const { key, tool, entry } = item;
       const choice = quick.commands.choice(key);
-      const word = choice?.alias ?? entry.keywords[0]!;
+      const alias = resolveEntryAliasTag(choice?.alias);
+      const trailing = entryTrailing({
+        unread: entry.unread,
+        trailing: entry.trailing,
+        shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
+        commandLabel: tr('Command'),
+      });
       return {
         key,
         item,
         entry,
-        alias: choice?.alias,
+        alias,
         icon: entry.icon,
         title: entry.title,
-        pluginName: quickPluginName(tool),
-        badge: word,
+        pluginName: resolveRowPluginName(entry.title, quickPluginName(tool)),
         detail: entry.detail,
         image: entry.image,
         unread: entry.unread,
         recommendedAt: entryRecommendedAt(entry),
+        shortcutLabel: trailing.shortcut,
         // As Raycast does: the kind of row, after its shortcut, without hiding an unread timestamp.
-        trailing: entryTrailing({
-          unread: entry.unread,
-          trailing: entry.trailing,
-          shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
-          commandLabel: tr('Command'),
-        }),
+        trailing: trailing.label,
         action: tr('Open'),
         tool,
         run() {
@@ -721,7 +688,7 @@ export function Launcher(props: {
       key: entry.key,
       icon: entry.fallback.icon ?? entry.tool.handle.entries()[0]?.icon ?? 'app',
       title: entry.fallback.title,
-      pluginName: quickPluginName(entry.tool.tool),
+      pluginName: resolveRowPluginName(entry.fallback.title, quickPluginName(entry.tool.tool)),
       detail: normalizeFallbackDetail(entry.fallback.detail),
       action: entry.fallback.title,
       tool: quick.configurable(entry.tool.tool) ? entry.tool.tool : undefined,
@@ -770,28 +737,31 @@ export function Launcher(props: {
       };
     });
   };
-  const sections = computed((): Section[] =>
-    home()
-      ? packLauncherSections([
-          {
-            key: 'recommended',
-            title: tr('Recommended'),
-            rows: homeRecommendations(
-              recommendations(),
-              entries(),
-              (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
-              props.usage.loaded(),
-            ),
-          },
-          { key: 'tools', title: tr('Tools'), rows: entries() },
-        ])
-      : buildSearchSections({
-          results: results(),
-          fallbacks: rowFallbacks(),
-          fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
-          grouped: props.scope() !== null,
-        }),
-  );
+  const sections = computed((): Section[] => {
+    if (home()) {
+      const homeRecommended = homeRecommendations(
+        recommendations(),
+        entries(),
+        (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
+        props.usage.loaded(),
+      );
+      const homeTools = deduplicateHomeTools(homeRecommended, entries());
+      return packLauncherSections([
+        {
+          key: 'recommended',
+          title: tr('Recommended'),
+          rows: homeRecommended,
+        },
+        { key: 'tools', title: tr('Tools'), rows: homeTools },
+      ]);
+    }
+    return buildSearchSections({
+      results: results(),
+      fallbacks: rowFallbacks(),
+      fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+      grouped: props.scope() !== null,
+    });
+  });
   const rows = computed(() => sections().flatMap((section) => section.rows));
   const selected = computed(() => selectedRowIndex(rows(), selection()));
   const select = (index: number) => {
@@ -1427,6 +1397,11 @@ export function Launcher(props: {
               </Each>
             </If>
           </View>
+          <If when={voice.hasLivePreview()}>
+            <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+              <DictationLivePreview state={voice} compact />
+            </View>
+          </If>
           <View
             testID="quick-launcher-split"
             style={{
@@ -1510,14 +1485,19 @@ export function Launcher(props: {
               />
             </View>
           </If>
-          <If
-            when={rows().length > 0}
-            else={
+          <If when={rows().length === 0}>
+            <View
+              style={{
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 24,
+                paddingVertical: 36,
+              }}
+            >
               <Text
                 style={{
                   ...secondaryTextStyle,
-                  paddingHorizontal: 16,
-                  paddingVertical: 24,
+                  textAlign: 'center',
                   color: C.muted,
                 }}
               >
@@ -1526,46 +1506,47 @@ export function Launcher(props: {
                   .get(props.scope()?.tool.key ?? '')
                   ?.emptyMessage?.() || tr('No matches.')}
               </Text>
-            }
-          >
-            <If when={confirm() !== null}>
-              <View
-                style={{
-                  paddingHorizontal: 16,
-                  paddingVertical: 12,
-                  gap: 12,
-                  backgroundColor: C.chrome,
-                  borderTopWidth: lineWidth(),
-                  borderTopColor: C.lineSoft,
-                }}
-              >
-                <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
-                  {confirm()?.confirm}
-                </Text>
-                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                  <SettingsButton
-                    label={tr('Cancel')}
-                    tone="quiet"
-                    onPress={() => confirm.set(null)}
-                  />
-                  <SettingsButton
-                    label={confirm()?.title ?? tr('Confirm')}
-                    tone="danger"
-                    onPress={() => {
-                      const action = confirm();
-                      confirm.set(null);
-                      if (action) runAction(action);
-                    }}
-                  />
-                </View>
+            </View>
+          </If>
+          <If when={rows().length > 0 && confirm() !== null}>
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                gap: 12,
+                backgroundColor: C.chrome,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                {confirm()?.confirm}
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                <SettingsButton
+                  label={tr('Cancel')}
+                  tone="quiet"
+                  onPress={() => confirm.set(null)}
+                />
+                <SettingsButton
+                  label={confirm()?.title ?? tr('Confirm')}
+                  tone="danger"
+                  onPress={() => {
+                    const action = confirm();
+                    confirm.set(null);
+                    if (action) runAction(action);
+                  }}
+                />
               </View>
-            </If>
-            <QuickFooter
-              menuOpen={menuOpen()}
-              title={rows()[selected()]?.title ?? ''}
-              onAction={rows()[selected()]?.run ? activate : undefined}
-              action={rows()[selected()]?.action ?? ''}
-              menu={
+            </View>
+          </If>
+          <QuickFooter
+            menuOpen={menuOpen()}
+            title={rows()[selected()]?.title ?? ''}
+            onAction={rows()[selected()]?.run ? activate : undefined}
+            action={rows()[selected()]?.action ?? ''}
+            menu={
+              rows().length > 0 ? (
                 <Menu
                   open={menuOpen()}
                   onOpenChange={({ open }) => {
@@ -1708,9 +1689,9 @@ export function Launcher(props: {
                     }}
                   </Each>
                 </Menu>
-              }
-            />
-          </If>
+              ) : undefined
+            }
+          />
         </If>
       </QuickPageSlide>
     </View>
@@ -1726,6 +1707,7 @@ function QuickToolPanel(props: {
   close(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  openStageUri?(uri: string): Promise<boolean>;
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
@@ -1740,6 +1722,7 @@ function QuickToolPanel(props: {
           close: props.close,
           enter: props.enter,
           openSession: props.openSession,
+          openStageUri: props.openStageUri,
         },
       )}
     </View>
@@ -2144,9 +2127,9 @@ export function QuickLauncher(
       lease.release();
     }
   };
-  const stageToolBotDraft = async (
+  const stageToolBakaDraft = async (
     target: UiContributionRef,
-    draft: QuickBotDraftInput,
+    draft: QuickBakaDraftInput,
   ): Promise<boolean> => {
     const canStart =
       props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
@@ -2160,11 +2143,11 @@ export function QuickLauncher(
       quick.enabled() &&
       hasActiveTool(target);
     try {
-      return await stageBotDraft(draft, {
+      return await stageBakaDraft(draft, {
         isActive: active,
-        openBotSession: async () => {
-          const observed = (await host.control('openBot', {})) as { reply: unknown };
-          const result = roomResult<Output<'agent', 'openBot'>>(observed.reply);
+        openBakaSession: async () => {
+          const observed = (await host.control('openBaka', {})) as { reply: unknown };
+          const result = roomResult<Output<'agent', 'openBaka'>>(observed.reply);
           if (result.kind !== 'opened') throw Error(result.reason);
           return result.sessionId;
         },
@@ -2224,6 +2207,11 @@ export function QuickLauncher(
             enterToolEntry(current.tool, id, text);
           })
         }
+        openStageUri={async (uri) => {
+          const opened = await openToolStageUri(current.tool, uri);
+          if (opened && untracked(panel)?.id === current.id) back();
+          return opened;
+        }}
         openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
       />
     );
@@ -2261,7 +2249,7 @@ export function QuickLauncher(
         openSettings: () => openToolSettings(tool),
         openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
         openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
-        stageBotDraft: (draft) => stageToolBotDraft(tool, draft),
+        stageBakaDraft: (draft) => stageToolBakaDraft(tool, draft),
         openStageUri: (uri) => openToolStageUri(tool, uri),
         currentSession: props.currentSession,
         visible: props.opened,
@@ -2317,9 +2305,18 @@ export function QuickLauncher(
   let wasVisible = false;
   effect(() => {
     const isVisible = props.opened() && quick.enabled();
-    if (wasVisible && !isVisible) navigation.bump();
+    if (wasVisible && !isVisible) {
+      navigation.bump();
+      inputSourcePreferences.onQuickLauncherClose();
+    }
     wasVisible = isVisible;
     frontmost.sync(props.opened(), quick.enabled());
+  });
+  cleanup(() => {
+    if (wasVisible) {
+      wasVisible = false;
+      inputSourcePreferences.onQuickLauncherClose();
+    }
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
@@ -2458,6 +2455,11 @@ export function QuickLauncher(
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
+          if (focused && untracked(props.opened) && untracked(quick.enabled)) {
+            inputSourcePreferences.onQuickLauncherFocus();
+          } else if (!focused) {
+            inputSourcePreferences.onQuickLauncherBlur();
+          }
           if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
           if (!focused && props.opened() && props.conversing()) {

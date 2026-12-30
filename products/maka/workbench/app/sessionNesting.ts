@@ -17,11 +17,13 @@
  * under the License.
  */
 
-type Nestable = {
-  id: string;
-  parentSessionId: string | null;
-  ancestorIds?: readonly string[];
-};
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+
+type RoomMember = Partial<Pick<AgentSession, 'homeRoom' | 'pinned'>>;
+
+export function hiddenInConversations(session: RoomMember): boolean {
+  return !session.pinned && session.homeRoom != null;
+}
 
 /**
  * Resolve the nearest ancestor of `id` that is present in `visible`. Uses the
@@ -68,18 +70,18 @@ export function descendsFrom(
   return false;
 }
 
-/** The desktop's ordinary list puts Bot workers under its own entry; inbox and archive keep them. */
-export function workspaceSessions<T extends Nestable>(
+export function workspaceSessions<T extends { id: string } & RoomMember>(
   sessions: readonly T[],
-  ancestor: string | null,
+  baka: string | null,
   filter: 'all' | 'archived' | 'needs_you',
   desktop: boolean,
+  nativeWorkers?: ReadonlySet<string>,
 ): T[] {
-  if (ancestor === null) return [...sessions];
-  sessions = sessions.filter((session) => session.id !== ancestor);
-  if (!desktop || filter !== 'all') return [...sessions];
-  const parents = new Map(sessions.map((session) => [session.id, session.parentSessionId]));
+  const hidden = desktop && filter === 'all' ? nativeWorkers : undefined;
   return sessions.filter(
-    (session) => !descendsFrom(session.id, ancestor, parents, session.ancestorIds),
+    (session) =>
+      session.id !== baka &&
+      !hidden?.has(session.id) &&
+      (filter !== 'all' || !hiddenInConversations(session)),
   );
 }

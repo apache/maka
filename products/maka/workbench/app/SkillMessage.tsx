@@ -34,6 +34,7 @@ export function SkillMessage(props: {
   presentation(): ReturnType<typeof userMessagePresentation>;
   sourceId: string;
   sessionId: string;
+  galleryOwner?: string | (() => string | undefined);
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
   openSession?(sessionId: string): void;
@@ -116,6 +117,7 @@ export function SkillMessage(props: {
         row={props.row}
         sourceId={props.sourceId}
         sessionId={props.sessionId}
+        galleryOwner={props.galleryOwner}
         interactiveBlocks={false}
         virtualized={props.virtualized}
         openLink={props.openLink}

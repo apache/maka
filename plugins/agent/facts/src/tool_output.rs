@@ -43,7 +43,10 @@ pub use durable::{
     RawToolResultRef, decode_raw_tool_result,
 };
 pub use media::{
-    NormalizedToolSuccess, ToolContent, ToolSuccess, normalize_mime as normalize_image_mime,
+    ImageHeaderProbe, NormalizedToolSuccess, ToolContent, ToolSuccess,
+    bytes_compatible_with_av_mime, decode_strict_base64, normalize_mime as normalize_image_mime,
+    omitted_cell_media_notice, probe_preparable_image_header, validate_audio_base64,
+    validate_image_base64, validate_video_base64,
 };
 
 /// Live successful output. Durable evidence and projection are encoded separately.

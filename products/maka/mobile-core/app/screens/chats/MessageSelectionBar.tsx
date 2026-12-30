@@ -19,7 +19,7 @@
 
 import { fontScale, Text, token, View, windowSize } from 'nsh';
 import { tr } from '../../locale';
-import { spacing, type } from '../../theme/tokens';
+import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import type { createMessageSelection } from './messageSelection';
 
@@ -35,13 +35,14 @@ const target = {
 export function MessageCheckbox(props: {
   sender: string;
   position: number;
+  overlay: boolean;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
 }) {
   return (
     <Button
-      style={target}
+      style={props.overlay ? { ...target, position: 'absolute', left: 0 } : target}
       accessibilityLabel={
         (props.selected ? tr('Deselect message') : tr('Select message')) +
         ': ' +
@@ -60,7 +61,11 @@ export function MessageCheckbox(props: {
           borderRadius: 12,
           borderWidth: 2,
           borderColor: token(props.selected ? 'primary' : 'muted-foreground'),
-          backgroundColor: props.selected ? token('primary') : 'transparent',
+          backgroundColor: props.selected
+            ? token('primary')
+            : props.overlay
+              ? token('surface')
+              : 'transparent',
           alignItems: 'center',
           justifyContent: 'center',
         }}
@@ -100,6 +105,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
       </If>
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <Button
+          ios={{ largeContentSymbol: 'xmark' }}
           accessibilityLabel={tr('Cancel')}
           style={target}
           onPress={cancel}
@@ -123,6 +129,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           </Text>
         </If>
         <Button
+          ios={{ largeContentSymbol: largePhoneText() ? 'xmark.circle' : undefined }}
           accessibilityLabel={tr('Clear')}
           onPress={clear}
           disabled={busy() || !count()}
@@ -135,18 +142,26 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             paddingHorizontal: 6,
           }}
         >
-          <Text
-            style={{
-              ...type.subheadlineMedium,
-              color: token('glass-accent'),
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
-            }}
+          <If
+            when={largePhoneText()}
+            else={
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('glass-accent'),
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {tr('Clear')}
+              </Text>
+            }
           >
-            {tr('Clear')}
-          </Text>
+            <Icon name="xCircle" color={token('glass-accent')} size={21} />
+          </If>
         </Button>
         <Button
+          ios={{ largeContentSymbol: 'quote.bubble' }}
           accessibilityLabel={tr('Quote')}
           style={target}
           disabled={!canQuote()}
@@ -155,6 +170,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           <Icon name="quote" color={token('glass-accent')} size={21} />
         </Button>
         <Button
+          ios={{ largeContentSymbol: 'doc.on.doc' }}
           accessibilityLabel={tr('Copy')}
           style={target}
           disabled={!canExport()}
@@ -163,6 +179,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           <Icon name="copy" color={token('glass-accent')} size={21} />
         </Button>
         <Button
+          ios={{ largeContentSymbol: 'square.and.arrow.up' }}
           accessibilityLabel={tr('Share or export selection…')}
           style={target}
           onPress={() => void share()}

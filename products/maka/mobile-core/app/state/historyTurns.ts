@@ -18,6 +18,7 @@
  */
 
 import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
+import type { BakaPublication } from '../screens/chats/bakaTranscript';
 import type { HistoryRow } from './chat';
 
 export interface DisplayTurn {
@@ -37,7 +38,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
-  botText?: string;
+  baka?: BakaPublication;
   goalObjective?: string;
 }
 
@@ -58,7 +59,7 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
 
 export function groupHistoryTurns(
   rows: readonly HistoryRow[],
-  replies?: ReadonlyMap<string, readonly { key: string; text: string }[]>,
+  replies?: ReadonlyMap<string, readonly BakaPublication[]>,
 ): DisplayTurn[] {
   const turns: DisplayTurn[] = [];
   let lastTurn: string | null = null;
@@ -138,13 +139,14 @@ export function groupHistoryTurns(
     append(row);
     const { turnId } = row.first;
     if (!turnId || anchors.get(turnId) !== row) continue;
-    for (const { key, text } of replies.get(turnId)!) {
+    for (const baka of replies.get(turnId)!) {
+      const { key } = baka;
       turns.push({
         kind: 'agent',
         role: 'assistant',
         key,
         first: row.first,
-        botText: text,
+        baka,
         activityKey: key,
         activity: [],
         groups: [],
@@ -183,4 +185,20 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const cache = timing?.promptCache;
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
   return { timestamp: last.timestamp, name, elapsed, usage, rate };
+}
+
+const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;
+const attachmentLink = new RegExp(String.raw`!?\[([^\[\]\n]*)\]\(${attachmentUri.source}\)`, 'g');
+
+// Only Host-attributed completions use the worker envelope. The body is editable text.
+export function workerReceipt(row: HistoryRow) {
+  const origin = row.first.origin;
+  if (origin?.kind !== 'session_completion') return;
+  const result = /<worker_result>\n([\s\S]*?)\n<\/worker_result>/.exec(row.text)?.[1];
+  const failure = /<failure_reason>\n([\s\S]*?)\n<\/failure_reason>/.exec(row.text)?.[1];
+  const excerpt = (failure ?? result)
+    ?.replace(attachmentLink, '$1')
+    .replace(attachmentUri, '')
+    .trim();
+  return { sessionId: origin.sessionId, excerpt: excerpt || undefined };
 }

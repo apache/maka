@@ -27,9 +27,12 @@ use crate::{
     },
     jsonl,
 };
-use maka_agent_facts::history_snapshot::HistoricalRole;
+use maka_agent_facts::{
+    history_snapshot::HistoricalRole,
+    model::{ModelPart, ModelToolCall, ToolInput},
+};
 use maka_capabilities::filesystem::PinnedFile;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub async fn read(
@@ -60,6 +63,7 @@ pub async fn read(
         .await??;
     let mut rows = Rows::new(file);
     let mut calls = BTreeMap::new();
+    let mut ids = CallIds::default();
     let mut turn = None;
     let mut first_title = None;
     let mut readable = false;
@@ -94,6 +98,29 @@ pub async fn read(
                 };
                 for block in blocks {
                     match role {
+                        "assistant" if advisor_call(block) => ids.advisor_call(block)?,
+                        "assistant" if block["type"] == "advisor_tool_result" => {
+                            let id = ids.advisor_result(block)?;
+                            if let Some(advice) = readable_advice(block)? {
+                                // The call and the advice would separate an open call from its result.
+                                if !calls.is_empty() {
+                                    return Err(Error::Unsupported(format!(
+                                        "Claude advisor result {id} inside an open tool call"
+                                    )));
+                                }
+                                parts.push((HistoricalRole::Assistant, advisor_part(id)));
+                                let part = content::tool_result(
+                                    views,
+                                    id,
+                                    "advisor".into(),
+                                    advice,
+                                    false,
+                                    metadata.cwd.as_deref(),
+                                )
+                                .await?;
+                                parts.push((HistoricalRole::Tool, part));
+                            }
+                        }
                         "assistant" => {
                             let part = if let Some(value) = block.as_str() {
                                 Some(content::text(value, false, content::options(message)))
@@ -101,6 +128,12 @@ pub async fn read(
                                 content::assistant(block, &mut calls, "claude-code")?
                             };
                             if let Some(part) = part {
+                                if let ExactPart::Model {
+                                    part: ModelPart::ToolCall { call },
+                                } = &part
+                                {
+                                    ids.tool_call(&call.id)?;
+                                }
                                 parts.push((HistoricalRole::Assistant, part));
                             }
                         }
@@ -188,4 +221,84 @@ pub async fn read(
             .unwrap_or_else(|| expected.into()),
         fingerprint,
     })
+}
+
+fn advisor_call(block: &Value) -> bool {
+    block["type"] == "server_tool_use" && block["name"] == "advisor"
+}
+
+/// The ids of all calls so far. A provider refuses a request in which two calls have the same id.
+#[derive(Default)]
+struct CallIds(BTreeMap<String, CallId>);
+
+#[derive(PartialEq)]
+enum CallId {
+    Tool,
+    OpenAdvisor,
+    AnsweredAdvisor,
+}
+
+impl CallIds {
+    /// Only the ids of advisor calls are checked here, `content::assistant` checks the others.
+    fn tool_call(&mut self, id: &str) -> Result<(), Error> {
+        if self
+            .0
+            .insert(id.into(), CallId::Tool)
+            .is_some_and(|old| old != CallId::Tool)
+        {
+            return Err(Error::Unsupported(format!("repeated Claude call id {id}")));
+        }
+        Ok(())
+    }
+
+    fn advisor_call(&mut self, block: &Value) -> Result<(), Error> {
+        let id = content::string(block, "id")?;
+        crate::transcript::identity(id)?;
+        if self.0.insert(id.into(), CallId::OpenAdvisor).is_some() {
+            return Err(Error::Unsupported(format!("repeated Claude call id {id}")));
+        }
+        Ok(())
+    }
+
+    fn advisor_result<'a>(&mut self, block: &'a Value) -> Result<&'a str, Error> {
+        let id = content::string(block, "tool_use_id")?;
+        match self.0.get_mut(id) {
+            Some(call) if *call == CallId::OpenAdvisor => {
+                *call = CallId::AnsweredAdvisor;
+                Ok(id)
+            }
+            _ => Err(Error::Unsupported(format!(
+                "Claude advisor result has no original call {id}"
+            ))),
+        }
+    }
+}
+
+/// The advisor is a second model that Claude Code asks for advice. Its call has no input, and most
+/// advisor models return encrypted advice, so the call is only kept together with advice that can
+/// be read.
+fn readable_advice(block: &Value) -> Result<Option<&Value>, Error> {
+    let advice = &block["content"];
+    match content::string(advice, "type")? {
+        "advisor_result" => {
+            let text = content::string(advice, "text")?;
+            Ok((!text.trim().is_empty()).then_some(&advice["text"]))
+        }
+        "advisor_redacted_result" | "advisor_tool_result_error" => Ok(None),
+        kind => Err(Error::Unsupported(format!("Claude advisor result {kind}"))),
+    }
+}
+
+fn advisor_part(id: &str) -> ExactPart {
+    ExactPart::Model {
+        part: ModelPart::ToolCall {
+            call: ModelToolCall {
+                id: id.into(),
+                name: "advisor".into(),
+                input: ToolInput::Json(json!({})),
+                provider_options: None,
+                provider_executed: false,
+            },
+        },
+    }
 }

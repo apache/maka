@@ -218,6 +218,25 @@ export function formatSasCode(raw: string): string {
   return raw.trim();
 }
 
+export function parseJoinInviteRole(raw: string) {
+  const role = URL.parse(raw.trim())?.searchParams.get('role');
+  return role === 'host' || role === 'device' || role === 'any' ? role : null;
+}
+
+export function resolveJoinRole(input: {
+  directoryRole: StatusSummaryInput['directoryRole'] | undefined;
+  fleet: { serverUrl?: string | null } | null | undefined;
+  inviteRole: ReturnType<typeof parseJoinInviteRole>;
+  shareComputer: boolean;
+  busy: boolean;
+}) {
+  const { directoryRole, fleet, inviteRole, shareComputer, busy } = input;
+  const showSwitch = !!fleet && !fleet.serverUrl && directoryRole !== 'joined';
+  const exposeAsHost = directoryRole === 'none' && (!showSwitch || shareComputer);
+  const submission = exposeAsHost ? 'host' : inviteRole === 'host' ? null : 'device';
+  return { showSwitch, switchDisabled: busy || directoryRole !== 'none', submission } as const;
+}
+
 export function computeAccessSummary(status: StatusSummaryInput): AccessSummary {
   const { directoryRole, paths, pairingPaths, builtinStatus } = status;
   const isBuiltinRunning = directoryRole === 'builtin' && builtinStatus.state === 'running';

@@ -18,19 +18,20 @@
  */
 
 import {
+  fontScale,
   keyboardFrame,
   reduceMotion,
   safeArea,
   Scroll,
+  Text,
   token,
   View,
   windowSize,
   type JSX,
-  type ScrollRef,
 } from 'nsh';
 import { Dialog, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
-import { spacing } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import { SheetHeader } from '../../ui/SheetHeader';
 import { ActionButton } from '../../ui';
 
@@ -40,20 +41,13 @@ export function ChatSheet(props: {
   onClose: () => void;
   editing?: boolean;
   ownHeader?: boolean;
-  detent?: { fraction: number };
-  scrollRef?: (ref: ScrollRef) => void;
   children: JSX.Element;
 }) {
   // A Sheet is laid out in the modal window, not in the owning page's insets.
   const insets = safeArea;
   const keyboardHeight = () => keyboardFrame().height;
   const availableHeight = () =>
-    Math.max(
-      0,
-      windowSize().height -
-        insets().top -
-        (keyboardHeight() || (props.detent ? 0 : insets().bottom)),
-    );
+    Math.max(0, windowSize().height - insets().top - (keyboardHeight() || insets().bottom));
   return (
     <Sheet
       open
@@ -61,21 +55,14 @@ export function ChatSheet(props: {
       closeOnSwipe={!props.editing}
       closeOnBackdropPress={!props.editing}
       closeOnEscape={!props.editing}
-      detents={
-        props.detent ? [keyboardHeight() ? { height: availableHeight() } : props.detent] : []
-      }
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
-      backdropStyle={props.detent ? { backgroundColor: token('scrim') } : undefined}
       popupStyle={{
         backgroundColor: token('grouped-bg'),
-        paddingTop: 8,
-        paddingBottom: 8 + (props.detent && !keyboardHeight() ? insets().bottom : 0),
+        paddingVertical: 8,
         bottom: keyboardHeight() || undefined,
         borderCurve: 'continuous',
-        borderTopLeftRadius: props.detent ? spacing.panelRadius : undefined,
-        borderTopRightRadius: props.detent ? spacing.panelRadius : undefined,
         paddingLeft: Math.max(spacing.pageX, insets().left),
         paddingRight: Math.max(spacing.pageX, insets().right),
         maxHeight: availableHeight(),
@@ -93,11 +80,9 @@ export function ChatSheet(props: {
         </View>
       </If>
       <Scroll
-        ref={props.scrollRef}
         testID={props.scrollId}
         style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode={props.detent ? 'interactive' : undefined}
       >
         {props.children}
       </Scroll>
@@ -110,17 +95,33 @@ export function ConversationSheet(props: {
   onClose: () => void;
   children: JSX.Element;
   busy?: boolean;
+  open?: boolean;
+  formAction?: { title: string; testID?: string; onPress: () => void };
+  formTrailing?: JSX.Element;
+  confirm?: {
+    title: string;
+    accessibilityLabel: string;
+    testID?: string;
+    disabled: boolean;
+    onPress: () => void;
+  };
+  preventDismiss?: boolean;
+  onCancel?: () => void;
 }) {
+  const stacked = () => fontScale() > 1.2;
+  const dismissible = () => !props.busy && !props.preventDismiss;
   return (
     <Dialog
+      open={props.open ?? true}
       presentation="pageSheet"
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
-      detents={['medium', 'large']}
+      detents={props.formAction ? ['large'] : ['medium', 'large']}
       grabber
-      closeOnSwipe={!props.busy}
-      closeOnEscape={!props.busy}
-      closeOnBackdropPress={!props.busy}
+      closeOnSwipe={dismissible()}
+      closeOnEscape={dismissible()}
+      closeOnBackdropPress={dismissible()}
+      onCancel={props.onCancel}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
@@ -131,14 +132,75 @@ export function ConversationSheet(props: {
         backgroundColor: token('grouped-bg'),
         paddingLeft: 'env(safe-area-inset-left)',
         paddingRight: 'env(safe-area-inset-right)',
+        paddingBottom: props.formAction ? 'env(keyboard-inset-height)' : undefined,
       }}
     >
-      <SheetHeader
-        title={props.title}
-        action={tr('Done')}
-        onPress={props.onClose}
-        disabled={props.busy}
-      />
+      <If
+        when={props.formAction}
+        else={
+          <SheetHeader
+            title={props.title}
+            action={tr('Done')}
+            onPress={props.onClose}
+            disabled={props.busy}
+          />
+        }
+      >
+        <View
+          style={{
+            display: 'grid',
+            gridTemplateColumns: stacked() ? 'repeat(2, minmax(0, 1fr))' : '28% minmax(0, 1fr) 28%',
+            alignItems: 'center',
+            paddingHorizontal: spacing.pageX,
+            paddingVertical: 6,
+            flexShrink: 0,
+            gap: 4,
+          }}
+        >
+          <View style={{ alignItems: 'flex-start' }}>
+            <ActionButton
+              title={props.formAction!.title}
+              testID={props.formAction!.testID}
+              fitTitle
+              variant="quiet"
+              compact
+              pill
+              minHeight={spacing.rowMinHeight}
+              disabled={props.busy}
+              onPress={props.formAction!.onPress}
+            />
+          </View>
+          <Text
+            role="header"
+            style={{
+              ...type.headline,
+              gridRow: stacked() ? 2 : 1,
+              gridColumn: stacked() ? '1 / -1' : 2,
+              minWidth: 0,
+              textAlign: 'center',
+              color: token('foreground'),
+            }}
+          >
+            {props.title}
+          </Text>
+          <View style={{ alignItems: 'flex-end' }}>
+            <If when={props.confirm} else={props.formTrailing}>
+              <ActionButton
+                title={props.confirm!.title}
+                accessibilityLabel={props.confirm!.accessibilityLabel}
+                testID={props.confirm!.testID}
+                fitTitle
+                variant="glassPrimary"
+                compact
+                pill
+                minHeight={spacing.rowMinHeight}
+                disabled={props.confirm!.disabled}
+                onPress={props.confirm!.onPress}
+              />
+            </If>
+          </View>
+        </View>
+      </If>
       {props.children}
     </Dialog>
   );

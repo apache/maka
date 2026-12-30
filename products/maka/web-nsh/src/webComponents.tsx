@@ -471,11 +471,13 @@ function extractMermaidBlocks(markdown: string): string[] {
 
 export function MarkdownFileEditor(props: {
   initialValue?: string;
+  initialScrollY?: number;
   value?: string;
   readOnly?: boolean;
   accessibilityLabel?: string;
   linkColor?: string;
   renderDiagram?(source: string): JSX.Element;
+  previewStyles?: Record<string, unknown>;
   styles?: {
     root?: TextStyle;
     content?: ViewStyle;
@@ -484,6 +486,7 @@ export function MarkdownFileEditor(props: {
   };
   style?: StyleProp<ViewStyle>;
   onChange?(event: { value: string }): void;
+  onScroll?(event: { y: number }): void;
   onSave?(): void;
   onFind?(): void;
 }) {
@@ -503,7 +506,11 @@ export function MarkdownFileEditor(props: {
 
   return (
     <View style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Scroll style={{ flex: 1, minHeight: 0 }}>
+      <Scroll
+        contentOffset={props.initialScrollY ? { y: props.initialScrollY } : undefined}
+        onScroll={({ offset }) => props.onScroll?.({ y: offset.y })}
+        style={{ flex: 1, minHeight: 0 }}
+      >
         <View style={[{ gap: 12 }, props.styles?.content]}>
           <Input
             accessibilityLabel={props.accessibilityLabel}

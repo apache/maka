@@ -132,7 +132,7 @@ impl HistoryDataSource {
         &self,
         run: RunId,
         turn: &str,
-        include_bot_metadata: bool,
+        include_baka_metadata: bool,
         include_thinking: bool,
     ) -> Result<Option<CompletedWork>, StoreError> {
         match self {
@@ -143,7 +143,7 @@ impl HistoryDataSource {
                         cut: cut.clone(),
                         run,
                         turn: turn.to_owned(),
-                        include_bot_metadata,
+                        include_baka_metadata,
                         include_thinking,
                     })
                     .await

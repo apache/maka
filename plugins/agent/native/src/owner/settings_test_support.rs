@@ -119,6 +119,36 @@ pub(crate) fn last_user(request: &NormalizedRequest) -> &str {
         .map_or("", |message| message.text.as_str())
 }
 
+pub(crate) fn last_baka_user(request: &NormalizedRequest) -> &str {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == NormalizedRole::User
+                && !message
+                    .text
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.ends_with(r#"{"kind":"work_facts_delta"}]"#))
+        })
+        .map_or("", |message| message.text.as_str())
+}
+
+pub(crate) fn assert_choice_receipt(text: &str, choice_id: &str, sequence: u64) {
+    let (_, choices) = text.split_once("\nchoices=").expect("choice receipt");
+    assert_eq!(
+        serde_json::from_str::<Value>(choices).unwrap(),
+        json!([{"choiceId": choice_id, "sequence": sequence}])
+    );
+}
+
+pub(crate) fn strip_user_message_id_header(text: &str) -> &str {
+    text.strip_prefix("[userMessageId: ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(text, |(_, body)| body)
+}
+
 pub(crate) fn last_tool(request: &NormalizedRequest) -> Option<&str> {
     request
         .messages
@@ -252,14 +282,21 @@ fn service_tool(name: &str, method: &str) -> Value {
     .expect("service tool")
 }
 
+pub(crate) struct ExtraService {
+    pub(crate) import_name: String,
+    pub(crate) contract: maka_plugin_core::contract::Contract,
+    pub(crate) handler: Arc<dyn maka_host_runtime::application::Handler>,
+    pub(crate) tools: Vec<Value>,
+}
+
 pub(crate) struct Boundary {
     pub(crate) services: NativeServices,
-    host: Arc<Host>,
+    pub(super) host: Arc<Host>,
     pub(crate) root: Arc<RootOwner>,
     pub(crate) owner: Arc<super::Owner>,
     revision: u64,
     access: String,
-    bot: bool,
+    baka: bool,
     recall: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
@@ -270,8 +307,8 @@ pub(crate) struct Boundary {
 }
 
 impl Boundary {
-    pub(crate) async fn open(mock: MockAiServer, bot: bool) -> Self {
-        Self::open_with(mock, bot, "danger_full_access", None).await
+    pub(crate) async fn open(mock: MockAiServer, baka: bool) -> Self {
+        Self::open_with(mock, baka, "danger_full_access", None).await
     }
 
     pub(super) async fn shutdown(self) {
@@ -289,13 +326,32 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
     }
 
+    pub(crate) async fn open_with_room_network(
+        mock: MockAiServer,
+        rooms: Arc<dyn crate::owner::joined_rooms::RoomNetwork>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(rooms),
+        )
+        .await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None, false, false).await
+        Self::open_full(mock, baka, access, sandbox, None, false, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
@@ -311,7 +367,27 @@ impl Boundary {
         .await
     }
 
-    pub(crate) async fn open_bot_with_external(
+    pub(crate) async fn open_with_extra_service(
+        mock: MockAiServer,
+        extra_service: ExtraService,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(extra_service),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_baka_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
@@ -331,14 +407,14 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
 
-    pub(crate) async fn open_bot_with_decisions(
+    pub(crate) async fn open_baka_with_decisions(
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
-        Self::open_bot_with_decisions_and_observation(mock, decisions, None).await
+        Self::open_baka_with_decisions_and_observation(mock, decisions, None).await
     }
 
-    pub(crate) async fn open_bot_with_decisions_and_observation(
+    pub(crate) async fn open_baka_with_decisions_and_observation(
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
@@ -353,11 +429,12 @@ impl Boundary {
             false,
             decisions,
             model_observation,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn open_bot_with_decisions_and_scheduled_tasks(
+    pub(crate) async fn open_baka_with_decisions_and_scheduled_tasks(
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
@@ -371,13 +448,14 @@ impl Boundary {
             false,
             decisions,
             None,
+            None,
         )
         .await
     }
 
     pub(super) async fn open_full(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
@@ -386,12 +464,13 @@ impl Boundary {
     ) -> Self {
         Self::open_full_with_decisions(
             mock,
-            bot,
+            baka,
             access,
             sandbox,
             external,
             scheduled_tasks,
             recall,
+            None,
             None,
             None,
         )
@@ -401,7 +480,7 @@ impl Boundary {
     #[allow(clippy::too_many_arguments)]
     async fn open_full_with_decisions(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
@@ -409,6 +488,37 @@ impl Boundary {
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            baka,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_options(
+        mock: MockAiServer,
+        baka: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -539,12 +649,14 @@ impl Boundary {
             deployment,
             0,
             access,
-            bot,
+            baka,
             external,
             scheduled_tasks,
             recall,
             decisions,
             model_observation,
+            rooms,
+            extra_service,
         )
         .await;
         Self {
@@ -554,7 +666,7 @@ impl Boundary {
             owner,
             revision: 1,
             access: access.into(),
-            bot,
+            baka,
             recall,
             config,
             connection_id: connection.connection_id,
@@ -589,12 +701,14 @@ impl Boundary {
         deployment: Uuid,
         expected_revision: u64,
         access: &str,
-        bot: bool,
+        baka: bool,
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -614,6 +728,7 @@ impl Boundary {
                     let state = agent_state.clone();
                     let helper = helper.clone();
                     let owner_tx = owner_tx.clone();
+                    let rooms = rooms.clone();
                     Box::pin(async move {
                         match super::Owner::open(
                             context,
@@ -623,6 +738,7 @@ impl Boundary {
                             helper,
                             crate::Resources {
                                 model_observation,
+                                rooms,
                                 ..crate::Resources::default()
                             },
                         )
@@ -782,7 +898,11 @@ impl Boundary {
                 ("host.js".into(),br#"let last=null;
                   export default {__makaHostCall(op,input) {
                     if(op==="observe") return {spaceId:"watch",seat:{seatId:input.seatId},view:last};
-                    if(op==="act"){last=[input.seatId,input.action];return {reply:{ok:true}};}
+                    if(op==="act"){
+                      last=[input.seatId,input.action];
+                      const events=Array.from({length:65},(_,i)=>({kind:"move",payload:{seq:i+1}}));
+                      return {reply:{ok:true},events:{[input.seatId]:events}};
+                    }
                     return {};
                   }};"#.to_vec())
             ])).unwrap();
@@ -858,6 +978,72 @@ impl Boundary {
             });
             packages.push(dec_pkg);
         }
+        let extra_tools = if let Some(extra) = extra_service {
+            let impl_name = format!("test.{}", extra.import_name);
+            let export_name = extra.import_name.clone();
+            let export_contract = extra.contract.clone();
+            let handler = extra.handler;
+            native
+                .insert(
+                    impl_name.clone(),
+                    Arc::new(move |_, _| {
+                        let handler = handler.clone();
+                        let export_name = export_name.clone();
+                        let export_contract = export_contract.clone();
+                        Box::pin(async move {
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    export_name,
+                                    maka_plugin_core::runtime::Published {
+                                        contract: export_contract,
+                                        value: handler,
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert extra service");
+            let pkg = package(
+                &impl_name,
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: impl_name.clone(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        extra.import_name.clone(),
+                        Export {
+                            contract: extra.contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                },
+            );
+            imports.insert(
+                extra.import_name.clone(),
+                Import {
+                    contract: extra.contract,
+                    cardinality: Cardinality::One,
+                },
+            );
+            bindings[&extra.import_name] = json!([{
+                "kind": "instance",
+                "path": [&extra.import_name],
+                "export": &extra.import_name
+            }]);
+            instances[&extra.import_name] = json!({
+                "key": Uuid::new_v4(),
+                "usePackage": "host",
+                "package": { "source": "pinned", "package": pkg.application_ref() }
+            });
+            packages.push(pkg);
+            extra.tools
+        } else {
+            Vec::new()
+        };
         let agent_pkg = package(
             "test.agent",
             EntryDeclaration {
@@ -902,12 +1088,12 @@ impl Boundary {
                 service_tool("SessionSend", "sessionSend")
             ]
         });
-        if bot {
-            values["bot"] = json!(true);
-            values["tools"]
-                .as_array_mut()
-                .unwrap()
-                .push(service_tool("ManageMemory", "manageMemory"));
+        if baka {
+            values["baka"] = json!(true);
+            values["tools"].as_array_mut().unwrap().extend([
+                service_tool("ManageMemory", "manageMemory"),
+                service_tool("SessionRead", "sessionRead"),
+            ]);
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
@@ -920,6 +1106,7 @@ impl Boundary {
                 ("RoomSpaceObserve", "roomSpaceObserve"),
                 ("ListChildren", "sessionList"),
                 ("PostToRoom", "sessionSend"),
+                ("AgentRole", "agentRole"),
                 ("SessionManage", "sessionManage"),
                 ("SessionRespond", "respond"),
                 ("RawSend", "send"),
@@ -935,6 +1122,14 @@ impl Boundary {
             }
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
+                (
+                    "BackgroundTaskHealth",
+                    "processes",
+                    "health",
+                    "json",
+                    "json",
+                ),
+                ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
             ] {
@@ -946,6 +1141,9 @@ impl Boundary {
         }
         if recall {
             values["recall"] = json!(true);
+        }
+        if !extra_tools.is_empty() {
+            values["tools"].as_array_mut().unwrap().extend(extra_tools);
         }
         if let Some(external) = external {
             values["external"] = external;
@@ -976,7 +1174,7 @@ impl Boundary {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "testExternalAcpAgent", "openBot", "send", "work", "observe",
+                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "testExternalAcpAgent", "openBaka", "send", "stop", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
                             "predictNextMessage", "changeMemory", "compact",
@@ -1023,8 +1221,8 @@ impl Boundary {
             .await;
     }
 
-    pub(crate) async fn reactivate_bot(&mut self, bot: bool) {
-        self.bot = bot;
+    pub(crate) async fn reactivate_baka(&mut self, baka: bool) {
+        self.baka = baka;
         self.reactivate_external(None).await;
     }
 
@@ -1042,10 +1240,12 @@ impl Boundary {
             self.deployment,
             self.revision,
             &self.access,
-            self.bot,
+            self.baka,
             external,
             false,
             self.recall,
+            None,
+            None,
             None,
             None,
         )
@@ -1055,6 +1255,31 @@ impl Boundary {
         self.services = services;
         self.owner = owner;
         seeded
+    }
+
+    pub(crate) async fn reactivate_with_extra_service(&mut self, extra_service: ExtraService) {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.baka,
+            None,
+            false,
+            self.recall,
+            None,
+            None,
+            None,
+            Some(extra_service),
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
     }
 
     pub(super) async fn reactivate_external_with_seed<T>(
@@ -1072,10 +1297,42 @@ impl Boundary {
             self.deployment,
             self.revision,
             &self.access,
-            self.bot,
+            self.baka,
             external,
             false,
             self.recall,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
+        seeded
+    }
+
+    pub(crate) async fn reactivate_scheduled_with_seed<T>(
+        &mut self,
+        seed: impl AsyncFnOnce(&AgentStore, &Arc<RootStore>, Uuid, &str) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&state, &store, self.deployment, &self.ws_path).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.baka,
+            None,
+            true,
+            self.recall,
+            None,
+            None,
             None,
             None,
         )

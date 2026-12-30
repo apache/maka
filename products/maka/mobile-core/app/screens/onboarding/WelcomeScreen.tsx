@@ -17,24 +17,30 @@
  * under the License.
  */
 
-import { safeAreaInsets, Text, View, token } from 'nsh';
+import { platform, safeAreaInsets, Scroll, Text, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { tr } from '../../locale';
-import { openAdvancedConnectSheet } from '../../state/hostPool';
+import {
+  cancelActivePairing,
+  currentPairingError,
+  isAdvancedSheetOpen,
+  openAdvancedConnectSheet,
+} from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
 export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
   const insets = safeAreaInsets();
+  const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
   const closeButton = () =>
     props.onCloseModal ? (
       <View
         role="button"
-        accessibilityLabel={tr('Close')}
+        accessibilityLabel={tr('Cancel')}
         onPress={props.onCloseModal}
         class="active:opacity-60"
         style={{
@@ -66,19 +72,20 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
         )
       }
     >
-      <View
-        style={{
-          flex: 1,
-          backgroundColor: token('canvas'),
-          paddingTop: insets().top + 24,
+      <Scroll
+        style={{ flex: 1, backgroundColor: token('canvas') }}
+        contentStyle={{
+          flexGrow: 1,
+          paddingTop: isAvailable ? insets().top + 52 : 16,
           paddingBottom: Math.max(insets().bottom, 20) + 12,
-          paddingHorizontal: spacing.pageX + 4,
+          paddingLeft: Math.max(insets().left, spacing.pageX + 4),
+          paddingRight: Math.max(insets().right, spacing.pageX + 4),
           justifyContent: 'space-between',
         }}
       >
         <View
           style={{
-            flex: 1,
+            flexGrow: 1,
             alignItems: 'center',
             justifyContent: 'center',
             gap: 14,
@@ -97,17 +104,34 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
               marginBottom: 6,
             }}
           >
-            <Icon name="maka" color={token('primary')} size={34} strokeWidth={2.1} />
+            <Icon
+              name={props.onCloseModal ? 'laptop' : introduceBaka ? 'baka' : 'maka'}
+              color={token('primary')}
+              size={34}
+              strokeWidth={2.1}
+            />
           </View>
 
           <If when={!props.onCloseModal}>
             <Text style={{ ...type.title2, color: token('foreground'), textAlign: 'center' }}>
-              {tr('Add Computer')}
+              {introduceBaka ? 'Baka' : tr('Add Computer')}
             </Text>
+            <If when={introduceBaka}>
+              <Text style={{ ...type.body, textAlign: 'center', color: token('muted-foreground') }}>
+                {tr('Connect your computer to chat and track tasks.')}
+              </Text>
+            </If>
           </If>
         </View>
 
         <View style={{ gap: 10 }}>
+          <If when={!isAdvancedSheetOpen() && currentPairingError()}>
+            <BannerNotice
+              tone="destructive"
+              title={currentPairingError()!}
+              onDismiss={() => void cancelActivePairing()}
+            />
+          </If>
           <ActionButton
             title={tr('Scan QR code to connect computer')}
             icon="qr"
@@ -118,14 +142,14 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
           />
           <ActionButton
             title={tr('Paste link or connect manually')}
-            variant="quiet"
+            variant="secondary"
             onPress={() => {
               hapticSelection();
               openAdvancedConnectSheet();
             }}
           />
         </View>
-      </View>
+      </Scroll>
     </NavPage>
   );
 }

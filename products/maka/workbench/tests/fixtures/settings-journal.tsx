@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { mount, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, mount, signal, Text, View, type JSX } from 'nsh';
 import { Button } from '../../app/ui';
 import type {
   ClientOperation,
@@ -27,7 +27,12 @@ import type {
 import type { UiRuntime } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import type { Host } from '../../app/host';
 import { createHostQuickToolsDeployment, createQuickTools } from '../../app/QuickTools';
-import { createSettingsOperations } from '../../app/settingsOperations';
+import {
+  createVoiceAssetsController,
+  type VoiceAssetActionResult,
+  type VoiceAssetsHost,
+} from '../../app/dictationSettingsCore';
+import { createSettingsOperations, settingsValue } from '../../app/settingsOperations';
 import { errorText, renderText } from '../../app/text';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
@@ -486,9 +491,292 @@ function InitialPendingScenario() {
   );
 }
 
+function VoiceAssetRecoveryScenario() {
+  const rootId = 'voice-asset-recovery-root';
+  let pendingRows: ClientOperation[] = [];
+  const replies = new Map<string, unknown>();
+  const recovered: string[] = [];
+  const errors: string[] = [];
+  const status = signal('idle');
+
+  const host = makeFakeHost(rootId, {
+    pendingSettings: async () => [...pendingRows],
+    recoverSetting: async (id) => {
+      pendingRows = pendingRows.filter((item) => item.id !== id);
+      return recordedReply(replies.get(id));
+    },
+  });
+
+  const ops = createSettingsOperations(host);
+  ops.onRecovered((original) => {
+    recovered.push(`${original.method}:${original.id}`);
+  });
+  ops.onRecoveryError((reason, original) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    errors.push(`${original?.method ?? 'none'}:${msg}`);
+  });
+
+  const runTest = async () => {
+    await ops.ready();
+    pendingRows = [
+      op('va-1', 'settings', 'voiceAssetInstall'),
+      op('va-2', 'settings', 'voiceAssetInstall'),
+      op('va-3', 'settings', 'voiceAssetRemove'),
+      op('va-4', 'settings', 'voiceAssetInstall'),
+    ];
+    replies.set('va-1', {
+      assetId: 'whisper-base-int8',
+      status: 'installed',
+      freedBytes: 0,
+      message: null,
+    });
+    replies.set('va-2', {
+      assetId: 'whisper-base-int8',
+      status: 'cancelled',
+      freedBytes: 0,
+      message: 'Download cancelled',
+    });
+    replies.set('va-3', {
+      assetId: 'whisper-base-int8',
+      status: 'removed',
+      freedBytes: 29120534,
+      message: null,
+    });
+    replies.set('va-4', {
+      assetId: 'whisper-base-int8',
+      status: 'failed',
+      freedBytes: 0,
+      message: 'Proxy refused',
+    });
+    await ops.recover();
+    status.set(`voice-recovery:recovered=${recovered.join(',')} errors=${errors.join(',')}`);
+  };
+
+  return (
+    <View>
+      <Text>{() => status()}</Text>
+      <Button accessibilityLabel="Run voice asset recovery test" onPress={() => void runTest()}>
+        <Text>Run voice asset recovery test</Text>
+      </Button>
+    </View>
+  );
+}
+
+function VoiceAssetBackgroundScenario() {
+  const rootId = 'voice-asset-bg-root';
+  const showDictation = signal(true);
+  const pollingActive = signal(false);
+  const cancels = signal(0);
+  const conflictingWrites = signal(0);
+  const removes = signal(0);
+  const policyWrites = signal(0);
+  const step = signal('idle');
+
+  let releaseDownload: ((event: unknown) => void) | null = null;
+  let phase: 'idle' | 'downloading' | 'partial' | 'removed' = 'idle';
+
+  const makeHost = () =>
+    makeFakeHost(rootId, {
+      pendingSettings: async () => [],
+    });
+
+  const voiceHost: VoiceAssetsHost = {
+    async query() {
+      const encBytes = phase === 'downloading' || phase === 'partial' ? 29120534 : 0;
+      const decDl = phase === 'downloading' ? 38000000 : 0;
+      return {
+        assetsDir: '/tmp/voice-assets',
+        totalDiskBytes: encBytes + decDl,
+        installedBytes: encBytes,
+        stagingBytes: decDl,
+        ortRuntime: {
+          state: 'configured',
+          ready: true,
+          loaded: false,
+          source: 'asset',
+          managedAssetId: 'onnxruntime',
+          detail: null,
+        },
+        localAsr: {
+          modelId: 'whisper-base-int8',
+          ready: false,
+          assetsReady: false,
+          ortReady: true,
+          blockedReason: 'local_assets_not_installed',
+          detail: null,
+        },
+        assets: [
+          {
+            id: 'whisper-base-int8-encoder',
+            kind: 'asr_model',
+            displayName: 'Encoder',
+            version: '1',
+            license: 'MIT',
+            expectedBytes: 29120534,
+            installedBytes: encBytes,
+            downloadedBytes: encBytes,
+            state: encBytes > 0 ? 'installed' : 'not_installed',
+            verified: encBytes > 0,
+            error: null,
+          },
+          {
+            id: 'whisper-base-int8-decoder',
+            kind: 'asr_model',
+            displayName: 'Decoder',
+            version: '1',
+            license: 'MIT',
+            expectedBytes: 130672026,
+            installedBytes: 0,
+            downloadedBytes: decDl,
+            state: phase === 'downloading' ? 'downloading' : 'not_installed',
+            verified: false,
+            error: null,
+          },
+        ],
+      };
+    },
+    async beginSetting() {
+      phase = 'downloading';
+      return {
+        operationId: 'bg-install-1',
+        async next() {
+          return await new Promise((resolve) => {
+            releaseDownload = resolve;
+          });
+        },
+        cancel() {
+          cancels.set(cancels() + 1);
+          phase = 'partial';
+          releaseDownload?.({
+            kind: 'finished',
+            reply: recordedReply({
+              assetId: 'whisper-base-int8',
+              status: 'cancelled',
+              freedBytes: 0,
+              message: 'Download cancelled',
+            }),
+            cleanupError: null,
+          });
+        },
+      };
+    },
+    async settingsMutation() {
+      removes.set(removes() + 1);
+      phase = 'removed';
+      return {
+        reply: recordedReply({
+          assetId: 'whisper-base-int8',
+          status: 'removed',
+          freedBytes: 29120534,
+          message: null,
+        }),
+      };
+    },
+  };
+
+  // Shared controller owned independently of the mount/unmount lifecycle of DictationPage.
+  const sharedController = createVoiceAssetsController({
+    host: voiceHost,
+    signal,
+    extractMutationValue: (reply) => settingsValue(reply) as VoiceAssetActionResult,
+  });
+
+  // Hub-level observer representing the outer Settings shell checking navigationBusy/busy.
+  const shellOps = createSettingsOperations(makeHost());
+  let activePageOps: ReturnType<typeof createSettingsOperations> | null = null;
+
+  function DictationPage() {
+    const pageOps = createSettingsOperations(makeHost());
+    activePageOps = pageOps;
+    const detach = sharedController.attach({
+      operations: pageOps,
+      onDownloadingChange: (active) => {
+        pollingActive.set(active);
+      },
+    });
+    cleanup(() => {
+      detach();
+      if (activePageOps === pageOps) activePageOps = null;
+    });
+    return (
+      <View>
+        <Text>dictation-page-mounted</Text>
+        <Button
+          accessibilityLabel="Start whisper download"
+          onPress={() => {
+            void (async () => {
+              await pageOps.ready();
+              step.set('downloading');
+              void sharedController.install('whisper-base-int8');
+            })();
+          }}
+        >
+          <Text>Start whisper download</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Cancel whisper download"
+          onPress={() => {
+            void sharedController.cancel('whisper-base-int8');
+          }}
+        >
+          <Text>Cancel whisper download</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Run subsequent writes"
+          onPress={() => {
+            void (async () => {
+              await sharedController.remove('whisper-base-int8');
+              await pageOps.run(async () => {
+                policyWrites.set(policyWrites() + 1);
+              });
+              step.set('done');
+            })();
+          }}
+        >
+          <Text>Run subsequent writes</Text>
+        </Button>
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      <If when={showDictation()}>
+        <DictationPage />
+      </If>
+      <Text>
+        {() =>
+          `bg-state:mounted=${showDictation()} busy=${shellOps.busy()} navBusy=${shellOps.navigationBusy()} installing=${sharedController.installingId() ?? 'none'} canCancel=${sharedController.canCancel('whisper-base-int8')} polling=${pollingActive()} cancels=${cancels()} blockedWrite=${conflictingWrites()} removes=${removes()} policyWrites=${policyWrites()} step=${step()}`
+        }
+      </Text>
+      <Button
+        accessibilityLabel="Leave settings mid-download"
+        onPress={() => {
+          if (shellOps.navigationBusy()) return;
+          showDictation.set(false);
+          // Attempting a conflicting Settings write while away must be rejected by busy fence.
+          void shellOps.run(async () => {
+            conflictingWrites.set(conflictingWrites() + 1);
+          });
+        }}
+      >
+        <Text>Leave settings mid-download</Text>
+      </Button>
+      <Button
+        accessibilityLabel="Return to dictation settings"
+        onPress={() => {
+          showDictation.set(true);
+        }}
+      >
+        <Text>Return to dictation settings</Text>
+      </Button>
+    </View>
+  );
+}
+
 function Fixture() {
   installWorkbenchLocaleCatalog();
-  const active = signal<'none' | 'broadcast' | 'leader' | 'probe'>('none');
+  const active = signal<'none' | 'broadcast' | 'leader' | 'probe' | 'voice' | 'voice-bg'>('none');
   return (
     <View>
       <Text>{() => `scenario:${active()}`}</Text>
@@ -501,6 +789,12 @@ function Fixture() {
       <Button accessibilityLabel="Open probe scenario" onPress={() => active.set('probe')}>
         <Text>Open probe scenario</Text>
       </Button>
+      <Button accessibilityLabel="Open voice scenario" onPress={() => active.set('voice')}>
+        <Text>Open voice scenario</Text>
+      </Button>
+      <Button accessibilityLabel="Open voice-bg scenario" onPress={() => active.set('voice-bg')}>
+        <Text>Open voice-bg scenario</Text>
+      </Button>
       <If when={active() === 'broadcast'}>
         <BroadcastScenario />
       </If>
@@ -509,6 +803,12 @@ function Fixture() {
       </If>
       <If when={active() === 'probe'}>
         <InitialPendingScenario />
+      </If>
+      <If when={active() === 'voice'}>
+        <VoiceAssetRecoveryScenario />
+      </If>
+      <If when={active() === 'voice-bg'}>
+        <VoiceAssetBackgroundScenario />
       </If>
     </View>
   );

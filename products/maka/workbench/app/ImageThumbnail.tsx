@@ -40,6 +40,7 @@ import type {
   AgentToolImageRead,
   AgentAttachmentImageRead,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { BodyImageGallerySession } from './bodyImageGallery';
 
 export type PreviewSource =
   | { kind: 'tool-image'; read: AgentToolImageRead }
@@ -49,7 +50,9 @@ export type ImagePreview = {
   uri: string;
   width: number;
   height: number;
+  title?: string;
   restoreFocus?(): boolean;
+  resolveGallery?(): BodyImageGallerySession | null;
 };
 
 /** The largest a hovered image is drawn; its bubble carries it whole. */
@@ -62,6 +65,7 @@ export function ImageThumbnail(props: {
   /** A thumbnail small enough for a one-line row; failures show in its tooltip. */
   mini?: boolean;
   box?: { width: number; height: number };
+  title?: string;
   label?: string;
   tooltip?: string;
   preview(image: ImagePreview): void;
@@ -109,6 +113,7 @@ export function ImageThumbnail(props: {
         source,
         uri,
         ...size()!,
+        ...(props.title ? { title: props.title } : {}),
         restoreFocus: () => {
           if (!alive || !size() || !originalButton || button !== originalButton) return false;
           originalButton.focus();

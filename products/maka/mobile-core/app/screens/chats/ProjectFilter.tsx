@@ -17,13 +17,19 @@
  * under the License.
  */
 
-import { computed, Scroll, Text, token, View } from 'nsh';
+import { computed, effect, signal, Scroll, Text, token, View } from 'nsh';
 import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { catalogPager } from './catalogPager';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
-import { hostListStatus, scopedHosts, selectedScopeRootId } from '../../state/hostPool';
+import {
+  hostConnectionProgress,
+  hostStatusText,
+  hostListStatus,
+  scopedHosts,
+  selectedScopeRootId,
+} from '../../state/hostPool';
 import {
   canLoadMoreSessions,
   hostSessionSync,
@@ -36,6 +42,8 @@ import {
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
+  ActionButton,
+  SearchField,
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
@@ -91,16 +99,51 @@ export function projectMenu(projects: Projects): MenuItem[] {
   ];
 }
 
-export function ProjectFilter(props: { projects: Projects; pagingScope: () => string }) {
+export function ProjectFilter(props: {
+  projects: Projects;
+  pagingScope: () => string;
+  unread: () => boolean;
+  unreadReady: () => boolean;
+  unreadSync: typeof hostSessionSync;
+  unreadRetry: (rootId?: string) => void;
+}) {
   const projects = props.projects;
-  const pager = catalogPager(props.pagingScope, canLoadMoreSessions, loadMoreSessions);
+  const canPage = () => !props.unread() && canLoadMoreSessions();
+  const complete = () => (props.unread() ? props.unreadReady() : scopedCatalogComplete());
+  const pager = catalogPager(props.pagingScope, canPage, loadMoreSessions);
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
   const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const query = signal('');
+  effect(() => {
+    if (!projects.open()) query.set('');
+  });
+  const groups = computed(() => {
+    const text = query().trim().toLowerCase();
+    const all = projects.groups();
+    if (!text) return all;
+    return all.filter(
+      (group) =>
+        projectName(group).toLowerCase().includes(text) ||
+        group.checkouts.some((checkout) => checkoutLabel(checkout).toLowerCase().includes(text)),
+    );
+  });
+  const unreadFailed = () =>
+    props.unread() &&
+    scopedHosts().some(({ rootId }) => props.unreadSync(rootId).kind === 'failed');
   const statusText = () => {
+    if (unreadFailed()) return;
+    const reconnecting =
+      props.unread() && scopedHosts().find(({ rootId }) => hostConnectionProgress(rootId));
+    if (reconnecting) return hostStatusText(reconnecting.rootId);
     if (listStatus() === 'connecting') return tr('Connecting…');
     if (listStatus() === 'offline') return tr('Computer is offline');
-    if (loadingMoreSessions() || scopedSessionLoad().loading) return tr('Loading…');
-    if (scopedCatalogComplete() && projects.groups().length === 0) return tr('No projects');
+    if (
+      props.unread() ? !props.unreadReady() : loadingMoreSessions() || scopedSessionLoad().loading
+    )
+      return tr('Loading…');
+    if (query().trim() && !groups().length && (props.unread() || !scopedSessionLoad().failed))
+      return complete() ? tr('No matches') : tr('No matches yet');
+    if (complete() && projects.groups().length === 0) return tr('No projects');
   };
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
@@ -181,9 +224,17 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
           title={tr('Projects')}
           action={tr('Cancel')}
           onPress={close}
-          onLoadMore={canLoadMoreSessions() ? loadMoreSessions : undefined}
+          onLoadMore={canPage() ? loadMoreSessions : undefined}
+        />
+        <SearchField
+          value={query()}
+          placeholder={tr('Search…')}
+          accessibilityLabel={tr('Projects')}
+          onChange={(value) => query.set(value)}
         />
         <Scroll
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           onScrollDragStart={pager.start}
           onScroll={pager.scroll}
           onScrollEnd={pager.end}
@@ -213,14 +264,14 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                 ) : undefined
               }
               onPress={() => projects.choose('grouped')}
-              divider={projects.groups().length > 0}
+              divider={groups().length > 0}
             />
-            <Each of={projects.groups()} key={(group) => group.key}>
+            <Each of={groups()} key={(group) => group.key}>
               {(group, index) => (
                 <GroupRow
                   title={projectName(group())}
                   subtitle={group().checkouts.map(checkoutLabel).join('\n')}
-                  value={scopedCatalogComplete() ? formatCount(group().sessions.length) : undefined}
+                  value={complete() ? formatCount(group().sessions.length) : undefined}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}
                   trailing={
@@ -229,17 +280,22 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                     ) : undefined
                   }
                   onPress={() => projects.choose(group())}
-                  divider={index() < projects.groups().length - 1}
+                  divider={index() < groups().length - 1}
                 />
               )}
             </Each>
           </InsetGroup>
-          <If when={scopedSessionLoad().failed || listStatus() === 'needsConnect'}>
+          <If
+            when={
+              (props.unread() ? unreadFailed() : scopedSessionLoad().failed) ||
+              listStatus() === 'needsConnect'
+            }
+          >
             <HostListNotices
               hosts={scopedHosts()}
-              sync={hostSessionSync}
+              sync={props.unread() ? props.unreadSync : hostSessionSync}
               syncErrorTitle={tr('Could not sync chats')}
-              onRetry={retryHostSessions}
+              onRetry={props.unread() ? props.unreadRetry : retryHostSessions}
               showSyncProgress={false}
             />
           </If>
@@ -251,6 +307,13 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
                 {text()}
               </Text>
             )}
+          </If>
+          <If when={canPage() && !loadingMoreSessions()}>
+            <ActionButton
+              variant="quiet"
+              title={tr('Load more')}
+              onPress={() => void loadMoreSessions()}
+            />
           </If>
         </Scroll>
       </Sheet>

@@ -68,6 +68,8 @@ function makeSession(
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const baseNow = Date.now();
+  const visible = signal(true);
+  nshHost.on('sidebar-visible', (value: unknown) => visible.set(value === true));
   const selected = signal<string | null>('s-selected');
   const beside = signal<string[]>([]);
   const sessions = signal<BrowserSession[]>([
@@ -75,6 +77,7 @@ function Fixture() {
     makeSession('s-alpha', 'Alpha review', baseNow - 120_000),
     makeSession('s-beta', 'Beta review', baseNow - 180_000),
     makeSession('s-working', 'Working review', baseNow - 240_000, 'working'),
+    { ...makeSession('s-unread', 'Unread review', baseNow - 300_000), hasUnread: true },
   ]);
 
   nshHost.on('catalog-tick', (value: unknown) => {
@@ -138,6 +141,7 @@ function Fixture() {
         <WorkspaceBrowser
           browsing={browsing}
           docked={() => true}
+          visible={visible}
           connectionLost={() => false}
           selected={selected}
           canOpenBeside={() => true}

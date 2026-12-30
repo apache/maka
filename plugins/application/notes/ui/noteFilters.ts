@@ -90,6 +90,75 @@ export function clearNoteFilters(
   };
 }
 
+/** Stable key representing the active filter criteria (excluding sort order). */
+export function noteFilterSignature(state: NoteFilterState): string {
+  return JSON.stringify([
+    state.query.trim().toLowerCase(),
+    state.status ?? null,
+    state.priority ?? null,
+    state.tag?.toLowerCase() ?? null,
+  ]);
+}
+
+export function toggleFolderPath(current: ReadonlySet<string>, path: string): ReadonlySet<string> {
+  const next = new Set(current);
+  if (next.has(path)) next.delete(path);
+  else next.add(path);
+  return next;
+}
+
+export function isNotesFolderCollapsed(
+  path: string,
+  state: {
+    readonly filtered: boolean;
+    readonly defaultCollapsed: boolean;
+    readonly regular: ReadonlySet<string>;
+    readonly filteredCollapsed: ReadonlySet<string>;
+  },
+): boolean {
+  if (state.filtered) return state.filteredCollapsed.has(path);
+  return state.defaultCollapsed ? !state.regular.has(path) : state.regular.has(path);
+}
+
+/**
+ * Expands `path` and its ancestor folders in the folder collapse sets.
+ * When `activeViewOnly` is true while filtering, only the filter-scoped
+ * collapse set is updated so canceled pre-commit actions (such as pressing
+ * Escape on New subfolder) do not mutate the user's regular collapse state.
+ */
+export function revealNotesFolderPath(
+  state: {
+    readonly filtered: boolean;
+    readonly regular: ReadonlySet<string>;
+    readonly filteredCollapsed: ReadonlySet<string>;
+  },
+  path: string,
+  options?: { readonly activeViewOnly?: boolean },
+): {
+  readonly regular: ReadonlySet<string>;
+  readonly filteredCollapsed: ReadonlySet<string>;
+} {
+  const expandAncestors = (current: ReadonlySet<string>): ReadonlySet<string> => {
+    if (!path || current.size === 0) return current;
+    let changed = false;
+    const next = new Set(current);
+    for (let cur = path; cur; cur = cur.includes('/') ? cur.slice(0, cur.lastIndexOf('/')) : '') {
+      if (next.delete(cur)) changed = true;
+    }
+    return changed ? next : current;
+  };
+  if (options?.activeViewOnly && state.filtered) {
+    return {
+      regular: state.regular,
+      filteredCollapsed: expandAncestors(state.filteredCollapsed),
+    };
+  }
+  return {
+    regular: expandAncestors(state.regular),
+    filteredCollapsed: expandAncestors(state.filteredCollapsed),
+  };
+}
+
 export function matchesNoteMetadataFilters(
   note: Pick<FilterableNote, 'status' | 'priority' | 'tags'>,
   state: Pick<NoteFilterState, 'status' | 'priority' | 'tag'>,
@@ -113,11 +182,20 @@ export function matchesNoteMetadataFilters(
   return true;
 }
 
+export function createNoteTitleComparator() {
+  let compare: Intl.Collator['compare'] | undefined;
+  return (a: string, b: string) => {
+    compare ??= new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+    return compare(a, b);
+  };
+}
+
 export function sortNotes<T extends FilterableNote>(notes: readonly T[], sortBy: NoteSortBy): T[] {
   const copy = [...notes];
+  const compareTitles = createNoteTitleComparator();
   if (sortBy === 'title') {
     copy.sort((a, b) => {
-      const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      const cmp = compareTitles(a.title, b.title);
       if (cmp !== 0) return cmp;
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
       return a.id.localeCompare(b.id);
@@ -129,17 +207,39 @@ export function sortNotes<T extends FilterableNote>(notes: readonly T[], sortBy:
       const rankDiff = prioritySortRank(a.priority) - prioritySortRank(b.priority);
       if (rankDiff !== 0) return rankDiff;
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-      const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      const cmp = compareTitles(a.title, b.title);
       return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
     });
     return copy;
   }
   copy.sort((a, b) => {
     if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-    const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    const cmp = compareTitles(a.title, b.title);
     return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
   });
   return copy;
+}
+
+export function searchPersonalNotes<T extends FilterableNote>(
+  notes: readonly T[],
+  query: string,
+  limit = Infinity,
+): T[] {
+  if (limit <= 0) return [];
+  const q = query.trim().toLowerCase();
+  if (!q) return notes.slice(0, limit);
+  const matches: T[] = [];
+  for (const note of notes) {
+    if (
+      note.title.toLowerCase().includes(q) ||
+      note.tags.some((t) => t.toLowerCase().includes(q)) ||
+      note.content?.toLowerCase().includes(q)
+    ) {
+      matches.push(note);
+      if (matches.length === limit) break;
+    }
+  }
+  return matches;
 }
 
 /** Combine search query, status/priority/tag filters, and sorting without mutating input. */
@@ -330,9 +430,9 @@ export function resolveNotesStageRoute(
     typeof params === 'object' &&
     'uri' in params &&
     typeof params.uri === 'string' &&
-    params.uri.startsWith('note://')
+    params.uri.trim().toLowerCase().startsWith('note://')
   ) {
-    return { kind: 'personal-uri', uri: params.uri };
+    return { kind: 'personal-uri', uri: params.uri.trim() };
   }
   if (params && typeof params === 'object' && 'kind' in params && params.kind === 'personal') {
     const noteId =

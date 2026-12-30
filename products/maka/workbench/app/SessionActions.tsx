@@ -21,7 +21,7 @@ import { errorText, message, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, signal, Text, View } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
-import type { SessionMenuAction } from './SessionMenu';
+import { isDirectSessionAction, type SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
@@ -63,8 +63,7 @@ export function SessionActions(props: {
   const back = (from: SessionMenuAction) => {
     if (active() && !pending() && page() === from) props.close();
   };
-  const direct =
-    action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
+  const direct = isDirectSessionAction(action);
   const submit = async (action: SessionAction) => {
     if (!active() || pending() || !sameSession(action.session)) return;
     if (action.kind !== page()) return;
@@ -80,13 +79,13 @@ export function SessionActions(props: {
       await props.change(currentAction);
       if (active()) props.close();
     } catch (reason) {
-      if (!active()) return;
-      error.set(errorText(reason, 'Could not update the conversation.'));
       if (direct) {
-        props.notice(error());
-        props.close();
+        props.notice(errorText(reason, 'Could not update the conversation.'));
+        if (active()) props.close();
         return;
       }
+      if (!active()) return;
+      error.set(errorText(reason, 'Could not update the conversation.'));
       if (reason instanceof SessionRevisionConflict) {
         // Keep the typed title. The refreshed snapshot supplies the next
         // explicitly requested action, never an automatic mutation retry.

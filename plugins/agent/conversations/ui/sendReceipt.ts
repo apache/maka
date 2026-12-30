@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentBackendPreference,
   AgentSendResult,
   QuoteRef,
   Receipt,
@@ -25,6 +26,32 @@ import type {
 import { sameValue } from '../../../shared/value.ts';
 import { messageBytes } from '../../../../products/maka/workbench/app/history.ts';
 import { message, type UiText } from '../../../../products/maka/workbench/app/text-value.ts';
+
+export function sendRequiresProjectMcpCheck(
+  selection: { backend?: AgentBackendPreference },
+  options?: { isBaka?: boolean; readOnly?: boolean },
+): boolean {
+  if (options?.isBaka || options?.readOnly) return false;
+  const backend = selection.backend;
+  if (!backend) return true;
+  if (backend.kind === 'model') return true;
+  return backend.kind === 'executor' && backend.selection.executor === 'external';
+}
+
+export function shouldProbeProjectMcpOnAuthorityWait(input: {
+  state: { kind: string; authorityUnavailable?: boolean } | null | undefined;
+  workspaceUnavailable: boolean;
+  isBaka: boolean;
+  access: string | null | undefined;
+}): boolean {
+  return (
+    input.state?.kind === 'waiting' &&
+    input.state.authorityUnavailable === true &&
+    !input.workspaceUnavailable &&
+    !input.isBaka &&
+    input.access !== 'read_only'
+  );
+}
 
 /** A failed preflight still owns an undispatched reservation, not an unknown send. */
 export async function confirmAfterProjectMcp<T>(
@@ -48,7 +75,7 @@ export async function confirmAfterProjectMcp<T>(
 
 export function sendReceiptFailure(
   receipt: Receipt | null | undefined,
-  options?: { isBot?: boolean },
+  options?: { isBaka?: boolean },
 ): { detail: UiText; retryable: boolean } | null {
   if (receipt?.kind !== 'recorded') return null;
   const outcome = receipt.outcome;
@@ -58,11 +85,17 @@ export function sendReceiptFailure(
 
   const result = outcome.result;
   // Retrying requires proof of non-delivery.
-  if (result.kind === 'failure')
+  if (result.kind === 'failure') {
+    if (result.diagnostic === 'agent_mcp_trust_required')
+      return {
+        detail: message('Approve workspace connections, then retry this message.'),
+        retryable: false,
+      };
     return {
       detail: message('Send failed: {reason}', { reason: result.diagnostic }),
       retryable: false,
     };
+  }
 
   const value = result.value as AgentSendResult;
   if (value?.kind !== 'rejected') return null;
@@ -73,10 +106,15 @@ export function sendReceiptFailure(
     case 'workspace_unavailable':
       return {
         detail: message(
-          options?.isBot
+          options?.isBaka
             ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
             : 'Not sent. Choose a workspace, then retry.',
         ),
+        retryable: true,
+      };
+    case 'mcp_trust_required':
+      return {
+        detail: message('Approve workspace connections, then retry this message.'),
         retryable: true,
       };
     case 'model_unavailable':
@@ -159,33 +197,67 @@ function sameDraftQuote(left: QuoteRef, right: QuoteRef) {
 }
 
 export function restoredDraftQuotes(current: QuoteRef[], original: readonly QuoteRef[] = []) {
-  const quotes = [...current];
+  const quotes: QuoteRef[] = [];
+  let hasReply = false;
+  for (const existing of current) {
+    if (existing.isReply) {
+      if (hasReply) continue;
+      hasReply = true;
+    }
+    quotes.push(existing);
+  }
   for (const quote of original) {
+    if (quote.isReply) {
+      if (!hasReply) {
+        hasReply = true;
+        quotes.unshift(quote);
+      }
+      continue;
+    }
     if (!quotes.some((existing) => sameDraftQuote(existing, quote))) quotes.push(quote);
   }
   return quotes;
 }
 
 export function reloadedDraftQuotes(previous: QuoteRef[], current: QuoteRef[], saved: QuoteRef[]) {
-  if (current === previous) return { quotes: saved, limit: null };
-  const incoming = saved.filter(
+  const sanitizedSaved = restoredDraftQuotes(saved);
+  if (current === previous) return { quotes: sanitizedSaved, limit: null };
+  const incoming = sanitizedSaved.filter(
     (quote) => quote.transcript && !previous.some((old) => sameDraftQuote(old, quote)),
   );
   const next = restoredDraftQuotes(current, incoming);
   const limit = draftQuoteLimit(next);
-  return { quotes: limit ? saved : next, limit };
+  return { quotes: limit ? sanitizedSaved : next, limit };
 }
 
 /** Whether two quotes identify the same excerpt and source regardless of note. */
 export function sameQuoteSource(left: QuoteRef, right: QuoteRef): boolean {
   if (left.transcript || right.transcript) return left.transcript?.id === right.transcript?.id;
   return (
+    Boolean(left.isReply) === Boolean(right.isReply) &&
     left.text === right.text &&
     (left.label ?? '') === (right.label ?? '') &&
     (left.sourceMessageId ?? '') === (right.sourceMessageId ?? '') &&
     (left.sourceTurnId ?? '') === (right.sourceTurnId ?? '') &&
     (left.source?.sessionId ?? '') === (right.source?.sessionId ?? '')
   );
+}
+
+/**
+ * Set or replace the single active reply target without disturbing ordinary quotes,
+ * draft text, or attachments. Places the reply at index 0.
+ */
+export function setDraftReplyQuote(
+  current: QuoteRef[],
+  reply: QuoteRef,
+  restoring: readonly QuoteRef[],
+): { quotes: QuoteRef[]; index: number } | null {
+  const normalized: QuoteRef = { ...reply, isReply: true };
+  const others = current.filter((item) => !item.isReply);
+  const next = [normalized, ...others];
+  return draftQuoteLimit(restoredDraftQuotes(next, restoring)) === null
+    ? { quotes: next, index: 0 }
+    : null;
 }
 
 /**
@@ -197,6 +269,7 @@ export function upsertDraftQuote(
   quote: QuoteRef,
   restoring: readonly QuoteRef[],
 ): { quotes: QuoteRef[]; index: number } | null {
+  if (quote.isReply) return setDraftReplyQuote(current, quote, restoring);
   const existing = current.findIndex((item) => sameQuoteSource(item, quote));
   if (existing >= 0) {
     const prev = current[existing];
@@ -244,9 +317,15 @@ export function appendDistinctDraftQuotes(
   incoming: readonly QuoteRef[],
   restoring: readonly QuoteRef[],
 ): QuoteRef[] | null {
-  const next = [...current];
+  const next = restoredDraftQuotes(current);
   for (const quote of incoming) {
     if (!quote.text.trim()) continue;
+    if (quote.isReply) {
+      const others = next.filter((existing) => !existing.isReply);
+      next.length = 0;
+      next.push({ ...quote, isReply: true }, ...others);
+      continue;
+    }
     if (!next.some((existing) => sameDraftQuote(existing, quote))) {
       next.push(quote);
     }

@@ -126,6 +126,14 @@ impl SelectionTexts for AreaTexts {
         &self.entries[i].text.text
     }
 
+    fn detected_data(&self, pos: TextPosition) -> Option<std::ops::Range<u32>> {
+        let area = self.area.as_ref()?.downcast_ref::<NshView>()?;
+        if !area.detect_selection_data() {
+            return None;
+        }
+        crate::data_detector::detect(&self.entries[pos.text].text, pos.offset)
+    }
+
     fn copied(&self, i: usize, range: std::ops::Range<u32>) -> String {
         self.entries[i].text.copied_text(range)
     }

@@ -125,7 +125,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
-- **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
+- **iOS accessibility:** The optional `ios.largeContentSymbol` enables UIKit’s Large Content Viewer with an SF Symbol and the current accessibility label. Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
@@ -156,6 +156,11 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  With `sourceId`, new Markdown sources up to 8 KiB without parser plugins
+  share a synchronous parsing budget of 3 ms per 16 ms on the engine thread.
+  Background parsing keeps the previous display for appends and starts new
+  sources with empty provisional rows. Only a failure of the current request
+  displays literal text.
   Passage marks highlight continuously across `Inline::Link` (suppressing
   the outer link underline and leaving link press intact, without reporting
   link-only matches as prose hits) and mark `Inline::Code` pills atomically.
@@ -322,6 +327,15 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   allow selecting per-surface native registries so guest surfaces never
   inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
   keep event and JNI batch encodings aligned.
+- **Windows DirectWrite text contrast:** `nsh-platform-windows` keeps Windows'
+  native `1.8` gamma and `0.5` enhanced-contrast floors and aligns grayscale
+  enhanced contrast with ClearType contrast so dark-on-light CJK strokes are
+  not over-bolded while still honoring higher ClearType Tuner values.
+- **Markdown heading-after-rule part:** `nsh-base`'s `TextView` exposes
+  `Part::HeadingAfterRule` (`headingAfterRule` in generated UI declarations)
+  when a heading immediately follows a horizontal rule (`Before::Rule`),
+  letting chat Markdown stylesheets tighten the rule-to-heading gap without
+  changing ordinary heading spacing.
 
 ## Maintenance and verification
 

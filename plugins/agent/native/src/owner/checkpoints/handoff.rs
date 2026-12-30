@@ -112,12 +112,19 @@ impl Owner {
             )),
             parent: path,
             parent_identity,
+            include_git: input.include_git,
         };
         let mut start = self
             .store
             .checkout_execution_start(&request)
             .await
-            .map_err(diagnostic)?;
+            .map_err(|error| match error {
+                StoreError::CheckpointGitNotRequested => {
+                    "agent_checkpoint_git_not_requested".to_owned()
+                }
+                StoreError::CheckpointGitMissing => "agent_checkpoint_git_missing".to_owned(),
+                other => diagnostic(other),
+            })?;
         let manifest = start.manifest().clone();
         let state = self.checkpoint_state()?;
         let history = state.session_history(self.run_owner(), input.session_id.clone());
@@ -412,6 +419,8 @@ impl Owner {
                 let configuration = StoredSessionConfiguration {
                     incognito: false,
                     parent_session_id: None,
+                    home_room: None,
+                    schedule_id: None,
                     backend: Some(input.backend),
                     applied_role: input.applied_role.or(inherited_role),
                     compaction_prompt: None,

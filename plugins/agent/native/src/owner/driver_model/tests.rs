@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::owner::settings_test_support::{Boundary, Script};
 use maka_agent_facts::{
     cells::{CellEvent, CellId, CellOwner},
     configuration::CatalogMutationResult,
@@ -176,7 +177,9 @@ async fn open_host(
                         "create",
                         "send",
                         "work",
-                        "workReadiness"
+                        "workReadiness",
+                        "imports",
+                        "import"
                     ],
                     "recovery": false
                 }
@@ -233,6 +236,13 @@ async fn open_host(
                     composition: None,
                 },
             );
+            // The agent doesn't start with an import root that is missing.
+            let sources = dir.join("sources");
+            let import_roots = if sources.is_dir() {
+                json!([{"label": "Sources", "path": sources.to_string_lossy()}])
+            } else {
+                json!([])
+            };
             let deployment = Uuid::new_v4();
             let source = store
                 .commit_application(
@@ -246,6 +256,7 @@ async fn open_host(
                                 "usePackage": "host",
                                 "configuration": {
                                     "values": {
+                                        "importRoots": import_roots,
                                         "permissions": {
                                             "access": "read_only",
                                             "requestPermissions": false
@@ -331,7 +342,11 @@ async fn mutate(services: &NativeServices, method: &str, payload: Value) -> Valu
     returned_result(&reply).expect("ok result")
 }
 
-async fn query(services: &NativeServices, method: &str, payload: Value) -> Value {
+pub(in crate::owner) async fn query(
+    services: &NativeServices,
+    method: &str,
+    payload: Value,
+) -> Value {
     let req = services
         .request(
             Identity::Remote {
@@ -346,7 +361,11 @@ async fn query(services: &NativeServices, method: &str, payload: Value) -> Value
         .expect("reply")
 }
 
-async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str) {
+pub(in crate::owner) async fn wait_run(
+    services: &NativeServices,
+    session_id: &str,
+    message_id: &str,
+) {
     let target = json!({"kind": "message", "messageId": message_id});
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let run_id = loop {
@@ -391,7 +410,7 @@ async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str)
     }
 }
 
-async fn setup_connection(
+pub(in crate::owner) async fn setup_connection(
     dir: &std::path::Path,
     base_url: &str,
     context_window: u64,
@@ -691,6 +710,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: dummy_ref.clone(),
@@ -724,6 +744,8 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: dummy_ref.clone(),
         source_digest: dummy_ref.digest.clone(),
         effective_source_digest: dummy_ref.digest.clone(),
@@ -862,6 +884,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     store
@@ -1763,6 +1786,16 @@ async fn setup_protocol_connections(
         .expect("create root"),
     );
     let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
+    let ids = register_protocol_connections(&config, base_url, specs).await;
+    config.shutdown().await.unwrap();
+    ids
+}
+
+async fn register_protocol_connections(
+    config: &Arc<ConfigurationStore>,
+    base_url: &str,
+    specs: &[ProtocolConnectionSpec<'_>],
+) -> Vec<String> {
     let mut ids = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         let ProtocolConnectionSpec {
@@ -1870,7 +1903,6 @@ async fn setup_protocol_connections(
         }
         ids.push(connection.connection_id);
     }
-    config.shutdown().await.unwrap();
     ids
 }
 
@@ -2833,6 +2865,898 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .unwrap();
 }
 
+/// Copies a chat of another app into Maka, sends one more message there and returns the
+/// request that the provider gets for it.
+async fn continue_imported_chat(
+    app: &str,
+    rows: &[Value],
+    provider: &str,
+    protocol: &str,
+) -> Value {
+    continue_and_inspect_imported_chat(app, rows, provider, protocol)
+        .await
+        .0
+}
+
+/// Also returns what the request inspector shows for the same request, after its prompt is gone.
+async fn continue_and_inspect_imported_chat(
+    app: &str,
+    rows: &[Value],
+    provider: &str,
+    protocol: &str,
+) -> (Value, Vec<Value>) {
+    let (root, file, chat_id) = match app {
+        "codex" => (
+            ".codex",
+            "sessions/rollout-chat.jsonl",
+            &rows[0]["payload"]["id"],
+        ),
+        "deepseek_harness" => (
+            ".deepseek",
+            "sessions/project/chat/session.jsonl",
+            &rows[0]["id"],
+        ),
+        _ => (".claude", "projects/demo/chat.jsonl", &rows[0]["sessionId"]),
+    };
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let requests = sent.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            requests.lock().unwrap().push(req.raw_body.clone());
+            TurnPlan::text("fine")
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    let source = dir.path().join("sources").join(root);
+    std::fs::create_dir_all(&ws_path).unwrap();
+    std::fs::create_dir_all(source.join(file).parent().unwrap()).unwrap();
+    let chat: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(source.join(file), chat).unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "imported",
+            provider,
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({"contextWindow": 128_000, "codeMode": false, "apiProtocol": protocol}),
+            )],
+        }],
+    )
+    .await;
+
+    let (opened, _) = open_host(dir.path(), &ws_path, None).await;
+    let saved = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "save_source",
+            "revision": 0,
+            "id": null,
+            "name": app,
+            "location": {"kind": app, "path": source.to_string_lossy()}
+        }),
+    )
+    .await;
+    let preview = query(
+        &opened.services,
+        "imports",
+        json!({
+            "kind": "preview",
+            "source": {"id": saved["sources"][0]["id"], "revision": saved["revision"]},
+            "entry": {"sessionId": chat_id, "path": file},
+            "digest": null,
+            "after": 0
+        }),
+    )
+    .await;
+    assert_eq!(preview["kind"], "preview", "{preview}");
+    let copied = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "copy",
+            "selection": preview["preview"]["selection"],
+            "path": ws_path.to_string_lossy(),
+            "title": "Imported"
+        }),
+    )
+    .await;
+    let session_id = copied["session"]["id"].as_str().unwrap();
+    let mut run = None;
+    for text in ["Go on", "Thanks"] {
+        let message = mutate(
+            &opened.services,
+            "send",
+            json!({
+                "sessionId": session_id,
+                "message": text,
+                "backend": {
+                    "kind": "model",
+                    "connectionId": conn_ids[0],
+                    "modelId": "fixture-default"
+                }
+            }),
+        )
+        .await;
+        wait_run(
+            &opened.services,
+            session_id,
+            message["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let page = query(
+            &opened.services,
+            "history",
+            json!({"sessionId": session_id, "position": {"kind": "tail"}}),
+        )
+        .await;
+        let position = page["chunks"].as_array().unwrap().last().unwrap()["position"].clone();
+        run.get_or_insert((position, Value::Null)).1 = page["through"].clone();
+    }
+    // The prompt of the first run is deleted with the end of the second one.
+    let (position, through) = run.unwrap();
+    let mut input = json!({"sessionId": session_id, "through": through, "position": position});
+    let requests = query(&opened.services, "historyRequests", input.clone()).await;
+    input["attemptId"] = requests["requests"][0]["attemptId"].clone();
+    input["section"] = json!("messages");
+    let mut inspected = Vec::new();
+    loop {
+        let page = query(&opened.services, "historyRequestContext", input.clone()).await;
+        assert_eq!(page["fidelity"], "reconstructed", "{page}");
+        inspected.extend(page["messages"].as_array().unwrap().iter().cloned());
+        let Some(next) = page.get("nextCursor").filter(|next| !next.is_null()) else {
+            break;
+        };
+        input["cursor"] = next.clone();
+    }
+    close_opened_host(opened).await;
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    (sent.into_iter().next().expect("a request"), inspected)
+}
+
+#[tokio::test]
+async fn imported_claude_thinking_is_sent_without_its_signature() {
+    let mut parent = Value::Null;
+    let chat: Vec<Value> = [
+        ("user", json!({"type": "text", "text": "Plan the cache"})),
+        (
+            "assistant",
+            json!({"type": "thinking", "thinking": "I should ask.", "signature": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}}),
+        ),
+        (
+            "assistant",
+            json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {"type": "advisor_result", "text": "Measure first."}
+            }),
+        ),
+        (
+            "assistant",
+            json!({"type": "redacted_thinking", "data": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "text", "text": "I will measure first."}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (role, block))| {
+        let id = format!("row-{index}");
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:00:{index:02}.000Z"),
+            "message": {"id": id, "role": role, "content": [block]},
+        });
+        parent = json!(id);
+        row
+    })
+    .collect();
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    let blocks: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocks[..4], ["text", "tool_use", "tool_result", "text"]);
+    assert!(!blocks.iter().any(|kind| kind.contains("thinking")));
+    assert!(!body.to_string().contains("SIGNED"));
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await
+    .to_string();
+    assert!(body.contains("I should ask.") && !body.contains("SIGNED"));
+}
+
+#[tokio::test]
+async fn imported_media_continues_with_file_references_and_keeps_opaque_blocks_off_wire() {
+    let item = |payload: Value| json!({"type":"response_item","payload":payload});
+    let request = continue_imported_chat(
+        "codex",
+        &[
+            json!({"type":"session_meta","payload":{"id":"chat","cwd":"/work"}}),
+            item(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Read it"}]})),
+            item(json!({"type":"function_call","call_id":"read","name":"read_file","arguments":"{}"})),
+            item(json!({"type":"function_call_output","call_id":"read","output":[
+                {"type":"input_text","text":"file result"},
+                {"type":"encrypted_content","encrypted_content":"opaque-evidence"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YWFh".repeat(16384)}}
+            ]})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let output = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "read")
+        .unwrap()["output"]
+        .to_string();
+    assert!(
+        output.contains("file result") && output.contains("maka://runtime/attachments/"),
+        "{output}"
+    );
+    assert!(!output.contains("opaque-evidence") && !output.contains("YWFhYWFh"));
+}
+
+#[tokio::test]
+async fn imported_custom_calls_are_sent_as_custom_calls() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_imported_chat(
+        "codex",
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "What does the file say?"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "list",
+                "name": "exec",
+                "input": "ls"
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "list", "output": "a.txt"})),
+            item(json!({
+                "type": "function_call",
+                "call_id": "read",
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.txt\"}"
+            })),
+            item(json!({"type": "function_call_output", "call_id": "read", "output": "hello"})),
+            // One result further down and one that the chat doesn't have.
+            item(json!({"type": "custom_tool_call", "call_id": "late", "name": "exec", "input": "pwd"})),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Faster please"}]
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "late", "output": "/work"})),
+            item(json!({"type": "custom_tool_call", "call_id": "lost", "name": "exec", "input": "id"})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let calls: Vec<Value> = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("call_id").is_some())
+        .map(|item| {
+            json!([
+                item["type"],
+                item["call_id"],
+                item["input"],
+                item["arguments"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        json!(calls),
+        json!([
+            ["custom_tool_call", "list", "ls", null],
+            ["custom_tool_call_output", "list", null, null],
+            ["function_call", "read", null, "{\"path\":\"a.txt\"}"],
+            ["function_call_output", "read", null, null],
+            ["custom_tool_call", "late", "pwd", null],
+            ["custom_tool_call_output", "late", null, null],
+            ["custom_tool_call", "lost", "id", null],
+            ["custom_tool_call_output", "lost", null, null],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_imported_chat(
+        "codex",
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Run async exec"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "exec_1",
+                "name": "exec",
+                "input": "await Promise.all([a(), b()])"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "call_id": "exec_1",
+                "output": "{\"status\":\"running\",\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call",
+                "call_id": "wait_1",
+                "name": "wait",
+                "arguments": "{\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call_output",
+                "call_id": "wait_1",
+                "output": "waiting"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_2",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10001,\"exit\":0,\"out\":\"\"}"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_3",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
+            })),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let input = request["input"].as_array().unwrap();
+    let call_items: Vec<Value> = input
+        .iter()
+        .filter(|entry| entry.get("call_id").is_some())
+        .map(|entry| json!([entry["type"], entry["call_id"]]))
+        .collect();
+    assert_eq!(
+        json!(call_items),
+        json!([
+            ["custom_tool_call", "exec_1"],
+            ["custom_tool_call_output", "exec_1"],
+            ["function_call", "wait_1"],
+            ["function_call_output", "wait_1"],
+        ])
+    );
+    let wait_output_pos = input
+        .iter()
+        .position(|entry| entry["type"] == "function_call_output" && entry["call_id"] == "wait_1")
+        .expect("wait_1 output must be present");
+    let trailing_user_texts: Vec<&str> = input[wait_output_pos + 1..]
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10001,\"exit\":0,\"out\":\"\"}"),
+        "expected first follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10002,\"exit\":0,\"out\":\"done\"}"),
+        "expected second follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+}
+
+async fn stalled_model(first: TurnPlan, baka: bool) -> (Boundary, Arc<Script>) {
+    use crate::owner::settings_test_support::{MODEL, mock_ai, reply};
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), move |_, _, n| {
+        std::future::ready(if n == 0 {
+            Some(first.clone().push(maka_mock_ai::TurnEvent::Stall))
+        } else {
+            reply("continued after restart")
+        })
+    })
+    .await;
+    let url = mock.base_url();
+    let mut fx = Boundary::open(mock, baka).await;
+    let (provider, protocol) = if baka {
+        ("openai-responses-compatible", "openai-responses")
+    } else {
+        ("anthropic-compatible", "anthropic-messages")
+    };
+    fx.connection_id = register_protocol_connections(
+        &fx.config,
+        &url,
+        &[ProtocolConnectionSpec {
+            slug: "interrupted",
+            provider,
+            default_model: MODEL,
+            models: vec![(
+                MODEL,
+                json!({"contextWindow":128000, "codeMode":false, "apiProtocol":protocol}),
+            )],
+        }],
+    )
+    .await
+    .remove(0);
+    (fx, script)
+}
+
+enum AfterInterruption {
+    Replay,
+    Blocked,
+    Stopped,
+}
+
+#[tokio::test]
+async fn shutdown_after_empty_thinking_replays_the_frozen_request() {
+    check_interrupted_block(
+        json!({"type":"thinking","thinking":""}),
+        AfterInterruption::Replay,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stop_after_empty_thinking_does_not_replay() {
+    check_interrupted_block(
+        json!({"type":"thinking","thinking":""}),
+        AfterInterruption::Stopped,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn shutdown_after_partial_output_blocks_replay() {
+    for block in [
+        json!({"type":"text","text":"x"}),
+        json!({"type":"redacted_thinking","data":"opaque"}),
+        json!({"type":"tool_use","id":"call","name":"Read","input":{}}),
+    ] {
+        check_interrupted_block(block, AfterInterruption::Blocked).await;
+    }
+}
+
+async fn check_interrupted_block(block: Value, expected: AfterInterruption) {
+    use maka_agent_facts::model::assembly::PreviewPart;
+    let first = TurnPlan::new()
+        .push_stream_start()
+        .push(maka_mock_ai::TurnEvent::RawJson {
+            value: json!({"type":"content_block_start","index":0,"content_block":block}),
+        });
+    let (mut fx, script) = stalled_model(first, false).await;
+    let session = fx
+        .create_session_with_tools("Interrupted stream", &[])
+        .await;
+    let sent = fx.send(&session, json!("continue this")).await;
+    let (run, attempt) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(reader) = fx.owner.preview_reader(&session).await
+                && let Some(cut) = reader.borrow().as_ref()
+                && let Some(part) = cut.parts.first()
+                && (block["type"] != "text"
+                    || matches!(part, PreviewPart::Text {text, ..} if text.len_bytes() == 1))
+            {
+                return (cut.binding.execution.run_id, cut.binding.attempt_id);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("open model part");
+    if matches!(expected, AfterInterruption::Stopped) {
+        fx.mutate("stop", json!({"sessionId":session,"runId":run}))
+            .await;
+    }
+    let view = fx
+        .reactivate_external_with_seed(None, async |state, _, _| {
+            state.find_run(run).await.unwrap().unwrap()
+        })
+        .await;
+    let original = &view.attempts[&attempt];
+    assert_eq!(original.observed, 0);
+    match expected {
+        AfterInterruption::Replay => {
+            assert!(original.private_partial.is_some());
+            assert_eq!(
+                original.recovery,
+                Some(AttemptRecovery::FrozenRetrySafe { not_before: None })
+            );
+            tokio::time::timeout(Duration::from_secs(30), fx.wait_done(&session, &sent))
+                .await
+                .unwrap();
+            let completed = fx.owner.durable.find_run(run).await.unwrap().unwrap();
+            assert_eq!(completed.attempts.len(), 2);
+            assert!(completed.attempts.values().all(|a| a.step == original.step));
+            assert_eq!(script.calls.load(Ordering::SeqCst), 2);
+        }
+        AfterInterruption::Stopped => {
+            assert!(view.stopped);
+            assert_eq!(original.recovery, None);
+        }
+        AfterInterruption::Blocked => assert!(
+            matches!(original.recovery, Some(AttemptRecovery::Blocked { .. })),
+            "{block}: {original:?}"
+        ),
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn finish_turn_cancels_the_stream_without_retry() {
+    let first = TurnPlan::new()
+        .push_tool_call("call", "sleep", json!({}))
+        .push_reasoning("");
+    let (fx, script) = stalled_model(first, true).await;
+    let opened = fx
+        .mutate(
+            "openBaka",
+            json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+        )
+        .await;
+    let session = opened["sessionId"].as_str().unwrap();
+    let sent = fx
+        .send(session, json!({"message":"done", "backend":fx.backend()}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), fx.wait_done(session, &sent))
+        .await
+        .unwrap();
+    let run = fx
+        .owner
+        .durable
+        .latest_run(session.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let view = fx.owner.durable.find_run(run).await.unwrap().unwrap();
+    assert!(view.finish_requested());
+    assert_eq!(script.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(view.attempts.len(), 1);
+    let attempt = view.attempts.values().next().unwrap();
+    assert!(attempt.private_partial.is_some());
+    assert_eq!(attempt.recovery, None);
+    fx.shutdown().await;
+}
+
+/// The order of text, calls and results in a request.
+fn request_shapes(body: &Value) -> Vec<String> {
+    let mut shapes: Vec<String> = Vec::new();
+    let tool = |id: &Value, content: &Value| {
+        // Chat Completions gets the parts of a result as one string.
+        let parts = content
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok());
+        let parts: &Value = parts.as_ref().unwrap_or(content);
+        let output = match parts[0]["text"].as_str() {
+            Some(text) => text,
+            None if content.to_string().contains("has no result for this call") => "unrecorded",
+            None => panic!("unexpected result: {content}"),
+        };
+        format!("tool {} {output}", id.as_str().unwrap())
+    };
+    for message in body["messages"].as_array().unwrap() {
+        let role = message["role"].as_str().unwrap();
+        if role == "system" {
+            continue;
+        }
+        let content = &message["content"];
+        if role == "tool" {
+            shapes.push(tool(&message["tool_call_id"], content));
+            continue;
+        }
+        let mut shape = vec![role];
+        if content.as_str().is_some_and(|text| !text.is_empty()) {
+            shape.push("text");
+        }
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str().unwrap() {
+                "tool_result" => shapes.push(tool(&block["tool_use_id"], &block["content"])),
+                "tool_use" => shape.push(block["id"].as_str().unwrap()),
+                kind if shape.last() != Some(&kind) => shape.push(kind),
+                _ => {}
+            }
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            shape.push(call["id"].as_str().unwrap());
+        }
+        if shape.len() > 1 {
+            shapes.push(shape.join(" "));
+        }
+    }
+    // A provider can get two messages of the user as one.
+    shapes.dedup_by(|next, last| next == last && next == "user text");
+    shapes
+}
+
+/// The same for the messages that the request inspector shows.
+fn inspected_shapes(messages: &[Value]) -> Vec<String> {
+    let mut shapes: Vec<String> = Vec::new();
+    for message in messages {
+        let role = message["role"].as_str().unwrap();
+        if role == "system" {
+            continue;
+        }
+        let mut shape = vec![role];
+        for part in message["parts"].as_array().unwrap() {
+            match part["kind"].as_str().unwrap() {
+                "tool_call" => shape.push(part["toolCallId"].as_str().unwrap()),
+                "tool_result" => {
+                    let text = part["parts"][0]["text"].as_str().unwrap();
+                    let output = match text.contains("has no result for this call") {
+                        true => "unrecorded",
+                        false => text,
+                    };
+                    shape.extend([part["toolCallId"].as_str().unwrap(), output]);
+                }
+                kind if shape.last() != Some(&kind) => shape.push(kind),
+                _ => {}
+            }
+        }
+        shapes.push(shape.join(" "));
+    }
+    shapes.dedup_by(|next, last| next == last && next == "user text");
+    shapes
+}
+
+fn claude_chat(rows: Vec<(&str, Value)>) -> Vec<Value> {
+    let mut parent = Value::Null;
+    let mut chat = Vec::new();
+    for (index, (role, block)) in rows.into_iter().enumerate() {
+        let id = format!("row-{index}");
+        let content = if block.is_array() {
+            block
+        } else {
+            json!([block])
+        };
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:{:02}:{:02}.000Z", index / 60, index % 60),
+            "message": {"id": id, "role": role, "content": content},
+        });
+        parent = json!(id);
+        chat.push(row);
+    }
+    chat
+}
+
+#[tokio::test]
+async fn imported_calls_are_followed_by_their_results() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": id}});
+    let result =
+        |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": text});
+    let mut rows = vec![
+        ("user", text("Read three files")),
+        ("assistant", call("one")),
+        ("assistant", call("two")),
+        ("user", result("one", "first")),
+        ("assistant", call("three")),
+        ("user", result("two", "second")),
+        ("user", text("Faster please")),
+        ("user", result("three", "third")),
+        // Some providers start their ids again in every answer.
+        ("assistant", call("one")),
+        ("user", text("Take your time")),
+    ];
+    let mut expected = vec![
+        "user text",
+        "assistant one two",
+        "tool one first",
+        "tool two second",
+        "assistant three",
+        "tool three third",
+        "user text",
+        "assistant one",
+        "tool one fourth",
+        "user text",
+    ];
+    // More messages than one page of the chat has.
+    for _ in 0..40 {
+        rows.extend([("assistant", text("Still at it")), ("user", text("Fine"))]);
+        expected.extend(["assistant text", "user text"]);
+    }
+    rows.extend([
+        ("user", result("one", "fourth")),
+        // Text after a call is the next answer.
+        ("assistant", call("late")),
+        ("assistant", text("Something else")),
+        ("user", result("late", "fifth")),
+        ("user", text("And now")),
+        // Parallel calls after a call that got its result as usual, in two messages and in one.
+        ("assistant", call("four")),
+        ("user", result("four", "sixth")),
+        ("assistant", call("five")),
+        ("assistant", call("six")),
+        ("user", result("five", "seventh")),
+        ("user", result("six", "eighth")),
+        ("assistant", json!([call("seven"), call("eight")])),
+        ("user", result("seven", "ninth")),
+        ("user", result("eight", "tenth")),
+        ("assistant", call("one")),
+    ]);
+    expected.extend([
+        "assistant late",
+        "tool late fifth",
+        "assistant text",
+        "user text",
+        "assistant four",
+        "tool four sixth",
+        "assistant five six",
+        "tool five seventh",
+        "tool six eighth",
+        "assistant seven eight",
+        "tool seven ninth",
+        "tool eight tenth",
+        "assistant one",
+        "tool one unrecorded",
+        "user text",
+    ]);
+    let chat = claude_chat(rows);
+
+    for (provider, protocol) in [
+        ("anthropic-compatible", "anthropic-messages"),
+        ("openai-compatible", "openai-chat-completions"),
+    ] {
+        let (body, inspected) =
+            continue_and_inspect_imported_chat("claude_code", &chat, provider, protocol).await;
+        assert_eq!(request_shapes(&body), expected, "{protocol}");
+        assert_eq!(inspected_shapes(&inspected), expected, "{protocol}");
+    }
+}
+
+#[tokio::test]
+async fn imported_calls_that_the_provider_ran_have_results_in_chat_completions() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| {
+        json!({
+            "type": "tool_use", "id": id, "name": "web_search", "input": {"query": id},
+            "provider_executed": true
+        })
+    };
+    let chat = claude_chat(vec![
+        ("user", text("Search twice")),
+        ("assistant", call("one")),
+        (
+            "user",
+            json!({"type": "tool_result", "tool_use_id": "one", "content": "first"}),
+        ),
+        ("assistant", call("two")),
+        ("user", text("That is enough")),
+    ]);
+
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await;
+    let expected = [
+        "user text",
+        "assistant one",
+        "tool one first",
+        "assistant two",
+        "tool two unrecorded",
+        "user text",
+    ];
+    assert_eq!(request_shapes(&body), expected);
+    assert_eq!(inspected_shapes(&inspected), expected);
+
+    // Anthropic doesn't take an ordinary result for a call that it ran itself.
+    let (body, inspected) = continue_and_inspect_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    for shapes in [request_shapes(&body), inspected_shapes(&inspected)] {
+        assert!(
+            shapes.iter().all(|shape| !shape.starts_with("tool")),
+            "{shapes:?}"
+        );
+    }
+    assert!(body["messages"].to_string().contains("first"), "{body}");
+}
+
+#[tokio::test]
+async fn imported_results_without_an_open_call_are_context() {
+    let call = |id: &str| {
+        json!({"type": "assistant/message", "data": {"message": {"content": [
+            {"type": "tool-call", "id": id, "name": "Read", "arguments": "{}"}
+        ]}}})
+    };
+    let result = |id: &str, text: &str| {
+        json!({"type": "tool/result", "data": {"message": {
+            "toolCallId": id, "content": [{"type": "text", "text": text}], "isError": false
+        }}})
+    };
+    let user = |text: &str| {
+        json!({"type": "user/message", "data": {
+            "id": text, "source": {"kind": "user"}, "content": [{"type": "text", "text": text}]
+        }})
+    };
+    // The user stops the first call, and its result still arrives later.
+    let chat = [
+        json!({"type": "session", "id": "chat", "version": 0, "delegationDepth": 0, "cwd": "/work"}),
+        user("Read the file"),
+        call("slow"),
+        user("Stop, read the other one"),
+        call("fast"),
+        result("slow", "late text"),
+        result("fast", "text"),
+    ];
+    for (provider, protocol) in [
+        ("anthropic-compatible", "anthropic-messages"),
+        ("openai-compatible", "openai-chat-completions"),
+    ] {
+        let (body, inspected) =
+            continue_and_inspect_imported_chat("deepseek_harness", &chat, provider, protocol).await;
+        let shapes = request_shapes(&body);
+        assert_eq!(inspected_shapes(&inspected), shapes, "{protocol}");
+        let mut open: Option<&str> = None;
+        for shape in &shapes {
+            let words: Vec<&str> = shape.split(' ').collect();
+            match words[0] {
+                "assistant" => open = Some(words[1]),
+                "tool" => assert_eq!(open.take(), Some(words[1]), "{protocol}: {shapes:?}"),
+                _ => assert_eq!(open, None, "{protocol}: {shapes:?}"),
+            }
+        }
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| shape.starts_with("tool"))
+                .count(),
+            2
+        );
+        assert!(body["messages"].to_string().contains("late text"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     let turns = Arc::new(AtomicUsize::new(0));
@@ -2981,24 +3905,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
     };
 
-    // Turn 1: seed StepPromptPrefix BEFORE appending ephemeral open-choices and effort directive.
     let mut b1 = preparation::PromptBuilder::new(io.clone(), resources.clone(), &cancel)
         .await
         .unwrap();
     b1.append(maka_model::prompt::Message::user("quick ping"))
         .await
         .unwrap();
+    b1.append(maka_model::prompt::Message::user(
+        "<open_choices>\n[{}]\n</open_choices>",
+    ))
+    .await
+    .unwrap();
     let prefix_state = b1
         .snapshot_prefix()
         .await
         .unwrap()
         .expect("prompt prefix snapshot");
 
-    b1.append(maka_model::prompt::Message::user(
-        "[Open user action cards]\n- id=D1",
-    ))
-    .await
-    .unwrap();
     let low_directive = maka_model::reasoning::ephemeral_effort_directive(
         &provider.kind,
         &options,
@@ -3017,14 +3940,14 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
     .unwrap();
     let snap1 = snap1.expect("shared snapshot");
     let wire1 = snap1
-        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 2, &cancel)
+        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 1, &cancel)
         .await
         .unwrap()
         .expect("turn 1 reusable wire");
     assert_eq!(
         wire1.messages(),
-        2,
-        "only system + canonical user message belong in reusable wire prefix"
+        3,
+        "system, original user input and durable choice cards belong in the wire prefix"
     );
     let frozen1 = FrozenWire::capture(&p1.model()).expect("capture turn 1 FrozenWire");
     frozen1
@@ -3091,8 +4014,8 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         .await
         .unwrap()
         .expect("turn 2 reusable wire");
-    assert_eq!(wire2.reused_messages(), 2);
-    assert_eq!(wire2.messages(), 4);
+    assert_eq!(wire2.reused_messages(), 3);
+    assert_eq!(wire2.messages(), 5);
     let frozen2 = FrozenWire::capture(&p2.model()).expect("capture turn 2 FrozenWire");
     frozen2
         .validate(&p2.model())
@@ -3120,16 +4043,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
             items.push(serde_json::from_slice(&buf).expect("valid Responses wire item"));
         }
     }
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 6);
+    assert!(items[2].to_string().contains("<open_choices>"));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.to_string().contains("<open_choices>"))
+            .count(),
+        1
+    );
     assert!(
-        !items[..4].iter().any(|item| {
+        !items[..5].iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("configuration_update")
-                || item.to_string().contains("[Open user action cards]")
         }),
-        "turn 1 ephemeral tail must not leak into turn 2 prefix: {items:?}"
+        "turn 1 effort must not leak into turn 2 prefix: {items:?}"
     );
     assert_eq!(
-        items[4],
+        items[5],
         json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
     );
 

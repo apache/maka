@@ -25,7 +25,7 @@ import type {
   MessageOrigin,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.ts';
 import type { TextViewDocument, TextViewInline } from 'nsh/base';
-import { botChatHidesRow } from './botTranscriptCore.ts';
+import { bakaChatHidesRow } from './bakaTranscriptCore.ts';
 import { visitDocumentLinks } from './documentLinks.ts';
 import { compareHistoryOrder, historyRowKey, messageBytes } from './history.ts';
 
@@ -45,12 +45,12 @@ export type SessionAssetAnchor = {
   messageId?: string;
   through?: number;
   turnId?: string;
-  sourceKind: 'row' | 'bot';
+  sourceKind: 'row' | 'baka';
   at: number;
   order: number;
   historyOrder?: HistoryOrder;
-  botSequence?: number;
-  botIndex?: number;
+  bakaSequence?: number;
+  bakaIndex?: number;
 };
 
 export type SessionAssetHistoryAttachment = {
@@ -458,6 +458,16 @@ function describeTarget(
   };
 }
 
+const EMPTY_DOCUMENT_TARGETS: readonly DocumentTarget[] = Object.freeze([]);
+const MARKDOWN_TARGET_HINT_RE = /\][(:]|https?:\/\/|www\.|<(?:[a-z][a-z0-9+.-]*:|a\s|img\s)/i;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT = 512;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_CHARS = 512 * 1024;
+const DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_ENTRY_CHARS = 64 * 1024;
+
+export function mayContainMarkdownTarget(text: string): boolean {
+  return text.length > 0 && MARKDOWN_TARGET_HINT_RE.test(text);
+}
+
 export function documentTargets(document: TextViewDocument): DocumentTarget[] {
   const targets: DocumentTarget[] = [];
   visitDocumentLinks(document, (node) => {
@@ -466,6 +476,54 @@ export function documentTargets(document: TextViewDocument): DocumentTarget[] {
     else targets.push(describeTarget(node.src, node.alt ?? '', node.title, true));
   });
   return targets;
+}
+
+export function createDocumentTargetsCache(
+  options:
+    | number
+    | {
+        maxEntries?: number;
+        maxChars?: number;
+        maxEntryChars?: number;
+      } = DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT,
+) {
+  const resolved = typeof options === 'number' ? { maxEntries: options } : options;
+  const limit = Math.max(1, resolved.maxEntries ?? DEFAULT_DOCUMENT_TARGETS_CACHE_LIMIT);
+  const maxChars = Math.max(1, resolved.maxChars ?? DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_CHARS);
+  const maxEntryChars = Math.max(
+    1,
+    Math.min(maxChars, resolved.maxEntryChars ?? DEFAULT_DOCUMENT_TARGETS_CACHE_MAX_ENTRY_CHARS),
+  );
+  const cache = new Map<string, readonly DocumentTarget[]>();
+  let totalChars = 0;
+  return {
+    get(text: string, parse: (source: string) => TextViewDocument): readonly DocumentTarget[] {
+      if (!mayContainMarkdownTarget(text)) return EMPTY_DOCUMENT_TARGETS;
+      if (text.length > maxEntryChars) {
+        return documentTargets(parse(text));
+      }
+      const hit = cache.get(text);
+      if (hit !== undefined) {
+        cache.delete(text);
+        cache.set(text, hit);
+        return hit;
+      }
+      const parsed = documentTargets(parse(text));
+      while (cache.size >= limit || (cache.size > 0 && totalChars + text.length > maxChars)) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+        totalChars -= oldest.length;
+      }
+      cache.set(text, parsed);
+      totalChars += text.length;
+      return parsed;
+    },
+    clear() {
+      cache.clear();
+      totalChars = 0;
+    },
+  };
 }
 
 export function normalizeAssetTarget(
@@ -611,11 +669,11 @@ export function isScanEligibleHistoryRow(
     sourceCitation?: boolean;
     origin?: MessageOrigin | null;
   },
-  options: { botChat: boolean },
+  options: { bakaChat: boolean },
 ): boolean {
   if ((row.role !== 'user' && row.role !== 'assistant') || row.field !== 'body') return false;
   if (row.tool != null || row.work != null || row.sourceCitation === true) return false;
-  if (options.botChat) return !botChatHidesRow(row);
+  if (options.bakaChat) return !bakaChatHidesRow(row);
   if (row.role === 'user') {
     return row.origin == null || row.origin.kind === 'session';
   }
@@ -792,7 +850,7 @@ export function workerReportSenderSession(
   if (
     origin.kind === 'session_completion' ||
     origin.kind === 'discovery_report' ||
-    origin.kind === 'bot_worker'
+    origin.kind === 'baka_worker'
   ) {
     return origin.sessionId;
   }
@@ -861,7 +919,7 @@ export function extractFoldedWorkerReportSummaries(row: {
     summaries.push({
       key: `${row.key}/reported/${senderSessionId}`,
       senderSessionId,
-      originKind: 'bot_worker',
+      originKind: 'baka_worker',
       metadataThrough: row.metadataThrough ?? -1,
       attachmentCount: ids.size,
       textLength: 0,
@@ -957,7 +1015,7 @@ export function buildTurnWindowBounds(
   return { length: orderedTurns.length, firstDefinedIdx, lastDefinedIdx, turns };
 }
 
-export function isBotTurnReportsReady(options: {
+export function isBakaTurnReportsReady(options: {
   turn: string;
   olderScanComplete: boolean;
   windowBefore: unknown | null | undefined;
@@ -985,16 +1043,16 @@ export function isBotTurnReportsReady(options: {
   );
 }
 
-export type BotTurnFallbackPosition = {
+export type BakaTurnFallbackPosition = {
   position: HistoryRowAddress;
   through: number;
   field: 'body' | 'thinking';
 };
 
-export function preferBotTurnFallback(
-  current: BotTurnFallbackPosition | undefined,
-  candidate: BotTurnFallbackPosition,
-): BotTurnFallbackPosition {
+export function preferBakaTurnFallback(
+  current: BakaTurnFallbackPosition | undefined,
+  candidate: BakaTurnFallbackPosition,
+): BakaTurnFallbackPosition {
   if (!current) return candidate;
   if (current.field !== candidate.field) {
     return candidate.field === 'body' ? candidate : current;
@@ -1002,19 +1060,19 @@ export function preferBotTurnFallback(
   return candidate.through > current.through ? candidate : current;
 }
 
-export type BotTurnJumpResolution =
+export type BakaTurnJumpResolution =
   | { kind: 'loaded'; entryKey: string }
   | { kind: 'landmark'; turnId: string; entryKey: string }
-  | { kind: 'fallback'; turnId: string; entryKey: string; fallback: BotTurnFallbackPosition }
+  | { kind: 'fallback'; turnId: string; entryKey: string; fallback: BakaTurnFallbackPosition }
   | { kind: 'unavailable' };
 
-export function resolveBotTurnJumpTarget(options: {
+export function resolveBakaTurnJumpTarget(options: {
   anchor: SessionAssetAnchor;
   loadedEntryKeys: readonly string[];
   hasLandmark: boolean;
-  turnFallback?: BotTurnFallbackPosition;
+  turnFallback?: BakaTurnFallbackPosition;
   defaultThrough: number;
-}): BotTurnJumpResolution {
+}): BakaTurnJumpResolution {
   if (options.loadedEntryKeys.includes(options.anchor.entryKey)) {
     return { kind: 'loaded', entryKey: options.anchor.entryKey };
   }
@@ -1023,7 +1081,7 @@ export function resolveBotTurnJumpTarget(options: {
   if (options.hasLandmark) {
     return { kind: 'landmark', turnId, entryKey: options.anchor.entryKey };
   }
-  const anchorFallback: BotTurnFallbackPosition | undefined = options.anchor.position
+  const anchorFallback: BakaTurnFallbackPosition | undefined = options.anchor.position
     ? {
         position: options.anchor.position,
         through: options.anchor.through ?? options.defaultThrough,
@@ -1032,7 +1090,7 @@ export function resolveBotTurnJumpTarget(options: {
     : undefined;
   const fallback =
     anchorFallback && options.turnFallback
-      ? preferBotTurnFallback(anchorFallback, options.turnFallback)
+      ? preferBakaTurnFallback(anchorFallback, options.turnFallback)
       : (anchorFallback ?? options.turnFallback);
   if (fallback) {
     return { kind: 'fallback', turnId, entryKey: options.anchor.entryKey, fallback };
@@ -1186,17 +1244,17 @@ export function compareAnchors(a: SessionAssetAnchor, b: SessionAssetAnchor): nu
     const ordered = compareHistoryOrder(a.historyOrder, b.historyOrder);
     if (ordered !== 0) return ordered;
   }
-  const aHasBotSeq = a.botSequence !== undefined ? 1 : 0;
-  const bHasBotSeq = b.botSequence !== undefined ? 1 : 0;
-  if (aHasBotSeq !== bHasBotSeq) return aHasBotSeq - bHasBotSeq;
-  if (a.botSequence !== undefined && b.botSequence !== undefined) {
-    if (a.botSequence !== b.botSequence) return a.botSequence - b.botSequence;
+  const aHasBakaSeq = a.bakaSequence !== undefined ? 1 : 0;
+  const bHasBakaSeq = b.bakaSequence !== undefined ? 1 : 0;
+  if (aHasBakaSeq !== bHasBakaSeq) return aHasBakaSeq - bHasBakaSeq;
+  if (a.bakaSequence !== undefined && b.bakaSequence !== undefined) {
+    if (a.bakaSequence !== b.bakaSequence) return a.bakaSequence - b.bakaSequence;
   }
-  const aHasBotIdx = a.botIndex !== undefined ? 1 : 0;
-  const bHasBotIdx = b.botIndex !== undefined ? 1 : 0;
-  if (aHasBotIdx !== bHasBotIdx) return aHasBotIdx - bHasBotIdx;
-  if (a.botIndex !== undefined && b.botIndex !== undefined) {
-    if (a.botIndex !== b.botIndex) return a.botIndex - b.botIndex;
+  const aHasBakaIdx = a.bakaIndex !== undefined ? 1 : 0;
+  const bHasBakaIdx = b.bakaIndex !== undefined ? 1 : 0;
+  if (aHasBakaIdx !== bHasBakaIdx) return aHasBakaIdx - bHasBakaIdx;
+  if (a.bakaIndex !== undefined && b.bakaIndex !== undefined) {
+    if (a.bakaIndex !== b.bakaIndex) return a.bakaIndex - b.bakaIndex;
   }
   const entryCmp = compareStrings(a.entryKey, b.entryKey);
   if (entryCmp !== 0) return entryCmp;
@@ -1329,8 +1387,8 @@ function sameAnchor(a: SessionAssetAnchor, b: SessionAssetAnchor): boolean {
     a.at !== b.at ||
     a.order !== b.order ||
     a.positionField !== b.positionField ||
-    a.botSequence !== b.botSequence ||
-    a.botIndex !== b.botIndex
+    a.bakaSequence !== b.bakaSequence ||
+    a.bakaIndex !== b.bakaIndex
   ) {
     return false;
   }

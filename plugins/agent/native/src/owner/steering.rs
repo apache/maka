@@ -23,7 +23,140 @@ use crate::executor::ActiveDelivery;
 use maka_agent_facts::durable::{BackendSpec, UnixMillis};
 use maka_agent_state::{Head, fold::RunView, queue as durable_queue};
 
+pub(super) struct SteeringDelivery {
+    update: durable_queue::PreparedEnqueue,
+    delivered: super::baka::WorkWrite,
+}
+
+impl durable_queue::SteeringUpdate for SteeringDelivery {
+    fn apply(
+        &self,
+        db: &rusqlite::Connection,
+    ) -> Result<maka_event_log::writeback::Notification, maka_event_log::StoreError> {
+        use maka_event_log::writeback::Statement;
+        let queued = self.update.execute(db)?;
+        if !queued.changed {
+            return Ok(queued.notification);
+        }
+        Ok(queued
+            .notification
+            .combine(self.delivered.execute(db)?.notification))
+    }
+}
+
+pub(super) async fn steering_content(
+    queue: &durable_queue::QueueStore,
+    request: &durable_queue::PreparedRequest,
+    reference: &maka_agent_facts::durable::ContentRef,
+    delivery: Option<&SteeringDelivery>,
+) -> Result<Vec<u8>, maka_event_log::StoreError> {
+    if let Some(blob) = delivery.and_then(|d| {
+        d.update
+            .contents
+            .iter()
+            .find(|b| b.reference() == reference)
+    }) {
+        return Ok(blob.memory_bytes().expect("new steering input").to_vec());
+    }
+    queue
+        .content(
+            request.spec.session_id.clone(),
+            request.id.clone(),
+            reference.clone(),
+        )
+        .await
+}
+
 impl Owner {
+    pub(super) async fn prepare_steering_delivery(
+        &self,
+        session: &str,
+        pending: &mut durable_queue::Queue,
+    ) -> Result<Option<Arc<SteeringDelivery>>, String> {
+        use maka_agent_facts::input::RunInput;
+        use maka_agent_state::ContentBlob;
+        if !self.baka.is(session) {
+            return Ok(None);
+        }
+        let queue = self.durable.queue();
+        for entry in &mut pending.entries {
+            let request = &mut entry.request;
+            if !matches!(
+                request.spec.trigger,
+                maka_agent_facts::durable::Trigger::Message { .. }
+            ) {
+                continue;
+            }
+            let bytes = queue
+                .content(session.into(), request.id.clone(), request.source.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut source: RootSourceMessage =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if source.from_channel || source.message.origin.is_some() {
+                continue;
+            }
+            let Some((facts, delivered)) = self.with_delivered_answers(session, None, None).await?
+            else {
+                return Ok(None);
+            };
+            let input = queue
+                .content(
+                    session.into(),
+                    request.id.clone(),
+                    request.spec.input.clone(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut input: RunInput = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+            let RunInput::Message {
+                content,
+                source_messages,
+                ..
+            } = &mut input
+            else {
+                return Err("agent_queue_input_invalid".into());
+            };
+            let message = &mut source.message.content;
+            if content != message {
+                return Err("agent_queue_input_invalid".into());
+            }
+            message
+                .display_text
+                .get_or_insert_with(|| message.text.clone());
+            message.text.push('\n');
+            message
+                .text
+                .push_str(&MessageOrigin::WorkFactsDelta {}.prompt_header(request.spec.language));
+            message.text.push_str(&facts);
+            *content = message.clone();
+            *source_messages = vec![source.clone()];
+            let source = ContentBlob::json(&source).map_err(|e| e.to_string())?;
+            let input = ContentBlob::json(&input).map_err(|e| e.to_string())?;
+            request.source = source.reference().clone();
+            request.spec.input = input.reference().clone();
+            let update = durable_queue::PreparedEnqueue {
+                session: session.into(),
+                command: durable_queue::QueueCommand {
+                    id: maka_agent_facts::durable::FactId::new(),
+                    at: UnixMillis(now() as i64),
+                    expected_revision: pending.revision,
+                    edit: durable_queue::QueueEdit::Update {
+                        request: Box::new(request.clone()),
+                    },
+                },
+                contents: vec![source, input],
+                followup: None,
+            };
+            pending.revision = pending
+                .revision
+                .checked_add(1)
+                .ok_or("agent_queue_revision_overflow")?;
+            return Ok(Some(Arc::new(SteeringDelivery { update, delivered })));
+        }
+        Ok(None)
+    }
+
     pub(super) async fn active_delivery(
         &self,
         view: &maka_agent_state::fold::RunView,
@@ -185,6 +318,7 @@ impl Owner {
             completion: completion_request
                 .map(|request| self.completion_statement(session, &source_message_id, request))
                 .transpose()?,
+            host_authority: None,
         };
         Ok(PreparedSend::Ready {
             value: super::send::QueuedSend {

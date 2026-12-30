@@ -163,20 +163,20 @@ pub(crate) async fn read(
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
     let history = state.session_history(owner.run_owner(), input.session_id.clone());
-    let (bot_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
-        let bot_history = owner.has_bot_history(&input.session_id).await?;
+    let (baka_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
+        let baka_history = owner.has_baka_history(&input.session_id).await?;
         let filter = match owner
-            .bot_chat_send_user_turns(&input.session_id, &scope.cancellation)
+            .baka_chat_send_user_turns(&input.session_id, &scope.cancellation)
             .await?
         {
             Some(send_user_turns) => {
-                maka_agent_state::session_history::source_tree::TranscriptFilter::BotChat {
+                maka_agent_state::session_history::source_tree::TranscriptFilter::BakaChat {
                     send_user_turns,
                 }
             }
             None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
         };
-        (bot_history, filter)
+        (baka_history, filter)
     } else {
         (
             false,
@@ -189,7 +189,7 @@ pub(crate) async fn read(
         &history,
         &cut,
         &input,
-        bot_history,
+        baka_history,
         transcript_filter,
     )
     .await?;
@@ -205,7 +205,7 @@ pub(super) async fn transcript(
     use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|e| e.to_string())?;
     let item = tree
@@ -282,7 +282,7 @@ pub(super) async fn images(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let item = tree
@@ -345,7 +345,7 @@ pub(super) async fn requests(
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let (item, order) = tree
@@ -445,12 +445,16 @@ async fn window(
     history: &SessionHistory,
     cut: &HistoryCut,
     input: &ui::History,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
-    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
+        history,
+        cut,
+        Some(&scope.cancellation),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     tree_window_inner(
         &tree,
         Some(cut.through_sequence),
@@ -459,7 +463,7 @@ async fn window(
         input.work_through,
         input.include_thinking,
         input.view,
-        bot_history,
+        baka_history,
         transcript_filter,
         &scope.cancellation,
     )
@@ -638,7 +642,7 @@ async fn tree_window(
 }
 #[expect(
     clippy::too_many_arguments,
-    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, transcript filter, and cancellation"
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, baka metadata flag, transcript filter, and cancellation"
 )]
 fn tree_window_inner<'a>(
     tree: &'a maka_agent_state::session_history::source_tree::SourceTree,
@@ -648,7 +652,7 @@ fn tree_window_inner<'a>(
     work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     stop: &'a tokio_util::sync::CancellationToken,
 ) -> futures_util::future::BoxFuture<'a, Result<wire::Page, String>> {
@@ -714,7 +718,7 @@ fn tree_window_inner<'a>(
         };
         let mut cache = source::Cache::new(
             view == wire::HistoryView::Chat,
-            bot_history,
+            baka_history,
             include_thinking,
             transcript_filter,
         );
@@ -1248,66 +1252,17 @@ pub(super) async fn observation(
     let mut last_completed_turn_id = None;
     let mut compacting = None;
     let mut tool_seeds = Vec::new();
-    if let Some(latest) = &observed.latest
-        && let Some(terminal) = &latest.model_terminal
-    {
-        latest_run_id = Some(latest.source.run);
-        if *terminal == Terminal::Completed {
-            last_completed_turn_id = Some(latest.source.spec.turn_id.clone());
-        }
-    } else if let Some(latest) = observed.latest {
+    if let Some(latest) = observed.latest {
         let pending_interactions = latest.pending_interactions;
-        let latest = latest.source;
-        let view = history
-            .view_at(&cut, latest.run)
-            .await
-            .map_err(|e| e.to_string())?;
-        if view.terminal.is_none() {
-            let progress = if matches!(view.spec.trigger, Trigger::ContextCompact) {
-                Some((latest.admission.id.to_string(), latest.admission.at))
-            } else if !view.stopped
-                && let Some((attempt, summary)) = view.proactive_summary_attempt()
-                && summary.closed.is_none()
-                && summary.interrupted.is_none()
-                && view.waits.values().any(|wait| {
-                    wait.satisfied.is_none()
-                        && wait.cancelled.is_none()
-                        && matches!(wait.reason, WaitReason::Model { attempt: id } if id == attempt)
-                })
-            {
-                let (_, prepared_at) = history
-                    .request_preparation(&cut, view.run, summary.step)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Some((summary.step.to_string(), prepared_at))
-            } else if !view.stopped
-                && let Some(step) = view.current_step
-                && !view
-                    .current_attempt
-                    .and_then(|id| view.attempts.get(&id))
-                    .is_some_and(|attempt| {
-                        attempt.step == step
-                            && (attempt.closed.is_some() || attempt.interrupted.is_some())
-                    })
-            {
-                let (request, prepared_at) = history
-                    .request_preparation(&cut, view.run, step)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                (request.accounting.purpose == ModelPurpose::Summary)
-                    .then(|| (step.to_string(), prepared_at))
-            } else {
-                None
-            };
-            if let Some((id, started)) = progress {
-                compacting = Some(ui::CompactionProgress {
-                    id,
-                    started_at: started
-                        .0
-                        .try_into()
-                        .map_err(|_| "agent_compaction_timestamp_invalid")?,
-                });
-            }
+        let view = &latest.view;
+        if let Some((id, started)) = latest.compacting {
+            compacting = Some(ui::CompactionProgress {
+                id,
+                started_at: started
+                    .0
+                    .try_into()
+                    .map_err(|_| "agent_compaction_timestamp_invalid")?,
+            });
         }
         let backend = match &view.spec.backend {
             BackendSpec::Model { .. } => Some(ui::RunBackend::Model),
@@ -1372,40 +1327,30 @@ pub(super) async fn observation(
                 } else {
                     ui::RunState::Running
                 },
-                recovery: run_recovery(&view),
+                recovery: run_recovery(view),
             });
-            let mut active_tools: Vec<_> = view
-                .tools
-                .values()
-                .filter(|tool| tool.accepted.is_none())
-                .map(|tool| super::delivery::tool_id(view.run, &tool.key))
-                .collect();
-            if let Some(task) = view.external.as_ref().filter(|task| task.closed.is_none()) {
-                active_tools.extend(
-                    task.active_tools
-                        .iter()
-                        .map(|id| super::delivery::executor_tool_id(view.run, task.task, id)),
-                );
-            }
-            for tool_use_id in active_tools {
-                if let Some(position) = history
-                    .tool_position(&cut, &tool_use_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    tool_seeds.push(ui::ToolSeed {
-                        tool_use_id,
-                        start_sequence: position.source_sequence,
-                    });
-                }
-            }
+            tool_seeds.extend(latest.tool_seeds.into_iter().map(
+                |(tool_use_id, start_sequence)| ui::ToolSeed {
+                    tool_use_id,
+                    start_sequence,
+                },
+            ));
         }
     }
     let session = owner
         .session_summary(&input.session_id, &scope.cancellation)
         .await?;
     let remembered_backend = if session.backend.is_none() {
-        owner.remembered_backend(&input.session_id).await?
+        observed
+            .remembered_backend
+            .as_ref()
+            .map(|remembered| {
+                Owner::decode_remembered_backend(
+                    &remembered.backend,
+                    remembered.descriptor.as_deref(),
+                )
+            })
+            .transpose()?
     } else {
         None
     };
@@ -1511,6 +1456,15 @@ fn run_recovery(view: &maka_agent_state::fold::RunView) -> Option<ui::RunRecover
 pub(crate) struct ReadableContextTail {
     pub text: String,
     pub truncated: bool,
+    /// False when the returned text omits any canonical context, including a
+    /// single oversized entry whose body was bounded.
+    pub complete: bool,
+}
+
+pub(crate) enum BoundedReadableContext {
+    Empty,
+    Inline(String),
+    Overflowed,
 }
 
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
@@ -1519,9 +1473,10 @@ async fn open_context_tree(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
     use maka_agent_state::session_history::source_tree::SourceTree;
-    let mut tree = SourceTree::live(history, cut)
+    let mut tree = SourceTree::live(history, cut, Some(stop))
         .await
         .map_err(|error| error.to_string())?;
     if let Some(run) = after_run {
@@ -1567,208 +1522,7 @@ async fn format_context_entry_header(
     Ok(header)
 }
 
-fn sanitize_excluded_tool_result_entry(entry: &str) -> Option<String> {
-    if entry.contains("Current pinned: [") {
-        return None;
-    }
-    for line in entry.lines() {
-        if let Some(rest) = line.strip_prefix("Result: ") {
-            let trimmed = rest.trim();
-            if trimmed.starts_with('{')
-                && trimmed.contains("\"maxPinned\"")
-                && serde_json::from_str::<serde_json::Value>(trimmed)
-                    .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
-            {
-                return None;
-            }
-        }
-    }
-    match maka_agent_state::recall::strip_recall_memory_facts(entry) {
-        Some(stripped) => Some(if stripped.is_empty() || stripped.ends_with('\n') {
-            stripped
-        } else {
-            format!("{stripped}\n")
-        }),
-        None => Some(entry.to_owned()),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ExcludedToolResultAction {
-    SkipRow,
-    ReplaceResult(String),
-    Default,
-}
-
-fn classify_stored_external_return(
-    returned: &maka_agent_facts::external_effects::StoredExternalReturn,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::external_effects::StoredExternalReturn;
-    use maka_agent_facts::tool_output::{DurableToolProjection, StoredProjection, ToolOutput};
-    match returned {
-        StoredExternalReturn::Output {
-            projection, output, ..
-        } => {
-            if let ToolOutput::Operation(reply) = output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let ToolOutput::Json(value) = output
-                && maka_agent_state::recall::is_manage_memory_json(value)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let (
-                StoredProjection::Inline(DurableToolProjection::Text { text }),
-                ToolOutput::Json(output_json),
-            ) = (projection, output)
-                && let Some(sanitized) =
-                    maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                        text,
-                        output_json,
-                    )
-            {
-                return ExcludedToolResultAction::ReplaceResult(sanitized);
-            }
-            ExcludedToolResultAction::Default
-        }
-        StoredExternalReturn::Failure { diagnostic, .. } => {
-            if diagnostic.contains("Current pinned: [") {
-                ExcludedToolResultAction::SkipRow
-            } else {
-                ExcludedToolResultAction::Default
-            }
-        }
-    }
-}
-
-async fn classify_excluded_tool_result(
-    data: &data::DataSource,
-    item: &maka_agent_state::session_history::source_tree::SourceItem,
-    row: &projection::Row,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::artifact::ToolReturn;
-    use maka_agent_facts::external_effects::{ExternalEffectEvent, StoredExternalReturn};
-    use maka_agent_facts::tool_output::{
-        AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
-    };
-    let maka_agent_state::session_history::source_tree::SourceItem::Canonical(canonical) = item
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    let Some((_, projection::Field::Content(reference))) = row
-        .fields
-        .iter()
-        .find(|(field, _)| *field == wire::SourceField::Result)
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    if matches!(
-        &canonical.recorded.fact,
-        Fact::ExternalEffect {
-            event: ExternalEffectEvent::Returned { .. },
-            ..
-        }
-    ) {
-        return match data::content::<StoredExternalReturn>(data, canonical.recorded.run, reference)
-            .await
-        {
-            Ok(returned) => classify_stored_external_return(&returned),
-            Err(_) => ExcludedToolResultAction::Default,
-        };
-    }
-    let Ok(accepted) =
-        data::content::<AcceptedToolResult>(data, canonical.recorded.run, reference).await
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    match accepted {
-        AcceptedToolResult::Host { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-                && let ToolOutput::Operation(reply) = &returned.body.output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Operation { reply, .. } => {
-            if maka_agent_state::recall::is_manage_memory_operation_reply(&reply) {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Local { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-            {
-                if let ToolOutput::Json(value) = &returned.body.output
-                    && maka_agent_state::recall::is_manage_memory_json(value)
-                {
-                    return ExcludedToolResultAction::SkipRow;
-                }
-                if let (DurableToolProjection::Text { text }, ToolOutput::Json(output_json)) =
-                    (&returned.body.projection, &returned.body.output)
-                    && let Some(sanitized) =
-                        maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                            text,
-                            output_json,
-                        )
-                {
-                    return ExcludedToolResultAction::ReplaceResult(sanitized);
-                }
-            }
-        }
-        _ => {}
-    }
-    ExcludedToolResultAction::Default
-}
-
 async fn write_context_entry(
-    header: &str,
-    data: &data::DataSource,
-    item: &maka_agent_state::session_history::source_tree::SourceItem,
-    row: projection::Row,
-    exclude_memory_tools: bool,
-    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
-    if exclude_memory_tools && row.chunk.role == wire::Role::ToolResult {
-        match classify_excluded_tool_result(data, item, &row).await {
-            ExcludedToolResultAction::SkipRow => return Ok(()),
-            ExcludedToolResultAction::ReplaceResult(sanitized) => {
-                if sanitized.is_empty() {
-                    return Ok(());
-                }
-                stream::write_sanitized_bytes(writer, header.as_bytes(), stop).await?;
-                stream::write_sanitized_bytes(writer, b"Result: ", stop).await?;
-                stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
-                stream::write_sanitized_bytes(writer, b"\n", stop).await?;
-                return Ok(());
-            }
-            ExcludedToolResultAction::Default => {}
-        }
-        let mut buf = Vec::new();
-        write_context_entry_raw(header, data, item, row, &mut buf, stop).await?;
-        let text = String::from_utf8(buf)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
-            stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
-        }
-        return Ok(());
-    }
-    write_context_entry_raw(header, data, item, row, writer, stop).await
-}
-
-async fn write_context_entry_raw(
     header: &str,
     data: &data::DataSource,
     item: &maka_agent_state::session_history::source_tree::SourceItem,
@@ -1802,25 +1556,16 @@ async fn write_context_entry_raw(
     Ok(())
 }
 
-fn is_excluded_memory_context_row(row: &projection::Row) -> bool {
-    row.chunk
-        .tool
-        .as_ref()
-        .and_then(|tool| tool.call.as_ref())
-        .is_some_and(|call| maka_agent_state::recall::is_manage_memory_tool_name(&call.name))
-}
-
 /// Read-only context for an external executor's exact admitted prefix. The
 /// SessionHistory is the live read capability; `cut` alone grants nothing.
 pub(crate) async fn readable_context_into(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
-    exclude_memory_tools: bool,
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run, stop).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     loop {
@@ -1848,20 +1593,8 @@ pub(crate) async fn readable_context_into(
             let source::Selected {
                 data, item, row, ..
             } = selected;
-            if exclude_memory_tools && is_excluded_memory_context_row(&row) {
-                continue;
-            }
             let header = format_context_entry_header(&data, &item, &row).await?;
-            write_context_entry(
-                &header,
-                &data,
-                &item,
-                row,
-                exclude_memory_tools,
-                writer,
-                stop,
-            )
-            .await?;
+            write_context_entry(&header, &data, &item, row, writer, stop).await?;
         }
         if !advanced {
             break;
@@ -1870,20 +1603,699 @@ pub(crate) async fn readable_context_into(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternalHistoryResume {
+    pub(crate) position: maka_agent_facts::read::StreamPosition,
+    pub(crate) anchor: Option<wire::HistoryRowAddress>,
+    pub(crate) anchor_inclusive: bool,
+    pub(crate) in_row_byte_offset: usize,
+}
+
+const STREAM_CHANNEL_CAPACITY: usize = 2;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalHistoryPageStats {
+    pub(crate) rows_loaded: usize,
+    pub(crate) bytes_processed: usize,
+    pub(crate) max_retained_chunks: usize,
+}
+
+pub(crate) struct ExternalHistoryPageOutput {
+    pub(crate) result: maka_agent_facts::read::IncrementalPageResult,
+    pub(crate) next_resume: Option<ExternalHistoryResume>,
+    #[cfg(test)]
+    pub(crate) stats: ExternalHistoryPageStats,
+}
+
+#[derive(Clone, Debug)]
+struct StreamChunk {
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    bytes: Vec<u8>,
+    row_completed_after: bool,
+}
+
+enum StreamMessage {
+    Chunk(StreamChunk),
+    Eof,
+    #[cfg(test)]
+    RowsLoaded(usize),
+    #[cfg(test)]
+    BytesSkipped(usize),
+    Error(String),
+}
+
+struct AbortOnDrop {
+    stop: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.handle.abort();
+    }
+}
+
+/// Bounded-memory sequential stream producer paused at the end of the previous page.
+///
+/// Reused across sequential `Read.next` calls so multi-page reads through a single
+/// huge message or streamed tool result run in O(N) total work and O(1) memory without
+/// re-opening the underlying blob or regenerating already-read prefixes.
+pub(crate) struct ActiveExternalHistoryStream {
+    cursor_byte: usize,
+    pending: std::collections::VecDeque<StreamChunk>,
+    rx: tokio::sync::mpsc::Receiver<StreamMessage>,
+    eof: bool,
+    _producer: AbortOnDrop,
+}
+
+impl ActiveExternalHistoryStream {
+    fn spawn(
+        history: SessionHistory,
+        cut: HistoryCut,
+        after_run: Option<RunId>,
+        resume: ExternalHistoryResume,
+        budget: usize,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let producer_stop = stop.clone();
+        let start_byte = resume.position.byte;
+        let handle = tokio::spawn(async move {
+            match produce_external_history_chunks(
+                history,
+                cut,
+                after_run,
+                resume,
+                budget,
+                tx.clone(),
+                producer_stop,
+            )
+            .await
+            {
+                Ok(true) => {
+                    let _ = tx.send(StreamMessage::Eof).await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = tx.send(StreamMessage::Error(error)).await;
+                }
+            }
+        });
+        Self {
+            cursor_byte: start_byte,
+            pending: std::collections::VecDeque::new(),
+            rx,
+            eof: false,
+            _producer: AbortOnDrop { stop, handle },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closed_without_eof_for_test(prefix: &[u8]) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bytes = prefix.to_vec();
+        let handle = tokio::spawn(async move {
+            if !bytes.is_empty() {
+                let _ = tx
+                    .send(StreamMessage::Chunk(StreamChunk {
+                        row_address: wire::HistoryRowAddress::Live {
+                            sequence: 1,
+                            fact: maka_agent_facts::durable::FactId::new(),
+                            item_index: 0,
+                        },
+                        row_start_byte: 0,
+                        chunk_start_byte: 0,
+                        bytes,
+                        row_completed_after: false,
+                    }))
+                    .await;
+            }
+            // Drop tx without sending StreamMessage::Eof to simulate an unexpected producer exit.
+        });
+        Self {
+            cursor_byte: 0,
+            pending: std::collections::VecDeque::new(),
+            rx,
+            eof: false,
+            _producer: AbortOnDrop { stop, handle },
+        }
+    }
+}
+
+async fn produce_external_history_chunks(
+    history: SessionHistory,
+    cut: HistoryCut,
+    after_run: Option<RunId>,
+    resume: ExternalHistoryResume,
+    budget: usize,
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let tree = open_context_tree(&history, &cut, after_run, &stop).await?;
+    let mut tree_anchor = resume.anchor;
+    let mut include_first_anchor = resume.anchor_inclusive;
+    let mut skip_first_row_bytes = resume.in_row_byte_offset;
+    let mut logical_byte = resume.position.byte;
+    let mut cache = source::Cache::default();
+    let position_batch: u32 = if budget <= 16_384 { 8 } else { 16 };
+    const LOAD_SUB_BATCH: usize = 4;
+
+    loop {
+        if stop.is_cancelled() || tx.is_closed() {
+            return Ok(false);
+        }
+        let positions = tree
+            .positions(tree_anchor.clone(), false, false, position_batch)
+            .await
+            .map_err(|error| error.to_string())?;
+        if positions.is_empty() {
+            break;
+        }
+        let mut batch = Vec::with_capacity(positions.len());
+        let mut advanced = false;
+        for qualified in positions {
+            if tree_anchor.as_ref() == Some(&qualified.address) {
+                if include_first_anchor {
+                    include_first_anchor = false;
+                } else {
+                    continue;
+                }
+            } else {
+                include_first_anchor = false;
+            }
+            tree_anchor = Some(qualified.address.clone());
+            advanced = true;
+            batch.push(qualified);
+        }
+        if !advanced {
+            break;
+        }
+        let mut batch_iter = batch.into_iter();
+        loop {
+            let chunk: Vec<_> = batch_iter.by_ref().take(LOAD_SUB_BATCH).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            #[cfg(test)]
+            if tx
+                .send(StreamMessage::RowsLoaded(chunk.len()))
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+            let loaded = source::load_context_page(&tree, chunk, &mut cache, &stop).await?;
+            for selected in loaded {
+                if stop.is_cancelled() || tx.is_closed() {
+                    return Ok(false);
+                }
+                let source::Selected {
+                    data, item, row, ..
+                } = selected;
+                let row_addr = row.chunk.position.clone();
+                let header = format_context_entry_header(&data, &item, &row).await?;
+                let row_skip = std::mem::take(&mut skip_first_row_bytes);
+                let row_start_byte = logical_byte.saturating_sub(row_skip);
+                let mut writer = ChannelRowWriter::new(
+                    tx.clone(),
+                    row_addr,
+                    row_start_byte,
+                    logical_byte,
+                    row_skip,
+                );
+                let write_res =
+                    write_context_entry(&header, &data, &item, row, &mut writer, &stop).await;
+                if writer.channel_closed || stop.is_cancelled() || tx.is_closed() {
+                    return Ok(false);
+                }
+                write_res?;
+                logical_byte = writer.finish_row().await?;
+            }
+        }
+    }
+    Ok(!stop.is_cancelled() && !tx.is_closed())
+}
+
+struct ChannelRowWriter {
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    skip_remaining: usize,
+    #[cfg(test)]
+    skipped_bytes: usize,
+    emitted_any: bool,
+    buf: Vec<u8>,
+    in_flight: Option<futures_util::future::BoxFuture<'static, Result<(), ()>>>,
+    channel_closed: bool,
+}
+
+impl ChannelRowWriter {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<StreamMessage>,
+        row_address: wire::HistoryRowAddress,
+        row_start_byte: usize,
+        chunk_start_byte: usize,
+        skip_remaining: usize,
+    ) -> Self {
+        Self {
+            tx,
+            row_address,
+            row_start_byte,
+            chunk_start_byte,
+            skip_remaining,
+            #[cfg(test)]
+            skipped_bytes: 0,
+            emitted_any: false,
+            buf: Vec::new(),
+            in_flight: None,
+            channel_closed: false,
+        }
+    }
+
+    fn poll_in_flight(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(fut) = self.in_flight.as_mut() {
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(())) => {
+                    self.in_flight = None;
+                }
+                std::task::Poll::Ready(Err(())) => {
+                    self.in_flight = None;
+                    self.channel_closed = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "external history stream consumer closed",
+                    )));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    async fn finish_row(mut self) -> Result<usize, String> {
+        if let Some(fut) = self.in_flight.take()
+            && fut.await.is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        #[cfg(test)]
+        if self.skipped_bytes > 0
+            && self
+                .tx
+                .send(StreamMessage::BytesSkipped(self.skipped_bytes))
+                .await
+                .is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        if !self.buf.is_empty() || self.emitted_any {
+            let end_byte = self.chunk_start_byte + self.buf.len();
+            let chunk = StreamChunk {
+                row_address: self.row_address,
+                row_start_byte: self.row_start_byte,
+                chunk_start_byte: self.chunk_start_byte,
+                bytes: std::mem::take(&mut self.buf),
+                row_completed_after: true,
+            };
+            let _ = self.tx.send(StreamMessage::Chunk(chunk)).await;
+            return Ok(end_byte);
+        }
+        Ok(self.chunk_start_byte)
+    }
+}
+
+impl tokio::io::AsyncWrite for ChannelRowWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = std::task::ready!(self.poll_in_flight(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        let slice = if self.skip_remaining > 0 {
+            let skip = self.skip_remaining.min(data.len());
+            self.skip_remaining -= skip;
+            #[cfg(test)]
+            {
+                self.skipped_bytes += skip;
+            }
+            &data[skip..]
+        } else {
+            data
+        };
+        if !slice.is_empty() {
+            self.buf.extend_from_slice(slice);
+            if self.buf.len() >= STREAM_CHUNK_BYTES {
+                let bytes = std::mem::take(&mut self.buf);
+                let chunk_start = self.chunk_start_byte;
+                self.chunk_start_byte += bytes.len();
+                self.emitted_any = true;
+                let chunk = StreamChunk {
+                    row_address: self.row_address.clone(),
+                    row_start_byte: self.row_start_byte,
+                    chunk_start_byte: chunk_start,
+                    bytes,
+                    row_completed_after: false,
+                };
+                let tx = self.tx.clone();
+                self.in_flight = Some(Box::pin(async move {
+                    tx.send(StreamMessage::Chunk(chunk)).await.map_err(|_| ())
+                }));
+                if let std::task::Poll::Ready(Err(err)) = self.poll_in_flight(cx) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+}
+
+/// Stream one bounded page of canonical context, reusing a paused sequential
+/// producer stream when continuing from the previous page's cursor so both
+/// multi-row histories and single oversized messages/tool results paginate in
+/// O(N) total work and O(1) memory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Incremental history pagination binds snapshot capability, cut, read request, resume checkpoint, active stream and cancellation"
+)]
+pub(crate) async fn readable_context_page(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    request: &maka_agent_facts::read::ReadRequest,
+    budget: usize,
+    snapshot_digest: &str,
+    resume: &ExternalHistoryResume,
+    active_stream: &mut Option<ActiveExternalHistoryStream>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ExternalHistoryPageOutput, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+        request,
+        budget,
+        snapshot_digest,
+        resume.position,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let can_reuse = active_stream
+        .as_ref()
+        .is_some_and(|stream| stream.cursor_byte == resume.position.byte);
+    if !can_reuse {
+        *active_stream = Some(ActiveExternalHistoryStream::spawn(
+            history.clone(),
+            cut.clone(),
+            after_run,
+            resume.clone(),
+            budget,
+        ));
+    }
+
+    #[cfg(test)]
+    let mut stats = ExternalHistoryPageStats::default();
+    let mut retained_chunks: Vec<StreamChunk> = Vec::new();
+    let mut reached_eof = false;
+    let mut consumed_from_stream = false;
+
+    loop {
+        if stop.is_cancelled() {
+            if consumed_from_stream {
+                *active_stream = None;
+            }
+            return Err("agent_history_cancelled".into());
+        }
+        if page.is_satisfied() {
+            break;
+        }
+        let stream = active_stream
+            .as_mut()
+            .expect("active external history stream initialized");
+        let chunk = if let Some(chunk) = stream.pending.pop_front() {
+            chunk
+        } else if stream.eof {
+            reached_eof = true;
+            break;
+        } else {
+            let received = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    *active_stream = None;
+                    return Err("agent_history_cancelled".into());
+                }
+                msg = stream.rx.recv() => msg,
+            };
+            match received {
+                Some(StreamMessage::Eof) => {
+                    stream.eof = true;
+                    reached_eof = true;
+                    break;
+                }
+                None => {
+                    *active_stream = None;
+                    return Err("external history stream ended before EOF".into());
+                }
+                Some(StreamMessage::Error(error)) => {
+                    *active_stream = None;
+                    return Err(error);
+                }
+                #[cfg(test)]
+                Some(StreamMessage::RowsLoaded(count)) => {
+                    stats.rows_loaded += count;
+                    continue;
+                }
+                #[cfg(test)]
+                Some(StreamMessage::BytesSkipped(count)) => {
+                    stats.bytes_processed += count;
+                    continue;
+                }
+                Some(StreamMessage::Chunk(chunk)) => {
+                    #[cfg(test)]
+                    {
+                        stats.bytes_processed += chunk.bytes.len();
+                    }
+                    chunk
+                }
+            }
+        };
+
+        consumed_from_stream = true;
+        let started_before = page.has_started();
+        if !chunk.bytes.is_empty()
+            && let Err(error) = page.push(&chunk.bytes)
+        {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+        let started_after = page.has_started();
+        stream.cursor_byte = chunk.chunk_start_byte + chunk.bytes.len();
+
+        // Drop chunks strictly preceding the requested range start so cold seeks
+        // to distant offsets retain only O(1) spans covering the returned page.
+        if started_before || started_after {
+            retained_chunks.push(chunk);
+            #[cfg(test)]
+            {
+                stats.max_retained_chunks = stats.max_retained_chunks.max(retained_chunks.len());
+            }
+        }
+    }
+
+    if stop.is_cancelled() {
+        if consumed_from_stream {
+            *active_stream = None;
+        }
+        return Err("agent_history_cancelled".into());
+    }
+    let result = match page.finish(reached_eof) {
+        Ok(result) => result,
+        Err(error) => {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+    };
+
+    let next_resume = if let Some(next_pos) = result.next_cursor {
+        let next_resume = resolve_next_resume_from_chunks(next_pos, &retained_chunks, resume);
+        if let Some(stream) = active_stream.as_mut() {
+            for mut chunk in retained_chunks.into_iter().rev() {
+                let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+                if chunk_end > next_pos.byte {
+                    if chunk.chunk_start_byte < next_pos.byte {
+                        let trim = next_pos.byte - chunk.chunk_start_byte;
+                        chunk.bytes.drain(..trim);
+                        chunk.chunk_start_byte = next_pos.byte;
+                    }
+                    stream.pending.push_front(chunk);
+                }
+            }
+            stream.cursor_byte = next_pos.byte;
+        }
+        Some(next_resume)
+    } else {
+        // Reached EOF or explicit line limit without continuation: release producer immediately.
+        *active_stream = None;
+        None
+    };
+
+    Ok(ExternalHistoryPageOutput {
+        result,
+        next_resume,
+        #[cfg(test)]
+        stats,
+    })
+}
+
+fn resolve_next_resume_from_chunks(
+    next_pos: maka_agent_facts::read::StreamPosition,
+    chunks: &[StreamChunk],
+    fallback: &ExternalHistoryResume,
+) -> ExternalHistoryResume {
+    if let Some(chunk) = chunks.iter().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.chunk_start_byte <= next_pos.byte
+            && (next_pos.byte < chunk_end
+                || (!chunk.row_completed_after && next_pos.byte == chunk_end))
+    }) {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(chunk.row_address.clone()),
+            anchor_inclusive: true,
+            in_row_byte_offset: next_pos.byte - chunk.row_start_byte,
+        };
+    }
+    if let Some(chunk) = chunks.iter().rev().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.row_completed_after && next_pos.byte >= chunk_end
+    }) {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(chunk.row_address.clone()),
+            anchor_inclusive: false,
+            in_row_byte_offset: 0,
+        };
+    }
+    ExternalHistoryResume {
+        position: next_pos,
+        anchor: fallback.anchor.clone(),
+        anchor_inclusive: fallback.anchor_inclusive,
+        in_row_byte_offset: fallback.in_row_byte_offset,
+    }
+}
+
+/// Stream canonical context into memory only while it stays within `max_bytes`.
+/// Aborts immediately upon exceeding the budget so oversized histories do not
+/// format, reverse, or allocate a tail that will be discarded.
+pub(crate) async fn readable_context_bounded(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    max_bytes: usize,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<BoundedReadableContext, String> {
+    let mut writer = BoundedInlineWriter::new(max_bytes);
+    let result = readable_context_into(history, cut, after_run, &mut writer, stop).await;
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    if writer.overflowed {
+        return Ok(BoundedReadableContext::Overflowed);
+    }
+    result?;
+    if writer.buf.is_empty() {
+        return Ok(BoundedReadableContext::Empty);
+    }
+    let text = String::from_utf8(writer.buf)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(BoundedReadableContext::Inline(text))
+}
+
+struct BoundedInlineWriter {
+    limit: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl BoundedInlineWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedInlineWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.buf.len().saturating_add(buf.len()) > self.limit {
+            self.overflowed = true;
+            return std::task::Poll::Ready(Err(std::io::Error::other(
+                "maka_inline_history_overflow",
+            )));
+        }
+        self.buf.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn readable_context_tail(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
-    exclude_memory_tools: bool,
     max_bytes: usize,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ReadableContextTail, String> {
-    let tree = open_context_tree(history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run, stop).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     let mut entries = Vec::new();
     let mut used_bytes = 0usize;
     let mut truncated = false;
+    let mut complete = true;
     'pages: loop {
         if stop.is_cancelled() {
             return Err("agent_history_cancelled".into());
@@ -1908,31 +2320,22 @@ pub(crate) async fn readable_context_tail(
         for selected in source::load_context_page(&tree, batch, &mut cache, stop).await? {
             if !entries.is_empty() && used_bytes >= max_bytes {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let source::Selected {
                 data, item, row, ..
             } = selected;
-            if exclude_memory_tools && is_excluded_memory_context_row(&row) {
-                continue;
-            }
             let header = format_context_entry_header(&data, &item, &row).await?;
             let remaining = max_bytes.saturating_sub(used_bytes);
             if !entries.is_empty() && header.len() > remaining {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let mut entry_writer = BoundedEntryWriter::new(remaining.max(header.len()));
-            let write_result = write_context_entry(
-                &header,
-                &data,
-                &item,
-                row,
-                exclude_memory_tools,
-                &mut entry_writer,
-                stop,
-            )
-            .await;
+            let write_result =
+                write_context_entry(&header, &data, &item, row, &mut entry_writer, stop).await;
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
             }
@@ -1943,6 +2346,7 @@ pub(crate) async fn readable_context_tail(
                 used_bytes = used_bytes.saturating_add(entry.len());
                 entries.push(entry);
             } else if entries.is_empty() {
+                complete = false;
                 let keep_bytes = remaining
                     .saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len())
                     .max(header.len());
@@ -1952,6 +2356,7 @@ pub(crate) async fn readable_context_tail(
                 entries.push(entry);
             } else {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
         }
@@ -1965,7 +2370,11 @@ pub(crate) async fn readable_context_tail(
     for entry in entries {
         text.push_str(&entry);
     }
-    Ok(ReadableContextTail { text, truncated })
+    Ok(ReadableContextTail {
+        text,
+        truncated,
+        complete,
+    })
 }
 
 struct BoundedEntryWriter {
@@ -2045,77 +2454,6 @@ mod fragment_metadata_tests {
     use super::*;
 
     #[test]
-    fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
-        use maka_agent_facts::external_effects::StoredExternalReturn;
-        use maka_agent_facts::tool_call::ToolSettlement;
-        use maka_agent_facts::tool_output::{DurableToolProjection, ToolOutput};
-
-        // 1. Paginated Recall page 2 starting mid-fact must strip truncated fact tail and keep passage.
-        let recall_json = serde_json::json!({
-            "searchedEverySession": true,
-            "facts": [{
-                "id": "m_12345678",
-                "content": "external_recall_secret_cut_mid_fact"
-            }],
-            "passages": [{ "sessionId": "s1" }]
-        });
-        let page2 = concat!(
-            "secret_cut_mid_fact\"}",
-            "\nContinue facts with facts_after=1\n",
-            "\nSession: Team chat (s1)\nAnchor: m1\nVisible passage keep_me\n"
-        );
-        let external_recall = StoredExternalReturn::from_output(
-            &ToolOutput::Json(recall_json),
-            false,
-            &DurableToolProjection::Text {
-                text: page2.to_owned(),
-            },
-            Vec::new(),
-            None,
-        );
-        match classify_stored_external_return(&external_recall) {
-            ExcludedToolResultAction::ReplaceResult(cleaned) => {
-                assert!(
-                    !cleaned.contains("secret_cut_mid_fact"),
-                    "truncated fact tail must be stripped: {cleaned}"
-                );
-                assert!(
-                    cleaned.contains("Visible passage keep_me"),
-                    "regular passage must be preserved: {cleaned}"
-                );
-            }
-            other => panic!("expected ReplaceResult for external Recall, got {other:?}"),
-        }
-
-        // 2. ManageMemory JSON return & pinned-cap failure must be skipped completely.
-        let manage_json = serde_json::json!({
-            "ok": true,
-            "counts": { "pinned": 1, "maxPinned": 20, "hot": 1, "total": 1 },
-            "entries": [{ "id": "m_12345678", "content": "private_secret" }]
-        });
-        let external_manage = StoredExternalReturn::from_output(
-            &ToolOutput::Json(manage_json.clone()),
-            false,
-            &DurableToolProjection::Json { value: manage_json },
-            Vec::new(),
-            None,
-        );
-        assert_eq!(
-            classify_stored_external_return(&external_manage),
-            ExcludedToolResultAction::SkipRow
-        );
-
-        let pinned_cap_failure = StoredExternalReturn::Failure {
-            settlement: ToolSettlement::Failed,
-            diagnostic: "pinned memory limit reached. Current pinned: [m_12345678] secret".into(),
-        };
-        assert_eq!(
-            classify_stored_external_return(&pinned_cap_failure),
-            ExcludedToolResultAction::SkipRow
-        );
-    }
-
-    #[test]
     fn continuation_fragment_clears_recommendations_while_first_fragment_keeps_them() {
         let mut chunk: wire::Chunk = serde_json::from_value(serde_json::json!({
             "importedTurn": null,
@@ -2144,6 +2482,22 @@ mod fragment_metadata_tests {
         assert!(chunk.recommendations.is_none());
         assert!(!chunk.has_references);
     }
+}
+
+#[cfg(test)]
+fn work_facts_message(id: &str) -> maka_agent_state::ContentBlob {
+    use maka_agent_facts::{
+        input::{DeliveredMessage, MessageInput},
+        message::MessageOrigin,
+    };
+    let content = MessageInput::from("The report is ready.");
+    maka_agent_state::ContentBlob::json(&DeliveredMessage {
+        message_id: id.into(),
+        submitted_content_digest: content.content_digest().unwrap(),
+        origin: Some(MessageOrigin::WorkFactsDelta {}),
+        content,
+    })
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -2222,7 +2576,7 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
         ) -> (RunId, Head) {
-            self.admit_inputs(content.into(), origin, None, executor)
+            self.admit_inputs(content.into(), origin, None, executor, None)
                 .await
         }
 
@@ -2232,6 +2586,7 @@ mod readable_context_tail_tests {
             origin: Option<MessageOrigin>,
             steering: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
+            delta: Option<ContentBlob>,
         ) -> (RunId, Head) {
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
@@ -2310,6 +2665,7 @@ mod readable_context_tail_tests {
                 mcp_revision: None,
                 compaction_prompt: None,
                 memory_projection: None,
+                work_facts_delta: delta.as_ref().map(|blob| blob.reference().clone()),
                 memory_admission: Default::default(),
                 automatic_memory_epoch: None,
                 system_prompt: dummy_ref.clone(),
@@ -2324,13 +2680,15 @@ mod readable_context_tail_tests {
             };
             let run = RunId::new();
             self.ts += 10;
+            let mut contents = vec![self.dummy.clone(), input];
+            contents.extend(delta);
             let head = self
                 .store
                 .admit(Admission::with_identity(
                     run,
                     spec,
                     UnixMillis(self.ts),
-                    vec![self.dummy.clone(), input],
+                    contents,
                 ))
                 .await
                 .unwrap()
@@ -2362,6 +2720,8 @@ mod readable_context_tail_tests {
                 },
                 summary_repair_of: None,
                 compaction_recovery: None,
+                required_tool_choice: false,
+                required_tool_fallback_of: None,
                 source_capture: dummy.clone(),
                 source_digest: dummy.digest.clone(),
                 effective_source_digest: dummy.digest.clone(),
@@ -2434,6 +2794,95 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn work_facts_survive_failed_and_cancelled_runs_once_after_original_inputs() {
+        use maka_agent_state::{recall::RecallStore, session_history::navigation::SourceFind};
+
+        for (terminal, steering, ordinal) in [
+            (Terminal::Failed, None, 1),
+            (
+                Terminal::Cancelled,
+                Some(MessageOrigin::Automation {
+                    automation_id: "nightly".into(),
+                    title: "Nightly".into(),
+                }),
+                2,
+            ),
+        ] {
+            let mut fx = Fixture::open().await;
+            let (run, head) = fx
+                .admit_inputs(
+                    "Check the report".into(),
+                    None,
+                    steering,
+                    None,
+                    Some(work_facts_message("report-id")),
+                )
+                .await;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.append(
+                &claim,
+                head,
+                vec![Fact::RunTerminated {
+                    terminal,
+                    diagnostic: None,
+                }],
+                vec![],
+            )
+            .await;
+            let cut = fx.history.capture().await.unwrap();
+            let live = SourceTree::live(&fx.history, &cut, None).await.unwrap();
+            let snapshot = fx.snapshot(cut.clone()).await;
+            let recall = RecallStore::new(
+                fx._root.data_writer().unwrap(),
+                fx.owner.clone(),
+                "inline".into(),
+            )
+            .unwrap();
+            let query = SourceFind {
+                after: None,
+                query: "ready".into(),
+                case_sensitive: true,
+                whole_word: true,
+                include_internal: false,
+            };
+            let stop = CancellationToken::new();
+            let initial = live.find_page(query.clone(), stop.clone()).await.unwrap();
+            assert_eq!(initial.matches.len(), 1);
+            assert_eq!(initial.matches[0].order.item_index, ordinal);
+            recall.rebuild(fx.session.clone()).await.unwrap();
+            for tree in [live, SourceTree::snapshot(&snapshot).await.unwrap()] {
+                let found = tree.find_page(query.clone(), stop.clone()).await.unwrap();
+                assert_eq!(found.matches.len(), 1);
+                let page = tree_window(
+                    &tree,
+                    Some(cut.through_sequence),
+                    P::Start,
+                    None,
+                    None,
+                    true,
+                    V::Chat,
+                    &stop,
+                )
+                .await
+                .unwrap();
+                let wire::Page::Ready { chunks, .. } = &page;
+                assert_eq!(chunks.len(), ordinal as usize + 1);
+                assert_eq!(chunks[0].message_id.as_deref(), Some("msg-10"));
+                assert_eq!(chunks[0].text, "Check the report");
+                assert_eq!(chunks[0].origin, None);
+                let delta = chunks.last().unwrap();
+                assert_eq!(delta.position, found.matches[0].position);
+                assert_eq!(delta.order.item_index, ordinal);
+                assert_eq!(delta.text, "The report is ready.");
+                let sdk = serde_json::to_value(ui::HistoryPage::from(page)).unwrap();
+                let message = &sdk["chunks"][ordinal as usize];
+                assert_eq!(message["messageId"], "report-id");
+                assert_eq!(message["origin"], json!({"kind":"work_facts_delta"}));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn snapshot_chat_preserves_non_room_input_in_folded_groups() {
         let room = MessageOrigin::Room {
             root_id: None,
@@ -2453,7 +2902,7 @@ mod readable_context_tail_tests {
             automation_id: "task".into(),
             title: "Report".into(),
         };
-        let worker = MessageOrigin::BotWorker {
+        let worker = MessageOrigin::BakaWorker {
             session_id: "worker".into(),
             run_id: None,
         };
@@ -2465,7 +2914,7 @@ mod readable_context_tail_tests {
             (space.clone(), worker.clone()),
             (room.clone(), space.clone()),
         ] {
-            fx.admit_inputs("update".into(), Some(first), Some(second), None)
+            fx.admit_inputs("update".into(), Some(first), Some(second), None, None)
                 .await;
         }
         let snap = fx.snapshot(fx.history.capture().await.unwrap()).await;
@@ -2537,7 +2986,7 @@ mod readable_context_tail_tests {
         let root = fx._dir.path().canonicalize().unwrap();
         let path = root.join(HISTORY_FILE);
         let mut file = tokio::fs::File::create(&path).await.unwrap();
-        readable_context_into(&fx.history, &cut, None, false, &mut file, &stop)
+        readable_context_into(&fx.history, &cut, None, &mut file, &stop)
             .await
             .unwrap();
         file.flush().await.unwrap();
@@ -2551,7 +3000,7 @@ mod readable_context_tail_tests {
         assert!(text.contains(r#"a\u0000b"#));
         assert!(text.contains(&format!("开始{}结束", "?".repeat(212))));
 
-        let tail = readable_context_tail(&fx.history, &cut, None, false, text.len(), &stop)
+        let tail = readable_context_tail(&fx.history, &cut, None, text.len(), &stop)
             .await
             .unwrap();
         assert!(!tail.truncated);
@@ -2601,11 +3050,11 @@ mod readable_context_tail_tests {
 
         // Within budget: byte-for-byte identical to forward readable_context_into.
         let mut forward = Vec::new();
-        readable_context_into(&fx.history, &cut, None, false, &mut forward, &stop)
+        readable_context_into(&fx.history, &cut, None, &mut forward, &stop)
             .await
             .unwrap();
         let forward_str = String::from_utf8(forward).unwrap();
-        let full_tail = readable_context_tail(&fx.history, &cut, None, false, 64 * 1024, &stop)
+        let full_tail = readable_context_tail(&fx.history, &cut, None, 64 * 1024, &stop)
             .await
             .unwrap();
         assert!(!full_tail.truncated);
@@ -2613,26 +3062,18 @@ mod readable_context_tail_tests {
 
         // Incremental after_run matches forward output after r1.
         let mut forward_after_r1 = Vec::new();
-        readable_context_into(
-            &fx.history,
-            &cut,
-            Some(r1),
-            false,
-            &mut forward_after_r1,
-            &stop,
-        )
-        .await
-        .unwrap();
+        readable_context_into(&fx.history, &cut, Some(r1), &mut forward_after_r1, &stop)
+            .await
+            .unwrap();
         let forward_after_r1 = String::from_utf8(forward_after_r1).unwrap();
-        let tail_after_r1 =
-            readable_context_tail(&fx.history, &cut, Some(r1), false, 64 * 1024, &stop)
-                .await
-                .unwrap();
+        let tail_after_r1 = readable_context_tail(&fx.history, &cut, Some(r1), 64 * 1024, &stop)
+            .await
+            .unwrap();
         assert!(!tail_after_r1.truncated);
         assert_eq!(tail_after_r1.text, forward_after_r1);
 
         // Empty incremental window after latest run.
-        let empty = readable_context_tail(&fx.history, &cut, Some(r3), false, 64 * 1024, &stop)
+        let empty = readable_context_tail(&fx.history, &cut, Some(r3), 64 * 1024, &stop)
             .await
             .unwrap();
         assert!(!empty.truncated);
@@ -2640,13 +3081,32 @@ mod readable_context_tail_tests {
 
         // Tight budget fitting entries 2 and 3 drops entry 1 whole without stripping entry 2's header.
         let budget = forward_after_r1.len();
-        let truncated_tail = readable_context_tail(&fx.history, &cut, None, false, budget, &stop)
+        let truncated_tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
             .await
             .unwrap();
         assert!(truncated_tail.truncated);
+        assert!(!truncated_tail.complete);
         assert_eq!(truncated_tail.text, forward_after_r1);
         assert!(!truncated_tail.text.contains("first-entry"));
         assert!(truncated_tail.text.starts_with("\n[user]\n"));
+
+        let bounded_fit =
+            readable_context_bounded(&fx.history, &cut, None, forward_str.len(), &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_fit,
+            BoundedReadableContext::Inline(ref text) if text == &forward_str
+        ));
+
+        let bounded_overflow =
+            readable_context_bounded(&fx.history, &cut, None, forward_str.len() - 1, &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_overflow,
+            BoundedReadableContext::Overflowed
+        ));
         assert!(
             truncated_tail
                 .text
@@ -2679,7 +3139,7 @@ mod readable_context_tail_tests {
 
         // Single oversized entry with no earlier entries: header intact, body truncated cleanly on UTF-8 boundary.
         let budget = header.len() + ENTRY_BODY_TRUNCATED_SUFFIX.len() + 25;
-        let tail = readable_context_tail(&fx.history, &cut, None, false, budget, &stop)
+        let tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
             .await
             .unwrap();
         assert!(!tail.truncated);
@@ -2690,7 +3150,7 @@ mod readable_context_tail_tests {
         // Add another oversized entry after an earlier one: older entry omitted => truncated = true.
         let _r2 = fx.admit_message(&huge_body, Some(origin)).await;
         let cut2 = fx.history.capture().await.unwrap();
-        let tail2 = readable_context_tail(&fx.history, &cut2, None, false, budget, &stop)
+        let tail2 = readable_context_tail(&fx.history, &cut2, None, budget, &stop)
             .await
             .unwrap();
         assert!(tail2.truncated);
@@ -2810,7 +3270,7 @@ mod readable_context_tail_tests {
             .unwrap();
 
         let cut1 = fx.history.capture().await.unwrap();
-        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1, None).await.unwrap();
         let page1 = tree_window(
             &tree1,
             Some(cut1.through_sequence),
@@ -2997,7 +3457,7 @@ mod readable_context_tail_tests {
             .unwrap();
 
         let cut2 = fx.history.capture().await.unwrap();
-        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2, None).await.unwrap();
         let page2 = tree_window(
             &tree2,
             Some(cut2.through_sequence),
@@ -3186,7 +3646,7 @@ mod readable_context_tail_tests {
             work_through: Option<u64>,
             stop: &CancellationToken,
         ) -> Vec<wire::Chunk> {
-            let tree = SourceTree::live(history, cut).await.unwrap();
+            let tree = SourceTree::live(history, cut, None).await.unwrap();
             let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
                 &tree,
                 Some(cut.through_sequence),
@@ -3498,7 +3958,7 @@ mod readable_context_tail_tests {
         position: P,
         view: V,
     ) -> (Option<Address>, Vec<wire::Chunk>) {
-        let tree = SourceTree::live(history, cut).await.unwrap();
+        let tree = SourceTree::live(history, cut, None).await.unwrap();
         let wire::Page::Ready {
             resolved_anchor,
             chunks,
@@ -3765,7 +4225,6 @@ mod readable_context_tail_tests {
             &fx.history,
             &cut,
             None,
-            false,
             64 * 1024,
             &CancellationToken::new(),
         )
@@ -3896,10 +4355,11 @@ mod readable_context_tail_tests {
         let steered_id = "m-ext-steer-visible".to_owned();
         let mut steered_input = MessageInput::from("mid-turn steered follow-up".to_owned());
         steered_input.quotes = Some(vec![QuoteRef {
-            source_message_id: Some("bot/1".into()),
+            source_message_id: Some("baka/1".into()),
             text: "quoted snippet".into(),
             label: Some("Baka".into()),
             source_turn_id: None,
+            is_reply: false,
             source: None,
             note: None,
             transcript: None,
@@ -4038,7 +4498,7 @@ mod readable_context_tail_tests {
 
         // Verify `projection::input_quotes` resolves quotes from the ExternalSteering::Admitted position.
         let cut = cut(&fx.history, None).await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
         let item = tree.item(&steered.position).await.unwrap();
         let data = tree
             .source_for_path(
@@ -4353,7 +4813,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
+    async fn baka_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{Fact, ModelAttemptId, StepId, Terminal, ToolDecision, ToolDisplay, ToolKey},
@@ -4366,7 +4826,7 @@ mod readable_context_tail_tests {
         let mut fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        async fn append_bot_turn(
+        async fn append_baka_turn(
             fx: &mut Fixture,
             prompt: &str,
             origin: Option<MessageOrigin>,
@@ -4573,11 +5033,11 @@ mod readable_context_tail_tests {
         }
 
         let t1 =
-            append_bot_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
-        let t2 = append_bot_turn(
+            append_baka_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
+        let t2 = append_baka_turn(
             &mut fx,
             "worker report 1",
-            Some(MessageOrigin::BotWorker {
+            Some(MessageOrigin::BakaWorker {
                 session_id: "worker-1".into(),
                 run_id: None,
             }),
@@ -4586,7 +5046,7 @@ mod readable_context_tail_tests {
             Some("internal 2"),
         )
         .await;
-        let t3 = append_bot_turn(
+        let t3 = append_baka_turn(
             &mut fx,
             "worker quiet completion",
             Some(MessageOrigin::SessionCompletion {
@@ -4599,10 +5059,10 @@ mod readable_context_tail_tests {
         )
         .await;
         let t4 =
-            append_bot_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
+            append_baka_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         let wire::Page::Ready {
             chunks: chat_chunks,
@@ -4695,10 +5155,10 @@ mod readable_context_tail_tests {
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t1.as_str()))
             .expect("human landmark");
-        let bot_lmk = landmarks
+        let baka_lmk = landmarks
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t2.as_str()))
-            .expect("bot worker landmark");
+            .expect("baka worker landmark");
 
         let wire::Page::Ready {
             chunks: human_jump, ..
@@ -4725,14 +5185,14 @@ mod readable_context_tail_tests {
         );
 
         let wire::Page::Ready {
-            chunks: bot_jump,
-            before: bot_jump_before,
+            chunks: baka_jump,
+            before: baka_jump_before,
             ..
         } = Box::pin(tree_window_inner(
             &tree,
             Some(cut.through_sequence),
             wire::Position::Row {
-                position: bot_lmk.position.clone(),
+                position: baka_lmk.position.clone(),
                 field: wire::HistoryField::Body,
             },
             None,
@@ -4746,10 +5206,10 @@ mod readable_context_tail_tests {
         .await
         .unwrap();
         assert_eq!(
-            bot_jump.first().and_then(|c| c.turn_id.as_deref()),
+            baka_jump.first().and_then(|c| c.turn_id.as_deref()),
             Some(t2.as_str())
         );
-        let before_cursor = bot_jump_before.expect("t2 has earlier turn t1");
+        let before_cursor = baka_jump_before.expect("t2 has earlier turn t1");
 
         let wire::Page::Ready {
             chunks: prev_page,
@@ -4783,7 +5243,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
+    async fn baka_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{
@@ -4799,7 +5259,7 @@ mod readable_context_tail_tests {
         let fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        // Single tool-only completed Bot turn (no final assistant text) with:
+        // Single tool-only completed Baka turn (no final assistant text) with:
         // - First worker report from "s_z_first" referencing attachment:img_z and attachment:img_shared
         // - Second steered worker report from "s_a_second" (lexicographically smaller!) referencing
         //   maka://runtime/attachments/img_a and attachment:img_shared
@@ -4815,7 +5275,7 @@ mod readable_context_tail_tests {
                     .reference()
                     .digest
                     .clone(),
-                origin: Some(MessageOrigin::BotWorker {
+                origin: Some(MessageOrigin::BakaWorker {
                     session_id: "s_z_first".into(),
                     run_id: None,
                 }),
@@ -4897,6 +5357,7 @@ mod readable_context_tail_tests {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),
@@ -5094,12 +5555,12 @@ mod readable_context_tail_tests {
         fx.store.append(&claim, head, changes, blobs).await.unwrap();
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         // B1 + B2 + B3 + B4 on indexed tool_name rows: ZERO canonical item BLOBs loaded.
         let mut cache = source::Cache::default();
         cache.chat = true;
-        cache.bot_history = true;
+        cache.baka_history = true;
         let window_rows = source::window(
             &tree,
             None,
@@ -5115,7 +5576,7 @@ mod readable_context_tail_tests {
         .unwrap();
         assert_eq!(
             cache.loaded_canonical_items, 0,
-            "completed tool-only Bot turn must fold via index metadata without loading tool BLOBs"
+            "completed tool-only Baka turn must fold via index metadata without loading tool BLOBs"
         );
         assert_eq!(window_rows.len(), 1);
         let source::WindowRow::Work(chunk) = &window_rows[0] else {
@@ -5170,7 +5631,7 @@ mod readable_context_tail_tests {
             .unwrap();
         let mut legacy_cache = source::Cache::default();
         legacy_cache.chat = true;
-        legacy_cache.bot_history = true;
+        legacy_cache.baka_history = true;
         let legacy_rows = source::window(
             &tree,
             None,
@@ -5195,7 +5656,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
+    async fn baka_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
         use maka_agent_facts::{
             accounting::Outcome,
             cells::{CellEvent, CellId, CellOwner},
@@ -5312,13 +5773,13 @@ mod readable_context_tail_tests {
             *ts += 1;
         };
 
-        // Turn 1 (R3-2): Completed Bot turn with Code Mode Cell child calls + trailing sleep.
+        // Turn 1 (R3-2): Completed Baka turn with Code Mode Cell child calls + trailing sleep.
         let cell_turn = format!("turn-{}", fx.ts);
         {
             let (run, head) = fx
                 .admit_run(
                     "worker wakeup",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_cell_worker".into(),
                         run_id: None,
                     }),
@@ -5675,7 +6136,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "worker done",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_commentary".into(),
                         run_id: None,
                     }),
@@ -5781,7 +6242,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "early commentary worker",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_early".into(),
                         run_id: None,
                     }),
@@ -6022,7 +6483,7 @@ mod readable_context_tail_tests {
         }
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         // Check turns 1–4 via source::window to assert lightweight zero-BLOB folding on all 4.
         let mut cache = source::Cache::new(
@@ -6047,7 +6508,7 @@ mod readable_context_tail_tests {
         // Only the 1 human user row from Turn 4 is loaded as a canonical item; all 4 WorkGroups are synthesized.
         assert_eq!(
             cache.loaded_canonical_items, 1,
-            "all 4 Bot work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
+            "all 4 Baka work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
         );
         let by_turn = |turn: &str| {
             rows.iter()
@@ -6072,7 +6533,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_final.len(),
             1,
-            "R3-3: final-attempt commentary + sleep Bot turn must keep a visible WorkGroup anchor"
+            "R3-3: final-attempt commentary + sleep Baka turn must keep a visible WorkGroup anchor"
         );
         let c_final_work = c_final[0].work.as_ref().unwrap();
         assert!(c_final_work.slept);
@@ -6086,7 +6547,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_early.len(),
             1,
-            "R3-3: early-attempt commentary + final sleep Bot turn must stay on lightweight WorkGroup path"
+            "R3-3: early-attempt commentary + final sleep Baka turn must stay on lightweight WorkGroup path"
         );
         let c_early_work = c_early[0].work.as_ref().unwrap();
         assert!(c_early_work.slept);
@@ -6215,6 +6676,42 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn chat_paging_keeps_every_message_at_the_opening_cut() {
+        let mut fx = Fixture::open().await;
+        let expected: Vec<_> = (0..41).map(|i| format!("message {i}")).collect();
+        for text in &expected {
+            fx.admit_message(text, None).await;
+        }
+        let cut = fx.history.capture().await.unwrap();
+        fx.admit_message("after cut", None).await;
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
+        let stop = CancellationToken::new();
+        let mut position = P::Tail;
+        let mut messages = Vec::new();
+        loop {
+            let wire::Page::Ready { chunks, before, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                None,
+                true,
+                V::Chat,
+                &stop,
+            ))
+            .await
+            .unwrap();
+            assert!(!chunks.is_empty());
+            messages.extend(chunks.into_iter().rev().map(|chunk| chunk.text));
+            assert!(messages.len() <= expected.len());
+            let Some(cursor) = before else { break };
+            position = P::Before { cursor };
+        }
+        messages.reverse();
+        assert_eq!(messages, expected);
+    }
+
+    #[tokio::test]
     async fn reverse_pagination_avoids_splitting_older_row_and_still_splits_single_oversized_row() {
         let mut fx = Fixture::open().await;
         let stop = CancellationToken::new();
@@ -6226,7 +6723,7 @@ mod readable_context_tail_tests {
         let _ = fx.admit_message(&newer_text, None).await;
 
         let cut = fx.history.capture().await.unwrap();
-        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut, None).await.unwrap();
 
         let wire::Page::Ready {
             chunks: tail_chunks,
@@ -6280,7 +6777,7 @@ mod readable_context_tail_tests {
         let _ = fx.admit_message(&oversized, None).await;
 
         let cut2 = fx.history.capture().await.unwrap();
-        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2, None).await.unwrap();
         let wire::Page::Ready {
             chunks: over_tail,
             before: over_before,

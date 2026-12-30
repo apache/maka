@@ -29,6 +29,7 @@ import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { RoleSelect } from './RoleSelect';
 import type { RoleSummary } from './roleSettingsState';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { roomInviteNavigation } from './roomInviteNavigation';
 import {
   defaultJoinRootId,
@@ -62,7 +63,7 @@ type Props = {
   resolveHost(rootId: string): Promise<Host>;
   open(rootId: string, id: string): Promise<boolean>;
 };
-type Choice = 'human' | 'bot' | 'existing' | 'new';
+type Choice = 'human' | 'baka' | 'existing' | 'new';
 type Preview = Output<'agent', 'previewRoomInvite'>;
 const field = () => ({
   ...inputTextStyle,
@@ -98,8 +99,8 @@ function JoinDialog(props: Props & { uri: string }) {
   };
   const uri = signal(props.uri);
   const preview = signal<Preview | null>(null);
-  const bot = signal<string | null>(null);
-  const botTitle = signal<string | null>(null);
+  const baka = signal<string | null>(null);
+  const bakaTitle = signal<string | null>(null);
   const phase = signal<'idle' | 'previewing' | 'joining'>('idle');
   const joining = () => phase() === 'joining';
   const busy = () => phase() !== 'idle';
@@ -113,8 +114,8 @@ function JoinDialog(props: Props & { uri: string }) {
   const role = signal<RoleSummary | null>(null);
   const defaultAgentName = () => {
     switch (choice()) {
-      case 'bot':
-        return botTitle()?.trim() || 'Baka';
+      case 'baka':
+        return bakaTitle()?.trim() || 'Baka';
       case 'existing':
         return existing()?.title ?? '';
       case 'new':
@@ -170,22 +171,24 @@ function JoinDialog(props: Props & { uri: string }) {
           }
         } else {
           if (result.mode === 'collaborate') {
-            const head = await host.query('agent', 'botOutbox', { limit: 0 });
+            const head = await host.query('agent', 'bakaOutbox', { limit: 0 });
             if (!alive || seq !== submitSeq) return;
-            bot.set(head.sessionId ?? null);
-            let resolvedBotTitle: string | null = null;
+            baka.set(head.sessionId ?? null);
+            let resolvedBakaTitle: string | null = null;
             if (head.sessionId) {
               try {
-                const observed = await host.query('agent', 'observe', {
-                  sessionId: head.sessionId,
-                });
+                const meta = (
+                  await host.query('agent', 'sessionMetadata', {
+                    sessionIds: [head.sessionId],
+                  })
+                ).sessions[0];
                 if (!alive || seq !== submitSeq) return;
-                resolvedBotTitle = observed.session.title || null;
+                resolvedBakaTitle = meta?.title || null;
               } catch {
-                resolvedBotTitle = null;
+                resolvedBakaTitle = null;
               }
             }
-            botTitle.set(resolvedBotTitle);
+            bakaTitle.set(resolvedBakaTitle);
           }
           preview.set(result);
         }
@@ -193,8 +196,8 @@ function JoinDialog(props: Props & { uri: string }) {
       }
       let sessionId: string | undefined;
       switch (choice()) {
-        case 'bot':
-          sessionId = bot()!;
+        case 'baka':
+          sessionId = baka()!;
           break;
         case 'existing':
           sessionId = existing()!.id;
@@ -206,6 +209,7 @@ function JoinDialog(props: Props & { uri: string }) {
               (
                 await host.control('create', {
                   kind: 'agent',
+                  guestAgent: true,
                   title: selected?.name ?? room.title,
                   labels: [],
                   role: selected?.slug,
@@ -229,6 +233,7 @@ function JoinDialog(props: Props & { uri: string }) {
             uri: uri().trim(),
             name: displayName(),
             sessionId,
+            ...(choice() === 'new' ? { newAgent: true } : {}),
             ...(customAgentName ? { agentDisplayName: customAgentName } : {}),
           })
         ).reply,
@@ -247,8 +252,8 @@ function JoinDialog(props: Props & { uri: string }) {
     submitSeq += 1;
     phase.set('idle');
     preview.set(null);
-    bot.set(null);
-    botTitle.set(null);
+    baka.set(null);
+    bakaTitle.set(null);
     existing.set(null);
     role.set(null);
     created.set(null);
@@ -308,7 +313,7 @@ function JoinDialog(props: Props & { uri: string }) {
     (preview()
       ? Boolean(displayName()) &&
         (choice() !== 'existing' || !!existing()) &&
-        (choice() !== 'bot' || !!bot()) &&
+        (choice() !== 'baka' || !!baka()) &&
         (choice() !== 'new' || !!workspace())
       : !!uri().trim());
   const option = (
@@ -459,9 +464,9 @@ function JoinDialog(props: Props & { uri: string }) {
               <If when={activeHost()}>
                 <HostProvider value={activeHost()!}>
                   <View style={{ gap: 2 }}>
-                    <If when={bot()}>
-                      {option('bot', 'baka', tr('Local Baka'))}
-                      <If when={choice() === 'bot'}>
+                    <If when={baka()}>
+                      {option('baka', 'baka', tr('Local Baka'))}
+                      <If when={choice() === 'baka'}>
                         <Text
                           style={{
                             ...captionTextStyle,
@@ -483,7 +488,7 @@ function JoinDialog(props: Props & { uri: string }) {
                       existing()?.title || tr('Existing conversation'),
                     )}
                     <If when={choice() === 'existing'}>
-                      <SessionSearch bot={bot} select={existing.set} selected={existing} />
+                      <SessionSearch baka={baka} select={existing.set} selected={existing} />
                     </If>
                     {option('new', 'plus', tr('New conversation'))}
                     <If when={choice() === 'new'}>
@@ -502,6 +507,13 @@ function JoinDialog(props: Props & { uri: string }) {
                           clear={() => role.set(null)}
                         />
                       </View>
+                      <Text
+                        style={{ ...captionTextStyle, color: C.secondary, paddingHorizontal: 10 }}
+                      >
+                        {!role() || role()!.permissions === 'inherit'
+                          ? tr('This agent will run with full access.')
+                          : roomRoleAccess(role()!.permissions)}
+                      </Text>
                     </If>
                   </View>
                   <If when={choice() !== 'human'}>
@@ -570,7 +582,7 @@ function JoinDialog(props: Props & { uri: string }) {
 }
 
 function SessionSearch(props: {
-  bot(): string | null;
+  baka(): string | null;
   selected(): AgentSession | null;
   select(session: AgentSession): void;
 }) {
@@ -588,7 +600,7 @@ function SessionSearch(props: {
     void searchSessions(host, 'agent', query()).then(
       (list) => {
         if (current)
-          sessions.set(list.filter((s) => !s.archived && !s.incognito && s.id !== props.bot()));
+          sessions.set(list.filter((s) => !s.archived && !s.incognito && s.id !== props.baka()));
       },
       (reason) => {
         if (current) error.set(String(reason));
@@ -614,6 +626,7 @@ function SessionSearch(props: {
           return (
             <Button
               accessibilityLabel={session().title}
+              accessibilityDescription={session().homeRoomTitle ?? undefined}
               selected={selected()}
               onPress={() => props.select(session())}
               style={{
@@ -629,6 +642,7 @@ function SessionSearch(props: {
               <Text style={{ ...bodyTextStyle, color: C.text, flex: 1, numberOfLines: 1 }}>
                 {session().title}
               </Text>
+              <RoomHomeLabel title={() => session().homeRoomTitle} />
               <If when={selected()}>
                 <Icon name="check" size={14} color={C.accentText} />
               </If>

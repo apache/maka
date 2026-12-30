@@ -29,14 +29,43 @@ import {
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
   createDictationPreferences,
+  createVoiceAssetsController,
+  summarizeVoiceAssetGroup,
+  hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
+  QWEN3_ASR_BUNDLE_IDS,
+  QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
+  selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
   resolveExpectedTextRevision,
+  decodePolishModelChoice,
+  encodePolishModelChoice,
+  formatPolishDictionaryTerms,
+  isPolishDictionaryDirty,
+  MAX_DICTATION_POLISH_DICTIONARY_TERMS,
+  MAX_DICTATION_POLISH_TERM_CHARS,
+  normalizeDictationPolishPolicy,
+  parsePolishDictionaryTerms,
+  POLISH_DEFAULT_MODEL_VALUE,
   resolveRecordingTarget,
+  savedPolishDictionaryDraft,
   savedTextDraft,
 } from '../app/dictationSettingsCore.ts';
+import {
+  applyPolishedSpan,
+  createPolishEpochTracker,
+  shouldPolishDictationOnFinish,
+} from '../app/composerDictation.ts';
 
 function cloudChoice(overrides = {}) {
   return {
@@ -1192,4 +1221,1112 @@ test('holdToDictate defaults to false and persists locally under the dictation s
   const reloaded = makePrefs();
   await reloaded.initialize();
   assert.equal(reloaded.holdToDictate(), true);
+});
+
+test('resolveRecordingTarget handles local_native mode fail-closed and never falls back to cloud', async () => {
+  const cloud = cloudChoice();
+
+  const missingAssetsStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: 'whisper-base-int8' },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [cloud],
+    resolved: null,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: false,
+      assetsReady: false,
+      ortReady: false,
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing local ASR assets',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, true, 'legacy'), {
+    kind: 'blocked',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
+  });
+
+  const missingRuntimeStatus = {
+    ...missingAssetsStatus,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: false,
+      assetsReady: true,
+      ortReady: false,
+      blockedReason: 'local_runtime_missing',
+      detail: 'ONNX Runtime missing',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(missingRuntimeStatus, true, 'legacy'), {
+    kind: 'blocked',
+    messageKey: 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.',
+  });
+
+  const readyLocalStatus = {
+    ...missingAssetsStatus,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyLocalStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-base-int8',
+  });
+
+  // selectLocalNative and selectConnectionMode commit exact targets via createDictationPreferences
+  let serverStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [cloud],
+    resolved: null,
+    localNative: readyLocalStatus.localNative,
+  };
+  const committed = [];
+  const storage = makeMemoryStorage({ 'dictation:enabled': 'true' });
+  const prefs = createDictationPreferences({
+    host: {
+      dictationStoragePrefix: () => 'dictation:',
+      legacyDictationKey: () => false,
+      query: async () => serverStatus,
+      settingsMutation: async (_ep, _m, input) => {
+        committed.push(input.mutation.value);
+        serverStatus = {
+          ...serverStatus,
+          revision: serverStatus.revision + 1,
+          policy: input.mutation.value,
+          resolved:
+            input.mutation.value.target?.kind === 'connection'
+              ? {
+                  connectionId: cloud.basis.connectionId,
+                  name: cloud.name,
+                  providerName: cloud.providerName,
+                  basis: cloud.basis,
+                  protocol: cloud.defaultProtocol,
+                  model: cloud.defaultModel,
+                  audioDestination: cloud.audioDestination,
+                  endpointHost: cloud.endpointHost,
+                  ready: true,
+                  blockedReason: null,
+                }
+              : null,
+        };
+        return { reply: { kind: 'committed', revision: serverStatus.revision } };
+      },
+    },
+    storage,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.initialize();
+  await prefs.selectLocalNative();
+  assert.deepEqual(committed[0].target, {
+    kind: 'local_native',
+    modelId: 'whisper-base-int8',
+  });
+  const recording = await prefs.recordingConnection();
+  assert.deepEqual(recording, { localNative: true, modelId: 'whisper-base-int8' });
+
+  await prefs.selectConnectionMode();
+  assert.equal(committed[1].target.kind, 'connection');
+  assert.equal(committed[1].target.connectionId, 'conn-openai');
+});
+
+test('createVoiceAssetsController uses beginSetting for install/cancel, checks remove receipts, preserves mutation errors, and deduplicates polls', async () => {
+  const verifyCalls = [];
+  let pendingQuery1Resolve = null;
+  let pendingQuery2Resolve = null;
+  let queryCount = 0;
+
+  const makeStatus = (totalDiskBytes, state = 'not_installed') => ({
+    assetsDir: '/tmp/voice',
+    totalDiskBytes,
+    installedBytes: totalDiskBytes,
+    stagingBytes: 0,
+    ortRuntime: {
+      state: 'configured',
+      ready: true,
+      loaded: false,
+      source: 'asset',
+      managedAssetId: 'onnxruntime',
+      detail: null,
+    },
+    localAsr: {
+      modelId: 'whisper-base-int8',
+      ready: state === 'installed',
+      assetsReady: state === 'installed',
+      ortReady: true,
+      blockedReason: state === 'installed' ? null : 'local_assets_not_installed',
+      detail: null,
+    },
+    assets: [
+      {
+        id: 'onnxruntime',
+        kind: 'onnx_runtime',
+        displayName: 'ONNX Runtime',
+        version: '1.22.0',
+        license: 'MIT',
+        expectedBytes: 33481272,
+        installedBytes: state === 'installed' ? 33481272 : 0,
+        downloadedBytes: state === 'installed' ? 33481272 : 0,
+        state,
+        verified: state === 'installed',
+        error: null,
+      },
+    ],
+  });
+
+  // 1. Mutation error from beginSetting is NOT swallowed when post-mutation refresh succeeds, and verify is false on failure
+  const ctrl1 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls.push(input.verify);
+        return makeStatus(0, 'not_installed');
+      },
+      beginSetting: async () => {
+        throw new Error('checksum mismatch on upstream');
+      },
+      settingsMutation: async () => ({}),
+    },
+    signal: makeSignal,
+  });
+  await ctrl1.install('whisper-base-int8');
+  assert.equal(ctrl1.mutationError(), 'checksum mismatch on upstream');
+  assert.equal(ctrl1.displayError(), 'checksum mismatch on upstream');
+  assert.equal(ctrl1.loadError(), '');
+  assert.deepEqual(verifyCalls, [false]);
+  // Subsequent successful refresh must STILL preserve mutationError
+  await ctrl1.refresh({ verify: false, force: true });
+  assert.equal(ctrl1.mutationError(), 'checksum mismatch on upstream');
+  ctrl1.clearMutationError();
+  assert.equal(ctrl1.displayError(), '');
+
+  // 2. Cancel cancels the original beginSetting mutation directly (no second settingsMutation),
+  //    keeps installingId + cancellingId locked until final receipt settles, and uses verify: false
+  const verifyCalls2 = [];
+  let cancelInvocations = 0;
+  let mutationCalls2 = 0;
+  let resolveNextEvent = null;
+  const ctrl2 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls2.push(input.verify);
+        return makeStatus(0, 'downloading');
+      },
+      beginSetting: async (_ep, method) => {
+        assert.equal(method, 'voiceAssetInstall');
+        return {
+          operationId: 'op-install-1',
+          cancel() {
+            cancelInvocations += 1;
+          },
+          next() {
+            return new Promise((resolve) => {
+              resolveNextEvent = resolve;
+            });
+          },
+        };
+      },
+      settingsMutation: async () => {
+        mutationCalls2 += 1;
+        return {};
+      },
+    },
+    signal: makeSignal,
+  });
+
+  const installPromise = ctrl2.install('whisper-base-int8');
+  await Promise.resolve();
+  assert.equal(ctrl2.installingId(), 'whisper-base-int8');
+  assert.equal(ctrl2.mutating(), true);
+
+  await ctrl2.cancel('whisper-base-int8');
+  assert.equal(cancelInvocations, 1, 'cancel must cancel the original beginSetting call');
+  assert.equal(mutationCalls2, 0, 'cancel must not invoke a second settingsMutation');
+  assert.equal(ctrl2.cancellingId(), 'whisper-base-int8');
+  assert.equal(ctrl2.installingId(), 'whisper-base-int8');
+  assert.equal(ctrl2.mutating(), true);
+
+  resolveNextEvent({
+    kind: 'finished',
+    reply: { assetId: 'whisper-base-int8', status: 'cancelled', freedBytes: 0, message: null },
+    cleanupError: null,
+  });
+  await installPromise;
+  assert.equal(ctrl2.installingId(), null);
+  assert.equal(ctrl2.cancellingId(), null);
+  assert.equal(ctrl2.mutating(), false);
+  // Cancelled install must NOT trigger expensive verify: true
+  assert.deepEqual(verifyCalls2, [false]);
+
+  // 3. Successful beginSetting install (progress -> finished installed) triggers verify: true
+  const verifyCalls3 = [];
+  const ctrl3 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls3.push(input.verify);
+        return makeStatus(33481272, 'installed');
+      },
+      beginSetting: async () => {
+        const events = [
+          { kind: 'progress', value: { downloadedBytes: 1024 } },
+          {
+            kind: 'finished',
+            reply: { assetId: 'onnxruntime', status: 'installed', freedBytes: 0, message: null },
+            cleanupError: null,
+          },
+        ];
+        return {
+          operationId: 'op-install-2',
+          cancel() {},
+          async next() {
+            return events.shift() ?? null;
+          },
+        };
+      },
+      settingsMutation: async () => ({
+        reply: { kind: 'failed', message: 'disk busy' },
+      }),
+    },
+    signal: makeSignal,
+    extractMutationValue: (reply) => {
+      if (reply && typeof reply === 'object' && reply.kind === 'failed') {
+        throw new Error(reply.message);
+      }
+      return reply;
+    },
+  });
+  await ctrl3.install('onnxruntime');
+  assert.deepEqual(verifyCalls3, [true]);
+
+  // 3b. Resolved remove() promise carrying a failed OperationReply must surface via settingsValue
+  await ctrl3.remove('onnxruntime');
+  assert.equal(ctrl3.mutationError(), 'disk busy');
+  assert.equal(ctrl3.displayError(), 'disk busy');
+
+  // 4. Overlapping poll refresh deduplicates inFlight and newer forced refresh ignores stale earlier response
+  const ctrl4 = createVoiceAssetsController({
+    host: {
+      query: async () => {
+        queryCount += 1;
+        const idx = queryCount;
+        return new Promise((resolve) => {
+          if (idx === 1) pendingQuery1Resolve = resolve;
+          else pendingQuery2Resolve = resolve;
+        });
+      },
+      beginSetting: async () => {
+        throw new Error('unused');
+      },
+      settingsMutation: async () => ({}),
+    },
+    signal: makeSignal,
+  });
+
+  const p1a = ctrl4.refresh({ verify: false });
+  const p1b = ctrl4.refresh({ verify: false });
+  assert.equal(queryCount, 1, 'overlapping non-forced poll must deduplicate');
+  assert.equal(p1a, p1b);
+
+  // Forced newer refresh starts request #2 and resolves first with newer snapshot (disk=999)
+  const p2 = ctrl4.refresh({ verify: false, force: true });
+  assert.equal(queryCount, 2);
+  pendingQuery2Resolve(makeStatus(999, 'installed'));
+  await p2;
+  assert.equal(ctrl4.status().totalDiskBytes, 999);
+
+  // Stale request #1 finishes later with older snapshot (disk=111) — must NOT overwrite 999!
+  pendingQuery1Resolve(makeStatus(111, 'not_installed'));
+  await p1a;
+  assert.equal(ctrl4.status().totalDiskBytes, 999);
+});
+
+test('summarizeVoiceAssetGroup reports partial bundles with retained size so users can clean up', () => {
+  const partial = summarizeVoiceAssetGroup([
+    {
+      id: 'whisper-base-int8-encoder',
+      kind: 'asr_model',
+      displayName: 'Whisper Base INT8 Encoder',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 29120534,
+      installedBytes: 29120534,
+      downloadedBytes: 29120534,
+      state: 'installed',
+      verified: true,
+      error: null,
+    },
+    {
+      id: 'whisper-base-int8-decoder',
+      kind: 'asr_model',
+      displayName: 'Whisper Base INT8 Decoder',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 130672026,
+      installedBytes: 130672026,
+      downloadedBytes: 130672026,
+      state: 'installed',
+      verified: true,
+      error: null,
+    },
+    {
+      id: 'whisper-base-int8-tokens',
+      kind: 'asr_model',
+      displayName: 'Whisper Base Tokens',
+      version: 'v1',
+      license: 'MIT',
+      expectedBytes: 816730,
+      installedBytes: 0,
+      downloadedBytes: 0,
+      state: 'not_installed',
+      verified: false,
+      error: null,
+    },
+  ]);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 159792560);
+  assert.equal(partial.verified, false);
+});
+
+test('createVoiceAssetsController integrates SettingsOperations busy fence, cancellation, and recovery', async () => {
+  const makeStatus = (bytes) => ({
+    assetsDir: '/tmp/voice-assets',
+    totalDiskBytes: bytes,
+    installedBytes: bytes,
+    stagingBytes: 0,
+    ortRuntime: {
+      state: 'configured',
+      ready: true,
+      loaded: false,
+      source: 'asset',
+      managedAssetId: 'onnxruntime',
+      detail: null,
+    },
+    localAsr: {
+      modelId: 'whisper-base-int8',
+      ready: bytes > 0,
+      assetsReady: bytes > 0,
+      ortReady: true,
+      blockedReason: bytes > 0 ? null : 'local_assets_not_installed',
+      detail: null,
+    },
+    assets: [],
+  });
+
+  let opsBusy = false;
+  let opsPending = [];
+  let opsPendingKnown = false;
+  const recoveredListeners = new Set();
+  const recoveryErrorListeners = new Set();
+  let runCalls = 0;
+
+  const operations = {
+    busy: () => opsBusy,
+    pending: () => opsPending,
+    pendingKnown: () => opsPendingKnown,
+    run: async (work) => {
+      if (opsBusy || !opsPendingKnown || opsPending.length > 0) return;
+      runCalls += 1;
+      opsBusy = true;
+      try {
+        await work();
+      } finally {
+        opsBusy = false;
+      }
+    },
+    onRecovered: (listener) => {
+      recoveredListeners.add(listener);
+      return () => recoveredListeners.delete(listener);
+    },
+    onRecoveryError: (listener) => {
+      recoveryErrorListeners.add(listener);
+      return () => recoveryErrorListeners.delete(listener);
+    },
+  };
+
+  let externalBusyFlag = false;
+  let queryCalls = 0;
+  let afterMutationCalls = 0;
+  let releaseMutation = null;
+  let cancelledOriginal = 0;
+  let removeCalls = 0;
+
+  const host = {
+    async query() {
+      queryCalls += 1;
+      return makeStatus(queryCalls * 100);
+    },
+    async beginSetting() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            releaseMutation = resolve;
+          });
+        },
+        cancel() {
+          cancelledOriginal += 1;
+          releaseMutation?.({
+            kind: 'finished',
+            reply: {
+              assetId: 'whisper-base-int8',
+              status: 'cancelled',
+              bytesOnDisk: 100,
+              message: null,
+            },
+            cleanupError: null,
+          });
+        },
+      };
+    },
+    async settingsMutation() {
+      removeCalls += 1;
+      return {
+        reply: { assetId: 'whisper-base-int8', status: 'removed', bytesOnDisk: 0, message: null },
+      };
+    },
+  };
+
+  const ctrl = createVoiceAssetsController({
+    host,
+    signal: makeSignal,
+    operations,
+    externalBusy: () => externalBusyFlag,
+    onAfterMutation: () => {
+      afterMutationCalls += 1;
+    },
+  });
+
+  // Blocked while pendingKnown is false.
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.install('whisper-base-int8');
+  assert.equal(runCalls, 0);
+
+  // Blocked while unrecovered pending operations exist.
+  opsPendingKnown = true;
+  opsPending = [{ id: 'op-1', endpoint: 'settings', method: 'voiceAssetInstall' }];
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.remove('whisper-base-int8');
+  assert.equal(removeCalls, 0);
+
+  // Recovery completes: onRecovered refreshes assets and onAfterMutation, and clears pending.
+  opsPending = [];
+  for (const listener of recoveredListeners) {
+    await listener({ endpoint: 'settings', method: 'voiceAssetInstall' }, { status: 'installed' });
+  }
+  await Promise.resolve();
+  assert.equal(queryCalls, 1);
+  assert.equal(afterMutationCalls, 1);
+  assert.equal(ctrl.blocked(), false);
+
+  // External busy (e.g. dictation policy save) blocks asset mutations.
+  externalBusyFlag = true;
+  assert.equal(ctrl.blocked(), true);
+  await ctrl.remove('whisper-base-int8');
+  assert.equal(removeCalls, 0);
+  externalBusyFlag = false;
+
+  // Starting install acquires operations.run(), sets operations.busy() === true so
+  // conflicting writes are gated, while cancel() still works on the original Call!
+  const installPromise = ctrl.install('whisper-base-int8');
+  await Promise.resolve();
+  assert.equal(operations.busy(), true);
+  assert.equal(ctrl.blocked(), true);
+  assert.equal(ctrl.canCancel('whisper-base-int8'), true);
+  assert.equal(ctrl.canCancel('onnxruntime'), false);
+
+  // A conflicting remove during install is rejected without touching host.
+  await ctrl.remove('onnxruntime');
+  assert.equal(removeCalls, 0);
+
+  // Cancel cancels the original Call immediately and settles operations.busy() back to false.
+  await ctrl.cancel('whisper-base-int8');
+  assert.equal(cancelledOriginal, 1);
+  await installPromise;
+  assert.equal(operations.busy(), false);
+  assert.equal(ctrl.blocked(), false);
+  assert.equal(ctrl.mutationError(), '');
+
+  // Recovery error for voiceAssetRemove surfaces in mutationError.
+  for (const listener of recoveryErrorListeners) {
+    listener(new Error('Disk busy during recovery'), {
+      endpoint: 'settings',
+      method: 'voiceAssetRemove',
+    });
+  }
+  assert.equal(ctrl.mutationError(), 'Disk busy during recovery');
+
+  ctrl.dispose();
+  assert.equal(recoveredListeners.size, 0);
+  assert.equal(recoveryErrorListeners.size, 0);
+});
+
+test('createVoiceAssetsController runs in background mode and survives page detach/reattach until cancelled', async () => {
+  const runOptions = [];
+  let opsBusy = false;
+  let releaseInstall = null;
+  let cancelCount = 0;
+  let removeCount = 0;
+
+  const makeOps = () => ({
+    busy: () => opsBusy,
+    pending: () => [],
+    pendingKnown: () => true,
+    run: async (work, options) => {
+      runOptions.push(options ?? null);
+      if (opsBusy) return;
+      opsBusy = true;
+      try {
+        await work();
+      } finally {
+        opsBusy = false;
+      }
+    },
+  });
+
+  const host = {
+    async query() {
+      return {
+        assetsDir: '/tmp/voice-assets',
+        totalDiskBytes: 0,
+        installedBytes: 0,
+        stagingBytes: 0,
+        ortRuntime: {
+          state: 'configured',
+          ready: true,
+          loaded: false,
+          source: 'asset',
+          managedAssetId: 'onnxruntime',
+          detail: null,
+        },
+        localAsr: {
+          modelId: 'whisper-base-int8',
+          ready: false,
+          assetsReady: false,
+          ortReady: true,
+          blockedReason: 'local_assets_not_installed',
+          detail: null,
+        },
+        assets: [],
+      };
+    },
+    async beginSetting() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            releaseInstall = resolve;
+          });
+        },
+        cancel() {
+          cancelCount += 1;
+          releaseInstall?.({
+            kind: 'finished',
+            reply: {
+              assetId: 'whisper-base-int8',
+              status: 'cancelled',
+              freedBytes: 0,
+              message: 'Download cancelled',
+            },
+            cleanupError: null,
+          });
+        },
+      };
+    },
+    async settingsMutation() {
+      removeCount += 1;
+      return {
+        reply: { assetId: 'whisper-base-int8', status: 'removed', freedBytes: 0, message: null },
+      };
+    },
+  };
+
+  const shared = createVoiceAssetsController({ host, signal: makeSignal });
+  const page1Polling = [];
+  const detach1 = shared.attach({
+    operations: makeOps(),
+    onDownloadingChange: (active) => page1Polling.push(active),
+  });
+
+  const installPromise = shared.install('whisper-base-int8');
+  await Promise.resolve();
+  assert.deepEqual(runOptions[0], { background: true });
+  assert.equal(opsBusy, true);
+  assert.equal(shared.canCancel('whisper-base-int8'), true);
+  assert.equal(page1Polling.at(-1), true);
+
+  // Page 1 unmounts mid-download: stops page1 polling without cancelling original Call.
+  detach1();
+  assert.equal(page1Polling.at(-1), false);
+  assert.equal(cancelCount, 0);
+  assert.equal(opsBusy, true);
+
+  // Page 2 mounts later with fresh operations owner: immediately resumes polling & Cancel.
+  const page2Polling = [];
+  const ops2 = makeOps();
+  const detach2 = shared.attach({
+    operations: ops2,
+    onDownloadingChange: (active) => page2Polling.push(active),
+  });
+  assert.equal(page2Polling.at(-1), true);
+  assert.equal(shared.installingId(), 'whisper-base-int8');
+  assert.equal(shared.canCancel('whisper-base-int8'), true);
+
+  // Cancel settles the original Call and releases busy fence for subsequent writes.
+  await shared.cancel('whisper-base-int8');
+  await installPromise;
+  assert.equal(cancelCount, 1);
+  assert.equal(opsBusy, false);
+
+  await shared.remove('whisper-base-int8');
+  assert.equal(removeCount, 1);
+  assert.deepEqual(runOptions[1], { background: true });
+
+  detach2();
+  shared.dispose();
+});
+
+test('parsePolishDictionaryTerms splits strictly by line, preserves commas losslessly, and enforces limits', () => {
+  const parsed = parsePolishDictionaryTerms(
+    '  ACME, Inc.  \nQwen3-ASR\nACME, Inc.\n\n  AppKit, UIKit  \r\n  TypeScript  ',
+  );
+  assert.equal(parsed.errorKey, null);
+  assert.deepEqual(parsed.terms, ['ACME, Inc.', 'Qwen3-ASR', 'AppKit, UIKit', 'TypeScript']);
+  const formatted = formatPolishDictionaryTerms(parsed.terms);
+  assert.equal(formatted, 'ACME, Inc.\nQwen3-ASR\nAppKit, UIKit\nTypeScript');
+  assert.deepEqual(parsePolishDictionaryTerms(formatted).terms, parsed.terms);
+  assert.equal(isPolishDictionaryDirty(formatted, formatted), false);
+
+  // 200 valid terms containing commas must stay within limit and report clean.
+  const maxCommaTerms = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS },
+    (_, i) => `Corp ${i}, Inc.`,
+  ).join('\n');
+  const parsedMaxComma = parsePolishDictionaryTerms(maxCommaTerms);
+  assert.equal(parsedMaxComma.errorKey, null);
+  assert.equal(parsedMaxComma.terms.length, MAX_DICTATION_POLISH_DICTIONARY_TERMS);
+  assert.equal(isPolishDictionaryDirty(maxCommaTerms, maxCommaTerms), false);
+
+  const overChar = parsePolishDictionaryTerms('a'.repeat(MAX_DICTATION_POLISH_TERM_CHARS + 1));
+  assert.equal(overChar.errorKey, 'Each dictionary term can be at most 64 characters.');
+
+  const maxTerms = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS },
+    (_, i) => `term-${i}`,
+  ).join('\n');
+  assert.equal(parsePolishDictionaryTerms(maxTerms).errorKey, null);
+  const tooMany = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS + 1 },
+    (_, i) => `term-${i}`,
+  ).join('\n');
+  assert.equal(
+    parsePolishDictionaryTerms(tooMany).errorKey,
+    'You can add up to 200 dictionary terms.',
+  );
+
+  const control = parsePolishDictionaryTerms('Maka\u0007Bad');
+  assert.equal(control.errorKey, 'Dictionary terms cannot contain control characters.');
+});
+
+test('polish model encoding, normalization, and dictionary dirty detection round-trip cleanly', () => {
+  assert.equal(encodePolishModelChoice(null, null), POLISH_DEFAULT_MODEL_VALUE);
+  assert.deepEqual(decodePolishModelChoice(POLISH_DEFAULT_MODEL_VALUE), {
+    connectionId: null,
+    modelId: null,
+  });
+
+  const encoded = encodePolishModelChoice('conn-fast', 'gpt-4o-mini');
+  assert.deepEqual(decodePolishModelChoice(encoded), {
+    connectionId: 'conn-fast',
+    modelId: 'gpt-4o-mini',
+  });
+  assert.deepEqual(decodePolishModelChoice('not-json'), {
+    connectionId: null,
+    modelId: null,
+  });
+
+  // Unpaired connectionId without modelId normalizes to both null and default disabled.
+  assert.deepEqual(
+    normalizeDictationPolishPolicy({
+      enabled: false,
+      connectionId: 'conn-only',
+      modelId: null,
+      dictionaryTerms: ['  Maka ', '', 'Maka'],
+    }),
+    {
+      enabled: false,
+      connectionId: null,
+      modelId: null,
+      dictionaryTerms: ['Maka'],
+    },
+  );
+
+  const saved = savedPolishDictionaryDraft({
+    revision: 1,
+    policy: {
+      target: null,
+      allowLoopback: false,
+      language: null,
+      prompt: null,
+      polish: {
+        enabled: true,
+        connectionId: null,
+        modelId: null,
+        dictionaryTerms: ['Maka', 'NSH'],
+      },
+    },
+    choices: [],
+    resolved: null,
+  });
+  assert.equal(saved, 'Maka\nNSH');
+  assert.equal(isPolishDictionaryDirty('  Maka \n NSH  ', saved), false);
+  assert.equal(isPolishDictionaryDirty('Maka, NSH', saved), true);
+  assert.equal(isPolishDictionaryDirty('Maka\nNSH\nAppKit', saved), true);
+});
+
+test('createDictationPreferences persists polish settings and fails open on polishTranscript errors', async () => {
+  let serverStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [cloudChoice()],
+    resolved: null,
+  };
+  let polishReply = {
+    text: '请帮我运行 Maka 测试。',
+    rawText: '呃 请帮我运行 maka 测试',
+    polished: true,
+  };
+  let failPolish = false;
+  let polishMutationCalls = 0;
+
+  const prefs = createDictationPreferences({
+    host: {
+      dictationStoragePrefix: () => 'dictation:',
+      legacyDictationKey: () => false,
+      query: async () => serverStatus,
+      mutation: async (endpoint, method, input) => {
+        assert.equal(endpoint, 'agent');
+        assert.equal(method, 'polishDictation');
+        assert.equal(typeof input?.rawText, 'string');
+        polishMutationCalls += 1;
+        if (failPolish) throw new Error('network down');
+        return { operationId: 'op-polish', reply: polishReply };
+      },
+      settingsMutation: async (_ep, _m, input) => {
+        serverStatus = {
+          ...serverStatus,
+          revision: serverStatus.revision + 1,
+          policy: input.mutation.value,
+        };
+        return { reply: { kind: 'committed', revision: serverStatus.revision } };
+      },
+    },
+    storage: makeMemoryStorage({ 'dictation:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.initialize();
+  await prefs.refresh({ force: true });
+
+  // Disabled by default: bypasses RPC completely and returns raw text.
+  const bypassed = await prefs.polishTranscript('呃 保持原样');
+  assert.deepEqual(bypassed, { text: '呃 保持原样', rawText: '呃 保持原样', polished: false });
+  assert.equal(polishMutationCalls, 0);
+
+  // Enable polish, choose model, and save dictionary terms.
+  await prefs.setPolishEnabled(true);
+  await prefs.setPolishModel({ connectionId: 'conn-fast', modelId: 'gpt-4o-mini' });
+  const saveRes = await prefs.saveTextFields(
+    { language: null, prompt: null, polishDictionaryTerms: ['Maka', 'Qwen3-ASR'] },
+    serverStatus.revision,
+  );
+  assert.equal(saveRes.kind, 'committed');
+  assert.deepEqual(serverStatus.policy.polish, {
+    enabled: true,
+    connectionId: 'conn-fast',
+    modelId: 'gpt-4o-mini',
+    dictionaryTerms: ['Maka', 'Qwen3-ASR'],
+  });
+
+  // Enabled polish succeeds and returns { text, rawText, polished: true }.
+  const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
+  assert.deepEqual(okRes, polishReply);
+  assert.equal(polishMutationCalls, 1);
+
+  // IPC error fails open with rawText and polished: false.
+  failPolish = true;
+  const errRes = await prefs.polishTranscript('呃 断网了别丢字');
+  assert.deepEqual(errRes, {
+    text: '呃 断网了别丢字',
+    rawText: '呃 断网了别丢字',
+    polished: false,
+  });
+
+  // Empty polished response also fails open.
+  failPolish = false;
+  polishReply = { text: '   ', rawText: 'raw', polished: true };
+  const emptyRes = await prefs.polishTranscript('raw');
+  assert.deepEqual(emptyRes, { text: 'raw', rawText: 'raw', polished: false });
+});
+
+test('applyPolishedSpan replaces only untouched raw span so Cmd+Z reverts to rawText without clobbering edits', async () => {
+  const calls = [];
+  const editor = {
+    async replaceRange(args) {
+      calls.push(args);
+      return args.expectedText === 'Hello 呃 world!';
+    },
+  };
+
+  // Happy path: replaces [6, 13) ("呃 world") with "World." against expectedText "Hello 呃 world!".
+  const applied = await applyPolishedSpan(
+    editor,
+    'Hello !',
+    { start: 6, end: 6 },
+    '呃 world',
+    'World.',
+    () => true,
+  );
+  assert.equal(applied, true);
+  assert.deepEqual(calls[0], {
+    start: 6,
+    end: 13,
+    expectedText: 'Hello 呃 world!',
+    expectedSelection: { start: 13, end: 13 },
+    text: 'World.',
+  });
+
+  // No-op when text is unchanged or inactive.
+  assert.equal(
+    await applyPolishedSpan(editor, 'Hello !', { start: 6, end: 6 }, 'same', 'same', () => true),
+    false,
+  );
+  assert.equal(
+    await applyPolishedSpan(editor, 'Hello !', { start: 6, end: 6 }, 'raw', 'clean', () => false),
+    false,
+  );
+
+  // Stale async polish from an earlier recording generation must not write back
+  // once a new recording starts or cancels on the same composer id.
+  const epochs = createPolishEpochTracker();
+  const epoch1 = epochs.bump('composer-1');
+  assert.equal(epochs.isCurrent('composer-1', epoch1), true);
+  // Simulate starting a new recording on the same composer id while polish #1 is in flight.
+  const epoch2 = epochs.bump('composer-1');
+  assert.equal(epochs.isCurrent('composer-1', epoch1), false);
+  assert.equal(epochs.isCurrent('composer-1', epoch2), true);
+  const callsBefore = calls.length;
+  const staleApplied = await applyPolishedSpan(
+    editor,
+    'Hello !',
+    { start: 6, end: 6 },
+    '呃 world',
+    'World.',
+    () => epochs.isCurrent('composer-1', epoch1),
+  );
+  assert.equal(staleApplied, false);
+  assert.equal(calls.length, callsBefore);
+});
+
+test('shouldPolishDictationOnFinish runs only on editable drafts with isolated undo support', () => {
+  assert.equal(shouldPolishDictationOnFinish(false, true), true);
+  assert.equal(shouldPolishDictationOnFinish(true, true), false);
+  assert.equal(shouldPolishDictationOnFinish(false, false), false);
+  assert.equal(shouldPolishDictationOnFinish(true, false), false);
+  assert.equal(shouldPolishDictationOnFinish(false), false);
+});
+
+test('createPolishEpochTracker bounds tracked composers and clears idle entries', () => {
+  const tracker = createPolishEpochTracker(2);
+  const a1 = tracker.bump('a');
+  const b1 = tracker.bump('b');
+  assert.equal(tracker.size(), 2);
+  assert.equal(tracker.isCurrent('a', a1), true);
+  assert.equal(tracker.isCurrent('b', b1), true);
+
+  // Inserting a third key evicts the oldest entry ('a') while keeping size bounded at 2.
+  const c1 = tracker.bump('c');
+  assert.equal(tracker.size(), 2);
+  assert.equal(tracker.isCurrent('a', a1), false);
+  assert.equal(tracker.isCurrent('b', b1), true);
+  assert.equal(tracker.isCurrent('c', c1), true);
+
+  tracker.clear('b');
+  assert.equal(tracker.size(), 1);
+  assert.equal(tracker.isCurrent('b', b1), false);
+  assert.equal(tracker.isCurrent('c', c1), true);
+});
+
+test('Qwen3-ASR tier helpers resolve model ID, bundle states, and cross-platform acceleration modes', () => {
+  assert.equal(selectedLocalVoiceModelId(null), 'whisper-base-int8');
+  assert.equal(
+    selectedLocalVoiceModelId({ kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID }),
+    'qwen3-asr-0.6b-q8',
+  );
+
+  const qwenAssets = QWEN3_ASR_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'qwen3-asr-0.6b-5eb14417',
+    license: 'Apache-2.0',
+    expectedBytes: 1000,
+    installedBytes: idx === 0 ? 1000 : 0,
+    downloadedBytes: idx === 0 ? 1000 : 0,
+    state: idx === 0 ? 'installed' : 'not_installed',
+    verified: idx === 0,
+    error: null,
+  }));
+  assert.equal(hasQwen3AsrAssets({ assets: qwenAssets }), true);
+  assert.equal(hasQwen3AsrAssets({ assets: [] }), false);
+
+  const partial = summarizeVoiceAssetGroup(qwenAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 1000);
+
+  const readyStatus = {
+    revision: 3,
+    policy: {
+      target: { kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: null,
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: false,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'qwen3-asr-0.6b-q8',
+  });
+
+  const missingAssetsStatus = {
+    ...readyStatus,
+    localNative: {
+      ...readyStatus.localNative,
+      ready: false,
+      assetsReady: false,
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing required Qwen3-ASR assets',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, false), {
+    kind: 'blocked',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
+  });
+
+  // Cross-platform Qwen3-ASR acceleration mode differentiation (Apple Silicon Metal vs CPU)
+  assert.equal(
+    resolveQwen3Acceleration({ qwen3Acceleration: 'metal', assets: qwenAssets }),
+    'metal',
+  );
+  assert.equal(resolveQwen3Acceleration({ qwen3Acceleration: 'cpu', assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration({ assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration(null), 'cpu');
+
+  assert.equal(
+    qwen3ModelOptionTitleKey('metal'),
+    'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)',
+  );
+  assert.equal(qwen3ModelOptionTitleKey('cpu'), 'Qwen3-ASR 0.6B (CPU · High quality, slower)');
+  assert.equal(
+    qwen3ModelDescriptionKey('metal'),
+    'High-quality offline recognition accelerated by Apple Silicon Metal GPU.',
+  );
+  assert.equal(
+    qwen3ModelDescriptionKey('cpu'),
+    'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', true),
+    'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', false),
+    'Apple Silicon Metal GPU high-quality recognition',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', true),
+    'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', false),
+    'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)',
+  );
+});
+
+test('Whisper Small INT8 tier helpers resolve model ID, bundle states, and ONNX runtime classification', () => {
+  assert.equal(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID, 'whisper-small-int8');
+  assert.equal(WHISPER_BASE_BUNDLE_IDS.length, 3);
+  assert.equal(WHISPER_SMALL_BUNDLE_IDS.length, 3);
+  assert.equal(isOnnxWhisperModelId(null), true);
+  assert.equal(isOnnxWhisperModelId('whisper-base-int8'), true);
+  assert.equal(isOnnxWhisperModelId(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID), true);
+  assert.equal(isOnnxWhisperModelId(QWEN3_ASR_LOCAL_VOICE_MODEL_ID), false);
+  assert.equal(
+    selectedLocalVoiceModelId({
+      kind: 'local_native',
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+    }),
+    'whisper-small-int8',
+  );
+
+  const smallAssets = WHISPER_SMALL_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'openai-whisper-small-int8-8f3c18b3',
+    license: 'MIT',
+    expectedBytes: 1000,
+    installedBytes: idx < 2 ? 1000 : 0,
+    downloadedBytes: idx < 2 ? 1000 : 0,
+    state: idx < 2 ? 'installed' : 'not_installed',
+    verified: idx < 2,
+    error: null,
+  }));
+  const partial = summarizeVoiceAssetGroup(smallAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 2000);
+
+  const readyStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-small-int8',
+  });
 });

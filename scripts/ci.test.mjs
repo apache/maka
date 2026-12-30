@@ -774,7 +774,7 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
 
   const forgeTar = makeTarGz({
     [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
-    'manifest.json': JSON.stringify({ version: 'v0.2.3', rustc_toolchain: '1.100.1' }),
+    'manifest.json': JSON.stringify({ version: 'v0.42.0', rustc_toolchain: '1.101.0' }),
   });
   let corruptForge = true;
   let corruptNextest = false;
@@ -799,7 +799,7 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
         JSON.stringify({
           assets: [
             {
-              name: `forge-v0.2.3-${hostTarget}.tar.gz`,
+              name: `forge-v0.42.0-${hostTarget}.tar.gz`,
               url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
               digest: sha256(forgeTar),
             },
@@ -916,6 +916,10 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       'Forge rejects a corrupt download and exposes the verified binary as Cargo',
       async () => {
         const env = {
+          HOME: workspaceDir,
+          USERPROFILE: workspaceDir,
+          MAKA_FORGE_HOME: '',
+          FORGE_HOME: '',
           TMPDIR: workspaceDir,
           TEMP: workspaceDir,
           TMP: workspaceDir,
@@ -931,11 +935,11 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
           childProcess.spawn = (cmd, args, options) => {
             if (cmd !== 'rustup') return spawn(cmd, args, options);
             if (args[0] === 'toolchain') {
-              assert.deepEqual(args.slice(1, 3), ['install', '1.100.1']);
+              assert.deepEqual(args.slice(1, 3), ['install', '1.101.0']);
               assert.ok(!args.includes('--target'));
               return spawn(process.execPath, ['-e', ''], options);
             }
-            assert.deepEqual(args, ['which', '--toolchain', '1.100.1', 'cargo']);
+            assert.deepEqual(args, ['which', '--toolchain', '1.101.0', 'cargo']);
             return spawn(process.execPath, ['-e', 'console.log("real-cargo")'], options);
           };
           syncBuiltinESMExports();
@@ -951,8 +955,12 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
         corruptForge = false;
         await install();
         const bin = readFileSync(env.GITHUB_PATH, 'utf8').trim();
+        const home = dirname(bin);
         const cargo = join(bin, `cargo${exeSuffix}`);
         const forge = join(bin, `forge${exeSuffix}`);
+        assert.equal(home, join(workspaceDir, '.forge'));
+        assert.ok(existsSync(join(home, 'store')));
+        assert.ok(existsSync(join(home, 'native-cache')));
         assert.equal(readFileSync(cargo, 'utf8'), 'forge-binary-payload');
         assert.equal(
           lstatSync(cargo, { bigint: true }).ino,
@@ -961,10 +969,10 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
         assert.deepEqual(
           new Set(readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n')),
           new Set([
-            'RUSTUP_TOOLCHAIN=1.100.1',
-            `FORGE_HOME=${dirname(bin)}`,
+            'RUSTUP_TOOLCHAIN=1.101.0',
+            `FORGE_HOME=${home}`,
             'FORGE_CARGO=real-cargo',
-            'MAKA_CI_FORGE_VERSION=v0.2.3',
+            'MAKA_CI_FORGE_VERSION=v0.42.0',
             'FORGE_NO_LLVM_FALLBACK=1',
             'FORGE_THREADS=1',
             ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
@@ -1394,7 +1402,64 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
-test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+test('invariants check batches shared test targets and rejects missing test binaries', async () => {
+  const calls = [];
+  const exec = executor(
+    root,
+    {},
+    {
+      run: async (exe, args) => {
+        calls.push({ exe, args });
+        const packages = args.filter((arg) => arg === '-p').length;
+        return 'test result: ok. 1 passed; 0 failed\n'.repeat(packages);
+      },
+    },
+  );
+  await exec.check('invariants');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-provider-protocol',
+    '-p',
+    'maka-sandbox',
+    '-p',
+    'apply-patch',
+    '-p',
+    'maka-scheduler',
+    '-p',
+    'maka-plugin-core',
+    '--test',
+    'invariants',
+  ]);
+  assert.deepEqual(calls[1].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-event-log',
+    '--test',
+    'content_invariants',
+  ]);
+  assert.deepEqual(calls[2].args, [
+    'test',
+    '--locked',
+    '-p',
+    'maka-agent-engine',
+    '--lib',
+    'reconcile::invariants',
+  ]);
+  const short = executor(
+    root,
+    {},
+    {
+      run: async () => 'test result: ok. 1 passed; 0 failed\n',
+    },
+  );
+  await assert.rejects(short.check('invariants'), /fewer than 5 test binaries/u);
+});
+
+test('pure-TS PR typecheck covers plugin-sdk, maka-ui, bundle, and workbench/UI plugins without cargo', async () => {
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('typecheck-ts');
@@ -1410,6 +1475,10 @@ test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins w
     },
     {
       exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'packages/maka-ui/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
       args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
     },
     {
@@ -1417,6 +1486,21 @@ test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins w
       args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
     },
   ]);
+});
+
+test('packages/maka-ui changes route incrementally to UI product consumers, contracts, and product suites', () => {
+  const planned = createPlan({
+    root,
+    changes: ['packages/maka-ui/src/tokens/look.ts'],
+    metadata: {},
+    revision: 'HEAD',
+  });
+  assert.equal(planned.full, false);
+  assert.ok(planned.suites.root);
+  assert.ok(planned.suites.contracts);
+  assert.ok(planned.suites.product);
+  assert.match(planned.suites.root.filter, /package\(=maka-workbench\)/);
+  assert.match(planned.suites.root.filter, /package\(=maka-ui-build\)/);
 });
 
 test('scheduled CI events plan full validation across all maintained workers', {
@@ -1541,7 +1625,7 @@ function parseYamlEventPaths(source, eventName) {
 }
 
 test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
-  const selectsIosPath = (path) => {
+  const rootFilter = (path) => {
     const plan = createPlan({
       root,
       changes: [path],
@@ -1549,11 +1633,12 @@ test('shared history and Room changes select iOS without selecting it for unrela
       revision: 'test',
       baseline: 'base',
     });
-    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+    return plan.suites.root?.filter ?? '';
   };
-  const selectsIos = (file) => selectsIosPath('products/maka/workbench/app/' + file);
+  const selectsIos = (file) =>
+    rootFilter('products/maka/workbench/app/' + file).includes('package(=maka-ios-shell)');
   assert.ok(selectsIos('agentLoader.ts'));
-  assert.ok(selectsIos('botChoicesCore.ts'));
+  assert.ok(selectsIos('bakaChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
   assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
@@ -1584,22 +1669,45 @@ test('shared history and Room changes select iOS without selecting it for unrela
       'push',
     ),
   );
-  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
-  for (const eventName of ['push', 'pull_request']) {
-    const iosPaths = parseYamlEventPaths(workflow, eventName);
-    const sharedTsPaths = iosPaths.filter(
-      (entry) =>
-        entry.endsWith('.ts') &&
-        (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
-    );
-    assert.ok(sharedTsPaths.length > 0, eventName);
-    for (const sharedPath of sharedTsPaths) {
-      assert.equal(
-        sharedPath.includes('*'),
-        false,
-        `Unexpected wildcard shared TS entry in ${eventName}.paths: ${sharedPath}`,
+  let shared;
+  for (const name of ['ios-ipa', 'android-apk']) {
+    const workflow = readFileSync(join(root, '.github/workflows', name + '.yml'), 'utf8');
+    for (const eventName of ['push', 'pull_request']) {
+      const paths = parseYamlEventPaths(workflow, eventName).filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
       );
-      assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+      assert.ok(paths.length > 0, eventName);
+      shared ??= new Set(paths);
+      assert.deepEqual(new Set(paths), shared, name + ' ' + eventName);
+    }
+  }
+  const suiteShared = new Set(
+    suites.root.extraInputPackages
+      .filter((entry) => entry.packages.includes('maka-mobile-core'))
+      .flatMap((entry) => entry.inputs)
+      .filter(
+        (entry) =>
+          /\.tsx?$/.test(entry) &&
+          (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
+      ),
+  );
+  assert.deepEqual(shared, suiteShared, 'mobile workflows and suites.mjs shared TS inputs');
+  for (const file of [
+    'bakaChoicesCore.ts',
+    'bakaTranscriptCore.ts',
+    'modelGroupingCore.ts',
+    'modelSelectionCore.ts',
+    'roleSettingsCore.ts',
+  ]) {
+    assert.ok(shared.has('products/maka/workbench/app/' + file), 'missing mobile input: ' + file);
+  }
+  for (const path of shared) {
+    assert.ok(!path.includes('*'), 'Unexpected shared TS wildcard: ' + path);
+    const filter = rootFilter(path);
+    for (const pkg of ['maka-mobile-core', 'maka-ios-shell', 'maka-android-shell']) {
+      assert.ok(filter.includes('package(=' + pkg + ')'), path + ' must select ' + pkg);
     }
   }
 });
@@ -1681,6 +1789,7 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
   }
   for (const input of [
     'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomMessage.ts',
     'plugins/shared/userMessagePreview.ts',
     'products/maka/workbench/app/messageExportSelectionCore.ts',
@@ -1796,8 +1905,9 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     'plugins/shared/MirrorBrowser.tsx',
     'plugins/shared/ServerEnrollmentForm.tsx',
     'plugins/shared/makaServer.ts',
-    'products/maka/workbench/app/botChoicesCore.ts',
+    'products/maka/workbench/app/bakaChoicesCore.ts',
     'products/maka/workbench/app/queueOrder.ts',
+    'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomSpacesCore.ts',
     'products/maka/workbench/app/workerProgress.ts',
     'scripts/rust/package-android.mjs',
@@ -1944,10 +2054,25 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
     );
   };
   const llvmKeys = await readOutputs({});
-  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.2.3' });
+  const forgeKeys = await readOutputs({ MAKA_CI_FORGE_VERSION: 'v0.42.0' });
   assert.match(llvmKeys.downloads, /^cargo-sources-root-[0-9a-f]{64}$/u);
   assert.equal(llvmKeys.downloads, forgeKeys.downloads);
   assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
+  assert.match(forgeKeys.forge_store, /^forge-store-Linux-ARM64-v0\.42\.0-[0-9a-f]{64}$/u);
+  assert.equal(forgeKeys.forge_store_prefix, `${forgeKeys.forge_store}-`);
+  assert.match(llvmKeys.forge_store, /^forge-store-Linux-ARM64-llvm-[0-9a-f]{64}$/u);
+  assert.equal(forgeKeys.forge_writer, 'false');
+  const rootKeys = await readOutputs({ MAKA_CI_ROLE: 'root', MAKA_CI_PROFILE: 'dev' });
+  assert.equal(rootKeys.forge_writer, 'true');
+  assert.match(llvmKeys.nsh_target, /^nsh-target-Linux-ARM64-[0-9a-f]{64}-/u);
+  const profileKeys = await readOutputs({
+    CARGO_INCREMENTAL: '1',
+    CARGO_PROFILE_DEV_DEBUG: '2',
+    CARGO_PROFILE_TEST_DEBUG: '2',
+  });
+  assert.equal(profileKeys.nsh_target, llvmKeys.nsh_target);
+  const nshKeys = await readOutputs({ MAKA_CI_WORKSPACE: 'nsh' });
+  assert.equal(nshKeys.nsh_target, '');
 });
 
 test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {

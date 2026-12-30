@@ -48,13 +48,15 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const input = signal<WorkspaceViewInput | null>(null);
   const resources = createResources(host, {
     runtime: context.runtime,
+    stagePanel: () => input()?.stagePanel,
     sessions: () => input()?.sessions() ?? [],
     onToggle: (open) => {
-      if (platform.idiom !== 'terminal') void sidebarPreferences.stage.set({ open });
+      if (platform.idiom !== 'terminal' && !input()?.stagePanel)
+        void sidebarPreferences.stage.set({ open });
     },
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
-    botSession: () => input()?.botSession?.() ?? null,
+    bakaSession: () => input()?.bakaSession?.() ?? null,
     hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
     canPrompt: () => input()?.prompt !== undefined,
     selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
@@ -63,6 +65,11 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
   bindStageShortcuts(context.runtime, resources, {
     active: () => !(input()?.blocked() ?? true),
+    run(action) {
+      const panel = input()?.stagePanel;
+      if (panel) panel.run(action);
+      else action();
+    },
     sessionId: () =>
       resources.shown()
         ? resources.sessionId()
@@ -70,6 +77,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
+    filesOpen: resources.filesOpen,
     fullscreen: resources.fullscreen,
     stageSessionId: resources.sessionId,
     selectionConversation: resources.selectionConversation,
@@ -85,6 +93,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
     activeContext: resources.activeStageContext,
     openFiles: resources.openFiles,
+    toggleFiles: resources.toggleFiles,
     openChanges: resources.openChanges,
     toggleStage: resources.toggleStage,
     openLaunchpad: resources.openLaunchpad,
@@ -101,6 +110,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const renderStage = () => (
     <HostProvider value={host}>
       <ResourcePane
+        compact={!!input()?.stagePanel}
+        hidden={input()?.stagePanel?.hidden()}
         resources={resources}
         docked={input()?.docked ?? true}
         sidebarDocked={input()?.sidebarDocked}
@@ -124,6 +135,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   {() => (
                     <ResourcePane
                       resources={resources}
+                      compact={!!next.stagePanel}
+                      hidden={next.stagePanel?.hidden()}
                       docked={next.docked}
                       sidebarDocked={next.sidebarDocked}
                       fileDropTarget={next.fileDropTarget}
@@ -142,7 +155,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   const current = viewer();
                   return (
                     <ImageViewer
-                      images={[current.image]}
+                      images={current.gallery ? current.gallery.images : [current.image]}
+                      selection={current.selection}
                       close={inputAction(current.close, {
                         sessionId: current.tab.sessionId,
                         instance: current.tab.instance,

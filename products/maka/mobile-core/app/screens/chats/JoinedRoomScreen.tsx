@@ -43,16 +43,23 @@ import {
   roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
-import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
+import {
+  hasAgentEndpoint,
+  watchHost,
+  type AgentHistoryPage,
+  type HistoryPosition,
+} from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
-import { activeHostInfo, openChatLink, showToast } from '../../state/hostPool';
+import { activeHostInfo, hostById, openChatLink, showToast } from '../../state/hostPool';
 import { refreshRoomWindow, roomReply, type RoomReply } from '../../state/roomDraft';
+import type { RoomComputer } from '../../state/roomInvite';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, ScreenHeader } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
+import { OfflineComputer } from '../settings/ComputerContext';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
 import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 import {
@@ -64,13 +71,25 @@ import {
 
 type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
 
-export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; back(): void }) {
+export function JoinedRoomScreen(props: {
+  room: JoinedRoom;
+  onOpenMember(id: string): void;
+  computer: RoomComputer;
+  active(): boolean;
+  back(): void;
+}) {
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
   const insets = safeAreaInsets();
   const info = signal(false);
-  const work = settingsWork(rootId, props.active);
-  const rpc = settingsRpc(rootId, work.writeGeneration);
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const host = computed(() => hostById(rootId));
+  const connection = () => activeHostInfo(rootId);
+  const sameComputer = computed(() => props.computer.matches(host(), connection()?.generation));
+  const draftSessionId = JSON.stringify([sessionId, props.computer.scope]);
+  const available = () => sameComputer() && (!connection() || hasAgentEndpoint(connection()));
+  const generation = computed(() => (available() ? connection()?.generation : undefined));
+  const active = () => props.active() && generation() !== undefined;
+  const work = settingsWork(rootId, active);
+  const rpc = settingsRpc(rootId, work.writeGeneration, generation);
   const roomSpace = useRoomSpaceLayout({
     rootId,
     sessionId,
@@ -78,6 +97,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     active: props.active,
     guest: true,
   });
+  const showSpace = () => generation() !== undefined && roomSpace.pluginSpaceActive();
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
@@ -86,11 +106,11 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
   const byId = computed(() => new Map(messages().map((message, index) => [message.id, index])));
   const reply = signal<RoomReply | undefined>(undefined);
-  const draft = () => getDraft(rootId, sessionId).input.text;
+  const draft = () => getDraft(rootId, draftSessionId).input;
   let list: ListRef | undefined;
   let opened = false;
   effect(() => {
-    if (!roomSpace.pluginSpaceActive()) {
+    if (!showSpace()) {
       opened = false;
     }
   });
@@ -204,6 +224,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     if (!message) return tr('Reply');
     if (isOwnRoomMessage(message, membershipId)) return tr('You');
     const author = message.author;
+    if (author.kind === 'scheduled') return tr('Scheduled');
     if (author.kind === 'guest_human') return author.displayName;
     if (author.kind === 'guest_agent') {
       const owner = resolveGuestAgentOwner(
@@ -220,17 +241,18 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   };
   const post = () =>
     work.run(async () => {
-      const text = draft();
+      const submitted = draft();
       const result = await rpc.mutate('agent', 'roomPost', {
         sessionId,
-        text,
+        text: submitted.text,
         replyTo: reply()?.id,
       });
       if (result.kind !== 'posted')
         throw new Error(tr('Could not send the message.'), { cause: result });
-      if (draft() === text) setDraft(rootId, sessionId, '');
+      if (draft() === submitted) setDraft(rootId, draftSessionId, '');
+      if (!work.canWrite()) return;
       reply.set(undefined);
-      if (work.canWrite()) list?.scrollToEnd({ animated: false });
+      list?.scrollToEnd({ animated: false });
     });
   const openInfo = () => info.set(true);
   const linkLabel = () => {
@@ -248,16 +270,23 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         key: 'spaces',
         symbol: 'square.grid.2x2',
         label: tr('Room spaces'),
+        disabled: !sameComputer(),
         onPress: roomSpace.openSpaces,
       },
-      { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openInfo },
+      {
+        key: 'info',
+        symbol: 'info.circle',
+        label: tr('Room info'),
+        disabled: !available(),
+        onPress: openInfo,
+      },
     ],
   }));
   return (
     <NavPage
-      title={title}
+      title={sameComputer() ? title : tr('Unavailable')}
       headerTitle={
-        fitsTitleStatus() && linkLabel() ? (
+        sameComputer() && fitsTitleStatus() && linkLabel() ? (
           <View
             accessible
             role="header"
@@ -289,12 +318,14 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
           </View>
         ) : undefined
       }
+      headerVisible={!showSpace()}
+      statusBar={showSpace() && roomSpace.fullscreen() ? { hidden: true } : undefined}
       hidesBottomBarWhenPushed
       style={{ flex: 1 }}
       ios={nativeHeader()}
       header={
         <ScreenHeader
-          title={title}
+          title={sameComputer() ? title : tr('Unavailable')}
           onBack={props.back}
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -302,9 +333,16 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
                 title={tr('Room spaces')}
                 variant="quiet"
                 compact
+                disabled={!sameComputer()}
                 onPress={roomSpace.openSpaces}
               />
-              <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
+              <ActionButton
+                title={tr('Room info')}
+                variant="quiet"
+                compact
+                disabled={!available()}
+                onPress={openInfo}
+              />
             </View>
           }
         />
@@ -314,168 +352,199 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
-          paddingBottom: keyboardFrame().height || insets().bottom,
         }}
       >
-        <If when={generation() === undefined}>
-          <BannerNotice tone="warning" title={tr('Computer is offline')} />
-        </If>
-        <If when={issue()}>
-          <BannerNotice
-            tone="destructive"
-            title={issue()}
-            actionLabel={tr('Retry')}
-            onAction={() => retry.update((n) => n + 1)}
-          />
-        </If>
         <If
-          when={roomSpace.pluginSpaceActive()}
-          else={
-            <View style={{ flex: 1 }}>
-              <If when={roomSpace.escapedFromPlugin()}>
-                <RoomSpaceReturnBanner
-                  spaceTitle={roomSpace.primaryTitle()}
-                  onReturn={roomSpace.returnToSpace}
-                  onOpenSpaces={roomSpace.openSpaces}
-                />
-              </If>
-              <List
-                ref={(value) => (list = value)}
-                each={messages()}
-                keyExtractor={(message) => message.id}
-                estimatedItemSize={96}
-                style={{ flex: 1 }}
-                contentStyle={{ padding: spacing.pageX, gap: 12 }}
-                keyboardShouldPersistTaps="handled"
-                keyboardDismissMode="on-drag"
-                maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
-                onContentSizeChange={() => {
-                  if (opened || !messages().length) return;
-                  opened = true;
-                  list?.scrollToEnd({ animated: false });
+          when={sameComputer()}
+          else={<BannerNotice title={tr('Go back and choose the Room again.')} />}
+        >
+          <If
+            when={showSpace()}
+            else={
+              <View
+                style={{
+                  flex: 1,
+                  paddingBottom: keyboardFrame().height || insets().bottom,
                 }}
-                empty={
-                  <If when={!page() && !issue() && generation() !== undefined}>
-                    <TranscriptSkeleton />
-                  </If>
-                }
-                header={
-                  <If when={page()?.before}>
-                    <ActionButton
-                      variant="quiet"
-                      title={tr('Earlier messages')}
-                      disabled={earlier()}
-                      onPress={() => void loadEarlier()}
-                    />
-                  </If>
-                }
               >
-                {(message) => {
-                  const expanded = signal(false);
-                  const target = () => original(message().replyTo);
-                  return (
-                    <RoomTranscriptItem
-                      rootId={rootId}
-                      sessionId={sessionId}
-                      onLink={(url) => openChatLink(url)}
-                      membershipId={membershipId}
-                      hostName={hostName}
-                      message={message()}
-                      members={members()}
-                      pinned={!!message().pinned}
-                      disabled={work.busy()}
-                      reply={target() ? roomReply(target()!) : undefined}
-                      replyName={replyName}
-                      onJump={jump}
-                      onReply={(message) => reply.set(roomReply(message))}
-                      expanded={expanded()}
-                      onToggle={() => expanded.update((value) => !value)}
-                    />
-                  );
-                }}
-              </List>
-              <If when={work.error()}>
-                <BannerNotice tone="destructive" title={work.error()} />
-              </If>
-              <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 8 }}>
-                <If when={reply()}>
-                  {(ref) => (
-                    <RoomReplyBar
-                      reply={ref()}
-                      name={replyName(ref())}
-                      onJump={jump}
-                      onCancel={() => reply.set(undefined)}
-                    />
-                  )}
+                <If when={generation() === undefined}>
+                  <If
+                    when={available()}
+                    else={
+                      <BannerNotice
+                        title={tr(
+                          'This computer is connected, and Agent conversations are not enabled on it.',
+                        )}
+                      />
+                    }
+                  >
+                    <OfflineComputer rootId={rootId} source={host()?.hostName} />
+                  </If>
                 </If>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  <Input
-                    multiline
-                    value={draft()}
-                    placeholder={tr('Message…')}
-                    accessibilityLabel={tr('Message composer')}
-                    disabled={work.busy()}
-                    onChange={({ value }) => setDraft(rootId, sessionId, value)}
-                    style={{
-                      ...type.body,
-                      color: token('foreground'),
-                      backgroundColor: token('inline-card'),
-                      borderRadius: spacing.groupRadius,
-                      flex: 1,
-                      minHeight: 44,
-                      maxHeight: 140,
-                      padding: 12,
-                    }}
+                <If when={generation() !== undefined && issue()}>
+                  <BannerNotice
+                    tone="destructive"
+                    title={issue()}
+                    actionLabel={tr('Retry')}
+                    onAction={() => retry.update((n) => n + 1)}
                   />
-                  <ActionButton
-                    pill
-                    compact
-                    minHeight={44}
-                    title={tr('Send')}
-                    disabled={!draft().trim() || generation() === undefined || work.busy()}
-                    onPress={() => void post()}
+                </If>
+                <If when={generation() !== undefined && roomSpace.escapedFromPlugin()}>
+                  <RoomSpaceReturnBanner
+                    spaceTitle={roomSpace.primaryTitle()}
+                    onReturn={roomSpace.returnToSpace}
+                    onOpenSpaces={roomSpace.openSpaces}
                   />
+                </If>
+                <List
+                  ref={(value) => (list = value)}
+                  each={messages()}
+                  keyExtractor={(message) => message.id}
+                  estimatedItemSize={96}
+                  style={{ flex: 1 }}
+                  contentStyle={{ padding: spacing.pageX, gap: 12 }}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="on-drag"
+                  maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
+                  onContentSizeChange={() => {
+                    if (opened || !messages().length) return;
+                    opened = true;
+                    list?.scrollToEnd({ animated: false });
+                  }}
+                  empty={
+                    <If when={!page() && !issue() && generation() !== undefined}>
+                      <TranscriptSkeleton />
+                    </If>
+                  }
+                  header={
+                    <If when={page()?.before}>
+                      <ActionButton
+                        variant="quiet"
+                        title={tr('Earlier messages')}
+                        disabled={earlier() || generation() === undefined}
+                        onPress={() => void loadEarlier()}
+                      />
+                    </If>
+                  }
+                >
+                  {(message) => {
+                    const expanded = signal(false);
+                    const target = () => original(message().replyTo);
+                    return (
+                      <RoomTranscriptItem
+                        rootId={rootId}
+                        sessionId={sessionId}
+                        avatarScope={props.computer.scope}
+                        avatarGeneration={generation}
+                        onLink={(url) => openChatLink(url)}
+                        membershipId={membershipId}
+                        hostName={hostName}
+                        message={message()}
+                        members={members()}
+                        pinned={!!message().pinned}
+                        disabled={work.busy()}
+                        reply={target() ? roomReply(target()!) : undefined}
+                        replyName={replyName}
+                        onJump={jump}
+                        onReply={(message) => reply.set(roomReply(message))}
+                        expanded={expanded()}
+                        onToggle={() => expanded.update((value) => !value)}
+                      />
+                    );
+                  }}
+                </List>
+                <If when={work.error()}>
+                  <BannerNotice tone="destructive" title={work.error()} />
+                </If>
+                <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 8 }}>
+                  <If when={reply()}>
+                    {(ref) => (
+                      <RoomReplyBar
+                        reply={ref()}
+                        name={replyName(ref())}
+                        onJump={jump}
+                        onCancel={() => reply.set(undefined)}
+                      />
+                    )}
+                  </If>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Input
+                      multiline
+                      value={draft().text}
+                      placeholder={tr('Message…')}
+                      accessibilityLabel={tr('Message composer')}
+                      disabled={work.busy()}
+                      onChange={({ value }) => {
+                        if (sameComputer()) setDraft(rootId, draftSessionId, value);
+                      }}
+                      style={{
+                        ...type.body,
+                        color: token('foreground'),
+                        backgroundColor: token('inline-card'),
+                        borderRadius: spacing.groupRadius,
+                        flex: 1,
+                        minHeight: 44,
+                        maxHeight: 140,
+                        padding: 12,
+                      }}
+                    />
+                    <ActionButton
+                      pill
+                      compact
+                      minHeight={44}
+                      title={tr('Send')}
+                      disabled={!draft().text.trim() || generation() === undefined || work.busy()}
+                      onPress={() => void post()}
+                    />
+                  </View>
                 </View>
               </View>
-            </View>
-          }
-        >
-          <View style={{ flex: 1, paddingLeft: insets().left, paddingRight: insets().right }}>
+            }
+          >
             <IosRoomSpaceStage
               rootId={rootId}
               roomId={sessionId}
-              spaceId={roomSpace.activeBinding()?.id ?? ''}
-              title={roomSpace.primaryTitle()}
-              active={props.active}
-              onEscape={roomSpace.escapeToChat}
-              onOpenSpaces={roomSpace.openSpaces}
+              space={roomSpace}
+              active={active}
+              roomTitle={title}
+              onBack={props.back}
+              onInfo={openInfo}
             />
-          </View>
-        </If>
-        <If when={roomSpace.spacesOpen()}>
-          <RoomSpacesSheet
-            guest
-            layout={roomSpace.layout}
-            activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
-            installedSpaces={roomSpace.installedSpaces}
-            layoutError={roomSpace.layoutError}
-            catalogError={roomSpace.catalogError}
-            onRetry={roomSpace.openSpaces}
-            escapedToChat={roomSpace.escapedFromPlugin}
-            busy={roomSpace.busy}
-            onSelectLocalSpace={(spaceId) => roomSpace.selectLocalSpace(spaceId)}
-            onEscapeToChat={roomSpace.escapeToChat}
-            onUpdateLayout={roomSpace.updateLayout}
-            onClose={() => roomSpace.spacesOpen.set(false)}
-          />
-        </If>
-        <If when={info()}>
-          <JoinedRoomInfoSheet
-            room={props.room}
-            link={link}
-            onClose={() => info.set(false)}
-            onLeave={props.back}
-          />
+          </If>
+          <If when={roomSpace.spacesOpen()}>
+            <RoomSpacesSheet
+              guest
+              layout={roomSpace.layout}
+              activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
+              installedSpaces={roomSpace.installedSpaces}
+              layoutError={roomSpace.layoutError}
+              catalogError={roomSpace.catalogError}
+              onRetry={roomSpace.openSpaces}
+              escapedToChat={roomSpace.escapedFromPlugin}
+              busy={roomSpace.busy}
+              onSelectLocalSpace={(spaceId) => roomSpace.selectLocalSpace(spaceId)}
+              onEscapeToChat={roomSpace.escapeToChat}
+              onUpdateLayout={roomSpace.updateLayout}
+              onClose={() => roomSpace.spacesOpen.set(false)}
+            />
+          </If>
+          <If when={info() && available()}>
+            <JoinedRoomInfoSheet
+              room={props.room}
+              generation={generation}
+              avatarScope={props.computer.scope}
+              link={link}
+              onClose={() => info.set(false)}
+              onOpenMember={(id) => {
+                info.set(false);
+                props.onOpenMember(id);
+              }}
+              onLeave={() => {
+                setDraft(rootId, draftSessionId, '');
+                props.back();
+              }}
+            />
+          </If>
         </If>
       </View>
     </NavPage>

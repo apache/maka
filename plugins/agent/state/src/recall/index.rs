@@ -22,7 +22,7 @@ use maka_agent_facts::{
     artifact::ToolReturn,
     cells::{CellEvent, CellId, CellReturnedResult, StoredCellReturn},
     executor::Output,
-    input::RunInput,
+    input::{DeliveredMessage, RunInput},
     model::{ModelPart, TextKind, ToolInput},
     tool_output::{
         AcceptedToolResult, CellFinalEvidence, DurableToolProjection, OperationProjection,
@@ -1324,8 +1324,8 @@ fn supersede_completed_cell(
                 "SELECT d.id, h.fact_id,
                         maka_content_text(d.body, d.body_encoding),
                         maka_content_text(d.fields_json, d.fields_encoding)
-                 FROM agent_recall_messages d
-                 JOIN agent_session_history h
+                 FROM agent_recall_messages d INDEXED BY agent_recall_messages_run
+                 CROSS JOIN agent_session_history h
                    ON h.namespace_id = d.namespace_id AND h.sequence = d.sequence
                  WHERE d.namespace_id = ?1 AND d.run = ?2
                    AND h.kind = 'cell' AND h.tool_use_id IS NULL
@@ -1482,8 +1482,8 @@ fn clear_superseded_local_return(
             };
             c.prepare_cached(
                 "SELECT d.id, d.sequence, h.fact_id
-                 FROM agent_session_history h
-                 JOIN agent_recall_messages d
+                 FROM agent_session_history h INDEXED BY agent_session_history_tool
+                 CROSS JOIN agent_recall_messages d
                    ON d.namespace_id = h.namespace_id AND d.sequence = h.sequence AND d.ordinal = 0
                  WHERE h.namespace_id = ?1 AND h.tool_use_id = ?2
                    AND h.run = ?3 AND h.kind = 'local_tool_returned' AND h.sequence < ?4
@@ -2998,6 +2998,7 @@ fn project(
         Rule::Admission => {
             let input: RunInput =
                 serde_json::from_slice(&exact(c, fact.run, &spec.input, layout)?)?;
+            let delta_ordinal = crate::session_history::admission_input_count(&input);
             match input {
                 RunInput::Message {
                     content,
@@ -3079,6 +3080,32 @@ fn project(
                 | RunInput::CheckpointHandoff { .. }
                 | RunInput::ContextCompact { .. }
                 | RunInput::HistorySource { .. } => {}
+            }
+            if let Some(reference) = &spec.work_facts_delta {
+                let delta: DeliveredMessage =
+                    with_owned_bytes(c, fact.run, reference, layout, |bytes| {
+                        Ok(serde_json::from_slice(bytes)?)
+                    })?;
+                delta.validate().map_err(invalid)?;
+                let mut indexed = input_message(
+                    spec,
+                    fact,
+                    sequence,
+                    delta_ordinal,
+                    delta.message_id,
+                    delta.content,
+                    reference.clone(),
+                );
+                indexed.origin = delta.origin;
+                insert(
+                    c,
+                    spec,
+                    fact,
+                    indexed,
+                    layout,
+                    &mut fts,
+                    state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                )?;
             }
             return Ok(());
         }

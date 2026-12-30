@@ -470,6 +470,7 @@ impl Owner {
                     },
                     include_archived,
                     roots_only: false,
+                    exclude_scheduled: false,
                     position,
                     scope: list_scope.clone(),
                     title_query: String::new(),
@@ -669,14 +670,14 @@ impl Owner {
         let reply_preview = match &view.terminal {
             Some(Terminal::Completed) => self
                 .run_result(session_id, latest_id, &Terminal::Completed)
-                .await
+                .await?
                 .reply
                 .and_then(|reply| preview_text(&reply)),
             Some(Terminal::Failed) => {
                 if error.is_none() {
                     error = self
                         .run_result(session_id, latest_id, &Terminal::Failed)
-                        .await
+                        .await?
                         .failure;
                 }
                 None
@@ -1148,7 +1149,7 @@ impl Owner {
                 })
             )
         {
-            self.claim_completion_on_session_read(&session_id, &caller.session_id, run)
+            self.claim_completion_on_session_read(&session_id, caller, run)
                 .await
                 .map_err(humanize_agent_error)?;
         }
@@ -1513,6 +1514,13 @@ impl Owner {
         scope: &Scope,
         relay: Option<creation::Relay>,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
+        if input.work_mode.is_some()
+            && (input.fork_from.is_some()
+                || matches!(input.kind, Some(SessionKind::Room))
+                || scope.identity.agent().is_none())
+        {
+            return Err("Only Baka can set workMode for a new Agent conversation".into());
+        }
         if let Some(fork_source) = input.fork_from {
             if input.kind.is_some()
                 || input.workspace.is_some()
@@ -1636,6 +1644,9 @@ impl Owner {
         self.create_for_session_tool(
             Create {
                 layout: None,
+                home_room: None,
+                guest_agent: false,
+                baka_work_mode: input.work_mode,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,
@@ -1665,6 +1676,12 @@ impl Owner {
     ) -> Result<NativeMutation<SendResult>, String> {
         let (root, session) = cross_root::session_target(input.root_id.take(), &input.session_id)?;
         input.session_id = session;
+        if matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser)) {
+            if matches!(input.delivery, Some(SendDelivery::Steer)) {
+                return Err("Delivering a worker answer requires a separate queued task".into());
+            }
+            input.delivery = Some(SendDelivery::Queue);
+        }
         let automation = scope
             .identity
             .agent()
@@ -1680,6 +1697,9 @@ impl Owner {
                     .await?;
             }
             if let Some(member) = self.joined(&target, &input.session_id, scope).await? {
+                if matches!(input.on_complete, Some(SessionNotifyMode::DeliverToUser)) {
+                    return Err("Room posts cannot deliver worker answers".into());
+                }
                 if input.backend.is_some() || input.expected_run_id.is_some() {
                     return Err("Room posts have no backend or run".into());
                 }
@@ -1701,11 +1721,12 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?;
         let on_complete = match input.on_complete {
+            Some(SessionNotifyMode::DeliverToUser) => Some(OnComplete::DeliverToUser),
             Some(SessionNotifyMode::NotifyCaller) => Some(OnComplete::NotifyCaller),
             Some(SessionNotifyMode::None) => None,
             None => {
                 if !is_room
-                    && !(self.settings.bot && self.bot.is(&input.session_id))
+                    && !(self.settings.baka && self.baka.is(&input.session_id))
                     && scope
                         .identity
                         .agent()
@@ -1733,6 +1754,7 @@ impl Owner {
             },
             operation,
             scope,
+            None,
         )
         .await
         .map_err(humanize_agent_error)
@@ -1791,6 +1813,7 @@ impl Owner {
             } = self
                 .join_room(
                     JoinRoom {
+                        new_agent: false,
                         uri,
                         name,
                         session_id: input.session_id,
@@ -1865,6 +1888,7 @@ impl Owner {
                     .metadata(
                         Metadata {
                             session_id,
+                            move_to_conversations: false,
                             expected_revision: rev,
                             title: new_title,
                             labels: new_labels,
@@ -1948,6 +1972,7 @@ impl Owner {
                 let res = self
                     .change_session(
                         ChangeSession {
+                            confirmed_member_ids: Vec::new(),
                             session_id,
                             expected_revision: rev,
                             action,
@@ -1991,6 +2016,7 @@ impl Owner {
                         },
                         operation,
                         scope,
+                        None,
                     )
                     .await
                     .map_err(humanize_agent_error)?;
@@ -2053,6 +2079,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::ReadCore,
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2064,6 +2091,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::DetachGuestAgent { local_session_id },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2075,6 +2103,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::SetTopic { topic },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2099,9 +2128,12 @@ impl Owner {
                         "room_members requires at least one session ID in add or remove".into(),
                     );
                 };
-                self.room_manage_mapped(RoomManage { session_id, action }, scope, |result| {
-                    SessionManageOutput::RoomUpdated { result }
-                })
+                self.room_manage_mapped(
+                    RoomManage { session_id, action },
+                    operation,
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
                 .await
                 .map_err(humanize_agent_error)
             }
@@ -2119,6 +2151,7 @@ impl Owner {
                             add,
                         },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2130,9 +2163,12 @@ impl Owner {
                 } else {
                     RoomManageAction::Unpin { message_id }
                 };
-                self.room_manage_mapped(RoomManage { session_id, action }, scope, |result| {
-                    SessionManageOutput::RoomUpdated { result }
-                })
+                self.room_manage_mapped(
+                    RoomManage { session_id, action },
+                    operation,
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
                 .await
                 .map_err(humanize_agent_error)
             }
@@ -2142,6 +2178,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::EditMessage { message_id, text },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2153,6 +2190,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::DeleteMessage { message_id },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )

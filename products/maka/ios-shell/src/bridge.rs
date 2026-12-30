@@ -20,6 +20,8 @@
 #[cfg(target_os = "ios")]
 pub(crate) mod dictation;
 #[cfg(target_os = "ios")]
+pub(crate) mod intents;
+#[cfg(target_os = "ios")]
 pub(crate) mod preview;
 #[cfg(target_os = "ios")]
 pub(crate) mod refresh {

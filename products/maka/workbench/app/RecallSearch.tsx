@@ -38,14 +38,24 @@ import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
   AgentRecallPassage,
-  AgentSession,
-  HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
-import { recallDestination, type RecallResult as Result } from './sidebarMultiComputer';
+import type { RecallResult } from './sidebarMultiComputer';
+import {
+  mergeMatches,
+  recallMatches,
+  catalogQuery,
+  searchDestination,
+  searchSubject,
+  taskMatches,
+  type Scope,
+  type SearchResult,
+  type SearchScope,
+} from './recallSearchCore';
 import { useHost } from './host';
 import { Icon } from './Icon';
+import { RoomHomeLabel } from './RoomAgentLabels';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
@@ -70,7 +80,8 @@ import {
   quietActiveStyle,
   quietFocusStyle,
   SearchClearButton,
-  sectionHeaderTextStyle,
+  ViewSegment,
+  ViewSegmentGroup,
   stateLayer,
   lineWidth,
   radius,
@@ -78,44 +89,39 @@ import {
   fontWeights,
 } from './ui';
 
-export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
-export type RecallTarget = ReturnType<typeof recallDestination>;
+export type { SearchScope };
+export type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+export type RecallTarget = ReturnType<typeof searchDestination>;
 type Request = {
   rootId: string;
   id: number;
-  terms: RecallQuery['terms'];
-  /** The one conversation searched, or null for all of them. */
-  sessionId: string | null;
-  signature: string;
-  stream: { next(): Promise<AgentRecallPage | null>; close(): Promise<void> } | null;
+  terms: RecallQuery['terms'] | null;
+  scope: Scope;
+  stream: {
+    next(): Promise<AgentRecallPage | null>;
+    close(): Promise<void>;
+  } | null;
   closing: Promise<void> | null;
   reading: boolean;
 };
-type Answer = { request: Request; results: Result[]; gaps: string[] };
+type Answer = { request: Request; results: RecallResult[]; gaps: string[]; after?: string | null };
 type SearchState =
   | { kind: 'empty' }
-  | { kind: 'loading'; request: Request }
+  | { kind: 'loading'; request: Request; previous: Answer | null }
   | { kind: 'failed'; request: Request; error: UiText }
   | ({ kind: 'ready' } & Answer);
 type Row =
   | {
       id: string;
       kind: 'result';
-      request: number;
       index: number;
-      result: Result;
-      /** Found within one conversation, so its title and folder go unsaid. */
+      result: SearchResult;
       within: boolean;
+      recent: boolean;
     }
   | { id: string; kind: 'gap'; reason: string };
-type Selection = { request: number; index: number };
-type RecentRow = {
-  ref: { rootId: string; sessionId: string; kind: 'agent' };
-  session: Pick<AgentSession, 'id' | 'title' | 'workspace' | 'updatedAt' | 'activity'>;
-};
+type Selection = { id: string; index: number };
 const SEARCH_PAUSE_MS = 250;
-const LEADING_TITLES = 3;
-const RECENT_LIMIT = 12;
 
 function workspaceFolderName(path: string): string {
   const cleaned = path.replace(/[\\/]+$/, '');
@@ -128,8 +134,14 @@ function excerptRuns(passage: AgentRecallPassage) {
   let end = 0;
   for (const range of passage.highlights) {
     if (range.start > end)
-      runs.push({ text: passage.excerpt.slice(end, range.start), matched: false });
-    runs.push({ text: passage.excerpt.slice(range.start, range.end), matched: true });
+      runs.push({
+        text: passage.excerpt.slice(end, range.start),
+        matched: false,
+      });
+    runs.push({
+      text: passage.excerpt.slice(range.start, range.end),
+      matched: true,
+    });
     end = range.end;
   }
   if (end < passage.excerpt.length) runs.push({ text: passage.excerpt.slice(end), matched: false });
@@ -139,8 +151,8 @@ function excerptRuns(passage: AgentRecallPassage) {
 export function RecallSearch(props: {
   fleet?: WorkspaceBrowserFleet;
   initialRootId?: string;
+  initialScope?: SearchScope;
   origin: string | null;
-  /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
   onImport?(): void;
@@ -149,6 +161,7 @@ export function RecallSearch(props: {
   const host = useHost();
   const origin = props.origin;
   const fleet = props.fleet;
+  const work = fleet?.bakaWorkbench;
   const rootId = signal(props.initialRootId ?? host.rootId);
   const computers = computed(
     () =>
@@ -164,85 +177,36 @@ export function RecallSearch(props: {
         })) ?? [],
   );
   const query = signal('');
-  const within = signal(props.within === true && origin !== null);
+  const scope = signal<Scope>(
+    props.within && origin !== null && rootId() === host.rootId
+      ? 'within'
+      : (props.initialScope ?? 'all'),
+  );
+  const within = () => scope() === 'within';
   const state = signal<SearchState>({ kind: 'empty' });
-  const lastAnswer = signal<Answer | null>(null);
-  const recentState = signal<{
-    rootId: string;
-    status: 'idle' | 'loading' | 'ready' | 'failed';
-    rows: readonly RecentRow[];
-    error: UiText;
-  }>({ rootId: '', status: 'idle', rows: [], error: '' });
   const selected = signal(0);
   const opening = signal(false);
   const openError = createText();
   let alive = true;
   let sequence = 0;
-  let recentSeq = 0;
-  let wanted: Request | null = null;
+  const currentRequest = () => {
+    const current = untracked(state);
+    return current.kind === 'empty' ? null : current.request;
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let recentList: ListRef | undefined;
   let resultsList: ListRef | undefined;
   let input: InputRef | undefined;
   const searchFocused = signal(false);
-  const loadRecent = (targetRoot: string) => {
-    if (!alive) return;
-    if (targetRoot !== host.rootId && !fleet?.recall) return;
-    const reqId = ++recentSeq;
-    recentState.set({ rootId: targetRoot, status: 'loading', rows: [], error: '' });
-    void (async () => {
-      try {
-        const source =
-          targetRoot === host.rootId ? host : await fleet!.recall!.resolveHost(targetRoot);
-        if (!alive || reqId !== recentSeq) return;
-        const page = await source.query('agent', 'list', {
-          kind: 'agent',
-          filter: 'all',
-          rootsOnly: true,
-          position: { kind: 'start' },
-        });
-        if (!alive || reqId !== recentSeq) return;
-        recentState.set({
-          rootId: targetRoot,
-          status: 'ready',
-          rows: page.sessions
-            .filter((session) => !session.archived)
-            .slice(0, RECENT_LIMIT)
-            .map((session) => ({
-              ref: { rootId: targetRoot, sessionId: session.id, kind: 'agent' as const },
-              session,
-            })),
-          error: '',
-        });
-      } catch (reason) {
-        if (!alive || reqId !== recentSeq) return;
-        recentState.set({
-          rootId: targetRoot,
-          status: 'failed',
-          rows: [],
-          error: errorText(reason, 'Could not load conversations.'),
-        });
-      }
-    })();
-  };
-  effect(() => {
-    const targetRoot = rootId();
-    if (state().kind !== 'empty' || within()) return;
-    const current = untracked(recentState);
-    if (current.rootId === targetRoot && current.status !== 'idle') return;
-    loadRecent(targetRoot);
-  });
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
-      if (alive) openError.set(errorText(reason, 'Could not search conversations.'));
+      if (alive) openError.set(errorText(reason, 'Search failed'));
     }));
   };
   const cancel = () => {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
-    const previous = wanted;
-    wanted = null;
+    const previous = currentRequest();
     if (previous) void release(previous);
   };
   cleanup(() => {
@@ -253,8 +217,6 @@ export function RecallSearch(props: {
     if (!searchFocused()) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
-    // One Escape closes the search, as its close button says; a
-    // text field alone would only lose the focus.
     cleanup(keymap.bind('escape', close, { when: 'always' }));
   });
   const answer = computed<Answer | null>(() => {
@@ -264,36 +226,58 @@ export function RecallSearch(props: {
   const displayAnswer = computed<Answer | null>(() => {
     const current = state();
     if (current.kind === 'ready') return current;
-    if (current.kind === 'loading') return lastAnswer();
-    return null;
+    return current.kind === 'loading' ? current.previous : null;
   });
-  const results = () => answer()?.results ?? [];
-  const recentRows = computed<readonly RecentRow[]>(() => {
-    const current = recentState();
-    return current.rootId === rootId() && current.status === 'ready' ? current.rows : [];
-  });
-  const recentFailed = () => {
-    const current = recentState();
-    return (
-      state().kind === 'empty' &&
-      !within() &&
-      current.rootId === rootId() &&
-      current.status === 'failed'
+  const displayedRequest = computed(() => displayAnswer()?.request);
+  const tasks = computed(() => {
+    const request = displayedRequest();
+    if (!request || (request.scope !== 'all' && request.scope !== 'tasks')) return [];
+    if (!work) return [];
+    return taskMatches(
+      {
+        rootId: work.managerRootId(),
+        sessionId: work.sessionId(),
+        items: work.items(),
+      },
+      request.terms,
+      request.scope === 'all' && !request.terms,
+      work.online,
     );
-  };
-  const showingRecent = () => state().kind === 'empty' && !within() && recentRows().length > 0;
+  });
+  const results = computed(() => {
+    const current = displayAnswer();
+    if (!current) return [];
+    if (current.request.scope === 'tasks') return tasks();
+    if (current.request.scope !== 'all') return current.results;
+    return mergeMatches(
+      current.request.rootId,
+      tasks(),
+      current.results,
+      current.request.terms === null,
+    );
+  });
   const rows = computed<Row[]>(() => {
     const current = displayAnswer();
     if (!current) return [];
     return [
-      ...current.results.map(
+      ...results().map(
         (result, index): Row => ({
-          id: `${current.request.id}:result:${index}`,
+          id:
+            result.kind === 'task'
+              ? JSON.stringify([
+                  current.request.id,
+                  'task',
+                  index,
+                  result.item.id,
+                  result.ref,
+                  result.item.updatedAt,
+                ])
+              : `${current.request.id}:result:${index}:${searchSubject(result).id}`,
           kind: 'result',
-          request: current.request.id,
           index,
           result,
-          within: current.request.sessionId !== null,
+          within: current.request.scope === 'within',
+          recent: current.request.terms === null,
         }),
       ),
       ...current.gaps.map(
@@ -305,101 +289,130 @@ export function RecallSearch(props: {
       ),
     ];
   });
-  const itemCount = () => (showingRecent() ? recentRows().length : results().length);
+  const itemCount = () => results().length;
   const index = () => Math.min(selected(), Math.max(0, itemCount() - 1));
   const partial = () => Boolean(answer()?.gaps.length);
   const read = async (request: Request) => {
-    if (request.reading || request.closing) return;
+    if (request.reading || request.closing || request.scope === 'tasks') return;
     request.reading = true;
     try {
-      const input = { terms: request.terms, session_id: request.sessionId };
+      let previous = answer();
       if (!request.stream) {
         const source =
           request.rootId === host.rootId ? host : await fleet!.recall!.resolveHost(request.rootId);
-        if (!alive || wanted !== request) return;
-        request.stream = await source.subscribe('agent', 'recall', input);
-      }
-      if (!alive || wanted !== request) return;
-      const page = await request.stream.next();
-      if (!alive || wanted !== request) return;
-      if (page === null) throw new UiError('Conversation search ended without a result.');
-      const previous = answer();
-      const titles =
-        request.sessionId === null
-          ? page.titles.map((session): Result => ({ kind: 'title', session }))
-          : [];
-      const items = [
-        ...(previous?.results ?? []),
-        ...titles.slice(0, LEADING_TITLES),
-        ...page.passages.map((passage): Result => ({ kind: 'passage', passage })),
-        ...titles.slice(LEADING_TITLES),
-      ];
-      if (page.complete || page.gaps.length) void release(request);
-      request.reading = false;
-      const nextAnswer: Answer = { request, results: items, gaps: page.gaps };
-      batch(() => {
-        lastAnswer.set(nextAnswer);
-        state.set({ kind: 'ready', ...nextAnswer });
-      });
-      if (!previous && (items.length || page.gaps.length))
-        resultsList?.scrollToIndex({ index: 0, animated: false });
-    } catch (reason) {
-      if (alive && wanted === request)
-        batch(() => {
-          lastAnswer.set(null);
+        if (!alive || currentRequest() !== request) return;
+        if (request.terms === null) {
+          if (request.scope === 'within') return;
+          const page = await source.query(
+            'agent',
+            'list',
+            catalogQuery(request.scope, previous?.after),
+          );
+          if (!alive || currentRequest() !== request) return;
+          if (page.after && page.after === previous?.after)
+            throw new UiError('Conversation paging did not advance. Refresh to continue.');
+          const titles = page.sessions.map((session): RecallResult => ({ kind: 'title', session }));
+          request.reading = false;
           state.set({
-            kind: 'failed',
+            kind: 'ready',
             request,
-            error: errorText(reason, 'Could not search conversations.'),
+            results: previous ? [...previous.results, ...titles] : titles,
+            after: request.scope === 'all' ? null : page.after,
+            gaps: [],
           });
+          return;
+        }
+        request.stream = await source.subscribe('agent', 'recall', {
+          terms: request.terms,
+          session_id: request.scope === 'within' ? origin : null,
+        });
+      }
+      while (alive && currentRequest() === request) {
+        const page = await request.stream.next();
+        if (!alive || currentRequest() !== request) return;
+        if (!page) throw new UiError('Conversation search ended without a result.');
+        const matches = recallMatches(page, request.scope);
+        if (page.complete || page.gaps.length) void release(request);
+        else if (!matches.length) continue;
+        const count = results().length;
+        state.set({
+          kind: 'ready',
+          request,
+          results: previous ? [...previous.results, ...matches] : matches,
+          gaps: page.gaps,
+        });
+        if (previous && !request.closing && count === results().length) {
+          previous = answer();
+          continue;
+        }
+        request.reading = false;
+        if (!previous && rows().length) resultsList?.scrollToIndex({ index: 0, animated: false });
+        return;
+      }
+    } catch (reason) {
+      if (alive && currentRequest() === request)
+        state.set({
+          kind: 'failed',
+          request,
+          error: errorText(reason, 'Search failed'),
         });
       await release(request);
     } finally {
-      if (!alive || wanted !== request) await release(request);
+      if (!alive || currentRequest() !== request) await release(request);
     }
   };
   const loadMore = () => {
     const current = answer();
-    if (current && wanted === current.request) void read(current.request);
+    if (current && (current.after || current.request.stream)) void read(current.request);
   };
   const search = (text: string, immediate = false) => {
     if (!alive || opening()) return;
     const [first, ...rest] = text.trim().split(/\s+/);
     const terms: RecallQuery['terms'] | null = first ? [first, ...rest] : null;
-    const sessionId = within() ? origin : null;
-    const signature = JSON.stringify([rootId(), terms, sessionId]);
+    const current = currentRequest();
     query.set(text);
-    if (!immediate && signature === wanted?.signature) return;
+    if (!immediate && current && terms?.join(' ') === current.terms?.join(' ')) return;
+    const previous = displayAnswer();
     cancel();
-    wanted = terms
-      ? {
-          id: ++sequence,
-          rootId: rootId(),
-          terms,
-          sessionId,
-          signature,
-          stream: null,
-          closing: null,
-          reading: false,
-        }
-      : null;
-    batch(() => {
-      if (!wanted) lastAnswer.set(null);
-      state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
-      selected.set(0);
-      openError.set('');
-    });
-    if (wanted) {
-      const request = wanted;
-      timer = setTimeout(
-        () => {
-          timer = undefined;
-          if (alive && wanted === request) void read(request);
-        },
-        immediate ? 0 : SEARCH_PAUSE_MS,
-      );
+    selected.set(0);
+    openError.set('');
+    if (!terms && within()) {
+      state.set({ kind: 'empty' });
+      return;
     }
+    const request: Request = {
+      id: ++sequence,
+      rootId: rootId(),
+      terms,
+      scope: scope(),
+      stream: null,
+      closing: null,
+      reading: false,
+    };
+    if (request.scope === 'tasks') {
+      state.set({ kind: 'ready', request, results: [], gaps: [] });
+      resultsList?.scrollToIndex({ index: 0, animated: false });
+      return;
+    }
+    state.set({
+      kind: 'loading',
+      request,
+      previous:
+        terms &&
+        previous?.request.terms &&
+        previous.request.scope === request.scope &&
+        previous.request.rootId === request.rootId
+          ? previous
+          : null,
+    });
+    if (!terms || immediate) void read(request);
+    else
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (alive && currentRequest() === request) void read(request);
+      }, SEARCH_PAUSE_MS);
   };
+  untracked(() => search(''));
   const failure = () => {
     const current = state();
     return current.kind === 'failed' ? current : null;
@@ -411,18 +424,25 @@ export function RecallSearch(props: {
   const move = (delta: number) => {
     const count = itemCount();
     if (!alive || opening() || count === 0) return;
-    if (!showingRecent() && state().kind !== 'ready') return;
+    if (state().kind !== 'ready') return;
     const next = Math.max(0, Math.min(count - 1, index() + delta));
     selected.set(next);
-    (showingRecent() ? recentList : resultsList)?.scrollToIndex({
+    resultsList?.scrollToIndex({
       index: next,
       animated: false,
       viewPosition: delta > 0 ? 1 : 0,
     });
   };
   const open = signal(true);
-  const openTarget = async (target: RecallTarget, rowIndex: number) => {
+  const offline = (result: SearchResult) =>
+    result.kind === 'task' && !work!.online(result.ref.rootId);
+  const choose = async ({ id, index: rowIndex }: Selection) => {
     if (!untracked(open) || !alive || opening()) return;
+    const current = answer();
+    const row = rows()[rowIndex];
+    if (!current || row?.kind !== 'result' || row.id !== id || offline(row.result)) return;
+    const target = searchDestination(current.request.rootId, row.result);
+    if (row.within) delete target.homeRoomSessionId;
     batch(() => {
       selected.set(rowIndex);
       opening.set(true);
@@ -432,39 +452,22 @@ export function RecallSearch(props: {
       const opened = await props.open(origin, target);
       if (alive && opened !== false) close();
     } catch (reason) {
-      if (alive) openError.set(errorText(reason, 'Could not open the conversation.'));
+      if (alive) openError.set(errorText(reason, 'Could not open this item.'));
     } finally {
       if (alive) opening.set(false);
     }
   };
-  const choose = async (selection: Selection) => {
-    const current = state();
-    if (current.kind !== 'ready' || current.request.id !== selection.request) return;
-    const result = results()[selection.index];
-    if (!result) return;
-    await openTarget(recallDestination(current.request.rootId, result), selection.index);
-  };
-  const chooseRecent = async (ref: RecentRow['ref']) => {
-    const rowIndex = recentRows().findIndex(
-      (row) => row.ref.rootId === ref.rootId && row.ref.sessionId === ref.sessionId,
-    );
-    await openTarget({ ref }, rowIndex >= 0 ? rowIndex : 0);
-  };
   const submit = () => {
     if (!untracked(open)) return;
-    if (showingRecent()) {
-      const row = recentRows()[index()];
-      if (row) void chooseRecent(row.ref);
-      return;
-    }
     const current = state();
     if (current.kind === 'loading' && timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
-      if (wanted === current.request) void read(current.request);
+      void read(current.request);
       return;
     }
-    if (current.kind === 'ready') void choose({ request: current.request.id, index: index() });
+    const row = rows()[index()];
+    if (row?.kind === 'result') void choose(row);
   };
   const close = () => {
     if (!alive) return;
@@ -474,17 +477,13 @@ export function RecallSearch(props: {
     }
     if (untracked(open)) open.set(false);
   };
-  const widen = (value: boolean) => {
+  const changeScope = (value: Scope) => {
     if (!alive || opening()) return;
-    if (within() === value) {
-      input?.focus();
-      return;
-    }
-    batch(() => {
-      within.set(value);
-      lastAnswer.set(null);
-    });
-    search(query());
+    if (scope() !== value)
+      batch(() => {
+        scope.set(value);
+        search(query(), true);
+      });
     input?.focus();
   };
   const terminal = platform.idiom === 'terminal';
@@ -493,25 +492,45 @@ export function RecallSearch(props: {
   const canScope = () => origin !== null && rootId() === host.rootId;
   const showComputerSelect = () =>
     Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId);
-  const narrowBar = () =>
-    !terminal && (compact() || windowSize().width < 560) && (canScope() || showComputerSelect());
+  const narrowBar = () => terminal || compact() || windowSize().width < 560;
+  const scopes = computed(() => {
+    const options: { value: Scope; title: string }[] = [
+      { value: 'all', title: tr('All') },
+      ...(fleet?.bakaWorkbench || scope() === 'tasks'
+        ? [{ value: 'tasks' as const, title: tr('Tasks') }]
+        : []),
+      { value: 'conversations', title: tr('Conversations') },
+      { value: 'rooms', title: tr('Rooms') },
+      { value: 'archived', title: tr('Archived') },
+    ];
+    if (canScope()) options.push({ value: 'within', title: tr('This conversation') });
+    return options;
+  });
   const showImport = () =>
     Boolean(props.onImport) &&
     rootId() === host.rootId &&
-    !within() &&
-    (state().kind === 'empty' || rows().length === 0);
-  const showFooter = () => showImport() || !within() || (!terminal && !touch);
-  const RECENT_ROW_HEIGHT = 36;
+    (scope() === 'all' || scope() === 'conversations') &&
+    (query().trim() === '' || rows().length === 0);
+  const showFooter = () =>
+    showImport() || (scope() === 'all' && Boolean(query().trim())) || (!terminal && !touch);
   const rowHeight = (row: Row) =>
-    row.kind === 'gap' ? 36 : row.result.kind === 'title' ? 40 : row.within ? 56 : 74;
+    row.kind === 'gap' || row.recent
+      ? 36
+      : row.result.kind !== 'passage'
+        ? 40
+        : row.within
+          ? 56
+          : 74;
   const listHeight = () => {
     const current = rows();
     if (current.length === 0) return 88;
     let total = 0;
-    for (const row of current) total += rowHeight(row);
-    return Math.min(total, 420);
+    for (const row of current) {
+      total += rowHeight(row);
+      if (total >= 420) return 420;
+    }
+    return total;
   };
-  const recentListHeight = () => Math.min(recentRows().length * RECENT_ROW_HEIGHT, 396);
   const keycapStyle = () => ({
     paddingHorizontal: 5,
     paddingVertical: 1,
@@ -522,12 +541,9 @@ export function RecallSearch(props: {
   });
   const scopeSelect = () => (
     <Select
-      accessibilityLabel={tr('Search conversation history')}
-      value={within() ? 'within' : 'all'}
-      items={[
-        { value: 'all', title: tr('All conversations') },
-        { value: 'within', title: tr('This conversation') },
-      ]}
+      accessibilityLabel={tr('Scope')}
+      value={scope()}
+      items={scopes()}
       offset={6}
       {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{ ...floatingStyle(), minWidth: 184, padding: 4 }}
@@ -554,7 +570,7 @@ export function RecallSearch(props: {
               color: C.text,
             }}
           >
-            {within() ? tr('This conversation') : tr('All conversations')}
+            {scopes().find((item) => item.value === scope())!.title}
           </Text>
           <Icon name="down" size={12} color={C.muted} />
         </View>
@@ -563,7 +579,7 @@ export function RecallSearch(props: {
       renderItem={(item) => (
         <View style={menuRowStyle()}>
           <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
-          <If when={(within() ? 'within' : 'all') === item.value}>
+          <If when={scope() === item.value}>
             <Icon name="check" color={C.accentText} size={14} />
           </If>
         </View>
@@ -573,9 +589,8 @@ export function RecallSearch(props: {
         if (!isOpen && reason === 'select') input?.focus();
       }}
       onChange={({ value }) => {
-        if (value === 'within') widen(true);
-        else if (value === 'all') widen(false);
-        else input?.focus();
+        const option = scopes().find((item) => item.value === value);
+        if (option) changeScope(option.value);
       }}
     />
   );
@@ -587,7 +602,12 @@ export function RecallSearch(props: {
       style={{ flexShrink: 0 }}
       offset={6}
       {...dropdownMotionProps('bottom', narrowBar() ? 'start' : 'end')}
-      popupStyle={{ ...floatingStyle(), minWidth: 200, maxHeight: 280, padding: 4 }}
+      popupStyle={{
+        ...floatingStyle(),
+        minWidth: 200,
+        maxHeight: 280,
+        padding: 4,
+      }}
       trigger={
         <View
           style={{
@@ -643,8 +663,7 @@ export function RecallSearch(props: {
         }
         batch(() => {
           rootId.set(value);
-          within.set(false);
-          lastAnswer.set(null);
+          if (within()) scope.set('all');
           search(query(), true);
         });
         input?.focus();
@@ -677,12 +696,7 @@ export function RecallSearch(props: {
           height: terminal ? 24 : compact() ? 44 : 48,
         }}
       >
-        <If
-          when={canScope() && !narrowBar()}
-          else={<Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />}
-        >
-          {scopeSelect()}
-        </If>
+        <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
         <Input
           ref={(node) => {
             input = node;
@@ -690,14 +704,20 @@ export function RecallSearch(props: {
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
           testID="recall-search"
-          accessibilityLabel={tr('Search conversation history')}
+          accessibilityLabel={within() ? tr('Search conversation history') : tr('Search')}
           autoFocus={!touch}
           value={query()}
           onChange={({ value: text }) => search(text)}
           onSubmit={submit}
           submitBehavior="submit"
           readonly={opening()}
-          placeholder={within() ? tr('Search messages…') : tr('Search titles and messages…')}
+          placeholder={
+            within()
+              ? tr('Search messages…')
+              : scope() === 'tasks'
+                ? tr('Search…')
+                : tr('Search titles and messages…')
+          }
           style={{
             flex: 1,
             minWidth: 0,
@@ -725,170 +745,46 @@ export function RecallSearch(props: {
         <If when={showComputerSelect() && !narrowBar()}>{computerSelect()}</If>
         <DialogClose disabled={opening()} onPress={close} />
       </View>
-      <If when={narrowBar()}>
-        <View
-          style={{
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 6,
-            paddingHorizontal: 12,
-            paddingBottom: 8,
-          }}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 6,
+          flexWrap: 'wrap',
+          paddingHorizontal: terminal ? 8 : 12,
+          paddingBottom: terminal ? 2 : 8,
+        }}
+      >
+        <If
+          when={narrowBar()}
+          else={
+            <ViewSegmentGroup accessibilityLabel={tr('Scope')}>
+              <Each of={scopes()} key={(option) => option.value}>
+                {(option) => (
+                  <ViewSegment
+                    testID={`recall-scope-${option().value}`}
+                    label={option().title}
+                    selected={scope() === option().value}
+                    disabled={opening()}
+                    onPress={() => changeScope(option().value)}
+                    style={{ height: touch ? 32 : 26, paddingHorizontal: 10 }}
+                    textStyle={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                    }}
+                  />
+                )}
+              </Each>
+            </ViewSegmentGroup>
+          }
         >
-          <If when={canScope()}>{scopeSelect()}</If>
+          {scopeSelect()}
           <If when={showComputerSelect()}>{computerSelect()}</If>
-        </View>
-      </If>
-
+        </If>
+      </View>
       <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
-
-      {/* Instant recent conversations when query is empty (Spotlight / ChatGPT style) */}
-      <If when={showingRecent()}>
-        <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
-          <If when={!terminal}>
-            <Text
-              style={{
-                ...sectionHeaderTextStyle(),
-                paddingHorizontal: 10,
-                paddingTop: 4,
-                paddingBottom: 4,
-              }}
-            >
-              {tr('Conversations')}
-            </Text>
-          </If>
-          <List
-            each={recentRows()}
-            keyExtractor={(row) => `${row.ref.rootId}:${row.session.id}`}
-            estimatedItemSize={RECENT_ROW_HEIGHT}
-            ref={(node) => {
-              recentList = node;
-            }}
-            style={{ height: recentListHeight(), flexShrink: 1, minHeight: 0 }}
-          >
-            {(item, rowIndex) => {
-              const session = () => item().session;
-              const title = () => session().title || tr('Untitled conversation');
-              const folder = () => workspaceFolderName(session().workspace.path);
-              const age = () =>
-                isValidRelativeTimestamp(session().updatedAt)
-                  ? formatSidebarRelativeTime(session().updatedAt, now, tr('now'))
-                  : '';
-              const active = () =>
-                session().activity === 'working' || session().activity === 'waiting';
-              const isSelected = () => index() === rowIndex();
-              return (
-                <Button
-                  accessibilityLabel={tr('Open conversation {title}', { title: title() })}
-                  onPress={() => void chooseRecent(item().ref)}
-                  disabled={opening()}
-                  selected={isSelected()}
-                  style={{
-                    height: RECENT_ROW_HEIGHT,
-                    minWidth: 0,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    paddingHorizontal: 10,
-                    gap: 10,
-                    borderRadius: terminal ? 0 : radius(10),
-                    backgroundColor: isSelected() ? stateLayer('selected') : 'transparent',
-                  }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  activeStyle={quietActiveStyle()}
-                >
-                  <View
-                    style={[
-                      { width: 14, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-                      { pointerEvents: 'none' },
-                    ]}
-                  >
-                    <If
-                      when={active()}
-                      else={
-                        <Icon
-                          name="conversation"
-                          size={14}
-                          color={isSelected() ? C.text : C.muted}
-                        />
-                      }
-                    >
-                      <View
-                        style={{
-                          width: 7,
-                          height: 7,
-                          borderRadius: 4,
-                          backgroundColor: C.accent,
-                        }}
-                      />
-                    </If>
-                  </View>
-                  <Text
-                    style={[
-                      {
-                        fontSize: fontSizes.secondary,
-                        lineHeight: 18,
-                        flex: 1,
-                        minWidth: 0,
-                        color: C.text,
-                        fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                      },
-                      { pointerEvents: 'none', numberOfLines: 1, textOverflow: 'ellipsis' },
-                    ]}
-                  >
-                    {title()}
-                  </Text>
-                  <If when={Boolean(folder())}>
-                    <Text
-                      style={[
-                        {
-                          fontSize: fontSizes.small,
-                          lineHeight: 16,
-                          color: C.muted,
-                          maxWidth: 120,
-                          flexShrink: 0,
-                        },
-                        { pointerEvents: 'none', numberOfLines: 1, textOverflow: 'ellipsis' },
-                      ]}
-                    >
-                      {folder()}
-                    </Text>
-                  </If>
-                  <If when={Boolean(age())}>
-                    <Text
-                      style={[
-                        {
-                          fontSize: fontSizes.small,
-                          lineHeight: 16,
-                          color: C.muted,
-                          minWidth: 28,
-                          textAlign: 'right',
-                          flexShrink: 0,
-                        },
-                        { pointerEvents: 'none' },
-                      ]}
-                    >
-                      {age()}
-                    </Text>
-                  </If>
-                </Button>
-              );
-            }}
-          </List>
-        </View>
-      </If>
-
-      <If when={recentFailed()}>
-        <View style={{ paddingHorizontal: 12, paddingTop: 10 }}>
-          <InlineCallout
-            tone="danger"
-            message={renderText(recentState().error)}
-            action={{ label: tr('Retry'), onPress: () => loadRecent(rootId()) }}
-          />
-        </View>
-      </If>
-
-      <If when={state().kind === 'empty' && !showingRecent() && !recentFailed()}>
+      <If when={state().kind === 'empty'}>
         <View
           style={{
             paddingVertical: terminal ? 12 : 28,
@@ -898,22 +794,6 @@ export function RecallSearch(props: {
             gap: 8,
           }}
         >
-          <If when={!terminal}>
-            <View
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: radius(10),
-                backgroundColor: C.card,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="search" size={15} color={C.muted} />
-            </View>
-          </If>
           <Text style={{ ...captionTextStyle, color: C.secondary }}>
             {tr('Type words to search conversation history.')}
           </Text>
@@ -961,166 +841,272 @@ export function RecallSearch(props: {
                       <Text style={{ ...captionTextStyle, color: C.muted }}>
                         {within()
                           ? tr('No matching messages.')
-                          : tr('No matching conversations or messages.')}
+                          : query().trim()
+                            ? tr('No matches.')
+                            : tr('Nothing here yet')}
                       </Text>
                     </View>
                   </If>
                 }
               >
-                {(item) => (
-                  <Each of={[item()]} key={(row: Row) => row.id}>
-                    {(value) => {
-                      const row = value();
-                      if (row.kind === 'gap')
-                        return (
-                          <View style={{ paddingHorizontal: 10, paddingVertical: 8 }}>
-                            <Text style={{ ...captionTextStyle, color: C.warning }}>
-                              {row.reason}
-                            </Text>
-                          </View>
-                        );
-                      const result = row.result;
-                      const session =
-                        result.kind === 'title' ? result.session : result.passage.session;
-                      const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
-                      const title = () => session.title || tr('Untitled conversation');
-                      const folder = () => workspaceFolderName(session.workspace.path);
-                      const isSelected = () => index() === row.index;
-                      return (
-                        <Button
-                          accessibilityLabel={
-                            result.kind === 'title'
-                              ? tr('Open conversation {title}', { title: title() })
-                              : tr('Open matching passage in {title}', { title: title() })
-                          }
-                          onPress={inputAction(choose, {
-                            request: row.request,
-                            index: row.index,
-                          })}
-                          disabled={opening() || state().kind !== 'ready'}
-                          selected={isSelected()}
-                          style={{
-                            height: rowHeight(row),
-                            minWidth: 0,
-                            flexDirection: 'column',
-                            alignItems: 'stretch',
-                            justifyContent: 'center',
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                            gap: 2,
-                            borderRadius: terminal ? 0 : radius(10),
-                            backgroundColor: isSelected() ? stateLayer('selected') : 'transparent',
-                          }}
-                          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                          activeStyle={quietActiveStyle()}
-                        >
-                          <If when={!row.within}>
-                            <View
-                              style={[
-                                { flexDirection: 'row', gap: 8, alignItems: 'center' },
-                                { pointerEvents: 'none' },
-                              ]}
-                            >
-                              <Icon
-                                name="conversation"
-                                size={14}
-                                color={isSelected() ? C.text : C.muted}
-                              />
-                              <Text
-                                style={[
-                                  {
-                                    fontSize: fontSizes.secondary,
-                                    lineHeight: 18,
-                                    flex: 1,
-                                    minWidth: 0,
-                                    color: C.text,
-                                    fontWeight: fontWeights.medium,
-                                  },
-                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                                ]}
+                {(item) => {
+                  const gapRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? current : null;
+                  };
+                  const resultRow = () => {
+                    const current = item();
+                    return current.kind === 'gap' ? null : current;
+                  };
+                  return (
+                    <If
+                      when={gapRow()}
+                      else={
+                        <If when={resultRow()}>
+                          {(row) => {
+                            const result = () => row().result;
+                            const subject = () => searchSubject(result());
+                            const kind = () => {
+                              const current = subject();
+                              return 'members' in current ? 'task' : current.kind;
+                            };
+                            const preview = computed(() => {
+                              const current = result();
+                              return current.kind === 'passage' ? excerptRuns(current.passage) : [];
+                            });
+                            const title = () =>
+                              subject().title ||
+                              (kind() === 'agent' ? tr('Untitled conversation') : tr('Untitled'));
+                            const folder = () => {
+                              const current = result();
+                              if (current.kind === 'task') {
+                                const computer = work!.computerName(current.ref.rootId);
+                                return offline(current)
+                                  ? tr('{computer} is offline', { computer })
+                                  : computer;
+                              }
+                              const session =
+                                current.kind === 'passage'
+                                  ? current.passage.session
+                                  : current.session;
+                              return workspaceFolderName(session.workspace.path);
+                            };
+                            const age = () =>
+                              isValidRelativeTimestamp(subject().updatedAt)
+                                ? formatSidebarRelativeTime(subject().updatedAt, now, tr('now'))
+                                : '';
+                            const active = () => {
+                              const current = subject();
+                              return (
+                                row().recent &&
+                                ('members' in current
+                                  ? current.bucket === 'in_progress' ||
+                                    current.bucket === 'needs_you'
+                                  : current.activity === 'working' ||
+                                    current.activity === 'waiting')
+                              );
+                            };
+                            const archived = () => {
+                              const current = subject();
+                              return !('members' in current) && Boolean(current.archived);
+                            };
+                            const homeRoomTitle = () => {
+                              const current = subject();
+                              return 'members' in current ? null : current.homeRoomTitle;
+                            };
+                            const isSelected = () => index() === row().index;
+                            return (
+                              <Button
+                                accessibilityLabel={
+                                  result().kind === 'passage'
+                                    ? tr('Open matching passage in {title}', {
+                                        title: title(),
+                                      })
+                                    : kind() === 'agent'
+                                      ? tr('Open conversation {title}', {
+                                          title: title(),
+                                        })
+                                      : tr('Open {name}', { name: title() })
+                                }
+                                onPress={inputAction(choose, {
+                                  id: row().id,
+                                  index: row().index,
+                                })}
+                                disabled={
+                                  opening() || state().kind !== 'ready' || offline(result())
+                                }
+                                selected={isSelected()}
+                                style={{
+                                  height: rowHeight(row()),
+                                  minWidth: 0,
+                                  flexDirection: 'column',
+                                  alignItems: 'stretch',
+                                  justifyContent: 'center',
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  gap: 2,
+                                  borderRadius: terminal ? 0 : radius(10),
+                                  backgroundColor: isSelected()
+                                    ? stateLayer('selected')
+                                    : 'transparent',
+                                }}
+                                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                                activeStyle={quietActiveStyle()}
                               >
-                                {title()}
-                              </Text>
-                              <If when={session.archived}>
-                                <View
-                                  style={{
-                                    paddingHorizontal: 6,
-                                    paddingVertical: 1,
-                                    borderRadius: radius(PILL),
-                                    backgroundColor: C.card,
-                                    borderWidth: lineWidth(),
-                                    borderColor: C.lineSoft,
-                                  }}
-                                >
-                                  <Text
-                                    style={{
-                                      fontSize: fontSizes.caption,
-                                      lineHeight: 14,
-                                      color: C.muted,
-                                    }}
+                                <If when={!row().within}>
+                                  <View
+                                    style={[
+                                      {
+                                        flexDirection: 'row',
+                                        gap: 8,
+                                        alignItems: 'center',
+                                      },
+                                      { pointerEvents: 'none' },
+                                    ]}
                                   >
-                                    {tr('Archived')}
-                                  </Text>
-                                </View>
-                              </If>
-                              <If when={Boolean(folder())}>
-                                <Text
-                                  style={[
-                                    {
-                                      fontSize: fontSizes.small,
-                                      lineHeight: 16,
-                                      color: C.muted,
-                                      maxWidth: 120,
-                                      flexShrink: 0,
-                                    },
-                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                                  ]}
-                                >
-                                  {folder()}
-                                </Text>
-                              </If>
-                            </View>
-                          </If>
-                          <If when={result.kind === 'passage'}>
-                            <Text
-                              style={[
-                                {
-                                  fontSize: fontSizes.small,
-                                  lineHeight: 17,
-                                  color: C.secondary,
-                                  paddingLeft: row.within ? 0 : 22,
-                                },
-                                {
-                                  pointerEvents: 'none',
-                                  numberOfLines: 2,
-                                  textOverflow: 'ellipsis',
-                                },
-                              ]}
-                            >
-                              <Each of={preview}>
-                                {(run) => (
+                                    <Icon
+                                      name={
+                                        kind() === 'task'
+                                          ? 'inspector'
+                                          : kind() === 'room'
+                                            ? 'rooms'
+                                            : 'conversation'
+                                      }
+                                      size={14}
+                                      color={active() ? C.accent : isSelected() ? C.text : C.muted}
+                                    />
+                                    <Text
+                                      style={[
+                                        {
+                                          fontSize: fontSizes.secondary,
+                                          lineHeight: 18,
+                                          flex: 1,
+                                          minWidth: 0,
+                                          color: C.text,
+                                          fontWeight: fontWeights.medium,
+                                        },
+                                        {
+                                          numberOfLines: 1,
+                                          textOverflow: 'ellipsis',
+                                        },
+                                      ]}
+                                    >
+                                      {title()}
+                                    </Text>
+                                    <If when={archived()}>
+                                      <View
+                                        style={{
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 1,
+                                          borderRadius: radius(PILL),
+                                          backgroundColor: C.card,
+                                          borderWidth: lineWidth(),
+                                          borderColor: C.lineSoft,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{
+                                            fontSize: fontSizes.caption,
+                                            lineHeight: 14,
+                                            color: C.muted,
+                                          }}
+                                        >
+                                          {tr('Archived')}
+                                        </Text>
+                                      </View>
+                                    </If>
+                                    <RoomHomeLabel title={homeRoomTitle} />
+                                    <If when={Boolean(folder()) && !homeRoomTitle()}>
+                                      <Text
+                                        style={[
+                                          {
+                                            fontSize: fontSizes.small,
+                                            lineHeight: 16,
+                                            color: C.muted,
+                                            maxWidth: 120,
+                                            flexShrink: 0,
+                                          },
+                                          {
+                                            numberOfLines: 1,
+                                            textOverflow: 'ellipsis',
+                                          },
+                                        ]}
+                                      >
+                                        {folder()}
+                                      </Text>
+                                    </If>
+                                    <If when={row().recent && Boolean(age())}>
+                                      <Text
+                                        style={{
+                                          fontSize: fontSizes.small,
+                                          lineHeight: 16,
+                                          color: C.muted,
+                                          minWidth: 28,
+                                          textAlign: 'right',
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        {age()}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                </If>
+                                <If when={result().kind === 'passage'}>
                                   <Text
-                                    style={
-                                      run().matched
-                                        ? {
-                                            backgroundColor: `${C.accent}33`,
-                                            color: C.text,
-                                            fontWeight: fontWeights.medium,
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 17,
+                                        color: C.secondary,
+                                        paddingLeft: row().within ? 0 : 22,
+                                      },
+                                      {
+                                        pointerEvents: 'none',
+                                        numberOfLines: 2,
+                                        textOverflow: 'ellipsis',
+                                      },
+                                    ]}
+                                  >
+                                    <Each of={preview()} key="index">
+                                      {(run) => (
+                                        <Text
+                                          style={
+                                            run().matched
+                                              ? {
+                                                  backgroundColor: `${C.accent}33`,
+                                                  color: C.text,
+                                                  fontWeight: fontWeights.medium,
+                                                }
+                                              : {}
                                           }
-                                        : {}
-                                    }
-                                  >
-                                    {run().text}
+                                        >
+                                          {run().text}
+                                        </Text>
+                                      )}
+                                    </Each>
                                   </Text>
-                                )}
-                              </Each>
-                            </Text>
-                          </If>
-                        </Button>
-                      );
-                    }}
-                  </Each>
-                )}
+                                </If>
+                              </Button>
+                            );
+                          }}
+                        </If>
+                      }
+                    >
+                      {(gap) => (
+                        <View
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.warning }}>
+                            {gap().reason}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                  );
+                }}
               </List>
             </View>
           </If>
@@ -1143,7 +1129,7 @@ export function RecallSearch(props: {
               openError() ||
               (partial()
                 ? tr('Search is incomplete. Available matches are shown.')
-                : tr('Opening conversation…'))
+                : tr('Opening…'))
             }
             onDismiss={openError() ? () => openError.set('') : undefined}
           />
@@ -1163,14 +1149,25 @@ export function RecallSearch(props: {
             gap: 12,
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' }}>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              alignItems: 'center',
+            }}
+          >
             <If
               when={showImport()}
               else={
-                <If when={!within()}>
+                <If when={scope() === 'all' && Boolean(query().trim())}>
                   <Text
                     style={[
-                      { fontSize: fontSizes.small, lineHeight: 16, color: C.muted },
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        color: C.muted,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -1201,7 +1198,11 @@ export function RecallSearch(props: {
                 <Icon name="download" size={13} color={C.muted} />
                 <Text
                   style={[
-                    { fontSize: fontSizes.small, lineHeight: 16, color: C.secondary },
+                    {
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      color: C.secondary,
+                    },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
@@ -1222,15 +1223,35 @@ export function RecallSearch(props: {
               }}
             >
               <View style={keycapStyle()}>
-                <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
                   ↑↓
                 </Text>
               </View>
               <View style={keycapStyle()}>
-                <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>↵</Text>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
+                  ↵
+                </Text>
               </View>
               <View style={keycapStyle()}>
-                <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    lineHeight: 14,
+                    color: C.muted,
+                  }}
+                >
                   Esc
                 </Text>
               </View>

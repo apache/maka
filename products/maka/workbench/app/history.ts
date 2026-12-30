@@ -196,6 +196,8 @@ function roomOrigin(origin: MessageOrigin | null | undefined): boolean {
 export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
   return (
     roomOrigin(origin) ||
+    origin?.kind === 'cross_root' ||
+    origin?.kind === 'work_facts_delta' ||
     origin?.kind === 'automation' ||
     origin?.kind === 'discovery' ||
     senderSession(origin) !== null
@@ -260,7 +262,7 @@ export function historyRowThrough(
 export function historyFollowTail(
   rows: readonly Row[],
   view: 'chat' | 'conversation' = 'chat',
-  botChat = false,
+  bakaChat = false,
 ): Row | undefined {
   if (view === 'conversation') return rows.at(-1);
   return rows.findLast(
@@ -272,14 +274,14 @@ export function historyFollowTail(
         (row.role === 'assistant' ||
           row.role === 'failure' ||
           row.role === 'compaction' ||
-          (row.role === 'user' && (botChat || !activityMessage(row.origin))))),
+          (row.role === 'user' && (bakaChat || !activityMessage(row.origin))))),
   );
 }
 
 export function senderSession(origin: MessageOrigin | null | undefined): string | null {
   if (origin?.kind === 'session') return origin.execution.sessionId;
   if (origin?.kind === 'room') return origin.sessionId;
-  return origin?.kind === 'bot_worker' ||
+  return origin?.kind === 'baka_worker' ||
     origin?.kind === 'discovery_report' ||
     origin?.kind === 'session_completion'
     ? origin.sessionId

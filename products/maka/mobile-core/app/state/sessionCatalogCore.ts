@@ -32,11 +32,142 @@ export function catalogInput(
     kind: null,
     filter,
     includeArchived: filter === 'archived',
-    rootsOnly: filter === 'all' && scope.kind === 'all',
+    rootsOnly: (filter === 'all' || filter === 'active_or_unread') && scope.kind === 'all',
     scope,
     titleQuery: '',
     position,
   } satisfies List;
+}
+
+export function agentLookupInput(titleQuery: string) {
+  return { ...catalogInput('all'), kind: 'agent', rootsOnly: false, titleQuery } satisfies List;
+}
+
+export function chatTabMembership(
+  session: Pick<AgentSession, 'kind' | 'activity' | 'archived' | 'homeRoom' | 'hasUnread'>,
+  searching: boolean,
+) {
+  const hidden = !session.archived && !!session.homeRoom;
+  return {
+    all: searching || !hidden,
+    attention: session.kind === 'agent' && session.activity === 'waiting',
+    unread: !hidden && session.hasUnread,
+    room: session.kind === 'room',
+  };
+}
+
+// Replace only unread membership for Hosts with a complete filtered window.
+// A scrolled main catalog can still contain the same chat at an older tail.
+export function mergeUnreadRows<
+  T extends { rootId: string; key: string; session: { hasUnread: boolean } },
+>(base: readonly T[], windows: ReadonlyMap<string, readonly T[]>) {
+  const rows = new Map<string, T>();
+  for (const item of base) {
+    if (!item.session.hasUnread || !windows.has(item.rootId)) rows.set(item.key, item);
+  }
+  for (const items of windows.values()) for (const item of items) rows.set(item.key, item);
+  return [...rows.values()];
+}
+
+export function isUnreadProjectSession(session: {
+  hasUnread?: boolean;
+  archived?: boolean;
+  homeRoom?: unknown;
+}) {
+  return Boolean(session.hasUnread && !session.archived && !session.homeRoom);
+}
+
+export function unreadCatalogReady(
+  hosts: readonly ({
+    generation: number;
+    hasAgent: boolean;
+    page?: { generation: number; kind: 'idle' | 'syncing' | 'failed' };
+  } | null)[],
+) {
+  return (
+    hosts.length > 0 &&
+    hosts.every(
+      (host) =>
+        host !== null &&
+        (!host.hasAgent ||
+          (host.page?.kind === 'idle' && host.page.generation === host.generation)),
+    )
+  );
+}
+
+export function readConfirmation(
+  result: ServiceMethods['agent']['markRead']['output'],
+  sessionId: string,
+  messageId: string,
+) {
+  if (result.kind === 'rejected')
+    throw new Error('Host rejected markRead', { cause: result.reason });
+  const { session } = result;
+  return session.id === sessionId && !session.hasUnread && session.lastReadMessageId === messageId;
+}
+
+export function catalogWatchGate<T extends { revision: string }>(deliver: (page: T) => void) {
+  let revision: string | undefined;
+  let pending: T | undefined;
+  let paused = false;
+  return {
+    receive(page: T) {
+      if (revision === page.revision) return;
+      revision = page.revision;
+      if (paused) pending = page;
+      else deliver(page);
+    },
+    complete(revisionValue: string) {
+      revision = revisionValue;
+    },
+    reset() {
+      revision = undefined;
+      pending = undefined;
+    },
+    pause() {
+      paused = true;
+    },
+    resume() {
+      paused = false;
+      const page = pending;
+      pending = undefined;
+      if (page) deliver(page);
+    },
+  };
+}
+
+export function includeRoomAgents<T extends { key: string }>(rows: T[], agents: T[]) {
+  if (!agents.length) return rows;
+  const keys = new Set(rows.map(({ key }) => key));
+  return rows.concat(agents.filter(({ key }) => !keys.has(key)));
+}
+
+type Removal =
+  | { action: 'remove'; confirmedMemberIds?: string[] }
+  | { action: 'remove_keep_members' };
+export type RemovalChoice = ((key: string) => Removal) | undefined;
+
+export function roomRemovalPlan(
+  previews: {
+    key: string;
+    exclusiveSessionIds: string[];
+    externalHumanCount: number;
+  }[],
+) {
+  const rooms = new Map(previews.map((preview) => [preview.key, preview.exclusiveSessionIds]));
+  return {
+    count: previews.reduce((sum, room) => sum + room.exclusiveSessionIds.length, 0),
+    people: previews.reduce((sum, room) => sum + room.externalHumanCount, 0),
+    confirm:
+      (keepMembers: boolean) =>
+      (key: string): Removal => {
+        const confirmedMemberIds = rooms.get(key);
+        if (!confirmedMemberIds) return { action: 'remove' };
+        return keepMembers
+          ? { action: 'remove_keep_members' }
+          : { action: 'remove', confirmedMemberIds };
+      },
+  };
 }
 
 function pageCursor(

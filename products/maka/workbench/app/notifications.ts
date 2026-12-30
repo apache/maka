@@ -24,26 +24,31 @@ import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
 import { tr } from './locale';
+import {
+  notificationNoticeFor,
+  shouldCompleteWorkingExit,
+  type NotificationNotice,
+} from './notificationRules';
 import { sessionStatusCaption } from './sessionStatus';
 
 import {
   collectUnread as collectUnreadCore,
   filterNotificationSessions,
-  isBotFamilySession,
+  isBakaFamilySession,
   runWithConcurrency,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
-export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
+export { filterNotificationSessions, isBakaFamilySession, runWithConcurrency };
 
-export type BotHead = Pick<
-  Output<'agent', 'watchBotOutbox'>,
+export type BakaHead = Pick<
+  Output<'agent', 'watchBakaOutbox'>,
   | 'sessionId'
   | 'activeSessionId'
   | 'through'
   | 'readThrough'
   | 'preview'
   | 'enabled'
-  | 'isBot'
+  | 'isBaka'
   | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
@@ -52,9 +57,7 @@ export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: u
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
-type SessionNotice =
-  | { kind: 'waiting' }
-  | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal']; fallback?: BrowserSession };
+type SessionNotice = NotificationNotice<BrowserSession>;
 type Notice = ReadyNotice | SessionNotice;
 
 const READ_TIMEOUT_MS = 2000;
@@ -134,6 +137,7 @@ function formatNotice(
   notice: SessionNotice,
   title: string,
   detail: SessionDetail | null,
+  room = false,
 ): { title: string; body: string } | null {
   if (!detail) {
     if (notice.kind === 'waiting') {
@@ -143,6 +147,7 @@ function formatNotice(
     if (notice.terminal === 'failed') {
       return { title: `${title} · ${tr('Failed')}`, body: tr('Delivery failed') };
     }
+    if (room) return { title, body: tr('New messages available') };
     return { title, body: tr('Turn finished') };
   }
   if (detail.session?.archived) return null;
@@ -150,6 +155,9 @@ function formatNotice(
     const pending = detail.pendingInteractions?.find((entry) => entry.outcome === null);
     if (!pending) return null;
     return { title, body: waitingBody(pending) };
+  }
+  if (room || detail.session?.kind === 'room') {
+    return { title, body: tr('New messages available') };
   }
   const state = detail.run?.state ?? notice.terminal;
   if (state && state !== 'completed' && state !== 'failed') return null;
@@ -181,7 +189,7 @@ export function watchNotificationPress(open: (rootId: string, sessionId: string)
 
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
-  bot(): BotHead | null;
+  baka(): BakaHead | null;
   viewing(sessionId: string): boolean;
   rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
@@ -189,7 +197,7 @@ export function watchNotifications(props: {
   if (!ownTitleBar) return;
   let seen: Map<string, BrowserSession> | null = null;
   let connected = false;
-  let lastBot: BotHead | null = null;
+  let lastBaka: BakaHead | null = null;
   let pending = new Map<string, Notice>();
   const inFlight = new Map<string, { kind: 'idle' | 'waiting'; cancel(): void }>();
   let badge: number | undefined;
@@ -235,15 +243,30 @@ export function watchNotifications(props: {
       if (props.viewing(id)) return;
       const current = seen?.get(id);
       if (current) {
-        if (current.archived || current.activity !== notice.kind) return;
-        const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
+        if (
+          current.archived ||
+          current.muted ||
+          (current.kind !== 'room' && current.activity !== notice.kind)
+        )
+          return;
+        const formatted = formatNotice(
+          notice,
+          sessionTitle(current, seen),
+          detail,
+          current.kind === 'room',
+        );
         if (formatted) show(id, formatted.title, formatted.body);
         return;
       }
       // A working session that finished without unread exits active_or_unread: confirm via detail.
       if (notice.kind !== 'idle' || !fallback || !detail) return;
       if (detail.session?.archived || detail.session?.activity === 'working') return;
-      const formatted = formatNotice(notice, sessionTitle(fallback, seen), detail);
+      const formatted = formatNotice(
+        notice,
+        sessionTitle(fallback, seen),
+        detail,
+        fallback.kind === 'room',
+      );
       if (formatted) show(id, formatted.title, formatted.body);
     });
   }
@@ -253,7 +276,7 @@ export function watchNotifications(props: {
     try {
       if ((await Notifications.permission()) !== 'granted') return;
       for (const [id, notice] of pending) {
-        if (props.viewing(id)) continue;
+        if (props.viewing(id) || seen?.get(id)?.muted) continue;
         if (notice.kind === 'ready') show(id, notice.title, notice.body);
         else resolveAndShow(id, notice, notice.kind === 'idle' ? notice.fallback : undefined);
       }
@@ -266,7 +289,7 @@ export function watchNotifications(props: {
   }
 
   effect(() => {
-    const head = props.bot();
+    const head = props.baka();
     if (!head) {
       pending.clear();
       cancelInFlight();
@@ -284,41 +307,18 @@ export function watchNotifications(props: {
     pending = new Map();
     if (!sessions) cancelInFlight();
     for (const session of sessions ?? []) {
-      const { id, activity, hasUnread, tailMessageId } = session;
-      if (id === head.sessionId || session.archived) continue;
+      const { id } = session;
+      if (id === head.sessionId || session.archived || session.muted) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
       if (props.viewing(id)) continue;
-      if (activity === 'waiting' && previous && (!before || before.activity !== activity)) {
-        pending.set(id, { kind: 'waiting' });
-      } else if (
-        activity === 'idle' &&
-        previous &&
-        (before?.activity === 'working' ||
-          (hasUnread && tailMessageId && tailMessageId !== before?.tailMessageId))
-      ) {
-        if (session.lastRunTerminal !== 'cancelled') {
-          pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
-        }
-      } else if (
-        before?.activity === activity &&
-        queued.has(id) &&
-        (queued.get(id)!.kind === 'waiting' ||
-          (session.lastRunTerminal !== 'cancelled' && !(before.hasUnread && !hasUnread)))
-      ) {
-        pending.set(id, queued.get(id)!);
-      }
+      const notice = notificationNoticeFor(session, before, previous, queued);
+      if (notice) pending.set(id, notice);
     }
 
     if (seen && previous) {
       for (const [id, before] of previous) {
-        if (
-          before.activity !== 'working' ||
-          before.archived ||
-          seen.has(id) ||
-          id === head.sessionId ||
-          props.viewing(id)
-        ) {
+        if (!shouldCompleteWorkingExit(before, seen, head.sessionId ?? null, props.viewing)) {
           continue;
         }
         pending.set(id, { kind: 'idle', fallback: before });
@@ -333,10 +333,11 @@ export function watchNotifications(props: {
         if (
           !current ||
           current.archived ||
+          current.muted ||
           id === head.sessionId ||
           props.viewing(id) ||
           pending.has(id) ||
-          current.activity !== entry.kind ||
+          (current.kind !== 'room' && current.activity !== entry.kind) ||
           (entry.kind === 'idle' && current.lastRunTerminal === 'cancelled') ||
           markedRead
         ) {
@@ -345,12 +346,12 @@ export function watchNotifications(props: {
       }
     }
 
-    const prior = lastBot && lastBot.sessionId === head.sessionId ? lastBot : null;
+    const prior = lastBaka && lastBaka.sessionId === head.sessionId ? lastBaka : null;
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
-    const botState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(rawSessions, botState);
-    if (head.isBot && head.sessionId && through > readThrough) {
+    const bakaState = { ...head, through, readThrough };
+    const { count: unread } = collectUnread(rawSessions, bakaState);
+    if (head.isBaka && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
@@ -364,7 +365,7 @@ export function watchNotifications(props: {
       }
     }
     connected = true;
-    lastBot = botState;
+    lastBaka = bakaState;
     if (sessions && badge !== unread) {
       badge = unread;
       void Notifications.setBadge(unread).catch((reason) =>

@@ -51,13 +51,13 @@ mod records;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Report {
-    /// Nothing worth notifying; record what was checked without waking the Bot.
+    /// Nothing worth notifying; record what was checked without waking the Baka.
     NoReport {
         note: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<records::Note>,
     },
-    /// Actual findings and their source references, not instructions for the Bot.
+    /// Actual findings and their source references, not instructions for the Baka.
     Report {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -77,7 +77,7 @@ enum Phase {
 struct Job {
     fire_id: String,
     task_id: String,
-    bot: String,
+    baka: String,
     worker: String,
     request: String,
     approval: BackgroundApproval,
@@ -144,6 +144,7 @@ impl CaptureError {
             Self::RouteChanged => Ok(MODEL_ROUTE_CHANGED),
             Self::AuthenticationRequired => Ok("agent_authentication_required"),
             Self::WorkspaceUnavailable => Ok("agent_workspace_unavailable"),
+            Self::McpTrustRequired => Ok("agent_mcp_trust_required"),
             Self::Other(error) => Err(error),
         }
     }
@@ -206,6 +207,32 @@ fn report_message(
 }
 
 impl scheduler::Scheduler {
+    pub(in crate::owner) async fn read_active_discovery(
+        &self,
+    ) -> Result<Option<(String, ScheduledInvestigation)>, String> {
+        let record = self.storage.read(ACTIVE.into()).await.map_err(reason)?;
+        let job: Option<Job> = record
+            .and_then(|r| r.data.value().cloned())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(reason)?;
+        Ok(job.and_then(|job| {
+            let execution = job.execution.as_ref()?;
+            let phase = match job.phase {
+                Phase::Investigating { .. } => InvestigationPhase::Investigating,
+                Phase::Delivering => InvestigationPhase::Delivering,
+                Phase::Stopping => InvestigationPhase::Stopping,
+            };
+            Some((
+                job.task_id,
+                ScheduledInvestigation {
+                    session_id: execution.session_id.clone(),
+                    turn_id: execution.turn_id.clone(),
+                    phase,
+                },
+            ))
+        }))
+    }
     pub(in crate::owner) async fn discovery_status(
         &self,
         task: &str,
@@ -402,7 +429,7 @@ impl Owner {
             || retired
         {
             let delivery = self
-                .retract_discovery_request(&job.bot, &report_identity(&job.fire_id))
+                .retract_discovery_request(&job.baka, &report_identity(&job.fire_id))
                 .await?;
             if matches!(delivery, MessageResolution::Delivered { .. }) {
                 return Ok(());
@@ -586,10 +613,10 @@ impl Owner {
     }
 
     async fn discovery_authorized(&self, job: &Job) -> Result<(), String> {
-        if !self.settings.bot || !self.settings.scheduled_tasks || !self.bot.is(&job.bot) {
+        if !self.settings.baka || !self.settings.scheduled_tasks || !self.baka.is(&job.baka) {
             return Err("discovery_cancelled".into());
         }
-        let source = self.session(&job.bot).await?;
+        let source = self.session(&job.baka).await?;
         check_target(&source, &job.approval.target)
     }
     async fn check_discovery_invocation(
@@ -697,7 +724,7 @@ impl Owner {
             Job {
                 fire_id: fire.id.clone(),
                 task_id: fire.task_id.clone(),
-                bot: approval.target.session_id.clone(),
+                baka: approval.target.session_id.clone(),
                 worker,
                 request,
                 approval: approval.clone(),
@@ -717,7 +744,7 @@ impl Owner {
                     Some(scheduler::Approval::Discovery { .. })
                 )
             {
-                let source = self.session(&job.bot).await?;
+                let source = self.session(&job.baka).await?;
                 let allowed = self.discovery_worker_tools(
                     &job.tools.names,
                     source.configuration.tools.as_deref(),
@@ -745,12 +772,12 @@ impl Owner {
             || authorization_revoked(&authorized)
         {
             if matches!(
-                self.retract_discovery_request(&job.bot, &report_identity(&job.fire_id))
+                self.retract_discovery_request(&job.baka, &report_identity(&job.fire_id))
                     .await?,
                 MessageResolution::Delivered { .. }
             ) {
                 return self
-                    .settle_discovery(fire, revision, &job, Outcome::Ok, "Report admitted to Bot")
+                    .settle_discovery(fire, revision, &job, Outcome::Ok, "Report admitted to Baka")
                     .await
                     .map(Some);
             }
@@ -911,7 +938,7 @@ impl Owner {
             Phase::Investigating {
                 result: Some(Report::Report { .. }),
             } => {
-                // The Bot can consume as soon as the queue commits. Persist the
+                // The Baka can consume as soon as the queue commits. Persist the
                 // approved memory record before making its reference visible.
                 let mut writes = self.scheduler.outcome_mutations(&job, &Outcome::Ok).await?;
                 job.phase = Phase::Delivering;
@@ -982,7 +1009,7 @@ impl Owner {
         previous: Option<&Run>,
         timezone: &str,
     ) -> Result<(), CaptureError> {
-        let source = self.session(&job.bot).await?;
+        let source = self.session(&job.baka).await?;
         let allowed_tools = self.discovery_worker_tools(
             &job.tools.names,
             source.configuration.tools.as_deref(),
@@ -1001,7 +1028,9 @@ impl Owner {
                     &job.request,
                     &StoredSessionConfiguration {
                         incognito: source.configuration.incognito,
-                        parent_session_id: Some(job.bot.clone()),
+                        parent_session_id: Some(job.baka.clone()),
+                        home_room: None,
+                        schedule_id: Some(job.task_id.clone()),
                         backend: Some(BackendPreference::model(
                             job.approval.model.clone(),
                             job.approval.thinking_level,
@@ -1050,7 +1079,7 @@ impl Owner {
                     job.approval.thinking_level,
                 )),
                 job.request.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 native.scope(),
             )
             .await;
@@ -1122,7 +1151,7 @@ impl Owner {
             context::local_timestamp(at, timezone).or_else(|| context::timestamp(at));
         let notification = match self
             .prepare_notification_checked(
-                &job.bot,
+                &job.baka,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {
@@ -1158,12 +1187,12 @@ impl Owner {
         let delivery = self
             .durable
             .queue()
-            .resolve_message(job.bot.clone(), notification.message_id)
+            .resolve_message(job.baka.clone(), notification.message_id)
             .await
             .map_err(reason)?;
         let (outcome, message) = match delivery {
             MessageResolution::Pending | MessageResolution::Delivered { .. } => {
-                (Outcome::Ok, "Report admitted to Bot")
+                (Outcome::Ok, "Report admitted to Baka")
             }
             MessageResolution::Cancelled => (Outcome::Blocked, "Report was withdrawn"),
             MessageResolution::Missing => return Err("discovery_report_receipt_missing".into()),

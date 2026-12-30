@@ -54,7 +54,7 @@ impl QuickSettingsHost {
     }
 }
 
-fn fixture_app_with(
+pub(super) fn fixture_app_with(
     fixture: &str,
     viewport: Size<nsh_core::Points>,
     environment: Environment,
@@ -89,7 +89,7 @@ fn fixture_app_with(
     nsh_testing::Headless::start(config).unwrap()
 }
 
-fn fixture_app(fixture: &str) -> nsh_testing::Headless {
+pub(super) fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     fixture_app_with(
         fixture,
         Size::new(px(720.0), px(720.0)),
@@ -384,24 +384,27 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
 #[test]
 fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
     let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
-    for (own, other) in [
-        ("Quick Links", "Text Snippets"),
-        ("Text Snippets", "Quick Links"),
-    ] {
+    for own in ["Quick Links", "Text Snippets"] {
         app.wait_for(&format!("role:switch[{own}]")).unwrap();
-        app.wait_for(&format!("text:Shares one switch with {other}"))
-            .unwrap();
     }
+    app.wait_for(r"text:/Quick Links · Text Snippets share one switch\./")
+        .unwrap();
+    assert!(!app.shows("Shares one switch with Text Snippets"));
+    assert!(!app.shows("Shares one switch with Quick Links"));
     assert!(!app.shows("Quick Library"));
     // Tools without pages of their own stay under their plugin.
     app.wait_for("role:switch[Quick Notes]").unwrap();
 
     app.press("text:Quick Links").unwrap();
     app.wait_for("text:page:linksSettings").unwrap();
+    app.wait_for("text:Shares one switch with Text Snippets")
+        .unwrap();
     app.press_key("escape").unwrap();
     app.wait_for("text:Text Snippets").unwrap();
     app.press("text:Text Snippets").unwrap();
     app.wait_for("text:page:snippetsSettings").unwrap();
+    app.wait_for("text:Shares one switch with Quick Links")
+        .unwrap();
     app.press_key("escape").unwrap();
 
     app.wait_for("role:switch[Quick Links]").unwrap();
@@ -660,6 +663,65 @@ fn shared_journal_initial_pending_retries_after_transient_failure_and_reuses_inf
     .unwrap();
 }
 
+#[test]
+fn shared_journal_recovers_voice_asset_install_and_remove_receipts() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice scenario]").unwrap();
+    app.press("role:button[Run voice asset recovery test]")
+        .unwrap();
+    app.wait_for(
+        "text:voice-recovery:recovered=voiceAssetInstall:va-1,voiceAssetInstall:va-2,voiceAssetRemove:va-3,voiceAssetInstall:va-4 errors=voiceAssetInstall:Proxy refused",
+    )
+    .unwrap();
+}
+
+#[test]
+fn shared_journal_voice_asset_download_survives_navigation_cancels_and_unblocks_writes() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice-bg scenario]").unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+
+    // 1. Start download: busy=true (blocks conflicting writes) while navBusy=false (navigation stays open).
+    app.press("role:button[Start whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 2. Leave Settings mid-download: download stays alive (cancels=0), polling pauses, conflicting write is fenced.
+    app.press("role:button[Leave settings mid-download]")
+        .unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=false busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=false cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 3. Return to Dictation Settings: re-attaches with active download, polling resumed, and live Cancel.
+    app.press("role:button[Return to dictation settings]")
+        .unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 4. Cancel the original Call: settles download and releases busy fence.
+    app.press("role:button[Cancel whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 5. Subsequent asset remove + policy write succeed cleanly on the newly attached operations owner.
+    app.press("role:button[Run subsequent writes]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=1 policyWrites=1 step=done",
+    )
+    .unwrap();
+}
+
 const SIDEBAR_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const SIDEBAR_FLOATING: &str = "text:Floating navigation";
 const SIDEBAR_DOCKED: &str = "text:Docked navigation";
@@ -685,6 +747,7 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     let initial = divider_x(&app);
+    let navigation = app.screen().id("id:docked-navigation").unwrap();
     app.drag(handle, point(px(48.0), px(0.0)), Default::default())
         .unwrap();
     let wider = divider_x(&app);
@@ -692,8 +755,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
 
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
-    app.wait_for("text:Docked rooms").unwrap();
+    app.wait_for("text:Rooms pane").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), wider);
 
     app.drag(handle, point(px(-80.0), px(0.0)), Default::default())
@@ -702,7 +765,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     assert!(narrower < initial);
 
     app.press_key("f7").unwrap();
-    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    app.wait_for("text:mode:conversations").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), narrower);
 
     let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
@@ -810,13 +874,12 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Switching workspaceMode while the pointer rests on the top-chrome toggle must release the
-    // previous workspace's hover state so returning does not falsely arm waitForExit.
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+    app.wait_for_gone(SIDEBAR_FLOATING, Duration::from_secs(2))
+        .unwrap();
 
-    app.hover("role:button[Away from rooms]").unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:conversations").unwrap();
 
@@ -954,7 +1017,7 @@ fn calculator_keeps_the_expression_for_retry_when_copy_fails() {
 #[test]
 fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "zzzz-unmatched")
         .unwrap();
@@ -1007,7 +1070,7 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
 #[test]
 fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_input() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "alpha")
         .unwrap();
@@ -1483,7 +1546,6 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         floating_bounds
     );
 
-    // Expanding the sidebar docks the card inside Conversations above the fixed Settings footer.
     app.press("role:button[Toggle Sidebar]").unwrap();
     app.wait_until(
         "card docks in conversations sidebar",
@@ -1513,35 +1575,22 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         conv_settings
     );
 
-    // Switching to Rooms keeps the card docked above the Rooms Settings footer without jumping.
+    let mounted = app.screen().id(card).unwrap();
     app.press("role:button[Toggle Mode]").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.wait_for("role:button[Rooms Settings]").unwrap();
-    app.wait_until(
-        "card docks in rooms sidebar",
-        Duration::from_secs(2),
-        |screen| {
-            screen
-                .layout(card)
-                .ok()
-                .flatten()
-                .is_some_and(|l| l.bounds.origin.x < px(220.0))
-        },
-    )
-    .unwrap();
     assert_eq!(app.screen().count(card), Ok(1));
-    let rooms_card = app.screen().layout(card).unwrap().unwrap().bounds;
-    let rooms_settings = app
-        .screen()
-        .layout("role:button[Rooms Settings]")
-        .unwrap()
-        .unwrap()
-        .bounds;
-    assert!(
-        rooms_card.origin.y + rooms_card.size.height <= rooms_settings.origin.y,
-        "expected Rooms docked card above Settings footer: card={:?} footer={:?}",
-        rooms_card,
-        rooms_settings
+    assert_eq!(app.screen().id(card).unwrap(), mounted);
+    assert_eq!(
+        app.screen().layout(card).unwrap().unwrap().bounds,
+        conv_card
+    );
+    assert_eq!(
+        app.screen()
+            .layout("role:button[Sidebar Settings]")
+            .unwrap()
+            .unwrap()
+            .bounds,
+        conv_settings
     );
 
     // Collapsing moves the single card back to top-right without re-triggering updater.state IPC.
@@ -1727,6 +1776,79 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
         short_modal.screen().matches("text:What's New in 0.4.0"),
         Ok(false)
     );
+}
+
+#[test]
+fn sidebar_mark_turns_only_for_visible_work_and_stops_on_idle() {
+    use nsh_core::{Keyframes, MountItem};
+    use std::sync::{Arc, Mutex};
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-row-stability.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:Working review").unwrap();
+    let activity = |app: &mut nsh_testing::Headless, state: &str| {
+        app.send_host_event(
+            "catalog-tick",
+            serde_json::json!({"id": "s-working", "activity": state}),
+        )
+        .unwrap();
+    };
+    activity(&mut app, "idle");
+    let turning = Arc::new(Mutex::new(None));
+    let observed = turning.clone();
+    app.observe(move |_, batch| {
+        let mut active = observed.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { id, style }
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
+                {
+                    *active = Some(*id);
+                }
+                MountItem::Delete { id } | MountItem::ViewStyle { id, .. }
+                    if *active == Some(*id) =>
+                {
+                    *active = None;
+                }
+                _ => {}
+            }
+        }
+    });
+    let is_turning = || turning.lock().unwrap().is_some();
+    activity(&mut app, "working");
+    assert!(is_turning());
+    app.send_host_event("sidebar-visible", false.into())
+        .unwrap();
+    assert!(!is_turning());
+    app.send_host_event("sidebar-visible", true.into()).unwrap();
+    assert!(is_turning());
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!is_turning());
+    app.set_environment("restore motion", |env| env.reduce_motion = false)
+        .unwrap();
+    assert!(is_turning());
+    activity(&mut app, "waiting");
+    assert!(!is_turning());
+    assert!(
+        app.screen()
+            .matches("role:button[Open conversation Working review · Waiting for you]")
+            .unwrap()
+    );
+    activity(&mut app, "working");
+    assert!(is_turning());
+    activity(&mut app, "idle");
+    assert!(!is_turning());
 }
 
 #[test]
@@ -2184,7 +2306,7 @@ fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
 }
 
 #[test]
-fn pinned_section_header_aligns_left_with_projects_header() {
+fn pinned_section_header_aligns_left_with_chats_header() {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-add-project.tsx",
         Size::new(px(640.0), px(720.0)),
@@ -2199,17 +2321,10 @@ fn pinned_section_header_aligns_left_with_projects_header() {
     app.wait_for("role:button[Seed sessions]").unwrap();
     app.press("role:button[Seed sessions]").unwrap();
     app.wait_for("text:Pinned").unwrap();
-    app.wait_for("text:Projects").unwrap();
+    app.wait_for("text:Chats").unwrap();
 
-    let pinned_button_x = f32::from(
-        app.screen()
-            .layout("role:button[Collapse Pinned]")
-            .unwrap()
-            .unwrap()
-            .bounds
-            .origin
-            .x,
-    );
+    app.wait_for("role:button[Add project]").unwrap();
+    assert!(!app.screen().matches("text:Projects").unwrap());
     let pinned_x = f32::from(
         app.screen()
             .layout("text:Pinned")
@@ -2219,9 +2334,9 @@ fn pinned_section_header_aligns_left_with_projects_header() {
             .origin
             .x,
     );
-    let projects_x = f32::from(
+    let chats_x = f32::from(
         app.screen()
-            .layout("text:Projects")
+            .layout("text:Chats")
             .unwrap()
             .unwrap()
             .bounds
@@ -2229,21 +2344,16 @@ fn pinned_section_header_aligns_left_with_projects_header() {
             .x,
     );
     assert!(
-        (pinned_button_x + 8.0 - projects_x).abs() <= 0.5,
-        "Pinned button content origin ({}) should align with Projects header ({projects_x})",
-        pinned_button_x + 8.0
-    );
-    assert!(
-        (pinned_x - (projects_x + 18.0)).abs() <= 0.5,
-        "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
+        (pinned_x - chats_x).abs() <= 0.5,
+        "Pinned ({pinned_x}) and Chats ({chats_x}) labels should align"
     );
 }
 
 #[test]
-fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
+fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
     let mut app = fixture_app_with(
-        "tests/fixtures/sidebar-baka-no-children.tsx",
-        Size::new(px(360.0), px(640.0)),
+        "tests/fixtures/role-select.tsx",
+        Size::new(px(960.0), px(640.0)),
         Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
@@ -2252,36 +2362,56 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
         false,
     );
 
-    // Baka entry stays visible with its live status and open-choice badge.
-    app.wait_for("role:button[Baka · Waiting for you]").unwrap();
-    app.wait_for("text:Baka").unwrap();
-    app.wait_for("text:2").unwrap();
-
-    // Regular conversations and their nested waiting child remain unaffected.
-    app.wait_for("role:button[Open conversation Main task]")
+    // Start in Project A: both personal roles and Project A's role appear.
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
         .unwrap();
-    app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
-        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("role:button[project a helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
 
-    // Bot worker sub-sessions and overflow rows must NOT render under sidebar Baka.
-    for title in [
-        "Review #8702",
-        "Approve #8703",
-        "Worker three",
-        "Worker six",
-    ] {
-        assert!(
-            !app.screen().shows(title),
-            "sidebar must not render Bot worker row {title:?}; texts={:?}",
-            app.screen().texts()
-        );
-    }
+    // Select Project A's project-scoped role, gate Project B's first watchRoles snapshot,
+    // then switch workspace to Project B: stale Project A roles must clear immediately
+    // and never appear while Project B is still loading.
+    app.press("role:button[project a helper]").unwrap();
+    app.wait_for("text:selected:project-a-helper").unwrap();
+    app.send_host_event("fixture.gate", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-b").unwrap();
+    app.wait_for("text:selected:none").unwrap();
+
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("text:Loading…").unwrap();
     assert!(
-        !app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("more")),
-        "sidebar must not render a Baka worker overflow row; texts={:?}",
-        app.screen().texts()
+        !app.screen().shows("project a helper"),
+        "stale project A role must not be selectable before project B snapshot arrives"
     );
+    assert!(
+        !app.screen().shows("maka regular"),
+        "previous workspace roles must clear while new workspace snapshot is pending"
+    );
+
+    // Release Project B's first snapshot: Project B's roles and personal roles appear.
+    app.send_host_event("fixture.release", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("role:button[project b helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "project A role must not appear after switching workspace to project B"
+    );
+    assert!(
+        !app.screen().shows("Loading…"),
+        "loading indicator must clear once project B snapshot arrives"
+    );
+
+    // Selecting a personal (user-scoped) role must persist across workspace switches.
+    app.press("role:button[maka regular]").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
 }

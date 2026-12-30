@@ -24,7 +24,7 @@ use crate::{Error, Fingerprint};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
-    attachment::{AttachmentKind, AttachmentRef, StorageRef},
+    attachment::{AttachmentKind, AttachmentRef, StorageRef, normalize_media_mime},
     durable::{ContentRef, SCHEMA_VERSION},
     history_snapshot::{HistoricalRole, ImportedPart, ImportedTurnOrdinal},
     import::Source,
@@ -32,7 +32,9 @@ use maka_agent_facts::{
     model::ModelPart,
     tool_output::{
         AudioOutput, DurableToolProjection, ImageDetail, ImageOutput, ProjectionPart,
-        ReturnedToolResult, ToolOutput,
+        ReturnedToolResult, ToolOutput, VideoOutput,
+        audio::{valid_mime, valid_video_mime},
+        normalize_image_mime,
     },
 };
 use maka_capabilities::filesystem::{
@@ -215,14 +217,14 @@ impl ExactPart {
                     match part {
                         ExactContent::Text(text) => parts.push(ProjectionPart::Text { text }),
                         ExactContent::Media(media) => {
-                            let mime_type = media.mime_type.clone();
+                            let mime_type = normalize_media_mime(&media.mime_type);
                             let detail = media.detail;
                             let published = copy(media, sink).await?;
                             let reference = StorageRef::SessionFile {
                                 session_id: published.artifact.session_id.clone(),
                                 relative_path: published.artifact.id.clone(),
                             };
-                            parts.push(if mime_type.starts_with("image/") {
+                            parts.push(if normalize_image_mime(&mime_type).is_some() {
                                 ProjectionPart::Artifact {
                                     image: ImageOutput {
                                         detail,
@@ -230,17 +232,31 @@ impl ExactPart {
                                         reference,
                                     },
                                 }
-                            } else if mime_type.starts_with("audio/") {
+                            } else if valid_mime(&mime_type) {
                                 ProjectionPart::Audio {
                                     audio: AudioOutput {
                                         mime_type,
                                         reference,
                                     },
                                 }
+                            } else if valid_video_mime(&mime_type) {
+                                ProjectionPart::Video {
+                                    video: VideoOutput {
+                                        mime_type,
+                                        reference,
+                                    },
+                                }
                             } else {
-                                return Err(Error::Unsupported(format!(
-                                    "tool result media MIME {mime_type}"
-                                )));
+                                // A stored result can't hold other files, such as a PDF.
+                                let uri = reference
+                                    .resource_ref()
+                                    .ok_or(Error::Invalid("copied media has no reference"))?;
+                                let bytes = published.artifact.size_bytes;
+                                ProjectionPart::Text {
+                                    text: format!(
+                                        "The tool returned a file ({mime_type}, {bytes} bytes). Reference: {uri}"
+                                    ),
+                                }
                             });
                             artifacts.push(published);
                         }

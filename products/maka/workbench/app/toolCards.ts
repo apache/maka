@@ -23,6 +23,7 @@ import { toolPresentation, webPresentation } from '../../../../plugins/shared/to
 export const providerSearchKey = 'provider.web_search';
 export const videoViewKey = 'maka.agent.Builtin@1/VideoView';
 export const manageMemoryKey = 'maka.agent.Agent@1/manageMemory';
+export { runtimeSnapshotKey } from './runtimeSnapshotCardCore';
 export const cardFamily = (key: string | null | undefined) =>
   key === providerSearchKey ? 'webSearch' : (toolPresentation(key) ?? webPresentation(key));
 export type ToolFamily = ReturnType<typeof cardFamily>;
@@ -37,7 +38,7 @@ export type ToolRead = {
   content: string;
   offset: number;
   returnedLines: number;
-  totalLines: number;
+  totalLines: number | null;
   partialLine: boolean;
   hasMore: boolean;
 };
@@ -274,7 +275,7 @@ export function toolResult(kind: ToolFamily, input: unknown): ToolProjection | n
       typeof value.content !== 'string' ||
       !integer(value.offset) ||
       !integer(value.returnedLines) ||
-      !integer(value.totalLines) ||
+      (value.totalLines !== undefined && value.totalLines !== null && !integer(value.totalLines)) ||
       (value.partialLine !== undefined && typeof value.partialLine !== 'boolean')
     )
       return null;
@@ -284,7 +285,7 @@ export function toolResult(kind: ToolFamily, input: unknown): ToolProjection | n
         content: value.content,
         offset: value.offset,
         returnedLines: value.returnedLines,
-        totalLines: value.totalLines,
+        totalLines: integer(value.totalLines) ? value.totalLines : null,
         partialLine: value.partialLine === true,
         hasMore: value.next !== null && value.next !== undefined,
       },

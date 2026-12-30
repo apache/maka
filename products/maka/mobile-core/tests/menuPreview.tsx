@@ -46,6 +46,8 @@ mount(() => {
     },
   });
   const preview = createAttachmentPreview('root', 'chat', () => true, generation);
+  const worker = { kind: 'artifact', id: 'art', sessionId: 'worker' } as const;
+  preview.inlineImage(() => worker);
   const source = { kind: 'uploaded', id: 'doc' } as const;
   const info = { name: 'shot.png', bytes: 68, mimeType: 'image/png' };
   const status = signal(preview.cachedUrl(info, source) === undefined ? 'cold' : 'unexpected hit');
@@ -63,16 +65,35 @@ mount(() => {
     shot.set(ready.url);
   }
   function Artwork() {
-    const image = preview.inlineImage(() => 'art');
+    const image = preview.inlineImage(() => ({ kind: 'artifact', id: 'art' }));
     effect(() => {
       const row = image();
-      if (!row || generation() !== 1) return;
+      if (!row || status() !== 'cold') return;
       if (
         preview.cachedReplyImage('art', row.url)?.blob.size !== 68 ||
         preview.cachedReplyImage('art', shot()!) !== undefined ||
         preview.state() !== null
       )
         throw new Error('wrong artwork');
+      status.set('local ready');
+    });
+    async function openWorker() {
+      const row = image()!;
+      const request = { location: { kind: 'remote', source: worker } } as const;
+      await preview.open(request);
+      const first = preview.state();
+      if (first?.kind !== 'ready' || first.url === row.url || preview.replyImage() !== undefined)
+        throw new Error('worker artwork leaked into local actions');
+      preview.close();
+      await preview.open(request);
+      const reopened = preview.state();
+      if (
+        reopened?.kind !== 'ready' ||
+        reopened.url !== first.url ||
+        preview.cachedReplyImage('art', row.url) === undefined
+      )
+        throw new Error('worker and local artwork must stay cached separately');
+      preview.close();
       generation.set(2);
       if (
         preview.cachedReplyImage('art', row.url) !== undefined ||
@@ -80,8 +101,12 @@ mount(() => {
       )
         throw new Error('stale action');
       status.set('verified');
-    });
-    return <Text>Artwork</Text>;
+    }
+    return (
+      <Button accessibilityLabel="Worker" onPress={openWorker}>
+        <Text>Worker</Text>
+      </Button>
+    );
   }
   return (
     <View>

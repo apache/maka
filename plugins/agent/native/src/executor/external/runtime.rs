@@ -32,6 +32,7 @@ use tokio_tungstenite::{
 // Keep a finite buffer for malformed/unterminated native output, with room beyond that workload.
 pub(super) const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const FINISH_TURN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) struct Observation {
@@ -63,14 +64,23 @@ impl Observation {
         done: CancellationToken,
     ) {
         let mut classified = false;
-        let finish = bridge.finish_turn();
-        tokio::pin!(finish);
+        // Returning the HTTP response from the handler does not mean the ACP
+        // peer has recorded the tool result. Cancel early only after the peer
+        // acknowledges terminal tool completion; otherwise fall back to timeout.
+        let finish_timeout = async {
+            bridge.finish.cancelled().await;
+            tokio::select! {
+                () = bridge.finish_acked.cancelled() => {},
+                () = tokio::time::sleep(FINISH_TURN_TIMEOUT) => {},
+            }
+        };
+        tokio::pin!(finish_timeout);
         loop {
             tokio::select! {
                 biased;
                 () = done.cancelled() => return,
                 () = self.retired.cancelled() => return,
-                () = &mut finish, if !stop.is_cancelled() => stop.cancel(),
+                () = &mut finish_timeout, if !stop.is_cancelled() && !self.closed.is_cancelled() => stop.cancel(),
                 () = self.raw.cancelled(), if !classified => {
                     classified = true;
                     let stopped = tokio::select! {
@@ -746,7 +756,8 @@ impl DeferredHistory {
         last_delivered: Option<maka_agent_facts::durable::RunId>,
         message: &mut String,
     ) -> Result<(), Error> {
-        self.delivery
+        let _ = self
+            .delivery
             .apply(
                 self.inputs.as_ref(),
                 self.task_id,
@@ -754,7 +765,8 @@ impl DeferredHistory {
                 &self.material_root,
                 message,
             )
-            .await
+            .await?;
+        Ok(())
     }
 }
 
@@ -1173,6 +1185,9 @@ impl Pipe {
             watch_failed: CancellationToken::new(),
             exit_deadline: None,
         }
+    }
+    pub fn has_observation(&self) -> bool {
+        self.observation.is_some()
     }
     pub fn turn_started(&self) {
         if let Some(observation) = &self.observation {

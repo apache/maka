@@ -88,6 +88,7 @@ impl ReadyIndex {
         }
     }
 }
+#[derive(Clone)]
 pub(in crate::owner) struct Saved {
     pub revision: u64,
     pub plan: Plan,
@@ -721,8 +722,10 @@ impl ScheduleMutation {
             };
             let is_discovery = matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
             let is_finished = matches!(saved.plan.task.status, Status::Completed | Status::Expired);
-            let matches_session = session_id
-                .is_none_or(|target| saved.plan.task.effect.target().session_id == target);
+            let matches_session = match session_id {
+                Some(target) => saved.plan.task.effect.session_id() == Some(target),
+                None => !saved.plan.task.effect.is_room_message(),
+            };
             if !is_discovery && is_finished && saved.plan.pending.is_none() && matches_session {
                 ready.update(id, Some(&saved.plan), None);
                 deleted.push((id.clone(), saved.revision));
@@ -877,16 +880,161 @@ impl Statement for ScheduleMutation {
         )
     }
 }
+pub(in crate::owner) struct RoomLifecycleSync {
+    scheduler: Arc<Scheduler>,
+    revision: u64,
+    deltas: Vec<CountDelta>,
+}
+impl RoomLifecycleSync {
+    pub(in crate::owner) fn commit(self) {
+        for delta in self.deltas {
+            self.scheduler
+                .update_session_counts_delta(self.revision, delta);
+        }
+        self.scheduler.changed.send_replace(self.revision);
+        self.scheduler.wake.notify_one();
+    }
+}
+pub(in crate::owner) fn room_lifecycle_sync(
+    scheduler: &Arc<Scheduler>,
+    writer: &DataWriter,
+    connection: &rusqlite::Connection,
+    room_id: &str,
+    lifecycle: super::RoomScheduleLifecycle,
+) -> Result<Option<Prepared<RoomLifecycleSync>>, StoreError> {
+    let index_record = scheduler
+        .storage
+        .read_in_transaction(connection, "index", writer)?;
+    let index_revision = index_record.as_ref().map(|record| record.revision);
+    let index: Index = index_record
+        .and_then(|record| record.data.value().cloned())
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or(Index { ids: vec![] });
+    let ready_record = scheduler
+        .storage
+        .read_in_transaction(connection, "ready", writer)?;
+    let ready_revision = ready_record.as_ref().map(|record| record.revision);
+    let mut ready =
+        if let Some(value) = ready_record.as_ref().and_then(|record| record.data.value()) {
+            serde_json::from_value::<ReadyIndex>(value.clone())?
+        } else {
+            ReadyIndex::default()
+        };
+    let mut remaining = Vec::with_capacity(index.ids.len());
+    let mut mutations = Vec::new();
+    let mut deltas = Vec::new();
+    for id in &index.ids {
+        let Some(record) =
+            scheduler
+                .storage
+                .read_in_transaction(connection, &task_key(id), writer)?
+        else {
+            remaining.push(id.clone());
+            continue;
+        };
+        let Some(saved) = decode_saved(record, id)? else {
+            remaining.push(id.clone());
+            continue;
+        };
+        if !matches!(
+            &saved.plan.task.effect,
+            ScheduledEffect::RoomMessage { room_id: target, .. } if target == room_id
+        ) {
+            remaining.push(id.clone());
+            continue;
+        }
+        let next = match lifecycle {
+            super::RoomScheduleLifecycle::Removed => None,
+            super::RoomScheduleLifecycle::Archived if saved.plan.task.status == Status::Active => {
+                let mut paused = saved.plan.pause(now() as i64);
+                paused.pause_source = Some(PauseSource::Archived);
+                Some(paused)
+            }
+            super::RoomScheduleLifecycle::Archived => {
+                remaining.push(id.clone());
+                continue;
+            }
+        };
+        if next.is_some() {
+            remaining.push(id.clone());
+        }
+        ready.update(id, Some(&saved.plan), next.as_ref());
+        deltas.push(CountDelta {
+            old: PlanCountContribution::of(Some(&saved.plan)),
+            new: PlanCountContribution::of(next.as_ref()),
+        });
+        let data = next
+            .as_ref()
+            .map(value)
+            .transpose()
+            .map_err(StoreError::InvalidTransition)?
+            .unwrap_or(Data::Deleted);
+        mutations.push(Mutation {
+            key: task_key(id),
+            expected_revision: Some(saved.revision),
+            data,
+        });
+    }
+    if mutations.is_empty() {
+        return Ok(None);
+    }
+    mutations.insert(
+        0,
+        Mutation {
+            key: "index".into(),
+            expected_revision: index_revision,
+            data: value(&Index { ids: remaining }).map_err(StoreError::InvalidTransition)?,
+        },
+    );
+    mutations.push(Mutation {
+        key: "ready".into(),
+        expected_revision: ready_revision,
+        data: value(&ready).map_err(StoreError::InvalidTransition)?,
+    });
+    let prepared = scheduler
+        .storage
+        .prepare_statement(mutations, writer)?
+        .execute(connection)?;
+    let revision = prepared.value[0].revision;
+    Ok(Some(Prepared {
+        value: RoomLifecycleSync {
+            scheduler: scheduler.clone(),
+            revision,
+            deltas,
+        },
+        changed: prepared.changed,
+        notification: prepared.notification,
+    }))
+}
+
 impl Saved {
     pub fn summary(&self) -> ScheduledSummary {
-        let target = self.plan.task.effect.target();
+        let room = self.plan.task.effect.is_room_message();
+        let session_id = self
+            .plan
+            .task
+            .effect
+            .session_id()
+            .expect("scheduled effect has a session or room id")
+            .to_owned();
+        let workspace_path = self
+            .plan
+            .task
+            .effect
+            .target()
+            .map(|target| target.workspace.path.clone())
+            .unwrap_or_default();
         ScheduledSummary {
             id: self.plan.task.id.clone(),
             revision: self.plan.edit_revision,
             title: self.plan.task.title.clone(),
-            session_id: target.session_id.clone(),
+            session_id,
+            room,
             session_title: None,
-            workspace_path: target.workspace.path.clone(),
+            home_room_title: None,
+            home_room_session_id: None,
+            workspace_path,
             schedule: ScheduleSummary::from(&self.plan.task.schedule),
             timezone: self.plan.timezone.clone(),
             starts_new_session: matches!(self.plan.task.effect, ScheduledEffect::AgentRun { .. }),

@@ -285,7 +285,7 @@ events! {
     TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS, Android).",
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
-    ScrollIntent = "onScrollIntent": "The user requested scrolling before the offset changes (payload: `intent`: `\"start\"`, `\"end\"` or `\"scroll\"`, optional signed main-axis `delta` on macOS wheel and end-edge trackpad input; programmatic scrolling does not emit it).",
+    ScrollIntent = "onScrollIntent": "The user requested scrolling before the offset changes (payload: `intent`: `\"start\"`, `\"end\"` or `\"scroll\"`, optional signed main-axis `delta` for directional input; programmatic scrolling does not emit it).",
     FrameCapture = "onFrameCapture": "A [`Command::CaptureFrame`] request finished on a `<Video>` (payload: `request`, plus `uri`, `width`, `height` on success or `error` on failure).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
@@ -4538,6 +4538,9 @@ pub enum Prop {
     /// The system material of a backdrop blur (iOS, default `ultraThin`).
     #[prop(ios = "backdropMaterial")]
     BackdropMaterial(crate::BackdropMaterial),
+    /// SF Symbol for the iOS Large Content Viewer, with the accessibility label as its title.
+    #[prop(ios = "largeContentSymbol")]
+    LargeContentSymbol(Option<Arc<str>>),
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats over
     /// and the edge of it the view sits at (iOS 26: that scroll view's edge
     /// effect takes its shape from the view); `None`: none.
@@ -4649,6 +4652,9 @@ pub enum Prop {
     /// inputs keep their keys. Omitting it restores `"none"`.
     #[prop(js = "captureKeys", reset = Prop::KeyCapture(crate::KeyCapture::None))]
     KeyCapture(crate::KeyCapture),
+    /// Expand long presses in a selectable view to detected phone numbers, email addresses, dates and addresses.
+    #[prop(ios = "detectSelectionData")]
+    DetectSelectionData(bool),
     /// `selectable` of a view: the texts in it share one selection, as a
     /// browser page's do ([`crate::selection`]); texts with
     /// `selectable={false}` stay out of it, a selectable view inside

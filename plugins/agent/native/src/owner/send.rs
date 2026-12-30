@@ -139,6 +139,7 @@ pub(super) struct PreparedAgentSend {
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
+    pub host_authority: Option<super::settings_tools::HostAuthorityCommit>,
 }
 
 impl PreparedAgentSend {
@@ -197,7 +198,7 @@ impl PreparedAgentSend {
         Ok(queued)
     }
 
-    pub(super) fn execute_for_bot_choice(
+    pub(super) fn execute_for_baka_choice(
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<(Prepared<maka_agent_state::queue::QueueCommit>, bool), StoreError> {
@@ -206,7 +207,7 @@ impl PreparedAgentSend {
             Some(copies) => copies.execute(connection)?,
             None => (false, maka_event_log::writeback::Notification::NONE),
         };
-        let (mut queued, steered) = self.queue.execute_for_bot_choice(connection)?;
+        let (mut queued, steered) = self.queue.execute_for_baka_choice(connection)?;
         queued.changed |= copy_changed;
         queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
@@ -219,7 +220,10 @@ impl PreparedAgentSend {
 }
 
 impl Statement for PreparedAgentSend {
-    type Value = maka_agent_state::queue::QueueCommit;
+    type Value = (
+        maka_agent_state::queue::QueueCommit,
+        Option<super::settings_tools::HostAuthorityCommit>,
+    );
     type Output = maka_agent_state::queue::QueueCommit;
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -246,27 +250,36 @@ impl Statement for PreparedAgentSend {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        if self.independent_append {
-            return self.execute_with_current_revision(connection);
-        }
-        self.validate_workspace(connection)?;
-        let (copy_changed, copy_notification) = match &self.copies {
-            Some(copies) => copies.execute(connection)?,
-            None => (false, maka_event_log::writeback::Notification::NONE),
+        let queued = if self.independent_append {
+            self.execute_with_current_revision(connection)?
+        } else {
+            self.validate_workspace(connection)?;
+            let (copy_changed, copy_notification) = match &self.copies {
+                Some(copies) => copies.execute(connection)?,
+                None => (false, maka_event_log::writeback::Notification::NONE),
+            };
+            let mut queued = self.queue.execute(connection)?;
+            queued.changed |= copy_changed;
+            queued.notification = queued.notification.combine(copy_notification);
+            if let Some(completion) = &self.completion {
+                let registered = completion.execute(connection)?;
+                queued.changed |= registered.changed;
+                queued.notification = queued.notification.combine(registered.notification);
+            }
+            queued
         };
-        let mut queued = self.queue.execute(connection)?;
-        queued.changed |= copy_changed;
-        queued.notification = queued.notification.combine(copy_notification);
-        if let Some(completion) = &self.completion {
-            let registered = completion.execute(connection)?;
-            queued.changed |= registered.changed;
-            queued.notification = queued.notification.combine(registered.notification);
-        }
-        Ok(queued)
+        Ok(Prepared {
+            value: (queued.value, self.host_authority.clone()),
+            changed: queued.changed,
+            notification: queued.notification,
+        })
     }
 
-    fn committed(value: Self::Value) -> Self::Output {
-        value
+    fn committed((commit, authority): Self::Value) -> Self::Output {
+        if let Some(authority) = authority {
+            authority.apply();
+        }
+        commit
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -279,6 +292,7 @@ pub(super) enum CaptureError {
     ModelUnavailable,
     AuthenticationRequired,
     WorkspaceUnavailable,
+    McpTrustRequired,
     RouteChanged,
     Other(String),
 }
@@ -286,6 +300,7 @@ impl From<String> for CaptureError {
     fn from(error: String) -> Self {
         match error.as_str() {
             "agent_workspace_unavailable" => Self::WorkspaceUnavailable,
+            "agent_mcp_trust_required" => Self::McpTrustRequired,
             _ => Self::Other(error),
         }
     }
@@ -301,6 +316,7 @@ impl From<CaptureError> for String {
             CaptureError::ModelUnavailable => "agent_model_unavailable".into(),
             CaptureError::AuthenticationRequired => "agent_authentication_required".into(),
             CaptureError::WorkspaceUnavailable => "agent_workspace_unavailable".into(),
+            CaptureError::McpTrustRequired => "agent_mcp_trust_required".into(),
             CaptureError::RouteChanged => "notification_route_changed".into(),
             CaptureError::Other(error) => error,
         }
@@ -322,7 +338,7 @@ pub(super) fn finish_capture(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
-    Excluded,
+    None,
     Queued,
     NewRun,
     Continuation,
@@ -349,8 +365,8 @@ impl Owner {
         if self.rooms()?.exists(id).await.map_err(|e| e.to_string())? {
             return Err("agent_room_has_no_backend".into());
         }
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
         let session = self.mutable_session(id).await?;
         if session.archived {
@@ -427,10 +443,10 @@ impl Owner {
         let mcp_floor = self
             .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
             .await?;
-        let is_bot = self.settings.bot && self.bot.is(id);
+        let is_baka = self.settings.baka && self.baka.is(id);
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
-        let selected_catalog = if read_only_discovery || is_bot || (external && !host_bridge) {
+        let selected_catalog = if read_only_discovery || is_baka || (external && !host_bridge) {
             self.mcp_projects.base_ready().await
         } else {
             match self
@@ -444,7 +460,7 @@ impl Owner {
                 }
             }
         };
-        let selected_catalog = if read_only_discovery || is_bot {
+        let selected_catalog = if read_only_discovery || is_baka {
             selected_catalog
         } else {
             self.mcp_projects.with_client(id, selected_catalog)?
@@ -456,30 +472,40 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
-        let baka_memory_eligible = is_bot
-            && !matches!(pins, PinCapture::Excluded)
+        let baka_memory_eligible = is_baka
+            && !matches!(pins, PinCapture::None)
             && snapshot.policy.memory.enabled
             && snapshot.policy.memory.agent_read_enabled;
-        let memory_admission = if matches!(pins, PinCapture::Excluded) {
-            maka_agent_facts::memory::MemoryAdmission::Excluded
-        } else if baka_memory_eligible {
-            maka_agent_facts::memory::MemoryAdmission::Enabled
-        } else {
-            maka_agent_facts::memory::MemoryAdmission::Unknown
+        let memory_admission = match pins {
+            PinCapture::None => maka_agent_facts::memory::MemoryAdmission::Unknown,
+            PinCapture::Queued => maka_agent_facts::memory::MemoryAdmission::Disabled,
+            PinCapture::NewRun | PinCapture::Continuation => {
+                if baka_memory_eligible {
+                    maka_agent_facts::memory::MemoryAdmission::Enabled
+                } else {
+                    maka_agent_facts::memory::MemoryAdmission::Unknown
+                }
+            }
         };
         let automatic_memory_epoch = None;
-        let core = if is_bot {
-            bot::bot_prompt(
-                language,
-                allowed_tools.as_deref().unwrap_or_default(),
-                input_modalities,
-            )
+        let core = if is_baka {
+            let exposed: Vec<String> = self
+                .select_catalog_tools(
+                    &selected_catalog.tools,
+                    Some(id),
+                    allowed_tools.as_deref(),
+                    None,
+                )
+                .definitions()
+                .map(|definition| definition.name.clone())
+                .collect();
+            baka::baka_prompt(language, &exposed, input_modalities)
         } else {
-            bot::ordinary_prompt(
+            baka::ordinary_prompt(
                 language,
                 &self.settings,
                 allowed_tools.as_deref(),
-                self.settings.bot && self.inherits_bot_history(id).await?,
+                self.settings.baka && self.inherits_baka_history(id).await?,
             )
         };
         let behavior = self
@@ -541,7 +567,7 @@ impl Owner {
                 session.configuration.compaction_prompt.as_deref(),
                 &snapshot,
                 language,
-                is_bot,
+                is_baka,
             )),
             collaboration_mode: session.configuration.collaboration_mode,
             background_kind: BackgroundKind::Interactive,
@@ -571,11 +597,15 @@ impl Owner {
         input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<SendResult>, String> {
         if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
         }
         let mut input = input;
+        if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+            input.delivery = Some(SendDelivery::Queue);
+        }
         input.stage_context = input
             .stage_context
             .and_then(maka_agent_facts::input::StageContextRef::normalize);
@@ -585,6 +615,9 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+                return Err("Room posts cannot deliver worker answers".into());
+            }
             if input.on_complete.is_some()
                 && parent
                     .identity
@@ -600,7 +633,7 @@ impl Owner {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent, caller)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -623,8 +656,9 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
-        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent, caller)
             .await
     }
 
@@ -635,6 +669,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.display_text = display_text.filter(|text| !text.trim().is_empty());
@@ -671,9 +706,10 @@ impl Owner {
             }),
             None => None,
         };
-        let mut prepared =
-            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
-                .await?;
+        let mut prepared = box_future(|| {
+            self.prepare_agent_send(input, message, origin, key, operation, parent, caller)
+        })
+        .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
         }
@@ -688,6 +724,10 @@ impl Owner {
         maka_operation_id::agent_send_key(&self.operation_id(operation), target)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Agent send preparation needs input, unprepared message, origin, key, operation ref, scope, and Host caller authority"
+    )]
     pub(super) async fn prepare_agent_send(
         self: &Arc<Self>,
         input: Send,
@@ -696,6 +736,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         self.require_execution(&input.session_id).await?;
         let completion_request = self
@@ -714,9 +755,11 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let has_baka_memory_history = self.has_baka_memory_history(&id).await?;
-        let is_bot = self.bot.is(&id);
-        let channel_origin = if origin.is_none() && has_baka_memory_history {
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
+        }
+        let is_baka = self.settings.baka && self.baka.is(&id);
+        let channel_origin = if origin.is_none() && is_baka {
             self.configuration
                 .channel_inbox_origin_for_operation(operation.operation)
                 .await
@@ -724,27 +767,13 @@ impl Owner {
         } else {
             None
         };
-        let from_channel = is_bot && channel_origin.is_some();
-        let is_non_dm_channel = channel_origin.as_ref().is_some_and(|ch| {
-            !super::channels::is_direct_message_target(
-                &ch.channel_kind,
-                &ch.conversation_id,
-                &ch.sender_id,
-                &ch.reply_target,
-            )
-        });
-        let is_room_origin = matches!(
-            origin,
-            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
-        );
-        let memory_isolated = has_baka_memory_history && (is_room_origin || is_non_dm_channel);
-        let delivery = if memory_isolated {
-            SendDelivery::Queue
-        } else if is_bot {
+        let from_channel = is_baka && channel_origin.is_some();
+        let delivery = if is_baka {
             match origin {
-                Some(MessageOrigin::Session { .. }) if self.settings.bot => {
-                    delivery.unwrap_or(SendDelivery::Queue)
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
                 }
+                Some(MessageOrigin::Session { .. }) => delivery.unwrap_or(SendDelivery::Queue),
                 _ => delivery.unwrap_or(SendDelivery::Steer),
             }
         } else {
@@ -803,13 +832,8 @@ impl Owner {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
         };
-        // A later Run captures its own memory projection. Rooms and non-DM group chats
-        // are hard-isolated from Baka memory even when queued.
-        let queued_eligibility = if !memory_isolated {
-            maka_agent_facts::memory::MemoryAdmission::Disabled
-        } else {
-            maka_agent_facts::memory::MemoryAdmission::Excluded
-        };
+        // A later Run captures its own memory projection at dequeue time.
+        let queued_eligibility = maka_agent_facts::memory::MemoryAdmission::Disabled;
         let mut backend = backend;
         let mut followup = active.as_ref().map(|view| {
             if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
@@ -829,9 +853,7 @@ impl Owner {
                 Followup::Queued(view.run)
             }
         });
-        let pins = if memory_isolated {
-            PinCapture::Excluded
-        } else if active.is_some() {
+        let pins = if active.is_some() {
             PinCapture::Queued
         } else {
             PinCapture::NewRun
@@ -842,11 +864,16 @@ impl Owner {
         .await
         {
             Ok(basis) => basis,
-            Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
+            Err(
+                error @ (CaptureError::ModelUnavailable
+                | CaptureError::WorkspaceUnavailable
+                | CaptureError::McpTrustRequired),
+            ) => {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: match error {
                         CaptureError::WorkspaceUnavailable => SendRejection::WorkspaceUnavailable,
+                        CaptureError::McpTrustRequired => SendRejection::McpTrustRequired,
                         _ => SendRejection::ModelUnavailable,
                     },
                     skills: None,
@@ -917,8 +944,8 @@ impl Owner {
                     tool_discovery: basis.tool_discovery,
                     deferred_tools,
                     available_skills: available_skills.as_ref(),
-                    surface: if is_bot {
-                        decisions::effort::EffortSurface::Bot
+                    surface: if is_baka {
+                        decisions::effort::EffortSurface::Baka
                     } else {
                         decisions::effort::EffortSurface::Chat
                     },
@@ -1008,9 +1035,14 @@ impl Owner {
                 None => None,
             };
         }
+        let eligible_host_caller = if origin.is_none() && !from_channel {
+            caller
+        } else {
+            None
+        };
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
-            return self
+            let mut prepared = self
                 .steer_message(
                     unprepared,
                     Some((message, required_tools)),
@@ -1023,7 +1055,14 @@ impl Owner {
                     parent,
                     completion_request,
                 )
-                .await;
+                .await?;
+            if let PreparedSend::Ready { value, statement } = &mut prepared {
+                statement.host_authority = Some(
+                    self.prepare_message_host_authority(&value.message_id, eligible_host_caller)
+                        .await,
+                );
+            }
+            return Ok(prepared);
         }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
@@ -1095,6 +1134,10 @@ impl Owner {
             Some(Followup::Interrupt { .. } | Followup::Resume(_))
         )
         .then(|| Arc::new(admission.expect("admission").into_ordered()));
+        let host_authority = Some(
+            self.prepare_message_host_authority(&message_id, eligible_host_caller)
+                .await,
+        );
         let statement = PreparedAgentSend {
             independent_append,
             copies: None,
@@ -1106,6 +1149,7 @@ impl Owner {
             },
             completion: completion_statement,
             order,
+            host_authority,
         };
         Ok(PreparedSend::Ready {
             value: QueuedSend {

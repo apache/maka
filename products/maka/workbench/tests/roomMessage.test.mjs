@@ -22,7 +22,12 @@ import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
   appendRoomPrompt,
+  applyRoomWatchUpdate,
   buildRoomMentionChoices,
+  canHydrateRoomTailFromCache,
+  effectiveRoomDeliveryTargets,
+  estimateRoomHistoryPageChars,
+  shouldOpenRoomAtUnread,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatGuestAgentName,
@@ -35,13 +40,62 @@ import {
   formatRoomQuote,
   isGroupContinuation,
   isHumanRoomMember,
+  mergeRoomMentions,
+  normalizeRestoredRoomDraft,
+  planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
+  roomDefaultResponderCandidates,
   roomInlineSegments,
   roomOwnerLabel,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
+  visibleRoomExtraMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
 const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('roomStoppableDeliveries keeps only stoppable queued, working, and waiting deliveries', () => {
+  const stoppable = [
+    { kind: 'queued', sessionId: 'agent_1', messageId: 'm1', stoppable: true },
+    { kind: 'working', sessionId: 'agent_2', messageId: 'm1', stoppable: true },
+    { kind: 'waiting', sessionId: 'agent_3', messageId: 'm1', pendingCount: 2, stoppable: true },
+  ];
+  const excluded = [
+    { kind: 'queued', sessionId: 'agent_4', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_5', messageId: 'm1', stoppable: false },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stoppable: false },
+    { kind: 'stopped', sessionId: 'agent_7', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_8', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_9', messageId: 'm1', reason: 'agent_model_unavailable' },
+    { kind: 'reacted', sessionId: 'agent_10', messageId: 'm1', emoji: '👍' },
+    { kind: 'silent', sessionId: 'agent_11', messageId: 'm1' },
+    { kind: 'rejected', sessionId: 'agent_12', reason: 'agent_room_hop_limit_reached' },
+  ];
+  assert.deepEqual(roomStoppableDeliveries([...stoppable, ...excluded]), stoppable);
+  assert.deepEqual(roomStoppableDeliveries(undefined), []);
+  assert.deepEqual(roomStoppableDeliveries([]), []);
+});
+
+test('roomStoppingDeliveries keeps only working and waiting deliveries flagged stopping', () => {
+  const stopping = [
+    { kind: 'working', sessionId: 'agent_1', messageId: 'm1', stopping: true },
+    { kind: 'waiting', sessionId: 'agent_2', messageId: 'm1', pendingCount: 1, stopping: true },
+  ];
+  const excluded = [
+    { kind: 'working', sessionId: 'agent_3', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_4', messageId: 'm1', stopping: false },
+    { kind: 'waiting', sessionId: 'agent_5', messageId: 'm1', pendingCount: 1 },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stopping: false },
+    { kind: 'queued', sessionId: 'agent_7', messageId: 'm1', stopping: true },
+    { kind: 'stopped', sessionId: 'agent_8', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_9', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_10', messageId: 'm1', reason: 'agent_model_unavailable' },
+  ];
+  assert.deepEqual(roomStoppingDeliveries([...stopping, ...excluded]), stopping);
+  assert.deepEqual(roomStoppingDeliveries(undefined), []);
+  assert.deepEqual(roomStoppingDeliveries([]), []);
+});
 
 test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
   const text =
@@ -273,7 +327,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     ],
   );
 
-  const byBot = buildRoomMentionChoices({
+  const byBaka = buildRoomMentionChoices({
     roomId: 's_room',
     members,
     sessions: [],
@@ -283,7 +337,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     allKeywords: ['all'],
   });
   assert.deepEqual(
-    byBot.map((entry) => [entry.id, entry.title]),
+    byBaka.map((entry) => [entry.id, entry.title]),
     [
       ['guest_agent_m1', 'Baka · Alice'],
       ['guest_agent_m2', 'Baka · Bob'],
@@ -440,4 +494,352 @@ test('isHumanRoomMember distinguishes owner and guest humans from local and gues
   assert.equal(isHumanRoomMember({ sessionId: 'guest_human_m123' }), true);
   assert.equal(isHumanRoomMember({ sessionId: 'guest_agent_m123' }), false);
   assert.equal(isHumanRoomMember({ sessionId: 's_agent_1' }), false);
+});
+
+test('reply auto-mentions stay isolated from manual mentions across cancel, switch, and draft restore', () => {
+  const selfSessionId = 'room-1';
+
+  // Replying to agent A auto-adds A; cancelling clears A completely.
+  let extraMentions = [];
+  let replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.equal(replyAutoMention, 'agent-a');
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+  assert.deepEqual(
+    visibleRoomExtraMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Cancelling reply clears only replyAutoMention.
+  replyAutoMention = null;
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    [],
+  );
+
+  // Switching reply from A to B replaces A with B instead of accumulating [A, B].
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-b'],
+  );
+
+  // Manual inline @A or manual extra chip A is NOT owned by reply, so cancelling reply preserves A.
+  const inlineText = `Hi ${formatInlineMention('agent-a', 'Agent A')}`;
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: inlineText,
+      extraMentions: [],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: inlineText,
+      extraMentions: [],
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  extraMentions = ['agent-a'];
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: '',
+      extraMentions,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention: null, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Restoring a saved draft preserves manual mentions vs replyAutoMention directly — even before
+  // any async history lookup runs — so cancelling or switching reply drops only replyAutoMention.
+  const restored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-c'],
+    replyTo: 'msg-a',
+    replyAutoMention: 'agent-a',
+    selfSessionId,
+  });
+  assert.deepEqual(restored, {
+    extraMentions: ['agent-c'],
+    replyAutoMention: 'agent-a',
+  });
+  // Cancelling reply right after restore drops agent-a and keeps manual agent-c.
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-c'],
+  );
+  // Switching reply right after restore from A to B drops A and adds B while keeping manual C.
+  const switchedReplyAuto = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions: restored.extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: switchedReplyAuto,
+      selfSessionId,
+    }),
+    ['agent-c', 'agent-b'],
+  );
+
+  // Manual chip A + reply to A persists as mentions:['agent-a'], replyAutoMention:null,
+  // so reopening and cancelling reply preserves manual A.
+  const manualPlusReplyRestored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-a'],
+    replyTo: 'msg-a',
+    replyAutoMention: null,
+    selfSessionId,
+  });
+  assert.deepEqual(manualPlusReplyRestored, {
+    extraMentions: ['agent-a'],
+    replyAutoMention: null,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: manualPlusReplyRestored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  // Restoring a draft with inline @A or null replyTo drops redundant/orphaned replyAutoMention.
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: inlineText,
+      mentions: ['agent-a'],
+      replyTo: 'msg-a',
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: '',
+      mentions: [],
+      replyTo: null,
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+});
+
+test('canHydrateRoomTailFromCache allows tail hydration unless saved reading anchor sits off-tail', () => {
+  const tailPage = {
+    items: [
+      {
+        id: 'm1',
+        sequence: 1,
+        at: 1000,
+        author: { kind: 'human' },
+        content: { text: 'hello', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+      {
+        id: 'm2',
+        sequence: 2,
+        at: 2000,
+        author: { kind: 'human' },
+        content: { text: 'world', attachments: [] },
+        mentions: [],
+        deliveries: [],
+      },
+    ],
+    through: 2,
+    before: null,
+    after: null,
+  };
+  assert.equal(canHydrateRoomTailFromCache(null, null), false);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, null), true);
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm2', nearTail: true }), true);
+  assert.equal(
+    canHydrateRoomTailFromCache(tailPage, { messageId: 'm-older', nearTail: true }),
+    false,
+  );
+  assert.equal(canHydrateRoomTailFromCache(tailPage, { messageId: 'm1', nearTail: false }), false);
+  assert.ok(estimateRoomHistoryPageChars(tailPage) > 100);
+});
+
+test('shouldOpenRoomAtUnread jumps only when the first unread message starts above the viewport', () => {
+  assert.equal(shouldOpenRoomAtUnread(-1, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, null), false);
+  assert.equal(shouldOpenRoomAtUnread(3, { index: 5, offset: 0 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 12 }), true);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: 0 }), false);
+  assert.equal(shouldOpenRoomAtUnread(5, { index: 5, offset: -10 }), false);
+  assert.equal(shouldOpenRoomAtUnread(7, { index: 5, offset: 24 }), false);
+});
+
+test('applyRoomWatchUpdate calibrates metadata when initial revision is unset even at matching through', async () => {
+  const initial = { through: 10, revision: null };
+  let refreshCalls = 0;
+  let appendArgs = null;
+  const okSameThrough = await applyRoomWatchUpdate(
+    initial,
+    { through: 10, revision: 4 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => 10,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        return true;
+      },
+      refreshExisting: async () => {
+        refreshCalls += 1;
+        return true;
+      },
+    },
+  );
+  assert.equal(okSameThrough, true);
+  assert.equal(refreshCalls, 1);
+  assert.equal(appendArgs, null);
+  assert.deepEqual(initial, { through: 10, revision: 4 });
+
+  // When a newer message and edit landed in the concurrent window, appendNew refreshes existing rows too.
+  const behind = { through: 10, revision: null };
+  let loaded = 10;
+  const okBehind = await applyRoomWatchUpdate(
+    behind,
+    { through: 12, revision: 5 },
+    {
+      hasAfterCursor: () => false,
+      loadedThrough: () => loaded,
+      onThrough: () => {},
+      onUnseenDelta: () => {},
+      appendNew: async (refreshExisting, targetThrough) => {
+        appendArgs = { refreshExisting, targetThrough };
+        loaded = targetThrough;
+        return true;
+      },
+      refreshExisting: async () => true,
+    },
+  );
+  assert.equal(okBehind, true);
+  assert.deepEqual(appendArgs, { refreshExisting: true, targetThrough: 12 });
+  assert.deepEqual(behind, { through: 12, revision: 5 });
+});
+
+test('roomDefaultResponderCandidates excludes humans, unavailable, archived, and self room', () => {
+  const members = [
+    { sessionId: 'human', title: 'Owner', activity: 'idle', workspacePath: '' },
+    { sessionId: 'guest_human_m1', title: 'Guest', activity: 'idle', workspacePath: '' },
+    { sessionId: 'room_1', title: 'Self', activity: 'idle', workspacePath: '' },
+    { sessionId: 'agent_1', title: 'Local Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'remote_1',
+      rootId: REMOTE_ROOT,
+      title: 'Remote Bot',
+      activity: 'idle',
+      workspacePath: '',
+    },
+    { sessionId: 'guest_agent_m1', title: 'Guest Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'agent_archived',
+      title: 'Archived Bot',
+      activity: 'idle',
+      workspacePath: '',
+      archived: true,
+    },
+    {
+      sessionId: 'agent_gone',
+      title: 'Deleted Bot',
+      activity: 'idle',
+      workspacePath: '',
+      unavailable: true,
+    },
+  ];
+  const candidates = roomDefaultResponderCandidates(members, 'room_1');
+  assert.deepEqual(
+    candidates.map((m) =>
+      m.rootId ? `maka://root/${m.rootId}/session/${m.sessionId}` : m.sessionId,
+    ),
+    ['agent_1', REMOTE_SESSION, 'guest_agent_m1'],
+  );
+});
+
+test('effectiveRoomDeliveryTargets applies default responder only when no mentions or reply target exist', () => {
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_1'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: ['agent_2'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_2'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      inlineRoles: ['reviewer'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: 'msg_1',
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: null,
+    }),
+    [],
+  );
 });

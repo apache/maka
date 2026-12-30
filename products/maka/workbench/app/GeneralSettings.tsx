@@ -25,7 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
-  BotChoiceAutoExpire,
+  BakaChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -63,6 +63,7 @@ import {
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { inputSourceChoices, inputSourcePreferences } from './inputSourcePreferences';
 import { trayMenuPreferences } from './trayMenuPreferences';
 import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
@@ -233,6 +234,22 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
               />
             </SettingsAnchor>
           </If>
+          <If when={inputSourcePreferences.supported}>
+            <SettingsAnchor id="default-input-method">
+              <SettingsSelect
+                label={tr('Default input method')}
+                description={tr('Switch input method automatically when Maka gains focus.')}
+                value={inputSourcePreferences.mainWindow() ?? ''}
+                choices={inputSourceChoices(inputSourcePreferences.mainWindow())}
+                onOpen={() => {
+                  void inputSourcePreferences.refreshSources();
+                }}
+                change={(value) => {
+                  void inputSourcePreferences.setMainWindow(value || null);
+                }}
+              />
+            </SettingsAnchor>
+          </If>
         </SettingsSection>
       </SettingsAnchor>
       <If when={composerToolbar.supported}>
@@ -299,7 +316,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                 description={tr(
                   'Automatically close unanswered Baka choice cards after this period without waking Baka.',
                 )}
-                value={facts()?.botChoiceAutoExpire ?? 'off'}
+                value={facts()?.bakaChoiceAutoExpire ?? 'off'}
                 disabled={owner.disabled()}
                 choices={[
                   { value: 'off', title: tr('Off') },
@@ -308,9 +325,9 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                   { value: '7d', title: tr('7 days') },
                 ]}
                 change={(value) =>
-                  owner.botChoiceAutoExpire({
+                  owner.bakaChoiceAutoExpire({
                     request: owner.action(),
-                    value: value as BotChoiceAutoExpire,
+                    value: value as BakaChoiceAutoExpire,
                   })
                 }
               />

@@ -282,9 +282,7 @@ export function createSettingsOperations(host: Host) {
               if (
                 original.endpoint === 'skills' ||
                 (original.endpoint === 'agent' &&
-                  ['selectWorkspace', 'manageMcpServer', 'setProjectMcpDecision'].includes(
-                    original.method,
-                  ))
+                  ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method))
               ) {
                 await notifyRecovered(original, value, afterKnown);
                 if (record(value) && (value.kind === 'rejected' || value.kind === 'changed'))
@@ -318,9 +316,29 @@ export function createSettingsOperations(host: Host) {
                   'revokeModelShare',
                   'connectModelShare',
                   'removeModelShareSource',
+                  'voiceAssetInstall',
+                  'voiceAssetRemove',
                 ].includes(original.method)
               ) {
                 await notifyRecovered(original, value, afterKnown);
+                if (
+                  original.method === 'voiceAssetInstall' ||
+                  original.method === 'voiceAssetRemove'
+                ) {
+                  if (record(value) && value.status === 'failed') {
+                    throw new Error(
+                      typeof value.message === 'string' && value.message.trim()
+                        ? value.message
+                        : 'Voice asset operation failed.',
+                    );
+                  }
+                  if (
+                    !record(value) ||
+                    !['installed', 'removed', 'cancelled'].includes(String(value.status))
+                  ) {
+                    throw settingsRejection(value);
+                  }
+                }
                 continue;
               }
               if (original.endpoint === 'management') {

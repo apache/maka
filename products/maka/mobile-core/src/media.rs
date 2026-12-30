@@ -62,6 +62,10 @@ impl StagedFile {
         })
     }
 
+    pub fn close(self) -> std::io::Result<()> {
+        self._directory.close()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -89,14 +93,66 @@ impl StagedFile {
     }
 }
 
-pub fn document_name(mime: &str, name: &str) -> Option<String> {
-    let suffix = match mime {
+// Stage one Host range at a time: sharing a workspace file must not allocate
+// the whole document in the UI VM or consume the attachment preview cache.
+#[nsh_core::element::class]
+pub(crate) struct WorkspaceExport {
+    file: Arc<StagedFile>,
+}
+
+pub(crate) fn workspace_export(name: String) -> Later<Instance<WorkspaceExport>> {
+    Later::new(async move {
+        let file = blocking(move || StagedFile::new(&name))
+            .await
+            .map_err(error)??;
+        Ok::<_, JsError>(Instance::new(WorkspaceExport {
+            file: Arc::new(file),
+        }))
+    })
+}
+
+#[nsh_core::element::class]
+impl WorkspaceExport {
+    pub fn append(&self, data: String, length: u32) -> Later<()> {
+        let file = self.file.clone();
+        Later::new(async move {
+            blocking(move || {
+                use std::io::Write;
+                let bytes =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                        .map_err(error)?;
+                if bytes.len() != length as usize {
+                    return Err(error("Invalid workspace file range length"));
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&file.path)
+                    .and_then(|mut out| out.write_all(&bytes))
+                    .map_err(error)
+            })
+            .await
+            .map_err(error)?
+        })
+    }
+
+    pub fn share(&self) -> Later<()> {
+        Later::new(attachment_platform().share_workspace_export(self.file.clone()))
+    }
+}
+
+pub(crate) fn document_suffix(mime: &str) -> Option<&'static str> {
+    Some(match mime {
         "application/pdf" => "pdf",
         "text/plain" | "text/markdown" | "text/csv" | "application/json" => "txt",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
         _ => return None,
-    };
+    })
+}
+
+pub fn document_name(mime: &str, name: &str) -> Option<String> {
+    let suffix = document_suffix(mime)?;
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -109,6 +165,22 @@ pub fn document_name(mime: &str, name: &str) -> Option<String> {
         })
         .unwrap_or("Document");
     Some(format!("{stem}.{suffix}"))
+}
+
+pub struct DocumentGallery {
+    pub loading: String,
+    pub index: u32,
+    pub count: u32,
+    pub request: nsh_core::element::Callback<Option<u32>>,
+    pub pages: tokio::sync::mpsc::Receiver<DocumentPage>,
+    pub closed: CancellationToken,
+}
+
+pub struct DocumentPage {
+    pub index: u32,
+    pub name: String,
+    pub blob: ImageData,
+    pub done: oneshot::Sender<Result<(), JsError>>,
 }
 
 #[derive(Clone)]
@@ -137,9 +209,10 @@ pub(crate) async fn preview_document(
     blob: ImageData,
     item: PreviewItem,
     cancel: CancellationToken,
+    gallery: Option<DocumentGallery>,
 ) -> Result<PreviewResult, JsError> {
     attachment_platform()
-        .preview_document(blob, item, cancel)
+        .preview_document(blob, item, gallery, cancel)
         .await
 }
 

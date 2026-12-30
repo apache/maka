@@ -1142,6 +1142,27 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
   assert.equal(sideways.el.scrollLeft, 40);
 });
 
+test('browser touch sends intent after drag start only when pulling past a clamped edge', () => {
+  for (const [top, dy, expected] of [
+    [0, 16, -16], [600, -12, 12], [0, -16, null], [200, 12, null],
+    [0.5, 16, -16], [599.5, -12, 12], [0.6, 16, null], [599.4, -12, null],
+  ]) {
+    const { p, el } = scroller();
+    el._events = new Set(['onScrollDragStart', 'onScrollIntent']);
+    el.scrollHeight = 800;
+    el.scrollTop = top;
+    const sent = [];
+    p.touchEndListener = () => {};
+    p.event = (_, name, payload) => sent.push([name, payload.delta]);
+    const pointer = { startX: 0, startY: 50, x: 0, y: 50 + dy, scrolls: [el] };
+    p.touchScroll(pointer);
+    p.touchScroll(pointer);
+    const events = [['onScrollDragStart', undefined]];
+    if (expected !== null) events.push(['onScrollIntent', expected]);
+    assert.deepEqual(sent, events);
+  }
+});
+
 test('native wheel reports directional onScrollIntent on the receiving scroll view, including at edges', (t) => {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -19,7 +19,7 @@
 
 //! Actual current-Run capabilities for native history and ordered steering.
 use super::{Owner, access::RunAccess, now};
-use crate::executor::external::Inputs;
+use crate::executor::external::{Inputs, PreparedHistory};
 use futures_util::future::BoxFuture;
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
@@ -53,6 +53,7 @@ pub(super) struct NativeInputs {
 }
 struct Pending {
     spec: ExternalSteeringSpec,
+    delivery: Option<Arc<super::steering::SteeringDelivery>>,
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     input: MessageInput,
@@ -151,25 +152,30 @@ impl NativeInputs {
     async fn freeze(&self, task: ExternalTaskId) -> Result<Option<Pending>, Error> {
         let session = &self.access.execution().session_id;
         let queue = self.state.queue();
-        let prefix = queue
+        let mut prefix = queue
             .steering(session.clone(), self.claim.run())
             .await
             .map_err(persistence)?;
         if prefix.entries.is_empty() {
             return Ok(None);
         }
+        let delivery = self
+            .owner
+            .prepare_steering_delivery(session, &mut prefix)
+            .await
+            .map_err(Error::Invalid)?;
         let mut sources = Vec::with_capacity(prefix.entries.len());
         let mut messages = Vec::with_capacity(prefix.entries.len());
         let mut contents = Vec::new();
         for entry in &prefix.entries {
-            let source_bytes = queue
-                .content(
-                    session.clone(),
-                    entry.request.id.clone(),
-                    entry.request.source.clone(),
-                )
-                .await
-                .map_err(persistence)?;
+            let source_bytes = super::steering::steering_content(
+                &queue,
+                &entry.request,
+                &entry.request.source,
+                delivery.as_deref(),
+            )
+            .await
+            .map_err(persistence)?;
             let source: RootSourceMessage = serde_json::from_slice(&source_bytes)
                 .map_err(|error| Error::Invalid(error.to_string()))?;
             source
@@ -244,6 +250,7 @@ impl NativeInputs {
         ];
         contents.extend([input_blob, descriptor]);
         Ok(Some(Pending {
+            delivery,
             spec,
             changes,
             contents,
@@ -300,8 +307,6 @@ impl Inputs for NativeInputs {
                 &self.history,
                 cut,
                 last_delivered,
-                self.access.spec().memory_admission
-                    == maka_agent_facts::memory::MemoryAdmission::Excluded,
                 writer,
                 &self.owner.stop,
             )
@@ -328,13 +333,51 @@ impl Inputs for NativeInputs {
                 &self.history,
                 cut,
                 last_delivered,
-                self.access.spec().memory_admission
-                    == maka_agent_facts::memory::MemoryAdmission::Excluded,
                 max_bytes,
                 &self.owner.stop,
             )
             .await
             .map_err(Error::Provider)
+        })
+    }
+    fn prepare_inline_or_resource<'a>(
+        &'a self,
+        task: ExternalTaskId,
+        last_delivered: Option<RunId>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<PreparedHistory, Error>> {
+        Box::pin(async move {
+            if self.current(task).await?.is_none() {
+                return Err(Error::Cancelled);
+            }
+            let cut = self
+                .cut
+                .get_or_try_init(|| self.history.capture_before(self.claim.run()))
+                .await
+                .map_err(persistence)?;
+            match crate::service::history::readable_context_bounded(
+                &self.history,
+                cut,
+                last_delivered,
+                max_bytes,
+                &self.owner.stop,
+            )
+            .await
+            .map_err(Error::Provider)?
+            {
+                crate::service::history::BoundedReadableContext::Empty => {
+                    Ok(PreparedHistory::Empty)
+                }
+                crate::service::history::BoundedReadableContext::Inline(text) => {
+                    Ok(PreparedHistory::Inline(text))
+                }
+                crate::service::history::BoundedReadableContext::Overflowed => {
+                    let fully_read =
+                        self.access
+                            .bind_external_history(task, cut.clone(), last_delivered);
+                    Ok(PreparedHistory::Resource(fully_read))
+                }
+            }
         })
     }
     fn steering_ready(&self, task: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>> {
@@ -391,16 +434,27 @@ impl Inputs for NativeInputs {
                     return Ok(None);
                 };
                 let original = pending.as_ref().expect("frozen original steering");
-                match self
-                    .state
-                    .append(
-                        &self.claim,
-                        Head::from(&view),
-                        original.changes.clone(),
-                        original.contents.clone(),
-                    )
-                    .await
-                {
+                let commit = if let Some(delivery) = &original.delivery {
+                    self.state
+                        .append_steering(
+                            &self.claim,
+                            Head::from(&view),
+                            original.changes.clone(),
+                            original.contents.clone(),
+                            maka_agent_state::queue::SteeringAdmission::External(delivery.clone()),
+                        )
+                        .await
+                } else {
+                    self.state
+                        .append(
+                            &self.claim,
+                            Head::from(&view),
+                            original.changes.clone(),
+                            original.contents.clone(),
+                        )
+                        .await
+                };
+                match commit {
                     Ok(_) => return Ok(pending.take().map(|original| original.input)),
                     Err(error)
                         if matches!(error.underlying(), StoreError::RevisionConflict { .. }) =>
@@ -411,7 +465,10 @@ impl Inputs for NativeInputs {
                             .steering(self.access.execution().session_id.clone(), self.claim.run())
                             .await
                             .map_err(persistence)?;
-                        if prefix.revision != original.spec.consume.expected_revision
+                        if prefix
+                            .revision
+                            .checked_add(u64::from(original.delivery.is_some()))
+                            != Some(original.spec.consume.expected_revision)
                             || !prefix
                                 .entries
                                 .iter()

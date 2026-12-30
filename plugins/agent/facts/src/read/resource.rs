@@ -25,6 +25,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use maka_plugin_core::shell_result::RESOURCE_REF_PREFIX;
 
 const IMPORTED_TOOL_RESULT_PREFIX: &str = "maka://history/tool-result/";
+pub const EXTERNAL_HISTORY_RESOURCE_PREFIX: &str = "maka://runtime/external-history/";
 pub const SESSION_RESOURCE_PREFIX: &str = "maka://session/";
 const ROOT_RESOURCE_PREFIX: &str = "maka://root/";
 const SESSION_TOOL_RESULT_SEGMENT: &str = "tool-results/";
@@ -35,6 +36,16 @@ const MAX_SAFE_THROUGH: u64 = (1 << 53) - 1;
 const QUALIFIED_SESSION_PATH: &str = "session/";
 const UNSUPPORTED_ROOT_RESOURCE: &str =
     "Root-qualified resources must be a Session, Session tool result, or Session attachment";
+
+fn validate_external_history_id(id: &str) -> Result<(), &'static str> {
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| "Invalid external history task ID")?;
+    let task = crate::durable::ExternalTaskId::try_from(uuid)
+        .map_err(|_| "Invalid external history task ID")?;
+    if task.to_string() != id {
+        return Err("Invalid external history task ID");
+    }
+    Ok(())
+}
 
 fn encode_imported_address(address: &HistoryRowAddress) -> Result<String, &'static str> {
     if !matches!(address, HistoryRowAddress::Imported { .. }) {
@@ -94,6 +105,7 @@ pub enum ResourceAddress {
     Attachment(String),
     Task(String),
     ToolResult(String),
+    ExternalHistory(String),
     Session {
         session_id: String,
         through: Option<u64>,
@@ -136,6 +148,10 @@ impl ResourceAddress {
         if path.starts_with("archive:") || path.starts_with("maka://runtime/tool-results/") {
             return ToolResultAddress::parse(path)
                 .map(|address| Some(Self::ToolResult(address.event_id().to_owned())));
+        }
+        if let Some(id) = path.strip_prefix(EXTERNAL_HISTORY_RESOURCE_PREFIX) {
+            validate_external_history_id(id)?;
+            return Ok(Some(Self::ExternalHistory(id.into())));
         }
         if let Some(rest) = path.strip_prefix(ROOT_RESOURCE_PREFIX) {
             let (root_id, resource) = rest.split_once('/').ok_or(UNSUPPORTED_ROOT_RESOURCE)?;
@@ -276,7 +292,10 @@ impl ResourceAddress {
     pub fn id(&self) -> &str {
         match self {
             Self::RootSession(address) => address.resource.id(),
-            Self::Attachment(id) | Self::Task(id) | Self::ToolResult(id) => id,
+            Self::Attachment(id)
+            | Self::Task(id)
+            | Self::ToolResult(id)
+            | Self::ExternalHistory(id) => id,
             Self::Session { session_id, .. }
             | Self::SessionImportedToolResult { session_id, .. } => session_id,
             Self::SessionToolResult { event_id, .. } => event_id,
@@ -292,7 +311,10 @@ impl ResourceAddress {
     fn id_mut(&mut self) -> &mut String {
         match self {
             Self::RootSession(address) => address.resource.id_mut(),
-            Self::Attachment(id) | Self::Task(id) | Self::ToolResult(id) => id,
+            Self::Attachment(id)
+            | Self::Task(id)
+            | Self::ToolResult(id)
+            | Self::ExternalHistory(id) => id,
             Self::Session { session_id, .. }
             | Self::SessionImportedToolResult { session_id, .. } => session_id,
             Self::SessionToolResult { event_id, .. } => event_id,
@@ -311,6 +333,10 @@ impl ResourceAddress {
                 Ok(format!("{RESOURCE_REF_PREFIX}{id}"))
             }
             Self::ToolResult(id) => ToolResultAddress::event_path(id),
+            Self::ExternalHistory(id) => {
+                validate_external_history_id(id)?;
+                Ok(format!("{EXTERNAL_HISTORY_RESOURCE_PREFIX}{id}"))
+            }
             Self::RootSession(address) => address.resource.format_session(
                 &format!(
                     "{ROOT_RESOURCE_PREFIX}{}/{QUALIFIED_SESSION_PATH}",
@@ -393,6 +419,40 @@ impl ResourceAddress {
                 ))
             }
             _ => Err("Root qualification requires an unqualified Session resource"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_history_tests {
+    use super::*;
+
+    #[test]
+    fn external_history_uri_round_trips_and_rejects_invalid_or_root_qualified_forms() {
+        let task = crate::durable::ExternalTaskId::new();
+        let addr = ResourceAddress::ExternalHistory(task.to_string());
+        let uri = addr
+            .canonical_path()
+            .expect("canonical external history URI");
+        assert_eq!(uri, format!("{EXTERNAL_HISTORY_RESOURCE_PREFIX}{task}"));
+        assert_eq!(ResourceAddress::parse(&uri), Ok(Some(addr.clone())));
+        assert!(crate::read::reads_history_resource(&uri));
+        assert!(addr.format_qualified("root-1").is_err());
+
+        for invalid in [
+            format!("{EXTERNAL_HISTORY_RESOURCE_PREFIX}00000000-0000-0000-0000-000000000000"),
+            format!(
+                "{EXTERNAL_HISTORY_RESOURCE_PREFIX}{}",
+                task.to_string().to_uppercase()
+            ),
+            format!("{EXTERNAL_HISTORY_RESOURCE_PREFIX}{task}?through=1"),
+            format!("{EXTERNAL_HISTORY_RESOURCE_PREFIX}../{task}"),
+            format!("maka://root/root-1/runtime/external-history/{task}"),
+        ] {
+            assert!(
+                ResourceAddress::parse(&invalid).is_err(),
+                "expected rejection for {invalid}"
+            );
         }
     }
 }

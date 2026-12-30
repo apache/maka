@@ -1607,7 +1607,11 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
                         ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
-                        ScrollProp::ContentInset(i) => b.content_inset = i,
+                        ScrollProp::ContentInset(i) => {
+                            self.outer_geometry_changed |=
+                                !scroll.dependents.is_empty() && b.content_inset != i;
+                            b.content_inset = i;
+                        }
                         ScrollProp::ScrollbarInset(i) => {
                             // Negative insets count as none.
                             b.scrollbar_inset = i.map(|v| Points(v.0.max(0.0)));
@@ -2220,6 +2224,13 @@ impl<M: TextEngine> Core<M> {
                 self.set_part_class(key, classes::Part::Content, &names);
                 return Ok(());
             }
+            Prop::LargeContentSymbol(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.large_content_symbol != value {
+                    props.large_content_symbol = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::TestId(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.test_id != value {
@@ -2292,6 +2303,13 @@ impl<M: TextEngine> Core<M> {
                     props.key_capture = value;
                     flags |= dirty::VIEW_PROPS;
                     key_ancestry = true;
+                }
+            }
+            Prop::DetectSelectionData(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.detect_selection_data != value {
+                    props.detect_selection_data = value;
+                    flags |= dirty::VIEW_PROPS;
                 }
             }
             Prop::SelectableView(value) => {

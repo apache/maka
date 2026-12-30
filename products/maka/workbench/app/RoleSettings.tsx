@@ -37,10 +37,14 @@ import {
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
+  sectionHeaderTextStyle,
   stateLayer,
 } from './ui';
+import { partitionRolesByScope, type RoleScopePartition } from './roleSettingsCore';
 import {
   effectiveHostRootId,
   isValidRoleSlug,
@@ -56,7 +60,9 @@ import {
   settingsControlActiveStyle,
   settingsControlHoverStyle,
   settingsControlSurfaceStyle,
+  settingsHeaderInset,
   settingsInset,
+  settingsSectionCardStyle,
   SettingsBody,
   SettingsButton,
   SettingsConfirm,
@@ -131,11 +137,13 @@ function currentThinkingLevel(owner: RoleSettingsOwner): string {
 
 export function RoleSettings(props: { owner: RoleSettingsOwner }) {
   const owner = props.owner;
+  const terminal = platform.idiom === 'terminal';
   const draft = () => owner.editor()!.values;
   const disabled = () => owner.busy() || owner.loading();
   const choice = owner.selectedModel;
-  const projectRoles = () => (owner.rows() ?? []).filter((row) => row.scope === 'project');
-  const userRoles = () => (owner.rows() ?? []).filter((row) => row.scope === 'user');
+  const partitioned = () => partitionRolesByScope(owner.rows() ?? []);
+  const projectDisabledOpen = signal(false);
+  const userDisabledOpen = signal(false);
   const effectiveSlug = () => draft().slug.trim() || slugFromRoleName(draft().name);
   const canSave = () => !disabled() && !!draft().name.trim() && isValidRoleSlug(effectiveSlug());
   const thinkingOptions = () => choice()?.thinkingLevels ?? [];
@@ -168,6 +176,89 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
     </Each>
   );
 
+  const renderScopeSections = (
+    scopeTitle: string,
+    anchorPrefix: string,
+    part: () => RoleScopePartition<RoleSummary>,
+    disabledOpen: typeof projectDisabledOpen,
+  ) => {
+    const enabledTitle = () => `${scopeTitle} · ${tr('Enabled')}`;
+    const disabledTitle = () => `${scopeTitle} · ${tr('Disabled')}`;
+    return (
+      <>
+        <If when={part().enabled.length > 0}>
+          <SettingsSection title={enabledTitle()} titleTag={String(part().enabled.length)}>
+            {renderRoleList(part().enabled)}
+          </SettingsSection>
+        </If>
+        <If when={part().disabled.length > 0}>
+          <SettingsAnchor
+            id={`roles-${anchorPrefix}-disabled`}
+            includes={part().disabled.map((row) => `role/${row.location}/${row.slug}`)}
+            onReveal={() => disabledOpen.set(true)}
+          >
+            <View style={{ gap: terminal ? 0 : 6 }}>
+              <Button
+                accessibilityLabel={`${disabledTitle()} (${part().disabled.length})`}
+                accessibilityState={{ expanded: disabledOpen() }}
+                onPress={() => disabledOpen.set(!disabledOpen())}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  minHeight: terminal ? 16 : 26,
+                  paddingHorizontal: settingsHeaderInset,
+                  paddingVertical: terminal ? 0 : 2,
+                  borderRadius: radius(6),
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusVisibleStyle={quietFocusStyle()}
+              >
+                <Icon name={disabledOpen() ? 'down' : 'right'} size={12} color={C.muted} />
+                <Text
+                  style={{
+                    ...sectionHeaderTextStyle(),
+                    lineHeight: terminal ? 16 : 20,
+                  }}
+                >
+                  {disabledTitle()}
+                </Text>
+                <View
+                  style={{
+                    backgroundColor: C.raised,
+                    borderRadius: radius(4),
+                    paddingHorizontal: 6,
+                    flexShrink: 1,
+                  }}
+                >
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.secondary },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {String(part().disabled.length)}
+                  </Text>
+                </View>
+              </Button>
+              <If when={disabledOpen()}>
+                <View
+                  style={{
+                    ...settingsSectionCardStyle(),
+                    overflow: 'hidden',
+                  }}
+                >
+                  <View>{renderRoleList(part().disabled)}</View>
+                </View>
+              </If>
+            </View>
+          </SettingsAnchor>
+        </If>
+      </>
+    );
+  };
+
   return (
     <>
       <If
@@ -191,16 +282,18 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
                   <SettingsRow label={tr('No roles yet.')} tone="muted" />
                 </SettingsSection>
               </If>
-              <If when={projectRoles().length > 0}>
-                <SettingsSection title={tr('Project roles')}>
-                  {renderRoleList(projectRoles())}
-                </SettingsSection>
-              </If>
-              <If when={userRoles().length > 0}>
-                <SettingsSection title={tr('Personal roles')}>
-                  {renderRoleList(userRoles())}
-                </SettingsSection>
-              </If>
+              {renderScopeSections(
+                tr('Project roles'),
+                'project',
+                () => partitioned().project,
+                projectDisabledOpen,
+              )}
+              {renderScopeSections(
+                tr('Personal roles'),
+                'user',
+                () => partitioned().user,
+                userDisabledOpen,
+              )}
             </If>
           </SettingsBody>
         }

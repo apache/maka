@@ -18,20 +18,54 @@
  */
 
 //! Background follow-ups use the original Agent admission gate and durable queue.
+use super::send::PinCapture;
 use super::*;
 use maka_agent_facts::durable::{ExecutionIdentity, FactId, RunId, UnixMillis};
 use maka_agent_facts::message::MessageOrigin;
 use maka_agent_state::{
     ContentBlob,
     queue::{
-        MessageResolution, Placement as QueuePlacement, PreparedRequest, QueueCommand, QueueEdit,
-        RequestId,
+        MessageResolution, Placement as QueuePlacement, PreparedEnqueue, PreparedRequest,
+        QueueCommand, QueueEdit, RequestId,
     },
 };
 
+#[derive(Clone)]
+pub(super) struct WakeSource {
+    pub(super) run: RunId,
+    pub(super) worker: String,
+    pub(super) revision: u64,
+    pub(super) older_review: bool,
+}
+
+impl WakeSource {
+    pub(super) fn origin(&self) -> MessageOrigin {
+        MessageOrigin::BakaWorker {
+            session_id: self.worker.clone(),
+            run_id: Some(self.run),
+        }
+    }
+}
+
+pub(super) enum NotificationAdmission {
+    Queued(Box<PreparedRequest>),
+    Deferred,
+    Superseded,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BackgroundGuard<'a> {
+    Target(Option<&'a ScheduledTarget>),
+    Watch {
+        worker: &'a str,
+        revision: u64,
+        older_review: bool,
+    },
+}
+
 /// Captured policy for background execution.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct BackgroundApproval {
     pub(super) target: ScheduledTarget,
     pub(super) model: ModelSelection,
@@ -241,18 +275,6 @@ impl Owner {
         render: impl FnOnce(Language) -> String,
         origin: MessageOrigin,
     ) -> Result<Option<PreparedRequest>, String> {
-        self.prepare_notification_with_effort(source, route, identity, render, origin, None)
-            .await
-    }
-    pub(super) async fn prepare_notification_with_effort(
-        &self,
-        source: &ExecutionIdentity,
-        route: &ReturnRoute,
-        identity: &str,
-        render: impl FnOnce(Language) -> String,
-        origin: MessageOrigin,
-        effort: Option<&decisions::ClassifiedNotificationEffort>,
-    ) -> Result<Option<PreparedRequest>, String> {
         let placement = if matches!(origin, MessageOrigin::SessionCompletion { .. })
             || matches!(&origin, MessageOrigin::Session { execution, .. } if execution == source && identity == super::external_recovery::recovery_request_id(source.run_id))
         {
@@ -270,12 +292,41 @@ impl Owner {
             origin,
             placement,
             None,
+            None,
+            UnixMillis(now() as i64),
+        )
+        .await
+        .map_err(String::from)
+    }
+
+    pub(super) async fn prepare_baka_notification(
+        &self,
+        source: &ExecutionIdentity,
+        route: &ReturnRoute,
+        identity: &str,
+        render: impl FnOnce(Language) -> String,
+        wake: &WakeSource,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
+    ) -> Result<NotificationAdmission, String> {
+        self.prepare_notification_inner(
+            &source.session_id,
+            route,
+            identity,
+            render,
+            wake.origin(),
+            QueuePlacement::Followup,
+            BackgroundGuard::Watch {
+                worker: &wake.worker,
+                revision: wake.revision,
+                older_review: wake.older_review,
+            },
             effort,
             UnixMillis(now() as i64),
         )
         .await
         .map_err(String::from)
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_notification_checked(
         &self,
@@ -289,6 +340,41 @@ impl Owner {
         effort: Option<&decisions::ClassifiedNotificationEffort>,
         at: UnixMillis,
     ) -> Result<Option<PreparedRequest>, send::CaptureError> {
+        match self
+            .prepare_notification_inner(
+                session_id,
+                route,
+                identity,
+                render,
+                origin,
+                placement,
+                BackgroundGuard::Target(boundary),
+                effort,
+                at,
+            )
+            .await?
+        {
+            NotificationAdmission::Queued(request) => Ok(Some(*request)),
+            NotificationAdmission::Deferred => Ok(None),
+            NotificationAdmission::Superseded => {
+                unreachable!("target admission has no watch")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_notification_inner(
+        &self,
+        session_id: &str,
+        route: &ReturnRoute,
+        identity: &str,
+        render: impl FnOnce(Language) -> String,
+        origin: MessageOrigin,
+        placement: QueuePlacement,
+        guard: BackgroundGuard<'_>,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
+        at: UnixMillis,
+    ) -> Result<NotificationAdmission, send::CaptureError> {
         if let Some(original) = self
             .durable
             .queue()
@@ -296,7 +382,7 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(Some(original.request));
+            return Ok(NotificationAdmission::Queued(Box::new(original.request)));
         }
         if self.stop.is_cancelled() {
             return Err("agent_closed".to_owned().into());
@@ -306,8 +392,9 @@ impl Owner {
             || session.configuration.workspace != route.workspace
             || session.configuration.binding != route.binding
         {
-            return Ok(None);
+            return Ok(NotificationAdmission::Deferred);
         }
+        let pins = PinCapture::Queued;
         // A current native scope owns preparation. The stored route only selects data;
         // current Session/workspace gates and the issuer determine actual authority.
         let native = self
@@ -322,7 +409,7 @@ impl Owner {
                 session_id,
                 Some(route.backend.preference()),
                 identity.to_owned(),
-                crate::owner::send::PinCapture::Excluded,
+                pins,
                 native.scope(),
             )
             .await;
@@ -382,11 +469,14 @@ impl Owner {
             Default::default(),
             placement,
             false,
-            boundary,
+            guard,
             at,
         )
         .await
-        .map(Some)
+        .map(|request| match request {
+            Some(request) => NotificationAdmission::Queued(Box::new(request)),
+            None => NotificationAdmission::Superseded,
+        })
         .map_err(Into::into)
     }
 
@@ -439,10 +529,11 @@ impl Owner {
             required_tools,
             QueuePlacement::Followup,
             steer,
-            None,
+            BackgroundGuard::Target(None),
             UnixMillis(now() as i64),
         )
         .await
+        .map(|request| request.expect("unconditional enqueue"))
     }
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_background_checked(
@@ -454,9 +545,9 @@ impl Owner {
         required_tools: BTreeSet<String>,
         mut placement: QueuePlacement,
         steer: bool,
-        boundary: Option<&ScheduledTarget>,
+        guard: BackgroundGuard<'_>,
         at: UnixMillis,
-    ) -> Result<PreparedRequest, String> {
+    ) -> Result<Option<PreparedRequest>, String> {
         let _ordered = self.runs.ordered(session).await;
         let queue = self.durable.queue();
         if let Some(original) = queue
@@ -464,7 +555,38 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(original.request);
+            return Ok(Some(original.request));
+        }
+        if let Some(MessageOrigin::BakaWorker {
+            session_id,
+            run_id: Some(run),
+        }) = &source.message.origin
+        {
+            use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+            let wake = worker_wake_identity(session_id, *run);
+            let completion = finished_run_identity(session_id, *run);
+            let other = if key == wake {
+                Some(completion)
+            } else if key == completion {
+                Some(wake)
+            } else {
+                None
+            };
+            let older_review = matches!(
+                guard,
+                BackgroundGuard::Watch {
+                    older_review: true,
+                    ..
+                }
+            );
+            if let Some(other) = other
+                && queue
+                    .has_effective_entry(session.to_owned(), RequestId(other), older_review)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
         }
         self.validate_background(basis).await?;
         let current = self.session(session).await?;
@@ -472,7 +594,7 @@ impl Owner {
             &current,
             self.scheduler.investigation_profile(&current.id),
         )?;
-        if let Some(boundary) = boundary {
+        if let BackgroundGuard::Target(Some(boundary)) = &guard {
             discovery::check_target(&current, boundary)?;
         }
         let native = self
@@ -527,23 +649,37 @@ impl Owner {
             digest[..16].try_into().expect("SHA-256 prefix"),
         ))
         .map_err(str::to_owned)?;
-        queue
-            .execute(
-                session.to_owned(),
-                QueueCommand {
-                    id,
-                    at,
-                    expected_revision: current.revision,
-                    edit: QueueEdit::Enqueue {
-                        request: Box::new(request.clone()),
-                        placement,
-                    },
-                },
-                contents,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        let command = QueueCommand {
+            id,
+            at,
+            expected_revision: current.revision,
+            edit: QueueEdit::Enqueue {
+                request: Box::new(request.clone()),
+                placement,
+            },
+        };
+        match guard {
+            BackgroundGuard::Watch {
+                worker, revision, ..
+            } => {
+                let enqueue = PreparedEnqueue {
+                    session: session.to_owned(),
+                    command,
+                    contents,
+                    followup: None,
+                };
+                if !self.enqueue_baka_wake(worker, revision, enqueue).await? {
+                    return Ok(None);
+                }
+            }
+            BackgroundGuard::Target(_) => {
+                queue
+                    .execute(session.to_owned(), command, contents)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.wake_notify.notify_one();
-        Ok(request)
+        Ok(Some(request))
     }
 }

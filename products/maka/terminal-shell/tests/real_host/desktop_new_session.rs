@@ -486,6 +486,31 @@ impl Desktop {
         self.control("Focus message composer").await;
     }
 
+    async fn choose_folder(&self, path: &Path) {
+        let (folders, mut requests) = tokio::sync::mpsc::channel(1);
+        self.host.handle("workspace.chooseFolder", move |call| {
+            folders.try_send(call).unwrap();
+        });
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press("Choose another folder…").await;
+        let request = self
+            .wait("native folder picker was not requested", requests.recv())
+            .await
+            .unwrap();
+        assert_eq!(request.data(), &json!({}));
+        assert!(self.controls("Close workspace picker").is_empty());
+        request.resolve(json!(path));
+        self.target_after(None).await;
+    }
+
+    async fn choose_recent_folder(&self, path: &Path) {
+        self.tab_out_of_composer().await;
+        self.press("Choose composer workspace").await;
+        self.press(&format!("Use folder {}", path.display())).await;
+        self.target_after(None).await;
+    }
+
     async fn attach(&self, path: &Path) {
         let previous = self.platform.text_input_target();
         self.key("u", true);
@@ -579,6 +604,24 @@ impl Desktop {
         self.press_at(bounds.center());
     }
 
+    async fn press_panel_control(&self, label: &str) {
+        // Native hit bounds move and clip while the panel slides into view.
+        let mut previous = None;
+        let button = self
+            .until(&format!("{label} did not settle"), || {
+                let [button] = self.controls(label)[..] else {
+                    previous = None;
+                    return None;
+                };
+                (previous.replace(button) == Some(button)
+                    && button.size.width >= button.size.height
+                    && self.draws_in(button))
+                .then_some(button)
+            })
+            .await;
+        self.press_at(button.center());
+    }
+
     async fn right_click(&self, label: &str) {
         let bounds = self.control(label).await;
         self.click_at(bounds.center(), MouseButton::Right);
@@ -606,23 +649,32 @@ impl Desktop {
     }
 
     fn click_at(&self, position: nsh_terminal::Point<nsh_terminal::Pixels>, button: MouseButton) {
+        self.click_with(position, button, Modifiers::default());
+    }
+
+    fn click_with(
+        &self,
+        position: nsh_terminal::Point<nsh_terminal::Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) {
         for input in [
             PlatformInput::MouseMove(native!(MouseMoveEvent {
                 position: position,
                 pressed_button: None,
-                modifiers: Modifiers::default()
+                modifiers: modifiers
             })),
             PlatformInput::MouseDown(native!(MouseDownEvent {
                 button: button,
                 position: position,
-                modifiers: Modifiers::default(),
+                modifiers: modifiers,
                 click_count: 1,
                 first_mouse: false
             })),
             PlatformInput::MouseUp(native!(MouseUpEvent {
                 button: button,
                 position: position,
-                modifiers: Modifiers::default(),
+                modifiers: modifiers,
                 click_count: 1
             })),
         ] {
@@ -637,6 +689,15 @@ impl Desktop {
             gate.held.notified(),
         )
         .await;
+    }
+
+    async fn baka_session(&self) -> String {
+        let state = self
+            .client
+            .query("agent", "bakaWorkItems", json!({}))
+            .await
+            .unwrap();
+        state["sessionId"].as_str().unwrap().to_owned()
     }
 
     async fn sessions(&self) -> Vec<Value> {
@@ -738,26 +799,13 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     std::fs::create_dir_all(&nested_workspace).unwrap();
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
+    desktop.choose_folder(&workspace).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
     desktop.key("right", false);
     desktop.control("Send message").await;
     desktop.attach(&path).await;
     desktop.control("Send message").await;
-    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
-    desktop.host.handle("workspace.chooseFolder", move |call| {
-        folders.try_send(call).unwrap();
-    });
-    desktop.tab_out_of_composer().await;
-    desktop.press("Choose composer workspace").await;
-    desktop.press("Choose another folder…").await;
-    let request = desktop
-        .wait("native folder picker was not requested", requests.recv())
-        .await
-        .unwrap();
-    assert_eq!(request.data(), &json!({}));
-    assert!(desktop.controls("Close workspace picker").is_empty());
-    request.resolve(json!(nested_workspace));
-    desktop.target_after(None).await;
+    desktop.choose_folder(&nested_workspace).await;
     assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
     desktop.key("right", false);
     desktop.tab_out_of_composer().await;
@@ -811,12 +859,17 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.control("Choose composer workspace").await;
+    desktop.control("Toggle right panel").await;
+    let baka = desktop.baka_session().await;
+    assert_ne!(baka, fixture.session);
     sqlx::query("UPDATE recent_workspaces SET value=?")
         .bind(serde_json::to_string(&recent).unwrap())
         .execute(&mut disk)
         .await
         .unwrap();
+    desktop
+        .press_until("New conversation", "Choose composer workspace")
+        .await;
     desktop.target_after(None).await;
     assert!(desktop.controls("Send message").is_empty());
     assert!(
@@ -827,7 +880,11 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
             ))
             .is_empty()
     );
-    assert_eq!(desktop.sessions().await.len(), 1);
+    let sessions = desktop.sessions().await;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions.iter().any(|row| row["id"] == fixture.session));
+    assert!(sessions.iter().any(|row| row["id"] == baka));
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("FRESH_AFTER_REOPEN").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -842,7 +899,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
         .sessions()
         .await
         .into_iter()
-        .find(|session| session["id"] != fixture.session)
+        .find(|session| session["id"] != fixture.session && session["id"] != baka)
         .unwrap();
     assert_eq!(sent["workspace"]["path"], workspace.to_str().unwrap());
     desktop.wait("finished conversation could not be removed", async {
@@ -857,10 +914,15 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Toggle right panel").await;
+    desktop.new_draft().await;
+    desktop.choose_recent_folder(&workspace).await;
     desktop.type_text("SAME_FOLDER_AFTER_SESSION_REMOVAL").await;
     desktop.control("Send message").await;
-    assert_eq!(desktop.sessions().await.len(), 1);
+    let sessions = desktop.sessions().await;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions.iter().any(|row| row["id"] == fixture.session));
+    assert!(sessions.iter().any(|row| row["id"] == baka));
     desktop.close().await;
     fixture.finish().await;
 }
@@ -1512,9 +1574,10 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
             },
         )
         .await;
-    desktop.press("Return to latest").await;
+    desktop
+        .return_to_latest("Thinking · Activity line 134")
+        .await;
     let latest = desktop.control("Thinking · Activity line 134").await;
-    assert!(desktop.controls("Return to latest").is_empty());
     let scroll = |position, distance| {
         use nsh_terminal::{ScrollDelta, TouchPhase};
         for (phase, dy) in [(TouchPhase::Started, distance), (TouchPhase::Ended, 0.)] {
@@ -1818,11 +1881,11 @@ async fn desktop_asks_a_side_question_beside_a_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_asks_a_side_question_beside_a_bot_reply() {
+async fn desktop_asks_a_side_question_beside_a_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({
         "kind": "model",
         "connectionId": fixture.selection["connectionId"],
@@ -1834,7 +1897,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         json!({
             "sessionId": fixture.session,
             "backend": backend,
-            "message": "Explain how the Bot delegates work.",
+            "message": "Explain how the Baka delegates work.",
         }),
     )
     .await;
@@ -1844,9 +1907,9 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .tool_call(
             "SendUser",
             json!({
-                "messageId": "bot-side-reply",
+                "messageId": "baka-side-reply",
                 "messages": [{
-                    "text": "The Bot coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BOT_SIDE_CONTEXT"
+                    "text": "The Baka coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BAKA_SIDE_CONTEXT"
                 }]
             }),
         )
@@ -1871,12 +1934,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     .await;
     let listed = desktop.sessions().await.len();
 
-    // Hover the Bot reply to reveal its bottom action bar, then open a side question.
+    // Hover the Baka reply to reveal its bottom action bar, then open a side question.
     let original = desktop.platform.text_input_target();
     let ask = desktop.control("Ask beside").await;
     desktop.hover_at(point(ask.center().x, ask.top() - px(12.)));
     let ask = desktop
-        .until("Ask beside did not appear on the Bot reply", || {
+        .until("Ask beside did not appear on the Baka reply", || {
             let [ask] = desktop.controls("Ask beside")[..] else {
                 return None;
             };
@@ -1886,7 +1949,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(ask.center());
     desktop.control("Close side question").await;
     desktop.target_after(original).await;
-    desktop.artifact("bot-side-1-ask");
+    desktop.artifact("baka-side-1-ask");
     assert_eq!(desktop.sessions().await.len(), listed);
 
     desktop
@@ -1896,8 +1959,8 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     let mut side = desktop.request(&mut fixture).await;
     let body = side.body.to_string();
     assert!(
-        body.contains("BOT_SIDE_CONTEXT"),
-        "Bot side question must inherit the Bot's SendUser history: {body}"
+        body.contains("BAKA_SIDE_CONTEXT"),
+        "Baka side question must inherit the Baka's SendUser history: {body}"
     );
     assert!(
         body.contains("How does worker delegation keep context separate?"),
@@ -1905,7 +1968,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     );
     assert!(
         body.contains("do not call SendUser or sleep"),
-        "Bot side question must carry direct-reply guidance: {body}"
+        "Baka side question must carry direct-reply guidance: {body}"
     );
     let tool_names: Vec<&str> = side.body["tools"]
         .as_array()
@@ -1919,23 +1982,23 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .collect();
     assert!(
         !tool_names.contains(&"SendUser") && !tool_names.contains(&"sleep"),
-        "Bot side question must not declare SendUser or sleep tools: {tool_names:?}"
+        "Baka side question must not declare SendUser or sleep tools: {tool_names:?}"
     );
     side.delta(
-        "Each worker runs in its own isolated session and reports its final outcome back to the Bot. BOT_SIDE_ANSWER",
+        "Each worker runs in its own isolated session and reports its final outcome back to the Baka. BAKA_SIDE_ANSWER",
     )
     .await;
     desktop
-        .wait("the Bot side answer did not finish", side.finish())
+        .wait("the Baka side answer did not finish", side.finish())
         .await;
     desktop.control("Simpler").await;
     desktop
         .control("Side question: How does worker delegation keep context separate?")
         .await;
-    desktop.artifact("bot-side-2-answered");
+    desktop.artifact("baka-side-2-answered");
     assert_eq!(desktop.sessions().await.len(), listed);
 
-    // Multi-turn follow-up inside the Bot side question card.
+    // Multi-turn follow-up inside the Baka side question card.
     desktop.press("Simpler").await;
     let mut simpler = desktop.request(&mut fixture).await;
     let simpler_body = simpler.body.to_string();
@@ -1944,18 +2007,18 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         "{simpler_body}"
     );
     simpler
-        .delta("Workers have separate histories so heavy tool output stays out of the Bot chat.")
+        .delta("Workers have separate histories so heavy tool output stays out of the Baka chat.")
         .await;
     desktop
-        .wait("the Bot side follow-up did not finish", simpler.finish())
+        .wait("the Baka side follow-up did not finish", simpler.finish())
         .await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-3-followup");
+    desktop.artifact("baka-side-3-followup");
 
-    // Bringing the side question back puts its session reference into MakaBot's main draft.
+    // Bringing the side question back puts its session reference into MakaBaka's main draft.
     desktop.press("Bring to the main conversation").await;
     desktop
-        .wait("the reference did not reach MakaBot's main draft", async {
+        .wait("the reference did not reach MakaBaka's main draft", async {
             loop {
                 let draft = desktop.copy_input().await;
                 if draft.starts_with(
@@ -1966,12 +2029,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
             }
         })
         .await;
-    desktop.artifact("bot-side-4-brought-back");
+    desktop.artifact("baka-side-4-brought-back");
 
-    // Closing and reopening via SideNotes under the Bot reply.
+    // Closing and reopening via SideNotes under the Baka reply.
     desktop.press("Got it, close").await;
     desktop
-        .until("the Bot side card did not close", || {
+        .until("the Baka side card did not close", || {
             desktop
                 .controls("Close side question")
                 .is_empty()
@@ -1983,7 +2046,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .await;
     desktop.control("Close side question").await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-5-reopened");
+    desktop.artifact("baka-side-5-reopened");
 
     // Wait for the reopened card's layout to settle before clicking Discard.
     let mut previous = None;
@@ -2001,7 +2064,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(discard.center());
     desktop
         .until(
-            "the discarded Bot side question stayed on the reply",
+            "the discarded Baka side question stayed on the reply",
             || {
                 (desktop.controls("Close side question").is_empty()
                     && desktop
@@ -2229,13 +2292,16 @@ async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    let rows = desktop
+    desktop.control("Baka").await;
+    let (reports, rows) = desktop
         .until("expected both conversations after restart", || {
+            let [reports] = desktop.controls("New conversation in Reports")[..] else {
+                return None;
+            };
             let rows = desktop.controls("Open conversation New conversation");
-            (rows.len() == 2).then_some(rows)
+            (rows.len() == 2).then_some((reports, rows))
         })
         .await;
-    let reports = desktop.control("New conversation in Reports").await;
     let first = rows
         .into_iter()
         .filter(|row| row.center().y > reports.center().y)
@@ -2868,7 +2934,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     // selection itself: the app context menu must open with Quote selection and quote only
     // that selected word (not fall back to the full message on menu-item mouse-down).
     let copy_user = desktop.control("Copy user message").await;
-    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(32.));
+    let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(22.));
     for click_count in [1, 2] {
         for input in [
             PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3001,12 +3067,10 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             token_action("Copy user message")
         })
         .await;
-    // Double-click TARGET_TOKEN_WORD on the right half of the token bubble (vertical center
-    // of the text line is 4pt gap + 16pt bubble padding + 12pt half line = 32pt above actions).
     // Re-sample the action row each time because adding a draft quote shifts the transcript.
     let select_token_word = || {
         let copy = token_action("Copy user message").expect("token message copy action");
-        let token_word = point(copy.right() + px(24.), copy.top() - px(32.));
+        let token_word = point(copy.right() + px(24.), copy.top() - px(22.));
         for click_count in [1, 2] {
             for input in [
                 PlatformInput::MouseMove(native!(MouseMoveEvent {
@@ -3817,6 +3881,9 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
 
     desktop.new_draft().await;
     desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
+    desktop
         .type_text("Review the multi-file engine refactor and fullscreen stage UX")
         .await;
     desktop.submit().await;
@@ -4087,7 +4154,9 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Toggle right panel").await;
+    let baka = desktop.baka_session().await;
+    desktop.new_draft().await;
     desktop.type_text("HOME_MODEL_REMEMBERED").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -4110,7 +4179,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
                 let sessions = desktop.sessions().await;
                 let created = sessions
                     .iter()
-                    .find(|session| session["id"] != fixture.session)
+                    .find(|session| session["id"] != fixture.session && session["id"] != baka)
                     .unwrap();
                 if created["backend"]["modelId"] == "fixture-model" {
                     break;
@@ -4134,7 +4203,8 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Toggle right panel").await;
+    desktop.new_draft().await;
     desktop.type_text("STALE_SPEED_TIER_NORMALIZED").await;
     desktop.submit().await;
     let request = desktop.request(&mut fixture).await;
@@ -4171,7 +4241,8 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.target_after(None).await;
+    desktop.control("Toggle right panel").await;
+    desktop.new_draft().await;
     desktop.type_text("UNAVAILABLE_HOME_MODEL").await;
     desktop
         .retry(
@@ -4185,6 +4256,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
             },
         )
         .await;
+    desktop.artifact("unavailable-home-model");
     assert_eq!(
         desktop.client.recent_model().await.unwrap(),
         Some(unavailable)
@@ -4623,12 +4695,24 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
                 1.0,
             )
             .unwrap();
-        desktop.pump();
+        desktop
+            .until("composer should fit the resized viewport", || {
+                let [composer] = desktop.controls("Focus message composer")[..] else {
+                    return None;
+                };
+                (composer.right() <= px(width as f32)).then_some(())
+            })
+            .await;
         let visible_action = || {
             desktop
                 .controls("Table of contents")
                 .into_iter()
-                .find(|bounds| bounds.top() >= px(40.) && bounds.bottom() <= px(450.))
+                .find(|bounds| {
+                    bounds.size.width >= px(24.)
+                        && bounds.top() >= px(40.)
+                        && bounds.bottom() <= px(450.)
+                        && bounds.right() <= px(width as f32)
+                })
         };
         desktop
             .retry(
@@ -4665,11 +4749,11 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
-async fn desktop_groups_folded_bot_turns_around_the_reply() {
+async fn desktop_groups_folded_baka_turns_around_the_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let observed = client
         .query("agent", "observe", json!({"sessionId":fixture.session}))
         .await
@@ -4700,7 +4784,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     }
     fixture.idle(&client, &fixture.session).await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    // Consecutive silent Bot turns share one grouped `Background work` row;
+    // Consecutive silent Baka turns share one grouped `Background work` row;
     // only the turn that replied keeps its own summary above the reply.
     let (first, reply, copy, background) = desktop
         .until(
@@ -4725,10 +4809,11 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             },
         )
         .await;
-    desktop.artifact("grouped-bot-turns");
-    assert_eq!(reply.top() - first.bottom(), px(8.));
-    assert_eq!(copy.top() - reply.bottom(), px(8.));
-    assert_eq!(background.top() - copy.bottom(), px(8.));
+    desktop.artifact("grouped-baka-turns");
+    assert_eq!(first.size.height, px(22.));
+    assert_eq!(reply.top() - first.bottom(), px(6.));
+    assert_eq!(copy.top() - reply.bottom(), px(0.));
+    assert_eq!(background.top() - copy.bottom(), px(0.));
     assert_eq!(desktop.controls("Turn work details").len(), 1);
     assert_eq!(desktop.controls("Background work").len(), 1);
 
@@ -4756,7 +4841,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             .len(),
         1
     );
-    desktop.artifact("grouped-bot-turns-expanded");
+    desktop.artifact("grouped-baka-turns-expanded");
 
     desktop.press_at(first_update.center());
     desktop
@@ -4764,7 +4849,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             (!desktop.controls("Process group").is_empty()).then_some(())
         })
         .await;
-    desktop.artifact("grouped-bot-turn-work-expanded");
+    desktop.artifact("grouped-baka-turn-work-expanded");
     desktop.press_at(first_update.center());
     desktop
         .until("refolding the update should hide its work", || {
@@ -4794,11 +4879,11 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_copies_individual_bot_reply_blocks() {
+async fn desktop_copies_individual_baka_reply_blocks() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
     let code = "def greet():\n    return 'Hello'";
@@ -4837,7 +4922,7 @@ async fn desktop_copies_individual_bot_reply_blocks() {
         })
         .await;
     buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-    desktop.artifact("bot-block-copy");
+    desktop.artifact("baka-block-copy");
     for (button, expected) in buttons.iter().zip([code, command]) {
         assert_eq!(
             desktop
@@ -4850,17 +4935,17 @@ async fn desktop_copies_individual_bot_reply_blocks() {
     fixture.finish().await;
 }
 
-async fn desktop_markdown_toc_loads_an_older_bot_reply() {
+async fn desktop_markdown_toc_loads_an_older_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     for n in 1..=5 {
         let prompt = if n == 4 {
             format!("Long turn\n{}", "Fill the history page.\n".repeat(4000))
         } else {
-            format!("Bot turn {n}")
+            format!("Baka turn {n}")
         };
         mutate(
             &client,
@@ -4893,10 +4978,10 @@ async fn desktop_markdown_toc_loads_an_older_bot_reply() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["text"] == "Bot turn 1")
+            .any(|row| row["text"] == "Baka turn 1")
     );
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let first = desktop.control("Jump to turn: Bot turn 1").await;
+    let first = desktop.control("Jump to turn: Baka turn 1").await;
     desktop.hover_at(first.center());
     let mut entries = desktop
         .until(
@@ -5253,7 +5338,7 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
         nsh_core::platform::Appearance::Dark,
     )
     .await;
-    desktop.control("▸ Final reply end").await;
+    let tail = desktop.control("▸ Final reply end").await;
     assert!(desktop.controls("Return to latest").is_empty());
 
     use nsh_terminal::{ScrollDelta, ScrollWheelEvent, TouchPhase};
@@ -5319,7 +5404,12 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
     desktop
         .retry(
             "scrolling back down to the tail should resume following",
-            || desktop.controls("Return to latest").is_empty(),
+            // The button hides within 140pt. Keep scrolling until the last reply is back in place.
+            || {
+                desktop.controls("Return to latest").is_empty()
+                    && matches!(desktop.controls("▸ Final reply end").as_slice(), [end]
+                        if (end.origin.y - tail.origin.y).abs() <= px(1.))
+            },
             || {
                 desktop
                     .platform
@@ -5478,11 +5568,593 @@ async fn desktop_composer_and_selection_bar_stay_horizontally_centered() {
     .await;
 }
 
+async fn desktop_baka_panel_guards_unsaved_discovery_navigation() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client.close().await.unwrap();
+    let app = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    app.control("Baka").await;
+    app.press_panel_control("Toggle right panel").await;
+    app.press_panel_control("Proactive discovery").await;
+    app.press_panel_control("Check schedule").await;
+    app.press("Fixed interval").await;
+    app.press("Open settings").await;
+    app.press("Keep editing").await;
+    for item in ["Memory", "Notes"] {
+        app.press("Baka").await;
+        app.press(item).await;
+        app.press("Keep editing").await;
+    }
+    app.press("Stage").await;
+    app.press("Discard changes").await;
+    app.control("Quick terminal").await;
+    app.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_baka_panel_defers_read_until_the_message_is_revealed() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    // An offscreen AppKit window is never key. Exercise receipt delivery with
+    // NSH's focused virtual window and the same live Host as the native cases.
+    let runtime = tokio::runtime::Handle::current();
+    let bindings = Bindings::new(fixture.client().await, runtime.clone());
+    let mut config =
+        maka_workbench::configuration(bindings.registry(Some(fixture.session.clone())), runtime);
+    config.assets = Some(bindings.assets());
+    config.chunk_loader = Some(bindings.chunk_loader());
+    config.viewport = size(px(804.), px(820.));
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
+    let (_active, receiver) = watch::channel(true);
+    config.context = config
+        .context
+        .with(bindings.reload())
+        .with(maka_workbench::Foreground(receiver));
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_until(
+        "Baka chat and composer",
+        super::support::WAIT_TIMEOUT,
+        |screen| {
+            screen.matches("id:baka-capsule").unwrap()
+                && screen
+                    .matches("role:button[Focus message composer]")
+                    .unwrap()
+        },
+    )
+    .unwrap();
+    let toggle = "id:baka-panel-toggle";
+    app.wait_for(toggle).unwrap();
+    app.press(toggle).unwrap();
+    app.wait_for("id:baka-panel-details").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("role:tab[Links]").unwrap();
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session,
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]},
+        "message":"Link the report."
+    })).await;
+    fixture.next_request().await.tool_call("SendUser", json!({
+        "messageId":"panel-report","messages":[{"text":"[Release report](https://example.org/report)"}]
+    })).await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let link = "role:link[Release report, Web page, Assistant]";
+    app.wait_for(link).unwrap();
+    let head = || {
+        client.query(
+            "agent",
+            "bakaOutbox",
+            json!({"limit":0,"sessionId":fixture.session}),
+        )
+    };
+    app.hover(link).unwrap();
+    let jump = "role:button[Jump to message · Release report]";
+    app.wait_for(jump).unwrap();
+    let unseen = head().await.unwrap();
+    assert_eq!(unseen["through"], 1);
+    assert_eq!(unseen["readThrough"], 0);
+    app.press(jump).unwrap();
+    app.wait_for_gone("id:baka-panel-details", Duration::from_secs(2))
+        .unwrap();
+    tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
+        while head().await.unwrap()["readThrough"] != 1 {
+            app.run_for(Duration::from_millis(16)).unwrap();
+        }
+    })
+    .await
+    .expect("revealed reply stayed unread");
+    drop(app);
+    bindings.close().await.unwrap();
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
 /// Native cases run on the process main thread, required by AppKit.
+async fn desktop_undocked_sidebar_task_and_room_creation() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Planning room", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    mutate(
+        &client,
+        "changeBakaWorkItem",
+        json!({"kind":"adopt","sessionId":fixture.session}),
+    )
+    .await;
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session, "message":"Check the plan",
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]}
+    })).await;
+    let mut worker = fixture.next_request().await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let task = "NSH real Agent, In progress";
+    let row = desktop.control(task).await;
+    desktop.press_panel_control("Toggle right panel").await;
+    desktop.press("Expand session browser").await;
+    let drawer_row = desktop
+        .until("task did not appear in the sidebar drawer", || {
+            desktop
+                .controls(task)
+                .into_iter()
+                .find(|item| item.left() < px(240.))
+        })
+        .await;
+    assert_eq!(drawer_row.size.width, row.size.width);
+    desktop.click_with(
+        drawer_row.center(),
+        MouseButton::Left,
+        native!(Modifiers { alt: true }),
+    );
+    desktop.control("Close side pane").await;
+    desktop
+        .until(
+            "drawer stayed open after opening the task beside Baka",
+            || desktop.controls("Planning room").is_empty().then_some(()),
+        )
+        .await;
+    desktop.press("Close side pane").await;
+    desktop
+        .press_until("Planning room", "Mention a session")
+        .await;
+    desktop.press("New conversation").await;
+    desktop.control("Choose composer workspace").await;
+    desktop.target_after(None).await;
+    desktop
+        .choose_folder(&fixture.directory.path().join("workspace"))
+        .await;
+    desktop.control("Focus message composer").await;
+    assert!(desktop.controls("Mention a session").is_empty());
+    desktop.close().await;
+    worker.delta("Checked").await;
+    worker.finish().await;
+    fixture.finish().await;
+}
+
+async fn desktop_new_conversation_leaves_the_direct_draft() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client
+        .set_recent_workspace(
+            fixture
+                .directory
+                .path()
+                .join("workspace")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let open_task = || async {
+        desktop.press_panel_control("Toggle right panel").await;
+        desktop.press_panel_control("New task").await;
+        desktop.control("Back to Baka").await;
+    };
+    open_task().await;
+    desktop.press("Focus message composer").await;
+    desktop.type_text("UNSENT_DIRECT_TASK").await;
+    desktop.press("New conversation").await;
+    desktop
+        .until("the sidebar button kept the Direct task active", || {
+            (desktop.controls("Back to Baka").is_empty()
+                && desktop.platform.editor_text().as_deref() == Some(""))
+            .then_some(())
+        })
+        .await;
+    desktop.type_text("UNSENT_CHAT").await;
+
+    desktop.press("Baka · Ready").await;
+    open_task().await;
+    desktop.expect_text("UNSENT_DIRECT_TASK").await;
+    desktop.key("n", true);
+    desktop.expect_text("UNSENT_CHAT").await;
+    assert!(desktop.controls("Back to Baka").is_empty());
+    assert_eq!(fixture.request_count(), 0);
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_room_notifications_reach_badge_and_honor_mute() {
+    use nsh_core::{
+        Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, ROOT_ID,
+        notifications::{NotificationCommand, NotificationEvent},
+        platform::{Idiom, Os},
+    };
+
+    fn notifications(screen: &nsh_testing::Screen) -> Vec<NotificationCommand> {
+        screen
+            .commands()
+            .iter()
+            .filter_map(|(_, command)| match command {
+                Command::Notification(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn room_shows(screen: &nsh_testing::Screen) -> Vec<(String, String)> {
+        notifications(screen)
+            .into_iter()
+            .filter_map(|command| match command {
+                NotificationCommand::Show { notification, .. }
+                    if notification.title == "Probe room" =>
+                {
+                    Some((notification.title, notification.body))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn badge(screen: &nsh_testing::Screen) -> Option<u32> {
+        notifications(screen)
+            .into_iter()
+            .rev()
+            .find_map(|command| match command {
+                NotificationCommand::SetBadge(count) => Some(count),
+                _ => None,
+            })
+    }
+
+    fn wait(
+        app: &mut nsh_testing::Headless,
+        label: &str,
+        ready: impl Fn(&nsh_testing::Screen) -> bool,
+    ) {
+        app.wait_until(label, super::support::WAIT_TIMEOUT, ready)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: {error}; notifications={:?}",
+                    notifications(app.screen())
+                )
+            });
+    }
+
+    async fn agent_room_message(
+        fixture: &mut Fixture,
+        client: &Client,
+        room_id: &str,
+        member: &str,
+        text: &str,
+        payload: &str,
+    ) {
+        let sent = mutate(
+            client,
+            "send",
+            json!({"sessionId": room_id, "message": text, "mentions": [member]}),
+        )
+        .await;
+        assert_eq!(sent["kind"], "posted", "{sent}");
+        let request = fixture.next_request().await;
+        request
+            .tool_call(
+                "SessionSend",
+                json!({"sessionId": room_id, "message": payload}),
+            )
+            .await;
+        let finish = fixture.next_request().await;
+        finish.finish().await;
+        fixture.idle(client, member).await;
+    }
+
+    async fn room_unread_count(client: &Client, room_id: &str) -> u64 {
+        let page = client
+            .query(
+                "agent",
+                "list",
+                json!({"filter": "all", "position": {"kind": "start"}}),
+            )
+            .await
+            .unwrap();
+        page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == room_id)
+            .and_then(|row| row["unreadCount"].as_u64())
+            .unwrap()
+    }
+
+    async fn wait_room_unread(client: &Client, room_id: &str, expected: u64) {
+        tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
+            while room_unread_count(client, room_id).await != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Room unread count did not reach {expected}"));
+    }
+
+    let mut fixture = Fixture::open_with_configuration(
+        Options {
+            session_tools: true,
+            ..Options::default()
+        },
+        |config, _| config["agent"]["toolDiscovery"] = json!(false),
+    )
+    .await;
+    let client = fixture.client().await;
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Probe room",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let created = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Probe responder",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    let member = created["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [member]},
+        }),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+
+    let workbench_client = fixture.client_at(&fixture.address).await;
+    let bindings = Bindings::new(workbench_client.clone(), tokio::runtime::Handle::current());
+    let mut config = maka_workbench::configuration(
+        bindings.registry(Some(fixture.session.clone())),
+        tokio::runtime::Handle::current(),
+    );
+    config.assets = Some(bindings.assets());
+    config.chunk_loader = Some(bindings.chunk_loader());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
+    config.environment.notifications = true;
+    config.viewport = size(px(960.), px(640.));
+    config
+        .host
+        .set_params(json!({"locale": "en"}).as_object().unwrap().clone());
+    let (_foreground, receiver) = watch::channel(true);
+    config.context = config
+        .context
+        .with(bindings.reload())
+        .with(maka_workbench::Foreground(receiver));
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let control = app.engine().control();
+    let answered = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let seen_permissions = answered.clone();
+    app.observe(move |_, batch: &MountBatch| {
+        for item in &batch.items {
+            let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Notification(NotificationCommand::Permission { id, .. }),
+            } = item
+            else {
+                continue;
+            };
+            if !seen_permissions.lock().unwrap().insert(*id) {
+                continue;
+            }
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::Notification,
+                EventPayload::Map(vec![
+                    (NotificationEvent::ID, PayloadValue::Number(*id as f64)),
+                    (
+                        NotificationEvent::PERMISSION,
+                        PayloadValue::Str("granted".into()),
+                    ),
+                ]),
+            );
+        }
+    });
+    wait(&mut app, "Workbench with Room sidebar", |screen| {
+        screen.matches("role:button[Probe room]").unwrap()
+    });
+    wait(&mut app, "initial zero badge", |screen| {
+        badge(screen) == Some(0)
+    });
+    wait(&mut app, "English settings label", |screen| {
+        screen.matches("role:button[Open settings]").unwrap()
+    });
+
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping",
+        "Agent probe reply",
+    )
+    .await;
+    wait_room_unread(&client, &room_id, 1).await;
+    wait(&mut app, "Room notification shown", |screen| {
+        !room_shows(screen).is_empty()
+    });
+    let room_notices = room_shows(app.screen());
+    assert_eq!(room_notices.len(), 1, "{:?}", notifications(app.screen()));
+    assert_eq!(room_notices[0].1, "New messages");
+
+    // A human self-post advances the tail while unread stays the same: no new notice.
+    let shown_before = room_shows(app.screen()).len();
+    let sent = mutate(
+        &client,
+        "send",
+        json!({"sessionId": room_id, "message": "Self post while unread"}),
+    )
+    .await;
+    assert_eq!(sent["kind"], "posted", "{sent}");
+    wait_room_unread(&client, &room_id, 1).await;
+    let _ = app.wait_until("quiet after self post", Duration::from_millis(700), |_| {
+        false
+    });
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+
+    // Muting removes the Room from the badge and suppresses later messages.
+    wait(&mut app, "notification badge includes the Room", |screen| {
+        badge(screen).is_some_and(|count| count >= 1)
+    });
+    let badge_before_mute = badge(app.screen()).unwrap();
+    let muted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": true}}),
+    )
+    .await;
+    assert_eq!(muted["kind"], "muted_updated", "{muted}");
+    wait(&mut app, "badge drops on mute", |screen| {
+        badge(screen) == Some(badge_before_mute - 1)
+    });
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while muted",
+        "Agent muted reply",
+    )
+    .await;
+    wait_room_unread(&client, &room_id, 2).await;
+    let _ = app.wait_until("quiet while muted", Duration::from_millis(700), |_| false);
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+    assert_eq!(badge(app.screen()), Some(badge_before_mute - 1));
+
+    let unmuted = mutate(
+        &client,
+        "roomManage",
+        json!({"sessionId": room_id, "action": {"kind": "set_muted", "muted": false}}),
+    )
+    .await;
+    assert_eq!(unmuted["kind"], "muted_updated", "{unmuted}");
+    wait(&mut app, "badge returns on unmute", |screen| {
+        badge(screen) == Some(badge_before_mute)
+    });
+    let _ = app.wait_until("quiet after unmute", Duration::from_millis(700), |_| false);
+    assert_eq!(
+        room_shows(app.screen()).len(),
+        shown_before,
+        "unmuting must not replay old unread notifications"
+    );
+
+    // Foreground Room: opening it suppresses notifications for new messages.
+    app.press("role:button[Probe room, unread]").unwrap();
+    wait(&mut app, "Room view visible", |screen| {
+        screen.matches("text:Agent muted reply").unwrap()
+    });
+    wait_room_unread(&client, &room_id, 0).await;
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while viewing",
+        "Agent viewed reply",
+    )
+    .await;
+    wait(&mut app, "Room shows the viewed message", |screen| {
+        screen.matches("text:Agent viewed reply").unwrap()
+    });
+    let _ = app.wait_until(
+        "quiet while viewing Room",
+        Duration::from_millis(700),
+        |_| false,
+    );
+    assert_eq!(
+        room_shows(app.screen()).len(),
+        shown_before,
+        "a foreground Room must not notify for its own new messages"
+    );
+
+    drop(app);
+    bindings.close().await.unwrap();
+    workbench_client.close().await.unwrap();
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
 pub(crate) const CASES: &[&str] = &[
+    "desktop_baka_panel_guards_unsaved_discovery_navigation",
+    "desktop_baka_panel_defers_read_until_the_message_is_revealed",
+    "desktop_new_conversation_leaves_the_direct_draft",
+    "desktop_undocked_sidebar_task_and_room_creation",
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
+    "desktop_room_notifications_reach_badge_and_honor_mute",
+    "desktop_room_scheduled_messages_panel_and_editor",
+    "desktop_room_default_responder_switches_routes_and_renders",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
@@ -5499,7 +6171,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
     "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
-    "desktop_asks_a_side_question_beside_a_bot_reply",
+    "desktop_asks_a_side_question_beside_a_baka_reply",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_forwards_to_a_new_conversation_in_an_empty_project",
     "desktop_forwards_to_an_unopened_conversation_by_project",
@@ -5516,9 +6188,9 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
-    "desktop_groups_folded_bot_turns_around_the_reply",
-    "desktop_copies_individual_bot_reply_blocks",
-    "desktop_markdown_toc_loads_an_older_bot_reply",
+    "desktop_groups_folded_baka_turns_around_the_reply",
+    "desktop_copies_individual_baka_reply_blocks",
+    "desktop_markdown_toc_loads_an_older_baka_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
 
@@ -5529,6 +6201,18 @@ pub(crate) fn run(name: &str) {
         .build()
         .unwrap();
     match name {
+        "desktop_baka_panel_guards_unsaved_discovery_navigation" => {
+            runtime.block_on(desktop_baka_panel_guards_unsaved_discovery_navigation())
+        }
+        "desktop_baka_panel_defers_read_until_the_message_is_revealed" => {
+            runtime.block_on(desktop_baka_panel_defers_read_until_the_message_is_revealed())
+        }
+        "desktop_new_conversation_leaves_the_direct_draft" => {
+            runtime.block_on(desktop_new_conversation_leaves_the_direct_draft())
+        }
+        "desktop_undocked_sidebar_task_and_room_creation" => {
+            runtime.block_on(desktop_undocked_sidebar_task_and_room_creation())
+        }
         "desktop_external_agent_satisfies_new_session_connection_prompt" => {
             runtime.block_on(desktop_external_agent_satisfies_new_session_connection_prompt())
         }
@@ -5537,6 +6221,15 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())
+        }
+        "desktop_room_notifications_reach_badge_and_honor_mute" => {
+            runtime.block_on(desktop_room_notifications_reach_badge_and_honor_mute())
+        }
+        "desktop_room_scheduled_messages_panel_and_editor" => {
+            runtime.block_on(rooms::desktop_room_scheduled_messages_panel_and_editor())
+        }
+        "desktop_room_default_responder_switches_routes_and_renders" => {
+            runtime.block_on(rooms::desktop_room_default_responder_switches_routes_and_renders())
         }
         "desktop_settings_page_shell_preserves_state_and_overlays" => {
             runtime.block_on(settings::desktop_settings_page_shell_preserves_state_and_overlays())
@@ -5582,8 +6275,8 @@ pub(crate) fn run(name: &str) {
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())
         }
-        "desktop_asks_a_side_question_beside_a_bot_reply" => {
-            runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
+        "desktop_asks_a_side_question_beside_a_baka_reply" => {
+            runtime.block_on(desktop_asks_a_side_question_beside_a_baka_reply())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())
@@ -5633,14 +6326,14 @@ pub(crate) fn run(name: &str) {
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
         }
-        "desktop_groups_folded_bot_turns_around_the_reply" => {
-            runtime.block_on(desktop_groups_folded_bot_turns_around_the_reply())
+        "desktop_groups_folded_baka_turns_around_the_reply" => {
+            runtime.block_on(desktop_groups_folded_baka_turns_around_the_reply())
         }
-        "desktop_copies_individual_bot_reply_blocks" => {
-            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
+        "desktop_copies_individual_baka_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_baka_reply_blocks())
         }
-        "desktop_markdown_toc_loads_an_older_bot_reply" => {
-            runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
+        "desktop_markdown_toc_loads_an_older_baka_reply" => {
+            runtime.block_on(desktop_markdown_toc_loads_an_older_baka_reply())
         }
         "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline" => {
             runtime.block_on(desktop_markdown_toc_tracks_multi_row_turns_and_long_outline())

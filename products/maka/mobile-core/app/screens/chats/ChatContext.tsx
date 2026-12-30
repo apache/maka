@@ -32,13 +32,14 @@ import { MenuButton } from 'nsh/base';
 import { hostStatusKind, hostStatusText } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { formatCount, tr } from '../../locale';
-import { motion, spacing, type } from '../../theme/tokens';
-import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
+import { increaseContrast, motion, spacing, type } from '../../theme/tokens';
+import { Button, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
-  id: 'goal' | 'family' | 'sides' | `child:${string}`;
+  id: 'goal' | 'baka-work' | 'family' | 'sides' | `child:${string}`;
   title: string;
   detail: string;
+  subtitle?: string;
   zoomSource?: string;
 };
 
@@ -49,7 +50,6 @@ export function contextPageHeight(folded: boolean) {
 
 export function ChatContext(props: {
   rootId: string;
-  subtitle: string;
   pins: readonly ContextPin[];
   working: number;
   active: boolean;
@@ -83,7 +83,11 @@ export function ChatContext(props: {
     <View
       sharedElement={props.pins[props.page]?.zoomSource}
       style={{
-        ...glassSurfaceStyle(spacing.panelRadius),
+        backgroundColor: token('surface-elevated'),
+        borderRadius: spacing.panelRadius,
+        borderCurve: 'continuous',
+        borderColor: token('separator'),
+        borderWidth: increaseContrast() ? 1 : spacing.hairline,
         width: '100%',
         flexDirection: 'row',
         alignItems: 'center',
@@ -149,7 +153,7 @@ export function ChatContext(props: {
                       ...(props.status && props.status !== hostStatusText(props.rootId)
                         ? [props.status]
                         : []),
-                      ...(props.subtitle ? [props.subtitle] : []),
+                      ...(pin().subtitle ? [pin().subtitle] : []),
                       hostStatusText(props.rootId),
                     ].join(' · ')}
                     onPress={() => open(pin().id)}
@@ -159,7 +163,6 @@ export function ChatContext(props: {
                       alignItems: 'stretch',
                       flexDirection: 'column',
                     }}
-                    activeStyle={glassContentPressStyle()}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       <Text
@@ -186,7 +189,7 @@ export function ChatContext(props: {
                       >
                         {props.folded && pin().id.startsWith('child:')
                           ? pin().detail
-                          : (props.status ?? (props.folded ? pin().detail : props.subtitle))}
+                          : (props.status ?? (props.folded ? pin().detail : pin().subtitle))}
                       </Text>
                     </View>
                     <If when={!props.folded}>
@@ -194,7 +197,7 @@ export function ChatContext(props: {
                         testID={'chat-context-label-' + pin().id}
                         style={{
                           ...type.subheadline,
-                          color: token('glass-foreground'),
+                          color: token('foreground'),
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                         }}
@@ -256,9 +259,7 @@ function RunningChildren(props: { count: number; active: boolean }) {
       <View style={{ scale }}>
         <Icon name="fork" size={16} color={token('glass-accent')} />
       </View>
-      <Text
-        style={{ ...type.caption, fontVariant: ['tabular-nums'], color: token('glass-foreground') }}
-      >
+      <Text style={{ ...type.caption, fontVariant: ['tabular-nums'], color: token('foreground') }}>
         {formatCount(props.count)}
       </Text>
     </View>

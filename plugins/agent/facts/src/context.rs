@@ -33,7 +33,7 @@ mod checkpoint_mode;
 mod summary;
 pub use checkpoint_mode::CheckpointMode;
 pub use summary::{
-    default_bot_compaction_prompt, default_compaction_prompt, summary_format_template,
+    default_baka_compaction_prompt, default_compaction_prompt, summary_format_template,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -222,6 +222,8 @@ pub struct CompactedContext {
     pub summary_origin: Option<SummaryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_projection: Option<crate::memory::MemoryProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_facts_delta: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -237,6 +239,13 @@ pub struct NativeCheckpoint {
     pub continuation: Option<CodexContinuation>,
 }
 impl CompactedContext {
+    pub fn work_facts_text(&self, language: crate::language::Language) -> Option<String> {
+        let delta = self.work_facts_delta.as_deref()?;
+        let mut text = crate::message::MessageOrigin::WorkFactsDelta {}.prompt_header(language);
+        text.push_str(delta);
+        Some(text)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         self.source_capture.validate()?;
         self.checkpoint.validate()?;

@@ -30,6 +30,7 @@ export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
   pairingId?: string;
+  paired: boolean;
   serverBinding?: string | null;
   rootId: string;
   hostName: string;
@@ -195,6 +196,10 @@ export type {
   InteractionRecord as AgentInteractionRecord,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 export type {
+  AgentBakaWorkItemsOutput_AgentWorkBucket as AgentWorkBucket,
+  AgentBakaWorkItemsOutput_AgentWorkItem as AgentWorkItem,
+  AgentBakaWorkItemsOutput_AgentWorkMember as AgentWorkMember,
+  AgentBakaWorkItemsOutput_AgentWorkMode as AgentWorkMode,
   AgentGitWorkspaceDiffOutput_GitWorkspaceDiff as AgentGitWorkspaceDiff,
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/generated/methods';
@@ -364,7 +369,8 @@ export async function attachmentRange(
     page.kind !== 'ready' ||
     page.offset !== input.offset ||
     !Number.isSafeInteger(page.bytesRead) ||
-    page.bytesRead <= 0 ||
+    page.bytesRead < 0 ||
+    (page.bytesRead === 0 && page.totalBytes !== 0) ||
     page.bytesRead > input.limit ||
     !Number.isSafeInteger(page.totalBytes) ||
     page.offset + page.bytesRead > page.totalBytes ||

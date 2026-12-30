@@ -728,8 +728,96 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
 }
 
 #[tokio::test]
-async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
-    use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+async fn baka_appearance_preserves_custom_images_across_reopen_and_rejects_partial_updates() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, Frame, ImageFormat, RgbaImage, codecs::gif::GifEncoder};
+    use serde_json::json;
+    use std::io::Cursor;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let still = |format: ImageFormat, width| {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(width, 1)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        format!(
+            "data:{};base64,{}",
+            format.to_mime_type(),
+            STANDARD.encode(bytes.into_inner())
+        )
+    };
+    let mut gif = Vec::new();
+    GifEncoder::new(&mut gif)
+        .encode_frames(
+            [0, 255].map(|r| Frame::new(RgbaImage::from_pixel(2, 2, image::Rgba([r, 0, 0, 255])))),
+        )
+        .unwrap();
+    let custom = json!({
+        "showCapsuleAvatar": false,
+        "avatar": {
+            "kind": "custom",
+            "defaultAsset": still(ImageFormat::Png, 1),
+            "workingAsset": format!("data:image/gif;base64,{}", STANDARD.encode(&gif)),
+            "waitingAsset": still(ImageFormat::Jpeg, 1),
+            "errorAsset": still(ImageFormat::WebP, 1)
+        }
+    });
+    let save = |value| store.set_baka_appearance(0, serde_json::from_value(value).unwrap());
+    let mut oversized = gif.clone();
+    oversized.resize(1024 * 1024 + 1, 0);
+    for invalid in [
+        "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+        "data:image/png;base64,%%%".to_owned(),
+        still(ImageFormat::Png, 2049),
+        still(ImageFormat::Png, 1).replace("image/png", "image/jpeg"),
+        format!(
+            "data:image/gif;base64,{}",
+            STANDARD.encode(&gif[..gif.len() - 5])
+        ),
+        format!("data:image/gif;base64,{}", STANDARD.encode(oversized)),
+    ] {
+        let mut draft = custom.clone();
+        draft["avatar"]["errorAsset"] = invalid.into();
+        assert!(matches!(save(draft).await, Err(ConfigError::Invalid(_))));
+    }
+    assert_eq!(
+        save(custom.clone()).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    assert_eq!(
+        store
+            .set_baka_appearance(0, BakaAppearance::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision: 0,
+            actual_revision: 1
+        }
+    );
+    store
+        .set_personalization(
+            1,
+            Personalization {
+                display_name: "Ada".into(),
+                avatar: Some(ProfileAvatar::Blue),
+            },
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let reopened = ConfigurationStore::for_root(owner).await.unwrap();
+    let (snapshot, appearance) = reopened.assistant_preferences().await.unwrap();
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(snapshot.policy.personalization.display_name, "Ada");
+    assert_eq!(serde_json::to_value(appearance).unwrap(), custom);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn baka_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 
     let temp = tempfile::tempdir().unwrap();
     let owner = root(temp.path());
@@ -737,17 +825,17 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
 
     let initial = store.runtime_policy().await.unwrap();
     assert_eq!(
-        initial.policy.bot_choice_auto_expire,
-        BotChoiceAutoExpire::Off
+        initial.policy.baka_choice_auto_expire,
+        BakaChoiceAutoExpire::Off
     );
 
     for (rev, value) in [
-        (0, BotChoiceAutoExpire::After24h),
-        (1, BotChoiceAutoExpire::After3d),
-        (2, BotChoiceAutoExpire::After7d),
+        (0, BakaChoiceAutoExpire::After24h),
+        (1, BakaChoiceAutoExpire::After3d),
+        (2, BakaChoiceAutoExpire::After7d),
     ] {
         assert_eq!(
-            store.set_bot_choice_auto_expire(rev, value).await.unwrap(),
+            store.set_baka_choice_auto_expire(rev, value).await.unwrap(),
             RuntimePolicyMutationResult::Committed { revision: rev + 1 }
         );
         assert_eq!(
@@ -756,7 +844,7 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
                 .await
                 .unwrap()
                 .policy
-                .bot_choice_auto_expire,
+                .baka_choice_auto_expire,
             value
         );
     }
@@ -769,12 +857,12 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
             .await
             .unwrap()
             .policy
-            .bot_choice_auto_expire,
-        BotChoiceAutoExpire::After7d
+            .baka_choice_auto_expire,
+        BakaChoiceAutoExpire::After7d
     );
     assert_eq!(
         reopened
-            .set_bot_choice_auto_expire(3, BotChoiceAutoExpire::Off)
+            .set_baka_choice_auto_expire(3, BakaChoiceAutoExpire::Off)
             .await
             .unwrap(),
         RuntimePolicyMutationResult::Committed { revision: 4 }
@@ -790,13 +878,13 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
         )
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(doc["policy"].get("botChoiceAutoExpire").is_none());
+    assert!(doc["policy"].get("bakaChoiceAutoExpire").is_none());
 }
 
 #[tokio::test]
 async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage() {
     use maka_agent_facts::configuration::policy::{
-        DictationPolicy, DictationProtocol, DictationTarget,
+        DictationPolicy, DictationPolishPolicy, DictationProtocol, DictationTarget,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -854,6 +942,7 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: DictationPolishPolicy::default(),
                 }
             )
             .await,
@@ -868,6 +957,7 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
                     allow_loopback: false,
                     language: Some("en\x00".into()),
                     prompt: None,
+                    polish: DictationPolishPolicy::default(),
                 }
             )
             .await,
@@ -883,6 +973,17 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
         allow_loopback: true,
         language: Some("  zh  ".into()),
         prompt: Some("  Maka, RFC 8174  ".into()),
+        polish: DictationPolishPolicy {
+            enabled: true,
+            connection_id: Some("  conn-fast  ".into()),
+            model_id: Some("  gpt-4o-mini  ".into()),
+            dictionary_terms: vec![
+                "  Maka  ".into(),
+                "".into(),
+                "Qwen3-ASR".into(),
+                "Maka".into(),
+            ],
+        },
     };
     assert_eq!(
         store.set_dictation(1, custom).await.unwrap(),
@@ -902,8 +1003,31 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
             allow_loopback: true,
             language: Some("zh".into()),
             prompt: Some("Maka, RFC 8174".into()),
+            polish: DictationPolishPolicy {
+                enabled: true,
+                connection_id: Some("conn-fast".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                dictionary_terms: vec!["Maka".into(), "Qwen3-ASR".into()],
+            },
         }
     );
+    reopened.close().await.unwrap();
+
+    // Legacy dictation row that predates the polish field must decode cleanly with polish disabled.
+    {
+        let db = database(&owner);
+        db.execute(
+            "UPDATE runtime_policy SET document = json_remove(document, '$.policy.dictation.polish') WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let legacy_dictation = reopened.runtime_policy().await.unwrap().policy.dictation;
+    assert_eq!(legacy_dictation.polish, DictationPolishPolicy::default());
+    assert!(!legacy_dictation.polish.enabled);
+    assert_eq!(legacy_dictation.language.as_deref(), Some("zh"));
+
     assert_eq!(
         reopened
             .set_dictation(2, DictationPolicy::default())

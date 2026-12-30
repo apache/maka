@@ -58,5 +58,4 @@ export async function saveNetwork(
       cause: result.kind === 'applied' ? result.result.kind : result.kind,
     });
   }
-  return rpc.query('settings', 'network', {});
 }

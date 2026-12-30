@@ -57,6 +57,7 @@ import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './
 import { settingsValue } from './settingsOperations';
 import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
+import { chatMarkdownStyles } from './MarkdownBody';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -66,6 +67,7 @@ import { diskFileActions, isMacOsAppBundlePath, type FileActions } from './fileA
 import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
+import { readingPlace } from './readingPlace';
 import { formatCount } from './numberFormat';
 import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
 import {
@@ -1316,15 +1318,18 @@ type FileDraftNote = {
 function sourceLineEndings(previous: string, edited: string): string {
   if (!previous.includes('\r')) return edited;
   const endings = previous.match(/\r\n|[\r\n]/g)!;
-  const before = previous.split(/\r\n|[\r\n]/);
+  if (!endings.includes('\n') && !endings.includes('\r')) return edited.replaceAll('\n', '\r\n');
   const after = edited.split('\n');
+  const delta = after.length - 1 - endings.length;
   let tail = 0;
-  while (
-    tail < Math.min(before.length, after.length) &&
-    before[before.length - 1 - tail] === after[after.length - 1 - tail]
-  )
-    tail++;
-  const delta = after.length - before.length;
+  if (delta !== 0) {
+    const before = previous.split(/\r\n|[\r\n]/);
+    while (
+      tail < Math.min(before.length, after.length) &&
+      before[before.length - 1 - tail] === after[after.length - 1 - tail]
+    )
+      tail++;
+  }
   const changedEnd = after.length - tail;
   return after
     .map((line, i) => {
@@ -1514,6 +1519,8 @@ function SourceEditorView(props: {
     if (ask) ask.leave(next);
     else next();
   };
+  const previewPlace = readingPlace(model, 'preview');
+  const sourcePlace = readingPlace(model, 'source');
   const softWrap = signal(false);
   const finding = signal(false);
   const findQuery = signal('');
@@ -1553,7 +1560,9 @@ function SourceEditorView(props: {
     );
   }
 
-  const originalText = computed(() => props.view().rows.originalText());
+  const originalText = computed(() => model.buffer()?.original ?? props.view().rows.originalText());
+  const editorValue = (text: string) => text.replace(/\r\n?/g, '\n');
+  const originalValue = computed(() => editorValue(originalText()));
   const fullText = () => model.buffer()?.text ?? originalText();
   const activeSelection = computed(() => {
     if (preview()) return null;
@@ -1582,7 +1591,12 @@ function SourceEditorView(props: {
     if (!store || !isWorkspacePath(targetPath)) return [];
     return store
       .notes(model.target.sessionId)
-      .filter((n) => n.path.bytesBase64 === targetPath.bytesBase64 && n.area === undefined);
+      .filter(
+        (n) =>
+          n.path.bytesBase64 === targetPath.bytesBase64 &&
+          n.area === undefined &&
+          !n.diffTarget?.worktreePath,
+      );
   });
 
   const decorations = computed<EditorDecoration[]>(() => {
@@ -1751,7 +1765,10 @@ function SourceEditorView(props: {
   const calloutMessage = () =>
     model.saveError() ||
     readError() ||
-    (model.stale() ? tr('The workspace may have changed. Refresh for current contents.') : '');
+    // Coming back to a file reads it again by itself.
+    (model.stale() && model.state().kind !== 'loading'
+      ? tr('The workspace may have changed. Refresh for current contents.')
+      : '');
 
   const fileAsk = () => (
     <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
@@ -2098,7 +2115,11 @@ function SourceEditorView(props: {
           <If
             when={!model.readOnly}
             else={
-              <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <Scroll
+                contentOffset={previewPlace.start()}
+                onScroll={({ offset }) => previewPlace.keep(offset)}
+                style={{ flex: 1, minHeight: 0 }}
+              >
                 <View style={{ padding: 12 }}>
                   <TextView
                     markdown={fullText()}
@@ -2117,6 +2138,8 @@ function SourceEditorView(props: {
             <MarkdownFileEditor
               renderDiagram={(source) => <MermaidView editable source={() => source} />}
               initialValue={fullText()}
+              initialScrollY={previewPlace.start()?.y ?? 0}
+              onScroll={({ y }) => previewPlace.keep({ x: 0, y })}
               linkColor={C.accentText}
               accessibilityLabel={tr('Markdown document')}
               styles={{
@@ -2125,6 +2148,7 @@ function SourceEditorView(props: {
                 caret: { backgroundColor: C.text },
                 nodes: { paragraph: bodyTextStyle },
               }}
+              previewStyles={chatMarkdownStyles({ reading: bodyTextStyle, color: C.text })}
               style={{ flex: 1, minHeight: 0 }}
               onChange={({ value }) => model.edit(value)}
               onSave={() => void model.save()}
@@ -2174,15 +2198,22 @@ function SourceEditorView(props: {
               <Editor
                 ref={(node) => {
                   editorRef = node;
-                  if (node) consumePendingAnchor();
+                  const start = sourcePlace.start();
+                  if (pendingAnchor) consumePendingAnchor();
+                  else if (start) node?.setScrollOffset(start);
                   cleanup(() => {
                     if (editorRef === node) editorRef = undefined;
                   });
                 }}
                 readOnly={model.readOnly}
-                value={fullText().replace(/\r\n?/g, '\n')}
+                value={editorValue(fullText())}
                 onChange={({ value }) => {
-                  if (!model.readOnly) model.edit(sourceLineEndings(fullText(), value));
+                  if (model.readOnly) return;
+                  model.edit(
+                    value === originalValue()
+                      ? originalText()
+                      : sourceLineEndings(fullText(), value),
+                  );
                 }}
                 onBlur={() => {
                   if (!model.readOnly) void model.save();
@@ -2201,6 +2232,7 @@ function SourceEditorView(props: {
                   wholeWord: wholeWord(),
                 }}
                 accessibilityLabel={tr('Captured file text')}
+                onScroll={({ offset }) => sourcePlace.keep(offset)}
                 onSelectionChange={({ selections: next }) => selections.set(next)}
                 onSearchChange={({ result }) => searchResult.set(result)}
                 onFindWithSelection={({ query }) => {

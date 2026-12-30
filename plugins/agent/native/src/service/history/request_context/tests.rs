@@ -34,7 +34,10 @@ use maka_agent_facts::{
         RunSpec, SCHEMA_VERSION, StepId, Terminal, ToolKey, Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding, ThinkingLevel},
-    history_snapshot::{RequestSource, SnapshotId},
+    history_snapshot::{
+        Entry, ImportedArtifactScope, ImportedMessage, ImportedTurnOrdinal, OriginalRecordsPage,
+        OriginalSource, RequestSource, SnapshotId,
+    },
     input::{DeliveredMessage, MessageInput, RunInput},
     language::Language,
     message::{MessageDisposition, Placement, RootSourceMessage},
@@ -162,6 +165,26 @@ impl TestHarness {
         custom_source_messages: Option<Vec<RootSourceMessage>>,
         memory_admission: maka_agent_facts::memory::MemoryAdmission,
     ) -> (RunId, Head) {
+        self.admit_message_with_tool_selection(
+            session,
+            text,
+            custom_source_messages,
+            memory_admission,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn admit_message_with_tool_selection(
+        &mut self,
+        session: &str,
+        text: &str,
+        custom_source_messages: Option<Vec<RootSourceMessage>>,
+        memory_admission: maka_agent_facts::memory::MemoryAdmission,
+        tool_selection_blob: Option<ContentBlob>,
+        delta: Option<ContentBlob>,
+    ) -> (RunId, Head) {
         let content: MessageInput = text.into();
         let msg_id = format!("msg-{}", self.ts);
         let source_messages = custom_source_messages.unwrap_or_else(|| {
@@ -228,10 +251,14 @@ impl TestHarness {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: delta.as_ref().map(|blob| blob.reference().clone()),
             memory_admission,
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),
-            tool_selection: dummy_ref,
+            tool_selection: tool_selection_blob
+                .as_ref()
+                .map(|blob| blob.reference().clone())
+                .unwrap_or(dummy_ref),
             input: input.reference().clone(),
             budget: Budget {
                 tokens: None,
@@ -242,13 +269,18 @@ impl TestHarness {
         };
         let run = RunId::new();
         self.ts += 10;
+        let mut blobs = vec![self.dummy.clone(), input];
+        blobs.extend(delta);
+        if let Some(blob) = tool_selection_blob {
+            blobs.push(blob);
+        }
         let head = self
             .store
             .admit(Admission::with_identity(
                 run,
                 spec,
                 UnixMillis(self.ts),
-                vec![self.dummy.clone(), input],
+                blobs,
             ))
             .await
             .unwrap()
@@ -310,7 +342,7 @@ impl TestHarness {
             .capture_at(through)
             .await
             .map_err(|error| error.to_string())?;
-        let tree = SourceTree::live(&history, &cut)
+        let tree = SourceTree::live(&history, &cut, None)
             .await
             .map_err(|error| error.to_string())?;
         let item = tree
@@ -675,6 +707,8 @@ async fn exact_path_paginates_chunks_returns_descriptors_and_redacts_secrets() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: source_capture_blob.reference().clone(),
         source_digest: cut_before.digest.clone(),
         effective_source_digest: cut_before.digest.clone(),
@@ -1058,6 +1092,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r1_source.reference().clone(),
         source_digest: cut1_init.digest.clone(),
         effective_source_digest: cut1_init.digest.clone(),
@@ -1332,6 +1368,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r2_source.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2_start.digest.clone(),
@@ -1370,6 +1408,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r2_source.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2_start.digest.clone(),
@@ -1710,6 +1750,8 @@ async fn enforces_through_fence_cross_session_boundary_and_snapshot_access() {
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: src.reference().clone(),
             source_digest: cut.digest.clone(),
             effective_source_digest: cut.digest.clone(),
@@ -1963,7 +2005,7 @@ async fn enforces_through_fence_cross_session_boundary_and_snapshot_access() {
 }
 
 #[tokio::test]
-async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_excluded() {
+async fn reconstructed_filters_manage_memory_and_recall_facts_for_non_baka_sessions() {
     use maka_agent_facts::memory::MemoryAdmission;
 
     let mut h = TestHarness::open().await;
@@ -2016,6 +2058,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src1.reference().clone(),
         source_digest: cut1_init.digest.clone(),
         effective_source_digest: cut1_init.digest.clone(),
@@ -2226,10 +2270,10 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         )
         .await;
 
-    // Run 2: Room-triggered request on Baka with MemoryAdmission::Excluded (reconstructed path).
+    // Run 2: Non-Baka (e.g. forked ordinary session) reads reconstructed context.
     let cut_before_run2 = h.history(session).capture().await.unwrap();
     let (run2, head2) = h
-        .admit_message_with_options(session, "room mention", None, MemoryAdmission::Excluded)
+        .admit_message_with_options(session, "follow up", None, MemoryAdmission::Disabled)
         .await;
     let claim2 = h.store.claim(run2).await.unwrap();
     let cut_run2 = h.history(session).capture().await.unwrap();
@@ -2253,6 +2297,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src2.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2.digest.clone(),
@@ -2310,7 +2356,7 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
             attempt2,
             ui::HistoryRequestContextSection::Messages,
             None,
-            true,
+            false,
         )
         .await
         .unwrap();
@@ -2348,6 +2394,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src3.reference().clone(),
         source_digest: cut_before_run3.digest.clone(),
         effective_source_digest: cut_run3.digest.clone(),
@@ -2533,6 +2581,8 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src0.reference().clone(),
         source_digest: cut_step0.digest.clone(),
         effective_source_digest: cut_step0.digest.clone(),
@@ -2825,6 +2875,8 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src.reference().clone(),
         source_digest: cut_before_step.digest.clone(),
         effective_source_digest: cut_before_step.digest.clone(),
@@ -2963,6 +3015,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
             },
             summary_repair_of: None,
             compaction_recovery,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: source_ref,
             source_digest: cut_init.digest.clone(),
             effective_source_digest: cut_init.digest.clone(),
@@ -3082,6 +3136,7 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     let head = h
@@ -3356,6 +3411,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: base_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_r0.digest.clone(),
@@ -3461,6 +3518,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: base_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_r0.digest.clone(),
@@ -3690,6 +3749,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: follow_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_after_replan.digest.clone(),
@@ -3809,6 +3870,8 @@ async fn reconstructed_pre_turn_summary_uses_outer_cut_for_target_run() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src1.reference().clone(),
         source_digest: cut_r1.digest.clone(),
         effective_source_digest: cut_r1.digest.clone(),
@@ -3908,6 +3971,8 @@ async fn reconstructed_pre_turn_summary_uses_outer_cut_for_target_run() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: sum_src.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_before_run2.digest.clone(),
@@ -4076,5 +4141,662 @@ async fn rpc_entry_enforces_open_session_authorization() {
     assert!(
         boundary_err.contains("history cut is not an exact boundary"),
         "expected SourceTree boundary error after passing open(), got: {boundary_err}"
+    );
+}
+
+#[tokio::test]
+async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_steering_inputs() {
+    let mut h = TestHarness::open().await;
+    let bot_session = "ctx-bot-user-msg-ids";
+    let ordinary_session = "ctx-ordinary-user-msg-ids";
+
+    enum SendUserMode {
+        CodeModeContracts,
+        CodeModeToolSelection,
+        OrdinaryCodeMode,
+    }
+
+    async fn build_reconstructed(
+        h: &mut TestHarness,
+        session: &str,
+        mode: SendUserMode,
+    ) -> (String, String, String, String) {
+        let direct_id = format!("msg-direct-{session}");
+        let origin_id = format!("msg-origin-{session}");
+        let steering_id = format!("msg-steer-{session}");
+        let direct_content: MessageInput = "Direct user prompt".into();
+        let origin_content: MessageInput = "Automated wake prompt".into();
+        let steering_content: MessageInput = "Follow-up steering prompt".into();
+        let sources = vec![
+            RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: direct_id.clone(),
+                    content: direct_content.clone(),
+                    submitted_content_digest: ContentBlob::json(&direct_content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin: None,
+                },
+                unprepared_content: direct_content,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            },
+            RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: origin_id.clone(),
+                    content: origin_content.clone(),
+                    submitted_content_digest: ContentBlob::json(&origin_content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin: Some(maka_agent_facts::message::MessageOrigin::Automation {
+                        automation_id: "sched-1".into(),
+                        title: "Nightly check".into(),
+                    }),
+                },
+                unprepared_content: origin_content,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            },
+        ];
+        let tool_selection_blob = matches!(mode, SendUserMode::CodeModeToolSelection).then(|| {
+            ContentBlob::json(&json!({
+                "definitions": [
+                    {
+                        "name": "exec",
+                        "description": "Execute code",
+                        "inputSchema": {"type": "object"}
+                    },
+                    {
+                        "name": "SendUser",
+                        "description": "Send a message to the user",
+                        "inputSchema": {"type": "object"}
+                    }
+                ],
+                "directOnly": [],
+                "services": [],
+                "internalBindings": {}
+            }))
+            .unwrap()
+        });
+        let (run, head) = h
+            .admit_message_with_tool_selection(
+                session,
+                "Direct user prompt",
+                Some(sources),
+                maka_agent_facts::memory::MemoryAdmission::default(),
+                tool_selection_blob,
+                Some(super::super::work_facts_message("report-id")),
+            )
+            .await;
+        let claim = h.store.claim(run).await.unwrap();
+        let cut_start = h.history(session).capture().await.unwrap();
+
+        let steering_blob = ContentBlob::json(&RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: steering_id.clone(),
+                content: steering_content.clone(),
+                submitted_content_digest: ContentBlob::json(&steering_content)
+                    .unwrap()
+                    .reference()
+                    .digest
+                    .clone(),
+                origin: None,
+            },
+            unprepared_content: steering_content,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        })
+        .unwrap();
+
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        // Default Code Mode exposes only top-level `exec` and `wait` in `surface.tools`;
+        // `SendUser` is nestable and recorded in `tool_contracts` / `tool_selection`.
+        let tools = vec![
+            Arc::new(ToolDefinition {
+                name: "exec".into(),
+                description: "Execute code".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                provider: None,
+            }),
+            Arc::new(ToolDefinition {
+                name: "wait".into(),
+                description: "Wait for tasks".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                provider: None,
+            }),
+        ];
+        let tool_contracts_blob = match mode {
+            SendUserMode::CodeModeContracts => Some(
+                ContentBlob::json(&BTreeMap::from([
+                    ("exec".to_owned(), "sha256:exec".to_owned()),
+                    ("wait".to_owned(), "sha256:wait".to_owned()),
+                    ("SendUser".to_owned(), "sha256:send-user".to_owned()),
+                ]))
+                .unwrap(),
+            ),
+            SendUserMode::CodeModeToolSelection => None,
+            SendUserMode::OrdinaryCodeMode => Some(
+                ContentBlob::json(&BTreeMap::from([
+                    ("exec".to_owned(), "sha256:exec".to_owned()),
+                    ("wait".to_owned(), "sha256:wait".to_owned()),
+                ]))
+                .unwrap(),
+            ),
+        };
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: Some("System prompt".into()),
+            tools,
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let prov = ContentBlob::json(&json!({
+            "breakdown": PreparedContextBreakdown::default(),
+            "estimatedInputTokens": 32,
+            "modelContext": ModelRequestContext {
+                operation: ModelOperation::Inference,
+                provider_id: "openai".into(),
+                codex: None,
+                context_window: Some(128_000),
+                model_context_window: Some(128_000),
+                declared_window: None,
+            },
+            "previousCheckpointId": null
+        }))
+        .unwrap();
+        let src = ContentBlob::json(&RequestSource {
+            cut: cut_start.clone(),
+            current: cut_start.clone(),
+            current_revision: 1,
+        })
+        .unwrap();
+        let spec = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: surface.reference().digest.clone(),
+                provider_options: None,
+                max_output_tokens: Some(1024),
+            },
+            summary_repair_of: None,
+            compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
+            source_capture: src.reference().clone(),
+            source_digest: cut_start.digest.clone(),
+            effective_source_digest: cut_start.digest.clone(),
+            provenance: prov.reference().clone(),
+            tool_contracts: tool_contracts_blob
+                .as_ref()
+                .map(|blob| blob.reference().clone()),
+            projection: None,
+            adjudications: Vec::new(),
+            steering: vec![steering_blob.reference().clone()],
+            request: h.dummy.reference().clone(),
+            protocol: "maka.native-model-input".into(),
+            protocol_version: 2,
+            recovery_contract: h.dummy.reference().clone(),
+            request_contents: Vec::new(),
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "c1".into(),
+                    connection_slug: "openai-main".into(),
+                    model: "gpt-5.4".into(),
+                },
+                model_id: "gpt-5.4".into(),
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let spec_ref = spec.reference().clone();
+        let mut step_blobs = vec![surface, prov, src, spec, steering_blob];
+        if let Some(blob) = tool_contracts_blob {
+            step_blobs.push(blob);
+        }
+        let _head = h
+            .append(
+                &claim,
+                head,
+                vec![
+                    Fact::StepPrepared {
+                        step,
+                        request: spec_ref,
+                        adjudications: Vec::new(),
+                    },
+                    Fact::ModelAttemptPrepared { step, attempt },
+                ],
+                step_blobs,
+            )
+            .await;
+
+        let cut_after = h.history(session).capture().await.unwrap();
+        let pos = h
+            .live_position(session, &cut_after, cut_start.through_sequence)
+            .await;
+        let response = h
+            .query_context(
+                session,
+                cut_after.through_sequence,
+                pos,
+                attempt,
+                ui::HistoryRequestContextSection::Messages,
+                None,
+            )
+            .await
+            .unwrap();
+        let ui::HistoryRequestContext::Messages {
+            fidelity, messages, ..
+        } = response
+        else {
+            panic!("expected reconstructed Messages");
+        };
+        assert_eq!(fidelity, ui::HistoryRequestContextFidelity::Reconstructed);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[3].role, ui::HistoryRequestContextRole::User);
+        let [ui::HistoryRequestContextPart::Text { text, .. }] = messages[3].parts.as_slice()
+        else {
+            panic!("expected a separate work facts message");
+        };
+        assert!(text.ends_with("{\"kind\":\"work_facts_delta\"}]\nThe report is ready."));
+        assert!(!text.contains("userMessageId"));
+        (
+            serde_json::to_string(&messages).unwrap(),
+            direct_id,
+            origin_id,
+            steering_id,
+        )
+    }
+
+    let (bot_json, bot_direct_id, bot_origin_id, bot_steering_id) =
+        build_reconstructed(&mut h, bot_session, SendUserMode::CodeModeContracts).await;
+    assert!(
+        bot_json.contains(&format!("[userMessageId: {bot_direct_id}]")),
+        "Code Mode Bot session (via tool_contracts) direct user message must include userMessageId: {bot_json}"
+    );
+    assert!(
+        bot_json.contains(&format!("[userMessageId: {bot_steering_id}]")),
+        "Code Mode Bot session (via tool_contracts) steering user message must include userMessageId: {bot_json}"
+    );
+    assert!(
+        !bot_json.contains(&format!("[userMessageId: {bot_origin_id}]")),
+        "Originated message must not include userMessageId: {bot_json}"
+    );
+
+    let (sel_json, sel_direct_id, sel_origin_id, sel_steering_id) = build_reconstructed(
+        &mut h,
+        "ctx-bot-code-mode-selection",
+        SendUserMode::CodeModeToolSelection,
+    )
+    .await;
+    assert!(
+        sel_json.contains(&format!("[userMessageId: {sel_direct_id}]")),
+        "Code Mode Bot session (via RunSpec.tool_selection) direct user message must include userMessageId: {sel_json}"
+    );
+    assert!(
+        sel_json.contains(&format!("[userMessageId: {sel_steering_id}]")),
+        "Code Mode Bot session (via RunSpec.tool_selection) steering user message must include userMessageId: {sel_json}"
+    );
+    assert!(
+        !sel_json.contains(&format!("[userMessageId: {sel_origin_id}]")),
+        "Originated message must not include userMessageId: {sel_json}"
+    );
+
+    let (ord_json, ord_direct_id, _ord_origin_id, ord_steering_id) =
+        build_reconstructed(&mut h, ordinary_session, SendUserMode::OrdinaryCodeMode).await;
+    assert!(
+        !ord_json.contains(&format!("[userMessageId: {ord_direct_id}]")),
+        "Ordinary session direct user message must not include userMessageId: {ord_json}"
+    );
+    assert!(
+        !ord_json.contains(&format!("[userMessageId: {ord_steering_id}]")),
+        "Ordinary session steering user message must not include userMessageId: {ord_json}"
+    );
+}
+
+/// Stores a chat the way an import does, one entry for each message.
+async fn import_chat(
+    h: &TestHarness,
+    chat: Vec<(HistoricalRole, Vec<ImportedPart>)>,
+) -> maka_agent_state::session_history::snapshot::Snapshot {
+    use maka_agent_state::session_history::snapshot::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest};
+    use std::io::Write;
+
+    fn content(
+        tape: &mut std::fs::File,
+        value: impl serde::Serialize,
+    ) -> maka_agent_facts::durable::ContentRef {
+        let raw = serde_json::to_vec(&value).unwrap();
+        let reference = ContentBlob::json(&value).unwrap().reference().clone();
+        tape.write_all(&[0]).unwrap();
+        tape.write_all(&hex::decode(&reference.digest[7..]).unwrap())
+            .unwrap();
+        tape.write_all(&(raw.len() as u64).to_be_bytes()).unwrap();
+        tape.write_all(&raw).unwrap();
+        reference
+    }
+
+    let mut tape = tempfile::tempfile().unwrap();
+    tape.write_all(IMPORT_TAPE_MAGIC).unwrap();
+    let mut records = Vec::new();
+    for (ordinal, (role, parts)) in chat.into_iter().enumerate() {
+        let original = content(&mut tape, json!({"id": ordinal}));
+        records.push(original.clone());
+        let parts = parts
+            .into_iter()
+            .map(|part| content(&mut tape, part))
+            .collect();
+        let message = content(
+            &mut tape,
+            ImportedMessage {
+                reply_info: None,
+                turn_ordinal: ImportedTurnOrdinal(0),
+                original_ordinal: ordinal as u64,
+                media: Vec::new(),
+                source_message_id: None,
+                source_turn_id: None,
+                timestamp: None,
+                role,
+                artifact_scope: ImportedArtifactScope {
+                    owner: h.owner.clone(),
+                    session: "imported".into(),
+                },
+                parts,
+                provider_metadata: None,
+                original,
+            },
+        );
+        let entry = serde_json::to_vec(&Entry::Imported {
+            ordinal: ordinal as u64,
+            message,
+        })
+        .unwrap();
+        tape.write_all(&[1]).unwrap();
+        tape.write_all(&(entry.len() as u64).to_be_bytes()).unwrap();
+        tape.write_all(&entry).unwrap();
+    }
+    let records = content(
+        &mut tape,
+        OriginalRecordsPage {
+            previous: None,
+            records,
+        },
+    );
+    let fingerprint = content(
+        &mut tape,
+        OriginalSource {
+            version: 1,
+            fingerprint: "fixture".into(),
+            records: Some(records),
+        },
+    );
+    h.history("imported")
+        .capture_imported(
+            ImportedCaptureRequest {
+                id: SnapshotId::new(),
+                source: maka_agent_facts::import::Source {
+                    adapter: "fixture".into(),
+                    session_id: "source".into(),
+                },
+                fingerprint,
+                model_start: None,
+            },
+            tape,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+}
+
+fn imported_call(id: &str, provider_executed: bool) -> ImportedPart {
+    ImportedPart::Model {
+        part: ModelPart::ToolCall {
+            call: ModelToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                input: ToolInput::Json(json!({})),
+                provider_options: None,
+                provider_executed,
+            },
+        },
+    }
+}
+
+fn imported_return(id: &str, text: &str) -> ImportedPart {
+    ImportedPart::ToolReturn {
+        call_id: id.into(),
+        name: "Read".into(),
+        result: ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: ReturnedToolResult {
+                output: maka_agent_facts::tool_output::ToolOutput::Text(text.into()),
+                // An import stores a text like this too.
+                projection: DurableToolProjection::Content {
+                    parts: vec![maka_agent_facts::tool_output::ProjectionPart::Text {
+                        text: text.into(),
+                    }],
+                },
+                is_error: false,
+                loaded_tools: BTreeSet::new(),
+                display_budget_chars: None,
+            },
+        },
+    }
+}
+
+async fn shown_shapes(
+    h: &TestHarness,
+    chat_completions: bool,
+    chat: Vec<(HistoricalRole, Vec<ImportedPart>)>,
+) -> Vec<String> {
+    let snapshot = import_chat(h, chat).await;
+    let mut shown = Vec::new();
+    reconstruct_imported_snapshot(
+        &snapshot,
+        &[],
+        MediaProjection::new(Default::default(), false),
+        chat_completions,
+        &h.resources,
+        &CancellationToken::new(),
+        &mut shown,
+    )
+    .await
+    .unwrap();
+    shown
+        .iter()
+        .map(|entry| match &entry.message {
+            Message::Assistant { content, .. } => {
+                content.iter().fold("assistant".to_owned(), |shape, part| {
+                    let part = match part {
+                        AssistantPart::ToolCall { tool_call_id, .. } => tool_call_id,
+                        AssistantPart::Reasoning { .. } => "thinking",
+                        _ => "text",
+                    };
+                    format!("{shape} {part}")
+                })
+            }
+            Message::Tool { content, .. } => {
+                let output = match &content[0].output {
+                    ToolOutput::Content(parts) => match &parts[..] {
+                        [ContentPart::Text { text, .. }] => text,
+                        _ => panic!("unexpected tool output"),
+                    },
+                    ToolOutput::Json(preview) => {
+                        assert!(preview.to_string().contains("line of a file"));
+                        "large"
+                    }
+                    ToolOutput::ErrorJson(_) => "unrecorded",
+                    _ => panic!("unexpected tool output"),
+                };
+                format!("tool {} {output}", content[0].tool_call_id)
+            }
+            Message::User { content, .. } => match &content[0] {
+                ContentPart::Text { text, .. } => format!("user {text}"),
+                ContentPart::File { .. } => panic!("unexpected file"),
+            },
+            Message::System { .. } => panic!("unexpected system message"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn imported_results_stay_with_their_calls() {
+    use HistoricalRole::{Assistant, Tool, User};
+    let text = |text_kind, text: &str| ImportedPart::Model {
+        part: ModelPart::Text {
+            text_kind,
+            text: text.into(),
+            provider_options: None,
+        },
+    };
+    let user = |text: &str| ImportedPart::Input {
+        content: MessageInput::from(text),
+    };
+    let call = |id| imported_call(id, false);
+    // Too large to be read at once when the result is looked for.
+    let large = "line of a file\n".repeat(8_000);
+    let mut large_call = call("i");
+    if let ImportedPart::Model {
+        part: ModelPart::ToolCall { call },
+    } = &mut large_call
+    {
+        call.input = ToolInput::Json(json!({"text": large}));
+    }
+    let h = TestHarness::open().await;
+
+    let shapes = shown_shapes(
+        &h,
+        false,
+        vec![
+            (User, vec![user("start")]),
+            // The id of an open call is used again in the middle of the next message.
+            (Assistant, vec![call("a")]),
+            (Assistant, vec![call("b"), call("a")]),
+            (Tool, vec![imported_return("b", "one")]),
+            (Tool, vec![imported_return("a", "two")]),
+            // A second result, and one that never had a call.
+            (Tool, vec![imported_return("a", "twice")]),
+            (Tool, vec![imported_return("step:9:result", "alone")]),
+            // Text and thinking belong to the next answer.
+            (Assistant, vec![call("c")]),
+            (Assistant, vec![text(TextKind::Text, "Meanwhile")]),
+            (Assistant, vec![call("d")]),
+            (
+                Assistant,
+                vec![text(TextKind::Thinking, "Hm"), call("e"), call("f")],
+            ),
+            (Tool, vec![imported_return("f", "three")]),
+            (Tool, vec![imported_return("alone", "between")]),
+            (
+                Tool,
+                vec![imported_return("e", "four"), imported_return("d", "five")],
+            ),
+            (User, vec![user("next")]),
+            (Tool, vec![imported_return("c", &large)]),
+            // The next use of the id is a large call.
+            (Assistant, vec![call("i")]),
+            (User, vec![user("wait")]),
+            (Assistant, vec![large_call]),
+            (Tool, vec![imported_return("i", "last")]),
+            // A call that the provider ran itself is not another use of the id.
+            (Assistant, vec![call("g")]),
+            (Assistant, vec![imported_call("g", true)]),
+            (Tool, vec![imported_return("g", "six")]),
+            // The next answer has two calls, after a call that got its result as usual.
+            (Assistant, vec![call("j")]),
+            (Tool, vec![imported_return("j", "seven")]),
+            (Assistant, vec![call("k"), call("l")]),
+            (Tool, vec![imported_return("l", "eight")]),
+            (Tool, vec![imported_return("k", "nine")]),
+            // A blank result without a call between two calls that belong together.
+            (Assistant, vec![call("m")]),
+            (Tool, vec![imported_return("step:30:result", " ")]),
+            (Assistant, vec![call("n")]),
+            (Tool, vec![imported_return("m", "ten")]),
+            (Tool, vec![imported_return("n", "eleven")]),
+            (Assistant, vec![call("h")]),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        shapes,
+        [
+            "user start",
+            "assistant a b",
+            "tool a unrecorded",
+            "tool b one",
+            "assistant a",
+            "tool a two",
+            "user twice",
+            "user alone",
+            "assistant c",
+            "tool c large",
+            "assistant text",
+            "assistant d",
+            "tool d five",
+            "assistant thinking e f",
+            "tool f three",
+            "tool e four",
+            "user between",
+            "user next",
+            "assistant i",
+            "tool i unrecorded",
+            "user wait",
+            "assistant i",
+            "tool i last",
+            "assistant g",
+            "tool g six",
+            "assistant g",
+            "assistant j",
+            "tool j seven",
+            "assistant k l",
+            "tool l eight",
+            "tool k nine",
+            "assistant m n",
+            "tool m ten",
+            "tool n eleven",
+            "assistant h",
+            "tool h unrecorded",
+        ]
+    );
+
+    // Chat Completions has only ordinary calls, so this one is another use of the id there.
+    let shapes = shown_shapes(
+        &h,
+        true,
+        vec![
+            (Assistant, vec![call("g")]),
+            (Assistant, vec![imported_call("g", true)]),
+            (Tool, vec![imported_return("g", "six")]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        shapes,
+        [
+            "assistant g",
+            "tool g unrecorded",
+            "assistant g",
+            "tool g six",
+        ]
     );
 }

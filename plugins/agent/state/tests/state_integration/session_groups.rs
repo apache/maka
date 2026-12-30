@@ -92,6 +92,7 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     };
     let rev_before_create = catalog
         .revision(CatalogScope::Profile, default_filter())
@@ -202,6 +203,7 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
                 side: SideQuestions::Hidden,
                 exclude_incognito: false,
                 grouped_only: false,
+                exclude_scheduled: false,
             },
             50,
         )
@@ -229,6 +231,7 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
                 side: SideQuestions::Hidden,
                 exclude_incognito: false,
                 grouped_only: true,
+                exclude_scheduled: false,
             },
             50,
         )

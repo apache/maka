@@ -41,14 +41,18 @@ impl FieldSource {
     }
 }
 
-struct Budget(Arc<tokio::sync::Semaphore>);
+const SOURCE_BUDGET_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+struct Budget {
+    sem: Arc<tokio::sync::Semaphore>,
+}
+
 impl SourceBudget for Budget {
     fn allocate(&self, minimum: usize) -> pull::Allocate<'_> {
+        let sem = self.sem.clone();
         Box::pin(async move {
             let count = u32::try_from(minimum).map_err(io::Error::other)?;
-            let permit = self
-                .0
-                .clone()
+            let permit = sem
                 .try_acquire_many_owned(count)
                 .map_err(|_| io::Error::other("history source work budget exhausted"))?;
             Ok(ChargedBuffer::new(vec![0; minimum], permit))
@@ -438,10 +442,11 @@ async fn measure(
 }
 
 pub(super) fn budget() -> Arc<dyn SourceBudget> {
-    Arc::new(Budget(Arc::new(tokio::sync::Semaphore::new(
-        2 * 1024 * 1024,
-    ))))
+    Arc::new(Budget {
+        sem: Arc::new(tokio::sync::Semaphore::new(SOURCE_BUDGET_LIMIT_BYTES)),
+    })
 }
+
 async fn returned_source(
     data: &data::DataSource,
     item: &HistoryItem,

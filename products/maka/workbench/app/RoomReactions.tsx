@@ -26,6 +26,7 @@ import {
   platform,
   signal,
   Storage,
+  untracked,
   Text,
   View,
   type JSX,
@@ -62,6 +63,7 @@ import {
   captionTextStyle,
   controlFocusStyle,
   floatingStyle,
+  hoverRevealClass,
   layered,
   lineWidth,
   menuRowHoverStyle,
@@ -551,11 +553,7 @@ export function RoomQuickReactBar(props: {
   const choices = () => quickReactionChoices();
   return (
     <View
-      class={
-        props.pickerOpen()
-          ? 'opacity-100'
-          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-      }
+      class={hoverRevealClass({ keepVisible: props.pickerOpen() })}
       style={{
         position: 'absolute',
         top: -12,
@@ -788,6 +786,7 @@ function RoomReactionPill(props: {
     if (tick > prevBurstTick) {
       prevBurstTick = tick;
       playPop(true);
+      untracked(() => props.onBurstDone?.());
     } else if (tick === 0) {
       prevBurstTick = 0;
     }
@@ -833,7 +832,6 @@ function RoomReactionPill(props: {
               emoji={props.reaction().emoji}
               onDone={() => {
                 burstId.set(0);
-                props.onBurstDone?.();
               }}
             />
           )}
@@ -999,6 +997,7 @@ function RoomReactionPill(props: {
 /** Row of reaction pills on a message, plus a quiet trailing '+' pill to add more. */
 export function RoomReactionStrip(props: {
   sessionId?: string;
+  messageId?(): string;
   avatarId?(id: string): string | undefined;
   reactions(): readonly AgentRoomReaction[];
   burstFor(emoji: string): number;
@@ -1009,6 +1008,14 @@ export function RoomReactionStrip(props: {
   onOpenAgent(id: string): void;
 }) {
   const pickerOpen = signal(false);
+  let lastMessageId: string | undefined;
+  effect(() => {
+    const id = props.messageId?.();
+    if (lastMessageId !== undefined && id !== lastMessageId) {
+      pickerOpen.set(false);
+    }
+    lastMessageId = id;
+  });
   return (
     <If when={props.reactions().length > 0}>
       <View
@@ -1021,50 +1028,53 @@ export function RoomReactionStrip(props: {
           marginTop: 4,
         }}
       >
-        <Each of={props.reactions()} key={(r) => r.emoji}>
-          {(reaction) => (
+        <Each
+          of={props.reactions().map((reaction) => ({
+            reaction,
+            pillKey: (props.messageId?.() ?? '') + ':' + reaction.emoji,
+          }))}
+          key={(entry) => entry.pillKey}
+        >
+          {(entry) => (
             <RoomReactionPill
               sessionId={props.sessionId}
               avatarId={props.avatarId}
-              reaction={reaction}
-              burstTick={() => props.burstFor(reaction().emoji)}
-              onBurstDone={() => props.onBurstDone?.(reaction().emoji)}
+              reaction={() => entry().reaction}
+              burstTick={() => props.burstFor(entry().reaction.emoji)}
+              onBurstDone={() => props.onBurstDone?.(entry().reaction.emoji)}
               name={props.name}
               onToggle={props.onToggle}
               onOpenAgent={props.onOpenAgent}
             />
           )}
         </Each>
-        <RoomEmojiPickerPopover
-          open={pickerOpen}
-          setOpen={(v) => pickerOpen.set(v)}
-          onPick={props.onToggle}
-          align={props.align === 'right' ? 'end' : 'start'}
-          trigger={
-            <Button
-              accessibilityLabel={tr('Add reaction')}
-              tooltip={textTooltip(() => tr('Add reaction'))}
-              class={
-                pickerOpen() || platform.idiom === 'terminal' || isTouchIdiom()
-                  ? 'opacity-100'
-                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-              }
-              style={{
-                width: 24,
-                height: 22,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.surface,
-              }}
-              surface="filled"
-              fill={C.surface}
-              focusStyle={controlFocusStyle()}
-            >
-              <Icon name="smilePlus" size={12} color={C.secondary} />
-            </Button>
-          }
-        />
+        <View class={hoverRevealClass({ keepVisible: pickerOpen() })}>
+          <RoomEmojiPickerPopover
+            open={pickerOpen}
+            setOpen={(v) => pickerOpen.set(v)}
+            onPick={props.onToggle}
+            align={props.align === 'right' ? 'end' : 'start'}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Add reaction')}
+                tooltip={textTooltip(() => tr('Add reaction'))}
+                style={{
+                  width: 24,
+                  height: 22,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: C.surface,
+                }}
+                surface="filled"
+                fill={C.surface}
+                focusStyle={controlFocusStyle()}
+              >
+                <Icon name="smilePlus" size={12} color={C.secondary} />
+              </Button>
+            }
+          />
+        </View>
       </View>
     </If>
   );

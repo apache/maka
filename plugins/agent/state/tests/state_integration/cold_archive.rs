@@ -1928,7 +1928,7 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
         .await
         .unwrap();
 
-    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let live_tree = SourceTree::live(&history, &cut, None).await.unwrap();
     let snapshot_tree = SourceTree::snapshot(&snapshot).await.unwrap();
 
     for query in ["Provider tool outcome unknown", "tool-timeout-8027"] {

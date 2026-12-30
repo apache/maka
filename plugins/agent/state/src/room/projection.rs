@@ -18,7 +18,7 @@
  */
 
 pub use super::core::SelfAgentBinding;
-use super::core::{RosterEntry, agent_id, home_roster, member_id, participant_id};
+use super::core::{RosterEntry, RosterScope, agent_id, home_roster, member_id, participant_id};
 use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
@@ -86,6 +86,8 @@ pub enum RoomRequest {
 pub struct RoomProjection {
     pub title: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
     pub members: Vec<ProjectedMember>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub historical_members: Vec<ProjectedMember>,
@@ -96,6 +98,8 @@ pub struct RoomProjection {
     pub pinned: Vec<ProjectedMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_agent: Option<SelfAgentBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
     #[serde(skip)]
     pub attachment: Option<(String, AttachmentRef)>,
 }
@@ -258,11 +262,15 @@ impl Query for Project {
                 ..RoomProjection::default()
             });
         }
-        let self_agent = (!member.chat_only).then_some(SelfAgentBinding {
-            session_hint: member.agent_session_hint,
-            title: member.agent,
-        });
+        let self_agent = super::core::load_self_agent_binding(
+            db,
+            &self.membership,
+            member.chat_only,
+            member.agent_session_hint,
+            member.agent,
+        )?;
         let active_roster = roster(db, &owner, room)?;
+        let include_layout = matches!(self.request, RoomRequest::State);
         let mut view = match self.request {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
@@ -275,6 +283,7 @@ impl Query for Project {
                 None,
                 None,
                 None,
+                member.chat_only,
             )?,
             RoomRequest::Page {
                 position,
@@ -300,6 +309,7 @@ impl Query for Project {
                     Some(page.through),
                     page.before,
                     page.after,
+                    member.chat_only,
                 )?
             }
             RoomRequest::Search { query, limit } => {
@@ -324,10 +334,16 @@ impl Query for Project {
                     None,
                     None,
                     None,
+                    member.chat_only,
                 )?
             }
             _ => unreachable!(),
         };
+        if include_layout {
+            let mut layout = super::core::layout(db, &owner, room)?;
+            super::core::strip_guest_layout(&mut layout);
+            view.layout = Some(layout);
+        }
         view.self_agent = self_agent;
         Ok(view)
     }
@@ -361,12 +377,16 @@ impl Statement for Project {
                 agent_title.as_deref(),
             )?;
             let updated = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
-            let self_agent = (!updated.chat_only).then_some(SelfAgentBinding {
-                session_hint: updated.agent_session_hint,
-                title: updated.agent,
-            });
+            let self_agent = super::core::load_self_agent_binding(
+                db,
+                &self.membership,
+                updated.chat_only,
+                updated.agent_session_hint,
+                updated.agent,
+            )?;
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -392,18 +412,32 @@ impl Statement for Project {
                 agent_session_hint.as_deref(),
             )?;
             let updated = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
-            let self_agent = (!updated.chat_only).then_some(SelfAgentBinding {
-                session_hint: updated.agent_session_hint,
-                title: updated.agent,
+            let self_agent = super::core::load_self_agent_binding(
+                db,
+                &self.membership,
+                updated.chat_only,
+                updated.agent_session_hint,
+                updated.agent,
+            )?;
+            let removed = member.agent_session_hint.as_deref().filter(|old| {
+                self_agent
+                    .as_ref()
+                    .and_then(|agent| agent.session_hint.as_deref())
+                    != Some(*old)
             });
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
                 changed,
                 notification: if changed {
-                    Notification::METADATA.with_sessions(Some(room.clone()))
+                    Notification::METADATA
+                        .with_sessions(Some(room.clone()))
+                        .with_sessions(removed.map(|session| {
+                            super::core::guest_agent_route(&self.membership, session)
+                        }))
                 } else {
                     Notification::NONE
                 },
@@ -479,10 +513,13 @@ impl Statement for Project {
                 .execute(db)?,
             _ => unreachable!(),
         };
-        let self_agent = (!member.chat_only).then_some(SelfAgentBinding {
-            session_hint: member.agent_session_hint,
-            title: member.agent,
-        });
+        let self_agent = super::core::load_self_agent_binding(
+            db,
+            &self.membership,
+            member.chat_only,
+            member.agent_session_hint,
+            member.agent,
+        )?;
         let mut view = RoomProjection::load_with_items(
             db,
             &owner,
@@ -494,6 +531,7 @@ impl Statement for Project {
             None,
             None,
             None,
+            member.chat_only,
         )?;
         view.self_agent = self_agent;
         Ok(Prepared {
@@ -593,27 +631,79 @@ fn load_historical_guest_members(
     let mut seen: std::collections::HashSet<String> =
         active_members.iter().map(|m| m.id.clone()).collect();
     let mut historical = Vec::new();
+    let mut referenced = BTreeSet::new();
+    let mut referenced_sessions = BTreeSet::new();
+    for msg in messages.iter().chain(pinned.iter()) {
+        super::collect_message_guests(msg, &mut referenced);
+        super::collect_message_sessions(msg, &mut referenced_sessions);
+    }
     if let Some(participants) = preloaded_participants {
         for member in participants {
-            if !member.unavailable {
-                continue;
-            }
-            if (member.session_id.starts_with("guest_human_")
-                || member.session_id.starts_with("guest_agent_"))
-                && seen.insert(member.session_id.clone())
+            let is_guest = member.session_id.starts_with("guest_human_")
+                || member.session_id.starts_with("guest_agent_");
+            if member.unavailable {
+                if is_guest && seen.insert(member.session_id.clone()) {
+                    historical.push(ProjectedMember {
+                        id: member.session_id,
+                        name: member.title,
+                        owner_name: member.owner_name,
+                        avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+                    });
+                }
+            } else if member.archived
+                && member.added_at.is_some()
+                && member.root_id.is_none()
+                && !is_guest
+                && referenced_sessions.contains(&member.session_id)
             {
-                historical.push(ProjectedMember {
-                    id: member.session_id,
-                    name: member.title,
-                    owner_name: member.owner_name,
-                    avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
-                });
+                let id = member_id(room, &member.session_id);
+                if seen.insert(id.clone()) {
+                    historical.push(ProjectedMember {
+                        id,
+                        name: member.title,
+                        owner_name: None,
+                        avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+                    });
+                }
             }
         }
     }
-    let mut referenced = BTreeSet::new();
-    for msg in messages.iter().chain(pinned.iter()) {
-        super::collect_message_guests(msg, &mut referenced);
+    let missing_archived_hosts: Vec<String> = referenced_sessions
+        .into_iter()
+        .filter(|id| {
+            !id.starts_with("guest_human_")
+                && !id.starts_with("guest_agent_")
+                && !seen.contains(&member_id(room, id))
+        })
+        .collect();
+    if !missing_archived_hosts.is_empty() {
+        let mut host_stmt = db.prepare_cached(
+            "SELECT COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(s.configuration->>'title'), ''), s.id),
+                    m.avatar_id
+             FROM agent_room_members m
+             JOIN session_control s ON s.id = m.member_session
+             WHERE m.owner = ?1 AND m.session = ?2 AND m.member_session = ?3
+               AND s.archived = 1
+               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)",
+        )?;
+        for session_id in missing_archived_hosts {
+            if let Some((name, avatar_id)) = host_stmt
+                .query_row(params![owner, room, &session_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            {
+                let id = member_id(room, &session_id);
+                if seen.insert(id.clone()) {
+                    historical.push(ProjectedMember {
+                        id,
+                        name,
+                        owner_name: None,
+                        avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+                    });
+                }
+            }
+        }
     }
     let missing: Vec<String> = referenced
         .into_iter()
@@ -699,6 +789,7 @@ fn project_message(
             Some(display_name),
             owner_name,
         ),
+        RoomAuthor::Scheduled => ("scheduled".into(), None, None),
     };
     let mut item = ProjectedMessage {
         id: message.id,
@@ -780,7 +871,7 @@ pub(super) fn roster(
     owner: &str,
     room: &str,
 ) -> Result<Vec<RosterEntry>, StoreError> {
-    let mut members = home_roster(db, owner, room)?;
+    let mut members = home_roster(db, owner, room, RosterScope::Visible)?;
     let mut guests = db.prepare_cached(
         "SELECT membership_id,human_display_name,agent_title,human_avatar_id,agent_avatar_id FROM agent_room_chat_members
          WHERE owner=? AND room=? AND status='active' ORDER BY membership_id",
@@ -829,6 +920,7 @@ impl RoomProjection {
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         if !super::core::has_chat(db, owner, room)? {
             return Ok(Self {
@@ -848,6 +940,7 @@ impl RoomProjection {
             None,
             None,
             None,
+            chat_only,
         )
     }
 
@@ -863,6 +956,7 @@ impl RoomProjection {
         through_override: Option<u64>,
         before: Option<String>,
         after: Option<String>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         let members = project_members(room, members);
         const MAX_PINNED_MESSAGES: u32 = 32;
@@ -903,6 +997,14 @@ impl RoomProjection {
                 item
             })
             .collect();
+        let default_responder = if chat_only {
+            None
+        } else {
+            super::active_default_responder_tx(db, owner, room)?
+                .filter(|address| !address.starts_with("maka://root/"))
+                .map(|address| member_id(room, &address))
+                .filter(|projected_id| members.iter().any(|m| m.id == *projected_id))
+        };
         Ok(Self {
             title,
             topic: db.query_row(
@@ -910,6 +1012,7 @@ impl RoomProjection {
                 params![owner, room],
                 |r| r.get(0),
             )?,
+            default_responder,
             members,
             historical_members,
             through,
@@ -918,6 +1021,7 @@ impl RoomProjection {
             items: projected_items,
             pinned: projected_pinned,
             self_agent: None,
+            layout: None,
             attachment: None,
         })
     }

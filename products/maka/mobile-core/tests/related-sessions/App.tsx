@@ -28,7 +28,7 @@ function session(id: string): AgentSession {
     title: 'Conversation ' + id,
     kind: 'agent',
     activity: 'idle',
-    parentSessionId: null,
+    parentSessionId: id === 'root' ? null : 'root',
     branch: null,
     labels: [],
     dataSource: { stateDomain: 'test', deployment: 'test', namespace: [] },

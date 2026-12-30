@@ -83,7 +83,7 @@ impl Handler for Agent {
             "submitMessage" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .submit_message(decode(input)?, operation, context.scope())
+                    .submit_message(decode(input)?, operation, context.scope(), context.caller())
                     .await?
                     .complete(&context)
             }),
@@ -99,8 +99,10 @@ impl Handler for Agent {
                             .await
                     }
                     None => {
-                        crate::owner::box_future(|| owner.send(input, operation, context.scope()))
-                            .await
+                        crate::owner::box_future(|| {
+                            owner.send(input, operation, context.scope(), context.caller())
+                        })
+                        .await
                     }
                 }
                 .map_err(HandlerError::from)?
@@ -114,10 +116,10 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
-            "openBot" => handler_rpc(&mut args, |owner, input, context| async move {
+            "openBaka" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .open_bot(decode(input)?, operation, context.scope())
+                    .open_baka(decode(input)?, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
@@ -242,7 +244,7 @@ impl Handler for Agent {
             "editQueue" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .edit_queue(decode(input)?, operation, context.scope())
+                    .edit_queue(decode(input)?, operation, context.scope(), context.caller())
                     .await?
                     .complete(&context)
             }),
@@ -355,6 +357,13 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.change_memory(decode(input)?, context.scope()).await?)
             }),
+            "manageMemoryList" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .manage_memory_list(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "manageMemory" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.manage_memory(decode(input)?, context.scope()).await?)
@@ -457,20 +466,32 @@ impl Handler for Agent {
                 encode(owner.joined_rooms(context.scope()).await?)
             }),
             "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: JoinRoom = decode(input)?;
+                let new_agent = input.new_agent;
                 encode(
                     owner
                         .join_room(
-                            decode(input)?,
-                            crate::RoomJoinSource::JoinRoom,
+                            input,
+                            crate::RoomJoinSource::JoinRoom { new_agent },
                             context.scope(),
                         )
                         .await?,
                 )
             }),
-            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
-                let RoomStateRead { session_id } = decode(input)?;
-                owner.leave_room(&session_id, context.scope()).await?;
-                encode(true)
+            "leaveRoom" => handler_rpc(&mut args, |owner, input, context| async move {
+                let LeaveRoom {
+                    session_id,
+                    archive_agent,
+                } = decode(input)?;
+                if archive_agent {
+                    owner
+                        .leave_and_archive(&session_id, context.scope())
+                        .await?
+                        .complete(&context)
+                } else {
+                    owner.leave_room(&session_id, context.scope()).await?;
+                    encode(true).map(HandlerValue::Json)
+                }
             }),
             "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -486,6 +507,9 @@ impl Handler for Agent {
             }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
+            }),
+            "roomCore" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_core(decode(input)?, context.scope()).await?)
             }),
             "roomSearch" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_search(decode(input)?, context.scope()).await?)
@@ -1077,6 +1101,18 @@ impl Handler for Agent {
                     }
                 }
             }),
+            "polishDictation" => json_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                let dispatch = context
+                    .operation_scope()
+                    .ok_or("agent_mutation_required")?
+                    .clone();
+                encode(
+                    owner
+                        .polish_dictation(decode(input)?, context.scope(), operation, dispatch)
+                        .await,
+                )
+            }),
             "predictNextMessage" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 encode(
@@ -1093,46 +1129,112 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
-            "markBotRead" => json_rpc(&mut args, |owner, input, context| async move {
+            "markBakaRead" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                encode(owner.mark_bot_read(decode(input)?).await?)
+                encode(owner.mark_baka_read(decode(input)?).await?)
             }),
-            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+            "respondBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceRespond = decode(input).map_err(HandlerError::from)?;
                 let operation = context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .respond_bot_choice(input, operation, context.scope())
+                    .respond_baka_choice(input, operation, context.scope(), context.caller())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "dismissBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceDismiss = decode(input).map_err(HandlerError::from)?;
+            "dismissBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceDismiss = decode(input).map_err(HandlerError::from)?;
                 context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .dismiss_bot_choice(input, context.scope())
+                    .dismiss_baka_choice(input, context.scope())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.bot_outbox(&decode(input)?).await?)
+            "bakaWorkItems" => json_rpc(&mut args, |owner, input, _| async move {
+                let _: BakaWorkItemsRead = decode(input)?;
+                encode(owner.baka_work_items().await?)
             }),
-            "watchBotOutbox" => json_rpc(&mut args, |owner, input, context| async move {
-                let input: BotOutboxRead = decode(input)?;
-                let mut changes = owner.bot_changes();
+            "changeBakaWorkItem" => box_rpc(&mut args, |owner, input, context| async move {
+                if context.scope().identity.agent().is_some() {
+                    return Err(HandlerError::from("baka_work_user_action_required"));
+                }
+                let request = context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .change_baka_work_item(
+                        decode(input).map_err(HandlerError::from)?,
+                        request.operation,
+                    )
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
+            "watchBakaWorkItems" => json_rpc(&mut args, |owner, input, context| async move {
+                use futures_util::{StreamExt, stream::FuturesUnordered};
+                use maka_event_log::{CommitTopic, SessionSubscription};
+
+                let _: BakaWorkItemsRead = decode(input)?;
+                let mut baka = owner.baka_changes();
+                let mut watches = owner.store.subscribe_topic(CommitTopic::BakaWatches);
+                let mut previous = None;
+                loop {
+                    watches.borrow_and_update();
+                    let mut sessions = owner
+                        .baka_work_session_ids()
+                        .await?
+                        .into_iter()
+                        .map(|id| owner.store.subscribe_session(&id))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?;
+                    loop {
+                        baka.borrow_and_update();
+                        for session in &mut sessions {
+                            session.borrow_and_update();
+                        }
+                        let snapshot = owner.baka_work_items().await?;
+                        if previous.as_ref() != Some(&snapshot) {
+                            context.emit(encode(&snapshot)?).await?;
+                            previous = Some(snapshot);
+                        }
+                        let mut changes: FuturesUnordered<_> = sessions
+                            .iter_mut()
+                            .map(SessionSubscription::changed)
+                            .collect();
+                        tokio::select! {
+                            biased;
+                            _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                            result = watches.changed() => {
+                                result.map_err(|error| error.to_string())?;
+                                break;
+                            }
+                            result = baka.changed() => result.map_err(|_| "baka_observation_closed")?,
+                            Some(result) = changes.next() => result.map_err(|error| error.to_string())?,
+                        }
+                    }
+                }
+            }),
+            "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.baka_outbox(&decode(input)?).await?)
+            }),
+            "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaOutboxRead = decode(input)?;
+                let mut changes = owner.baka_changes();
                 let mut through = None;
                 loop {
                     changes.borrow_and_update();
-                    let page = owner.bot_outbox(&input).await?;
+                    let page = owner.baka_outbox(&input).await?;
                     let observed = (
                         page.session_id.clone(),
                         page.active_session_id.clone(),
@@ -1150,8 +1252,8 @@ impl Handler for Agent {
                     }
                     tokio::select! {
                         biased;
-                        _ = context.scope().cancellation.cancelled() => return Err("bot_observation_cancelled".into()),
-                        result = changes.changed() => result.map_err(|_| "bot_observation_closed")?,
+                        _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                        result = changes.changed() => result.map_err(|_| "baka_observation_closed")?,
                     }
                 }
             }),
@@ -1376,7 +1478,6 @@ impl Handler for Agent {
                 )
             }),
             "selectWorkspace" => json_rpc(&mut args, |owner, input, context| async move {
-                context.operation().ok_or("agent_mutation_required")?;
                 if context.scope().identity.agent().is_some() {
                     return Err("agent_workspace_user_action_required".into());
                 }

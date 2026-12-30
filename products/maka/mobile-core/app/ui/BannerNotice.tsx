@@ -118,10 +118,10 @@ export function BannerNotice(props: {
       <If when={props.actionLabel && props.onAction}>
         <Button
           accessibilityLabel={props.actionLabel}
-          hitSlop={{ top: 5, bottom: 5, left: 4, right: 4 }}
           onPress={props.onAction}
           style={{
-            minHeight: 34,
+            minWidth: spacing.rowMinHeight,
+            minHeight: spacing.rowMinHeight,
             paddingHorizontal: 12,
             borderRadius: 8,
             borderCurve: 'continuous',

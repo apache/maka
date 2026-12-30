@@ -523,6 +523,8 @@ pub struct ViewProps {
     pub accessibility: Accessibility,
     /// `testID`: an identifier for UI tests.
     pub test_id: Option<Arc<str>>,
+    /// SF Symbol for the iOS Large Content Viewer, with the accessibility label as its title.
+    pub large_content_symbol: Option<Arc<str>>,
     /// `nativeID`: names the view for the embedding app's native code (a
     /// watched scroll view, `watchScroll`), apart from `testID`, which is
     /// for tests.
@@ -584,6 +586,8 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
+    /// Expand long presses to system-detected data on iOS.
+    pub detect_selection_data: bool,
     /// The app's menu of a selectable view's selection menu (`contextMenu`):
     /// plain items and separators, plus Copy / Select All roles with the
     /// system's labels and actions on the selection. Each app action's `id`

@@ -31,6 +31,21 @@ export interface WorkspaceFocusTarget {
   focus(): void;
 }
 
+export interface WorkspaceGalleryImage {
+  readonly id?: string;
+  readonly uri?: string;
+  readonly version?: string;
+  readonly title: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export interface WorkspaceImageGallerySession {
+  readonly start: string;
+  readonly images: () => readonly WorkspaceGalleryImage[];
+  release(): void;
+}
+
 export interface WorkspaceImagePreview {
   readonly source:
     | { kind: 'tool-image'; read: AgentToolImageRead }
@@ -38,7 +53,9 @@ export interface WorkspaceImagePreview {
   readonly uri: string;
   readonly width: number;
   readonly height: number;
+  readonly title?: string;
   restoreFocus?(): boolean;
+  resolveGallery?(): WorkspaceImageGallerySession | null;
 }
 
 export interface WorkspaceAttachmentPreview {
@@ -66,6 +83,7 @@ export interface WorkspaceSourceItem {
 
 export interface WorkspaceActions {
   openFiles(target: { sessionId: string }): void;
+  toggleFiles?(target: { sessionId: string }): void;
   openChanges?(target: { sessionId: string; worktreePath?: string | null }): void;
   toggleStage?(target: { sessionId: string }): void;
   openLaunchpad?(target: { sessionId: string }): void;
@@ -95,6 +113,7 @@ export interface SelectionConversation {
 
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
+  filesOpen?(sessionId: string): boolean;
   fullscreen?(): boolean;
   stageSessionId?(): string | null;
   selectionConversation?(): SelectionConversation | null;
@@ -112,19 +131,24 @@ export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | '
 
 export interface WorkspaceFileDropTarget {
   measure(): Promise<ComposerDropBounds | null>;
-  highlight(label: string | null): void;
   insert(path: WorkspacePath): void;
 }
 
 export interface WorkspaceViewInput {
+  readonly stagePanel?: {
+    hidden(): boolean;
+    reveal(): void;
+    close(): void;
+    run(action: () => void): void;
+  };
   fileDropTarget?(sessionId: string): WorkspaceFileDropTarget | null;
   selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
-  /** Active Bot session ID on the current Host, used to back root-scoped human-only Quick terminal. */
-  botSession?(): string | null;
+  /** Active Baka session ID on the current Host, used to back root-scoped human-only Quick terminal. */
+  bakaSession?(): string | null;
   /** When true for a session (e.g. Baka), hide workspace/files/changes/terminals tools in StageLaunchpad. */
   hideWorkspaceTools?(sessionId: string): boolean;
   prompt?(

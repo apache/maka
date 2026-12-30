@@ -399,11 +399,12 @@ fn verify_image(
                         }
                     }
                 }
-                _ => {
-                    return Err(invalid(
-                        "Cell image lacks original Run/session artifact evidence",
-                    ));
-                }
+                _ => (
+                    read::imported(c, session, relative_path, false)?.ok_or_else(|| {
+                        invalid("Cell image lacks original Run/session artifact evidence")
+                    })?,
+                    false,
+                ),
             },
         },
     };

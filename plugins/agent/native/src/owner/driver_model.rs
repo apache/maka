@@ -35,7 +35,7 @@ use maka_agent_facts::{
     context::{CompactionOptions, ModelOperation, ModelPurpose},
     durable::*,
     execution::SystemPrompt,
-    input::RunInput,
+    input::{DeliveredMessage, RunInput},
     model::prompt::Message,
 };
 use maka_agent_state::{ContentBlob, Store, fold::RunView, session_history::SessionHistory};
@@ -51,7 +51,7 @@ pub(super) mod auxiliary;
 mod codex_switch;
 mod compacted;
 pub(crate) mod history_source;
-mod imported;
+pub(crate) mod imported;
 mod materialize;
 mod original;
 pub(crate) mod recovered;
@@ -64,8 +64,9 @@ pub(super) use replay_cache::PromptHandoffs;
 pub(super) use replay_cache::take_session_prefix_stats;
 mod summary_repair;
 #[cfg(test)]
-mod tests;
+pub(in crate::owner) mod tests;
 mod tool_projection;
+pub(crate) use tool_projection::imported_tool;
 mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;
 use history_source::HistorySource;
@@ -74,6 +75,16 @@ use materialize::FrozenMaterializer;
 const PROTOCOL: &str = "maka.native-model-input";
 const VERSION: u32 = 2;
 const REPLAY_BATCH_BUDGET: usize = 4 * 1024 * 1024;
+
+pub(crate) fn work_facts_text(spec: &RunSpec, delta: DeliveredMessage) -> Result<String, RunError> {
+    let Some(origin @ maka_agent_facts::message::MessageOrigin::WorkFactsDelta {}) = delta.origin
+    else {
+        return Err(RunError::InvalidInput("Invalid work facts origin".into()));
+    };
+    let mut text = origin.prompt_header(spec.language);
+    text.push_str(&delta.content.text);
+    Ok(text)
+}
 
 #[derive(Debug)]
 enum ProjectScanBase {
@@ -200,6 +211,7 @@ pub(super) struct DriverModel {
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
     pub video_view_enabled: bool,
+    pub include_user_message_ids: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -892,7 +904,7 @@ impl DriverModel {
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
-        let (cut, notifications, prefetched_step, prefetched_calibration) = if !summary
+        let (mut cut, notifications, prefetched_step, prefetched_calibration) = if !summary
             && view.run == self.execution.run_id
             && !matches!(input.as_ref(), RunInput::Continuation { .. })
             && view.replans.is_empty()
@@ -1004,6 +1016,15 @@ impl DriverModel {
             steering_thinking_level,
             notification_sources,
         ) = box_future(|| async {
+            let delivery = if let Some(cut) = &mut cut {
+                driver
+                    .owner
+                    .prepare_steering_delivery(&view.spec.session_id, cut)
+                    .await
+                    .map_err(RunError::InvalidInput)?
+            } else {
+                None
+            };
             let mut steering_refs = Vec::new();
             let mut steering_contents = Vec::new();
             let mut steering_evidence = Vec::new();
@@ -1017,20 +1038,20 @@ impl DriverModel {
                         "steering workspace basis changed".into(),
                     ));
                 }
-                let source_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.source.clone(),
-                    )
-                    .await?;
-                let input_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.spec.input.clone(),
-                    )
-                    .await?;
+                let source_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.source,
+                    delivery.as_deref(),
+                )
+                .await?;
+                let input_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.spec.input,
+                    delivery.as_deref(),
+                )
+                .await?;
                 let resource_bytes = queue
                     .content(
                         view.spec.session_id.clone(),
@@ -1077,6 +1098,8 @@ impl DriverModel {
                             self.media_projection(model.input_modalities()),
                             true,
                             source.message.origin.as_ref(),
+                            (self.include_user_message_ids && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
                             &self.resources,
                             &self.cancellation,
                         )
@@ -1106,6 +1129,10 @@ impl DriverModel {
                         .iter()
                         .map(|entry| entry.request.id.clone())
                         .collect(),
+                })
+                .map(|cut| maka_agent_state::queue::SteeringAdmission::Model {
+                    cut,
+                    update: delivery.map(|d| d as Arc<dyn maka_agent_state::queue::SteeringUpdate>),
                 });
             let notification_through = view.revision;
             let mut notification_sources = Vec::with_capacity(notifications.len());
@@ -1146,6 +1173,10 @@ impl DriverModel {
             ))
         })
         .await?;
+        let is_baka_main_turn = !summary
+            && driver.owner.settings.baka
+            && driver.owner.baka.is(&view.spec.session_id)
+            && !definitions.is_empty();
         if matches!(mode, Preparation::ResumeFromHistory) {
             if let Some(reason) = view
                 .retry_pending
@@ -1186,36 +1217,15 @@ impl DriverModel {
             } else if messages.needs_continuation_cue() {
                 append_continuation_cue(view.spec.language, &mut messages).await?;
             }
+        } else if !summary && matches!(mode, Preparation::RequiredToolFallback { .. }) {
+            messages
+                .append(maka_model::prompt::Message::user(
+                    required_tool_fallback_cue(view.spec.language),
+                ))
+                .await?;
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
-        let bot_open_choices_digest = if !summary
-            && !matches!(mode, Preparation::ToolContinuation { .. })
-            && !manual_continuation_admission
-            && driver.owner.settings.bot
-            && driver.owner.bot.is(&view.spec.session_id)
-        {
-            box_future(|| async {
-                let open_choices = driver
-                    .owner
-                    .open_bot_choices(&view.spec.session_id)
-                    .await
-                    .map_err(RunError::InvalidInput)?;
-                if open_choices.is_empty() {
-                    Ok::<_, RunError>(None)
-                } else {
-                    let note = super::bot::format_open_choices_transient_note(&open_choices);
-                    let digest = maka_agent_engine::digest(&note)?;
-                    messages
-                        .append(maka_model::prompt::Message::user(note))
-                        .await?;
-                    Ok(Some(digest))
-                }
-            })
-            .await?
-        } else {
-            None
-        };
         let step_effort =
             if !summary && !manual_continuation_admission && source.accepted.ephemeral_effort {
                 let fresh_steering = !steering_refs.is_empty();
@@ -1283,7 +1293,11 @@ impl DriverModel {
             provider: &model.provider,
             options: &model.options,
             context_window: context.and_then(|value| value.model_context_window),
-            tool_choice: ToolChoiceMode::Auto,
+            tool_choice: if is_baka_main_turn {
+                ToolChoiceMode::Required
+            } else {
+                ToolChoiceMode::Auto
+            },
         };
         let accounting = maka_agent_facts::accounting::ModelEvidence {
             binding: source.accepted.binding.clone(),
@@ -1412,7 +1426,12 @@ impl DriverModel {
                     model,
                 )?;
                 let prior = match (&mode, cached_wire, inherited_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
+                    (
+                        Preparation::ToolContinuation { attempt }
+                        | Preparation::RequiredToolFallback { attempt },
+                        Some(cached),
+                        _,
+                    ) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1443,17 +1462,17 @@ impl DriverModel {
                 };
                 let prepared = if matches!(
                     mode,
-                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                    Preparation::Initial
+                        | Preparation::ToolContinuation { .. }
+                        | Preparation::RequiredToolFallback { .. }
                 ) {
-                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some())
-                        + usize::from(step_effort.is_some());
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
                             &settings,
                             &definitions,
                             prior,
-                            ephemeral_tail_messages,
+                            usize::from(step_effort.is_some()),
                             &self.cancellation,
                         )
                         .await?
@@ -1468,7 +1487,8 @@ impl DriverModel {
                 };
                 #[cfg(test)]
                 match mode {
-                    Preparation::ToolContinuation { .. } => {
+                    Preparation::ToolContinuation { .. }
+                    | Preparation::RequiredToolFallback { .. } => {
                         let hit = prepared
                             .as_ref()
                             .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
@@ -1532,7 +1552,8 @@ impl DriverModel {
                     maka_model::ProviderKind::OpenaiResponses
                         | maka_model::ProviderKind::OpenResponses(_)
                 )
-                && let Preparation::ToolContinuation { attempt: prev_id } = mode
+                && let Preparation::ToolContinuation { attempt: prev_id }
+                    | Preparation::RequiredToolFallback { attempt: prev_id } = mode
             {
                 self.responses_confirmation_candidate(view, &source_evidence.current, prev_id)
                     .await?
@@ -1673,8 +1694,8 @@ impl DriverModel {
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
             });
-            if let Some(digest) = &bot_open_choices_digest {
-                projection_value["botOpenChoicesDigest"] = json!(digest);
+            if let Some(delta) = &view.spec.work_facts_delta {
+                projection_value["workFactsDelta"] = json!(delta);
             }
             if let Some(level) = step_effort {
                 projection_value["stepEffort"] = json!(level);
@@ -1685,7 +1706,10 @@ impl DriverModel {
                 context.operation = settings.operation;
             }
             let compaction_request = compaction_request.filter(|key| summary || matches!(mode,
-                Preparation::ToolContinuation { attempt } | Preparation::Notifications { attempt } | Preparation::Steering { attempt } if attempt == key.attempt
+                Preparation::ToolContinuation { attempt }
+                | Preparation::RequiredToolFallback { attempt }
+                | Preparation::Notifications { attempt }
+                | Preparation::Steering { attempt } if attempt == key.attempt
             ));
             let provenance_value = json!({
                 "inputDigest": request.input_digest,
@@ -1710,41 +1734,58 @@ impl DriverModel {
                 provider_options: Some(model.options.clone()),
                 max_output_tokens: request.request.max_output_tokens,
             };
+            let (prior_purpose, prior_recovery, prior_required_tool_fallback_of) =
+                match (!summary).then_some(view.current_step).flatten() {
+                    Some(step) => {
+                        let cached = (view.run == self.execution.run_id)
+                            .then(|| *self.replay_cache.last_step.lock().unwrap())
+                            .flatten()
+                            .filter(|(cached_step, _, _, _)| *cached_step == step);
+                        match cached {
+                            Some((_, prior_purpose, prior_recovery, prior_fallback)) => {
+                                (Some(prior_purpose), prior_recovery, prior_fallback)
+                            }
+                            None => {
+                                let prior = reader.request(view.run, step).await?;
+                                (
+                                    Some(prior.accounting.purpose),
+                                    prior.compaction_recovery,
+                                    prior.required_tool_fallback_of,
+                                )
+                            }
+                        }
+                    }
+                    None => (None, None, None),
+                };
+            let required_tool_fallback_of = if summary {
+                None
+            } else if let Preparation::RequiredToolFallback { attempt } = mode {
+                Some(attempt)
+            } else {
+                prior_required_tool_fallback_of
+            };
             let spec = RequestSpec {
                 schema_version: SCHEMA_VERSION,
                 step: StepId::new(),
                 composition,
                 accounting,
                 summary_repair_of: None,
+                required_tool_choice: request.request.tool_choice == ToolChoiceMode::Required,
+                required_tool_fallback_of,
                 compaction_recovery: match (&mode, view.current_step) {
                     (_, _) if summary || matches!(mode, Preparation::AfterCompaction { .. }) => {
                         None
                     }
-                    (_, Some(step)) => {
-                        let cached = (view.run == self.execution.run_id)
-                            .then(|| *self.replay_cache.last_step.lock().unwrap())
-                            .flatten()
-                            .filter(|(cached_step, _, _)| *cached_step == step);
-                        let (prior_purpose, prior_recovery) = match cached {
-                            Some((_, prior_purpose, prior_recovery)) => {
-                                (prior_purpose, prior_recovery)
-                            }
-                            None => {
-                                let prior = reader.request(view.run, step).await?;
-                                (prior.accounting.purpose, prior.compaction_recovery)
-                            }
-                        };
-                        prior_recovery.or_else(|| {
-                            if prior_purpose != ModelPurpose::Summary {
-                                return None;
-                            }
-                            view.current_attempt.filter(|id| {
-                                view.attempts
-                                    .get(id)
-                                    .is_some_and(|attempt| attempt.step == step)
-                            })
+                    (_, Some(step)) => prior_recovery.or_else(|| {
+                        if prior_purpose != Some(ModelPurpose::Summary) {
+                            return None;
+                        }
+                        view.current_attempt.filter(|id| {
+                            view.attempts
+                                .get(id)
+                                .is_some_and(|attempt| attempt.step == step)
                         })
-                    }
+                    }),
                     (_, None) => None,
                 },
                 source_capture: capture.reference().clone(),
@@ -1888,6 +1929,7 @@ impl DriverModel {
                     prepared.request.step,
                     purpose,
                     prepared.request.compaction_recovery,
+                    prepared.request.required_tool_fallback_of,
                 ));
                 *self.replay_cache.pending_chunks.lock().unwrap() =
                     Some((prepared.request.step, all_chunk_keys));
@@ -3097,7 +3139,7 @@ impl DriverModel {
             &self.cancellation,
         )
         .await?;
-        messages.append(message).await?;
+        messages.append_cell_message(message).await?;
         if let Some(knowledge) = knowledge {
             let (message, extra) = preparation::project_cell_knowledge(
                 reader.notification_source(),
@@ -3116,7 +3158,7 @@ impl DriverModel {
                 &self.cancellation,
             )
             .await?;
-            messages.append(message).await?;
+            messages.append_cell_message(message).await?;
             for reference in extra {
                 if !dependencies.contains(&reference) {
                     dependencies.push(reference);
@@ -3267,6 +3309,7 @@ impl DriverModel {
                                 self.media_projection(modalities),
                                 steering,
                                 None,
+                                None,
                                 &self.resources,
                                 &self.cancellation,
                             )
@@ -3297,6 +3340,9 @@ impl DriverModel {
                                     self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
+                                    (self.include_user_message_ids
+                                        && source.message.origin.is_none())
+                                    .then_some(source.message.message_id.as_str()),
                                     &self.resources,
                                     &self.cancellation,
                                 )
@@ -3304,6 +3350,12 @@ impl DriverModel {
                             )
                             .await?;
                     }
+                }
+                if !steering && let Some(reference) = &view.spec.work_facts_delta {
+                    let delta = reader.decode(view.run, reference).await?;
+                    messages
+                        .append(Message::user(work_facts_text(&view.spec, delta)?))
+                        .await?;
                 }
             }
             Ok(())
@@ -4849,15 +4901,7 @@ impl DriverModel {
                 }
             };
             box_future(|| {
-                self.start_admitted_model(
-                    view,
-                    attempt,
-                    input,
-                    witness,
-                    &driver.access,
-                    &work,
-                    fast_launch,
-                )
+                self.start_admitted_model(view, attempt, input, witness, driver, &work, fast_launch)
             })
             .await
         }
@@ -4901,7 +4945,7 @@ impl DriverModel {
         attempt: ModelAttemptId,
         input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
-        access: &Arc<super::access::RunAccess>,
+        driver: &super::driver::NativeDriver,
         work: &original::ModelWork,
         fast_launch: Option<(Box<PreparedStepLaunch>, maka_agent_engine::PreparedModel)>,
     ) -> Result<Option<ModelConnection>, RunError> {
@@ -4991,6 +5035,7 @@ impl DriverModel {
             work.cancellation.cancel();
             return Ok(None);
         }
+        let access = &driver.access;
         let progress = access.progress.get().cloned();
         let history = self
             .state
@@ -6905,6 +6950,10 @@ pub(crate) async fn append_continuation_cue(
 
 fn length_limit_no_output_cue(language: maka_agent_facts::language::Language) -> &'static str {
     maka_agent_facts::i18n::driver::length_limit_no_output_cue(language)
+}
+
+fn required_tool_fallback_cue(language: maka_agent_facts::language::Language) -> &'static str {
+    maka_agent_facts::i18n::driver::required_tool_fallback_cue(language)
 }
 
 /// The longest provider-requested wait a Run sleeps through before ending instead.

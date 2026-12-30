@@ -32,51 +32,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vm_interruption_does_not_settle_an_admitted_child_without_a_receipt() {
-        let cell = CellId::new();
-        let operation = Uuid::new_v4();
-        let content = ContentRef {
-            digest: crate::artifact::content_digest(b"fixture"),
-            bytes: 7,
-        };
-        let mut view = CellView::started(&CellEvent::Started {
-            cell,
-            owner: CellOwner::Standalone {
-                session: "cell-test".into(),
-            },
-            source: content.clone(),
-        })
-        .unwrap();
-        view.apply(&CellEvent::ChildPrepared {
-            cell,
-            operation,
-            name: "Shell".into(),
-            semantics: ToolSemantics::Parallel,
-            input: content.clone(),
-            resources: vec![],
-        })
-        .unwrap();
-        view.apply(&CellEvent::ChildAdmitted { cell, operation })
-            .unwrap();
-        view.apply(&CellEvent::Interrupted {
-            cell,
-            report: content,
-        })
-        .unwrap();
-
-        assert!(matches!(view.status, CellStatus::Interrupted { .. }));
-        assert!(view.children[&operation].admitted);
-        assert!(!view.children[&operation].known());
-        assert!(view.blocks_effect_admission());
-        assert!(!view.physical_cleanup_confirmed());
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CellTransitionError {
     #[error("{0}")]
@@ -1167,6 +1122,20 @@ pub enum CellReplyState {
     Interrupted { report: ContentRef },
 }
 
+impl CellReplyState {
+    pub const RUNNING: &'static str = "running";
+    pub const COMPLETED: &'static str = "completed";
+    pub const INTERRUPTED: &'static str = "interrupted";
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => Self::RUNNING,
+            Self::Completed { .. } => Self::COMPLETED,
+            Self::Interrupted { .. } => Self::INTERRUPTED,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CellOutput {
@@ -1275,5 +1244,50 @@ impl StoredCellReturn {
             Self::Operation(body) => body.is_error,
             Self::Inline(body) => body.is_error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_interruption_does_not_settle_an_admitted_child_without_a_receipt() {
+        let cell = CellId::new();
+        let operation = Uuid::new_v4();
+        let content = ContentRef {
+            digest: crate::artifact::content_digest(b"fixture"),
+            bytes: 7,
+        };
+        let mut view = CellView::started(&CellEvent::Started {
+            cell,
+            owner: CellOwner::Standalone {
+                session: "cell-test".into(),
+            },
+            source: content.clone(),
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildPrepared {
+            cell,
+            operation,
+            name: "Shell".into(),
+            semantics: ToolSemantics::Parallel,
+            input: content.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildAdmitted { cell, operation })
+            .unwrap();
+        view.apply(&CellEvent::Interrupted {
+            cell,
+            report: content,
+        })
+        .unwrap();
+
+        assert!(matches!(view.status, CellStatus::Interrupted { .. }));
+        assert!(view.children[&operation].admitted);
+        assert!(!view.children[&operation].known());
+        assert!(view.blocks_effect_admission());
+        assert!(!view.physical_cleanup_confirmed());
     }
 }

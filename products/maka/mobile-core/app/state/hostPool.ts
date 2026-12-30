@@ -17,8 +17,15 @@
  * under the License.
  */
 
+import { parseRoomInviteUri } from './roomInvite';
+import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
-import { followScanLink, isPendingDeepLink } from './pendingDeepLink';
+import {
+  followScanLink,
+  isPendingDeepLink,
+  sessionLink,
+  type SessionLink,
+} from './pendingDeepLink';
 import {
   batch,
   computed,
@@ -26,6 +33,8 @@ import {
   lifecycle,
   network,
   openUrl,
+  Storage,
+  platform,
   signal,
   untracked,
   UrlScheme,
@@ -65,6 +74,20 @@ import { hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
 
+const bookmarkKey = 'maka.ios.lastConversation';
+let launchComputer: string | undefined;
+export const initialComputer = () => launchComputer;
+let savedConversation: string | null = null;
+export function rememberConversation(next: string | null) {
+  if (savedConversation === next) return;
+  savedConversation = next;
+  const write = next ? Storage.setItem(bookmarkKey, next) : Storage.removeItem(bookmarkKey);
+  void write.catch((cause) => {
+    console.warn('Could not save the last conversation', cause);
+    if (savedConversation === next) savedConversation = null;
+  });
+}
+
 const bootstrapped = signal(false);
 const bootstrapError = signal<string | null>(null);
 
@@ -81,23 +104,28 @@ const pairingError = signal<string | null>(null);
 let pairingGeneration = 0;
 let manualWebSocketRoot: string | undefined;
 
-export type SessionLink = {
-  target: 'session';
-  rootId?: string;
-  sessionId: string;
-  inChat: boolean;
-  binding?: string;
-};
-
 type DeepLink =
   | SessionLink
+  | { target: 'restoreMirror'; generation: number; saved: string }
   | { target: 'roomInvite'; uri: string }
   | { target: 'activity' | 'chats' | 'newChat' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
 
 export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
-  deepLinkRequest.set({ target: 'session', ...target, inChat: false });
+  deepLinkRequest.set({ target: 'session', ...target });
+}
+
+export function resumeConversation(saved: string | null, server: HostStateSnapshot['server']) {
+  const last = restoreConversation(saved, savedHosts(), server);
+  if (last?.target === 'restoreMirror') {
+    deepLinkRequest.set(last);
+    return;
+  }
+  deepLinkRequest.set(
+    last?.sessionId && !manualHostConnection(last.rootId) ? { target: 'session', ...last } : null,
+  );
+  return last?.rootId;
 }
 
 export const currentDeepLink = () => deepLinkRequest();
@@ -107,7 +135,7 @@ export function clearPendingDeepLink() {
 }
 
 // Inline notices & transient feedback toast.
-const toastMessage = signal<string | null>(null);
+const toast = signal<{ message: string; undo?: () => void } | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Per-host connection check status (for DeviceDetailScreen).
@@ -143,7 +171,8 @@ export const currentPendingTicket = () => pendingTicket();
 export const currentDeviceLabel = () => pendingDeviceLabel();
 export const isPairingBusy = () => pairingBusy();
 export const currentPairingError = () => pairingError();
-export const currentToastMessage = () => toastMessage();
+export const currentToastMessage = () => toast()?.message;
+export const toastUndo = () => toast()?.undo;
 
 export function hostConnectionState(rootId: string): HostConnectionState {
   const connections = snapshot()?.connections;
@@ -291,17 +320,15 @@ export function hostCheckMessage(rootId: string): string | null {
   return hostCheckStatus()[rootId] ?? null;
 }
 
-export function showToast(message: string) {
+export function showToast(message: string, undo?: () => void) {
   if (toastTimer) clearTimeout(toastTimer);
-  toastMessage.set(message);
-  toastTimer = setTimeout(() => {
-    toastMessage.set(null);
-  }, 3200);
+  toast.set({ message, undo });
+  toastTimer = setTimeout(dismissToast, undo ? 6000 : 3200);
 }
 
 export function dismissToast() {
   if (toastTimer) clearTimeout(toastTimer);
-  toastMessage.set(null);
+  toast.set(null);
 }
 
 export function selectScope(scope: string | null) {
@@ -365,17 +392,6 @@ export function isValidPairUri(raw: string): boolean {
   return trimmed.startsWith(PAIR_URI_PREFIX) && trimmed.length > PAIR_URI_PREFIX.length;
 }
 
-function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined {
-  const match = /^maka:\/\/(?:root\/([a-f0-9]{64})\/)?session\/([A-Za-z0-9_-]+)$/.exec(url);
-  if (match)
-    return {
-      target: 'session',
-      rootId: match[1] ?? sourceRoot,
-      sessionId: match[2]!,
-      inChat: sourceRoot !== undefined,
-    };
-}
-
 export function openChatLink(
   url: string,
   ...workspace: [] | [rootId: string, preview: (path: string) => void]
@@ -388,29 +404,36 @@ export function openChatLink(
   const [rootId, preview] = workspace;
   const link = sessionLink(url, rootId);
   if (link) return deepLinkRequest.set(link);
-  if (/^maka:/i.test(url)) return;
-  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  const target = chatLinkTarget(url);
+  if (target === 'invalid') return showToast(tr('Invalid file'));
+  if (target === 'external') return void openUrl(url);
+  if (target !== 'ignored') preview(target.path);
+}
+
+export function chatLinkTarget(url: string): 'ignored' | 'invalid' | 'external' | { path: string } {
+  if (/^maka:/i.test(url)) return 'ignored';
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return 'invalid';
   const raw = url.split(/[?#]/, 1)[0]!;
-  if (!raw) return;
+  if (!raw) return 'ignored';
   // Match Workbench: Cargo.toml:15 and Makefile:9 are files, tel:12345 is a URI.
   const target = raw.replace(/:0*[1-9]\d*(?::0*[1-9]\d*)?$/, '');
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
   if (scheme && (target !== scheme || !(scheme.includes('.') || /^[A-Z]/.test(scheme))))
-    return void openUrl(url);
+    return 'external';
   let path: string;
   try {
     path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
   } catch (cause) {
     if (!(cause instanceof URIError)) throw cause;
-    return showToast(tr('Invalid file'));
+    return 'invalid';
   }
   if (
     !path ||
     /[\\\0]/.test(path) ||
     path.split('/').some((part) => !part || part === '..' || part === '.')
   )
-    return showToast(tr('Invalid file'));
-  preview(path);
+    return 'invalid';
+  return { path };
 }
 
 export function handleIncomingUrl(url: string) {
@@ -426,7 +449,9 @@ export function handleIncomingUrl(url: string) {
   clearPendingDeepLink();
   const trimmed = url.trim();
   if (trimmed.startsWith('maka://room-invite/')) {
-    deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });
+    const uri = parseRoomInviteUri(trimmed);
+    if (!uri) return showToast(tr('Enter a valid Room invitation link.'));
+    deepLinkRequest.set({ target: 'roomInvite', uri });
     return;
   }
   if (trimmed.startsWith('maka://pair/')) {
@@ -922,10 +947,20 @@ export function startHostPool() {
   });
 
   setInterval(refreshDirectory, 15_000);
-  void bootstrap().then(
-    ({ pendingUri, ...initial }) => {
+  const bookmark =
+    platform.os === 'ios'
+      ? Storage.getItem(bookmarkKey).catch((cause) => {
+          console.warn('Could not read the last conversation', cause);
+          return null;
+        })
+      : null;
+  void Promise.all([bootstrap(), bookmark]).then(
+    ([{ pendingUri, ...initial }, saved]) => {
       applySnapshot(initial);
+      savedConversation = saved;
       if (pendingUri) handleIncomingUrl(pendingUri);
+      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen())
+        launchComputer = resumeConversation(saved, initial.server);
       bootstrapped.set(true);
       refreshDirectory();
     },

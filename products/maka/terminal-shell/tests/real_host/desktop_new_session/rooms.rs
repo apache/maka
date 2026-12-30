@@ -44,7 +44,7 @@ async fn room_messages(desktop: &Desktop, room: &str, count: usize) -> Vec<Value
         .await
 }
 
-async fn focus_room(desktop: &Desktop) {
+pub(super) async fn focus_room(desktop: &Desktop) {
     desktop.control("Mention a session").await;
     desktop
         .retry(
@@ -100,7 +100,17 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
 
     let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
     let desktop = Desktop::open(&fixture, &gate.address).await;
-    desktop.press("More features").await;
+    desktop.control("Mention focus room").await;
+    desktop.press("Rooms").await;
+    desktop
+        .until("Room stayed visible after collapsing Rooms", || {
+            desktop
+                .controls("Mention focus room")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+    desktop.control("Open conversation Focus candidate A").await;
     desktop.press("Rooms").await;
     desktop.press("Mention focus room").await;
     focus_room(&desktop).await;
@@ -293,31 +303,14 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Open conversation Room reviewer").await;
     desktop.press("Focus message composer").await;
     desktop.type_text("PRIVATE_AGENT_DRAFT").await;
-    assert!(desktop.controls("Rooms").is_empty());
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
-    let before = desktop
-        .until("New room buttons missing", || {
-            let found = desktop.controls("New room");
-            (found.len() == 2).then_some(found)
-        })
-        .await;
-    let trigger = before
-        .iter()
-        .copied()
-        .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
-        .unwrap();
+    let trigger = desktop.control("Create or join a room").await;
+    let new_chat = desktop.control("New conversation").await;
+    assert!(trigger.bottom() <= new_chat.top());
     let previous = desktop.platform.text_input_target();
     desktop.press_at(trigger.center());
     let join = desktop.control("Join room").await;
-    let menu_item = desktop
-        .until("New room menu item missing", || {
-            desktop.controls("New room").into_iter().find(|bounds| {
-                (f32::from(bounds.left()) - f32::from(join.left())).abs() < 4.0
-                    && bounds.top() < join.top()
-            })
-        })
-        .await;
+    let menu_item = desktop.control("New room").await;
+    assert!(menu_item.bottom() <= join.top());
     desktop.press_at(menu_item.center());
     desktop.target_after(previous).await;
     desktop.type_text("Release review").await;
@@ -364,7 +357,7 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     );
     assert_eq!(fixture.request_count(), 0);
     desktop.artifact("room-default-profile");
-    desktop.press("Settings").await;
+    desktop.press("Open settings").await;
     desktop.press("Settings section General").await;
     desktop.press("Edit personalization").await;
     desktop.type_text("Ada").await;
@@ -391,16 +384,16 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     focus_room(&desktop).await;
     desktop.paste("Please review @").await;
     desktop.press("Room reviewer").await;
-    desktop.press("Conversations").await;
+    desktop.press("Open conversation Room reviewer").await;
     desktop.press("Focus message composer").await;
     desktop.expect_text("PRIVATE_AGENT_DRAFT").await;
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
+    desktop.right_click("Release review, unread").await;
+    desktop.press("Mark as read").await;
+    desktop.press("Release review").await;
+    desktop.control("Cancel reply").await;
     desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
     desktop.press("Release review").await;
     desktop.control("Cancel reply").await;
     focus_room(&desktop).await;
@@ -544,7 +537,6 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.artifact("room-agent-side-split");
     desktop.press("Close side pane").await;
     desktop.control("Mention a session").await;
-    desktop.press("Conversations").await;
     desktop
         .press("Open conversation Room reviewer · Working")
         .await;
@@ -600,5 +592,611 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .await;
     desktop.press("Close side pane").await;
     desktop.close().await;
+    fixture.finish().await;
+}
+
+pub(super) async fn desktop_room_scheduled_messages_panel_and_editor() {
+    let fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let helper = mutate(
+        &client,
+        "create",
+        json!({
+            "title": "Release helper", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "backend": {
+                "kind": "model",
+                "connectionId": fixture.selection["connectionId"],
+                "modelId": fixture.selection["modelId"],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(helper["kind"], "created", "{helper}");
+    let helper_id = helper["session"]["id"].as_str().unwrap().to_owned();
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Release planning group", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [helper_id]},
+        }),
+    )
+    .await;
+    assert!(added.is_object(), "{added}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let blocked_room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Blocked planning group", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+            "layout": {
+                "primary": "watch",
+                "spaces": [
+                    {"id": "watch", "package": "maka.notes", "entry": "main", "config": {}, "authority": "home"}
+                ],
+                "bindings": [],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(blocked_room["kind"], "created", "{blocked_room}");
+    let blocked_room_id = blocked_room["session"]["id"].as_str().unwrap().to_owned();
+    let blocked = mutate(
+        &client,
+        "schedule",
+        json!({
+            "kind": "create",
+            "input": {
+                "timezone": "UTC",
+                "misfire": "skip",
+                "task": {
+                    "title": "Blocked release reminder",
+                    "intentBody": "This Room has no Chat mounted.",
+                    "schedule": {"kind": "once", "runAt": now + 3_600_000},
+                    "effect": {"kind": "room_message", "roomId": blocked_room_id},
+                },
+            },
+        }),
+    )
+    .await;
+    assert_eq!(blocked["kind"], "committed", "{blocked}");
+    let blocked_task = blocked["taskId"].as_str().unwrap().to_owned();
+    let revision = blocked["revision"].as_u64().unwrap();
+    let triggered = mutate(
+        &client,
+        "schedule",
+        json!({"kind": "trigger_now", "taskId": blocked_task, "revision": revision}),
+    )
+    .await;
+    assert_eq!(triggered["kind"], "committed", "{triggered}");
+    for _ in 0..200 {
+        let detail = client
+            .query(
+                "agent",
+                "schedules",
+                json!({"kind": "get", "taskId": blocked_task}),
+            )
+            .await
+            .unwrap();
+        if detail["detail"]["task"]["runs"][0]["outcome"] == "blocked" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1280),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop
+        .press_until("Release planning group", "Mention a session")
+        .await;
+    desktop.press("Scheduled").await;
+    desktop.control("New").await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press("New").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Please review the release checklist before standup.")
+        .await;
+    desktop.control("@Release helper").await;
+    desktop.press("@Release helper").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("scheduled message editor settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("room-schedule-editor");
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "created scheduled message did not appear in the Room panel",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Room scheduled tab indicator settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("room-scheduled-panel");
+
+    desktop.press("Pause").await;
+    desktop
+        .until(
+            "pausing the scheduled message did not update the Room panel",
+            || (!desktop.controls("Resume").is_empty()).then_some(()),
+        )
+        .await;
+    desktop.press("Resume").await;
+    desktop
+        .until(
+            "resuming the scheduled message did not update the Room panel",
+            || {
+                (desktop.controls("Resume").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Edit").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Updated release checklist after standup.")
+        .await;
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "saving the scheduled message edit did not close the editor",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Edit").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .expect_text("Updated release checklist after standup.")
+        .await;
+    desktop.press("Cancel").await;
+    desktop
+        .until(
+            "scheduled message editor did not close after cancel",
+            || desktop.controls("Save").is_empty().then_some(()),
+        )
+        .await;
+
+    desktop.press("Delete").await;
+    desktop.control("Cancel").await;
+    desktop.press("Delete").await;
+    desktop
+        .until("deleting the scheduled message did not remove it", || {
+            (desktop.controls("Delete").is_empty()
+                && desktop.controls("Edit").is_empty()
+                && desktop.controls("Pause").is_empty())
+            .then_some(())
+        })
+        .await;
+
+    let previous = desktop.platform.text_input_target();
+    desktop.press("New").await;
+    desktop.control("Save").await;
+    desktop.target_after(previous).await;
+    desktop
+        .type_text("Weekly release reminder for the group.")
+        .await;
+    desktop.press("Save").await;
+    desktop
+        .until(
+            "second scheduled message did not appear in the Room panel",
+            || {
+                (desktop.controls("Save").is_empty() && !desktop.controls("Pause").is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
+
+    desktop.press("Automations").await;
+    desktop.control("New automation").await;
+    desktop.control("Active").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Automations overview settle", || {
+            (settle.elapsed() >= Duration::from_millis(800)).then_some(())
+        })
+        .await;
+    desktop.artifact("automations-room-scheduled-overview");
+    desktop.press("Finished").await;
+    desktop.control("Blocked release reminder").await;
+    let settle = std::time::Instant::now();
+    desktop
+        .until("Automations blocked row settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    desktop.artifact("automations-room-scheduled-blocked");
+    desktop.close().await;
+
+    let light = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1280),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Light,
+    )
+    .await;
+    light
+        .press_until("Release planning group", "Mention a session")
+        .await;
+    light.press("Scheduled (1)").await;
+    light.control("Pause").await;
+    let settle = std::time::Instant::now();
+    light
+        .until("light Room scheduled tab settle", || {
+            (settle.elapsed() >= Duration::from_millis(350)).then_some(())
+        })
+        .await;
+    light.artifact("room-scheduled-panel-light");
+    light.close().await;
+    fixture.finish().await;
+}
+
+pub(super) async fn desktop_room_default_responder_switches_routes_and_renders() {
+    let room_reply = "Default Agent routed reply.";
+    let mut fixture = Fixture::open_with_configuration(
+        Options {
+            session_tools: true,
+            ..Options::default()
+        },
+        |config, _| config["agent"]["toolDiscovery"] = json!(false),
+    )
+    .await;
+    let client = fixture.client().await;
+    let mut members = Vec::new();
+    for title in ["Room reviewer", "Release helper"] {
+        let created = mutate(
+            &client,
+            "create",
+            json!({
+                "title": title,
+                "labels": [],
+                "workspace": {"kind": "session", "sessionId": fixture.session},
+                "backend": {
+                    "kind": "model",
+                    "connectionId": fixture.selection["connectionId"],
+                    "modelId": fixture.selection["modelId"],
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created["kind"], "created", "{created}");
+        members.push(created["session"]["id"].as_str().unwrap().to_owned());
+    }
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Release review",
+            "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let added = mutate(
+        &client,
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": members},
+        }),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+    let seed = mutate(
+        &client,
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Kickoff checklist is ready for review.",
+        }),
+    )
+    .await;
+    assert_eq!(seed["kind"], "posted", "{seed}");
+    client.close().await.unwrap();
+
+    let reviewer_id = members[0].clone();
+    let helper_id = members[1].clone();
+    let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
+    let dimensions = size(
+        nsh_terminal::DevicePixels(1080),
+        nsh_terminal::DevicePixels(700),
+    );
+    async fn settle(desktop: &Desktop) {
+        let start = std::time::Instant::now();
+        desktop
+            .until("overlay settle", || {
+                (start.elapsed() >= Duration::from_millis(280)).then_some(())
+            })
+            .await;
+    }
+
+    for (theme_name, appearance) in [
+        ("light", nsh_core::platform::Appearance::Light),
+        ("dark", nsh_core::platform::Appearance::Dark),
+    ] {
+        let client = fixture.client().await;
+        mutate(
+            &client,
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": {"kind": "set_default_responder", "memberSessionId": null},
+            }),
+        )
+        .await;
+        client.close().await.unwrap();
+
+        let desktop = Desktop::open_at(&fixture, &gate.address, dimensions, appearance).await;
+        let room_row = desktop
+            .until("Release review row did not appear", || {
+                desktop
+                    .controls("Release review")
+                    .into_iter()
+                    .next()
+                    .or_else(|| {
+                        desktop
+                            .controls("Release review, unread")
+                            .into_iter()
+                            .next()
+                    })
+            })
+            .await;
+        desktop.press_at(room_row.center());
+        desktop.control("Default Agent").await;
+        settle(&desktop).await;
+        desktop.artifact(&format!("room-default-owner-unset-{theme_name}"));
+
+        desktop.press("Default Agent").await;
+        let none_opt = desktop.control("No default Agent").await;
+        settle(&desktop).await;
+        desktop.artifact(&format!("room-default-owner-dropdown-{theme_name}"));
+
+        let reviewer_opt = desktop
+            .until("Room reviewer option did not appear", || {
+                desktop
+                    .controls("Room reviewer")
+                    .into_iter()
+                    .find(|control| {
+                        control.left() >= none_opt.left() - px(20.0)
+                            && control.top() >= none_opt.bottom()
+                    })
+            })
+            .await;
+        desktop.press_at(reviewer_opt.center());
+        desktop.control("Default: Room reviewer").await;
+        settle(&desktop).await;
+        desktop.artifact(&format!("room-default-owner-set-{theme_name}"));
+
+        if theme_name == "light" {
+            focus_room(&desktop).await;
+            desktop.paste("Check the release notes").await;
+            desktop.expect_text("Check the release notes").await;
+            desktop.press("Send message").await;
+            let posts = room_messages(&desktop, &room_id, 2).await;
+            assert_eq!(posts[1]["mentions"].as_array().unwrap().len(), 0);
+            assert_eq!(posts[1]["deliveries"][0]["sessionId"], reviewer_id);
+
+            let request = desktop.request(&mut fixture).await;
+            request
+                .tool_call(
+                    "SessionSend",
+                    json!({
+                        "sessionId": room_id,
+                        "replyTo": posts[1]["id"],
+                        "message": room_reply,
+                    }),
+                )
+                .await;
+            let mut final_reply = desktop.request(&mut fixture).await;
+            final_reply.delta("Posted reply to room.").await;
+            final_reply.finish().await;
+
+            let posts = room_messages(&desktop, &room_id, 3).await;
+            assert_eq!(posts[2]["content"]["text"], room_reply);
+            settle(&desktop).await;
+            desktop.artifact("room-default-owner-routed-light");
+        }
+
+        focus_room(&desktop).await;
+        let mention_btn = desktop.control("Mention a session").await;
+        desktop.press_at(mention_btn.center());
+        let helper_opt = desktop
+            .until("Release helper mention option did not appear", || {
+                desktop
+                    .controls("Release helper")
+                    .into_iter()
+                    .find(|control| {
+                        control.left() >= mention_btn.left() - px(40.0)
+                            && control.bottom() <= mention_btn.top()
+                            && control.top() >= mention_btn.top() - px(280.0)
+                    })
+            })
+            .await;
+        desktop.press_at(helper_opt.center());
+        let expected_mention = format!("[@Release helper](maka://session/{helper_id}) ");
+        desktop
+            .wait(
+                "the selected mention did not reach the room draft",
+                super::super::support::wait_draft(&desktop.client, &room_id, &expected_mention),
+            )
+            .await;
+        desktop.paste("please check the changelog").await;
+        desktop
+            .wait(
+                "the mention override text did not reach the room draft",
+                super::super::support::wait_draft(
+                    &desktop.client,
+                    &room_id,
+                    &format!("{expected_mention}please check the changelog"),
+                ),
+            )
+            .await;
+        settle(&desktop).await;
+        desktop.artifact(&format!("room-default-owner-overridden-{theme_name}"));
+
+        desktop.key("a", true);
+        desktop.key("backspace", false);
+        desktop
+            .wait(
+                "clearing the mention override draft did not persist",
+                super::super::support::wait_draft(&desktop.client, &room_id, ""),
+            )
+            .await;
+        settle(&desktop).await;
+
+        desktop.press("Room members").await;
+        desktop.control("Remove as default Agent").await;
+        settle(&desktop).await;
+        desktop.artifact(&format!("room-default-members-modal-{theme_name}"));
+        desktop.key("escape", false);
+        desktop.close().await;
+    }
+
+    if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_path_buf();
+        let preview_entry = fixture.directory.path().join("guest-default-preview.tsx");
+        let workbench_app = repo_root.join("products/maka/workbench/app");
+        let preview_tsx = format!(
+            r#"import {{ mount, View }} from 'nsh';
+import {{ Window }} from 'nsh/desktop';
+import {{ HostProvider }} from '{app}/host';
+import {{ currentLocale }} from '{app}/locale';
+import {{ installWorkbenchLocaleCatalog }} from '{app}/localeCatalog';
+import {{ RoomComposer }} from '{app}/RoomComposer';
+import {{ C }} from '{app}/ui';
+
+function Preview() {{
+  installWorkbenchLocaleCatalog();
+  currentLocale.set('en');
+  const host = {{
+    session: () => null,
+    query: async () => ({{ revision: 0, roles: [], writableLocations: [] }}),
+    control: async () => ({{ operationId: 'op', reply: {{ receipt: {{ kind: 'recorded', outcome: {{ kind: 'returned', result: {{ kind: 'success', value: {{}} }} }} }} }} }}),
+    subscribe: async () => ({{ next: () => new Promise(() => {{}}), close: async () => {{}} }}),
+  }} as any;
+  const members = [
+    {{ sessionId: 'human', title: 'Owner', workspacePath: '', activity: 'idle', archived: false, unavailable: false }},
+    {{ sessionId: 'agent_1', title: 'Room reviewer', workspacePath: '', activity: 'idle', archived: false, unavailable: false }},
+  ];
+  const guest = {{
+    activity: 'idle' as const,
+    sessionId: 'maka://root/home/session/room_1',
+    membershipId: 'm_guest_1',
+    title: 'Release review',
+    hostName: 'Home Mac',
+    homeRootId: 'a'.repeat(64),
+    roomId: 'room_1',
+    mode: 'collaborate' as const,
+    name: 'Guest Alice',
+  }};
+  return (
+    <HostProvider value={{host}}>
+      <View style={{{{ flex: 1, backgroundColor: C.background, justifyContent: 'flex-end', padding: 24 }}}}>
+        <RoomComposer
+          guest={{guest}}
+          sessionId={{guest.sessionId}}
+          title={{() => 'Release review'}}
+          members={{() => members}}
+          defaultResponder={{() => 'agent_1'}}
+          name={{(id) => (id === 'agent_1' ? 'Room reviewer' : id)}}
+          resolveNames={{async () => {{}}}}
+          message={{() => undefined}}
+          searchSessions={{async () => []}}
+          openAgent={{() => {{}}}}
+          posted={{async () => {{}}}}
+          preview={{() => {{}}}}
+          attach={{() => {{}}}}
+        />
+      </View>
+    </HostProvider>
+  );
+}}
+mount(() => (<Window id="main" title="Guest Room"><Preview /></Window>));
+"#,
+            app = workbench_app.display(),
+        );
+        std::fs::write(&preview_entry, preview_tsx).unwrap();
+        let out_dir = fixture.directory.path().join("guest-default-preview-out");
+        let source = tokio::task::spawn_blocking(move || {
+            let compiled =
+                maka_ui_build::compile(&preview_entry, &out_dir, Some(&repo_root)).unwrap();
+            std::fs::read_to_string(compiled.module).unwrap()
+        })
+        .await
+        .unwrap();
+        for (theme_name, appearance) in [
+            ("light", nsh_core::platform::Appearance::Light),
+            ("dark", nsh_core::platform::Appearance::Dark),
+        ] {
+            let desktop = Desktop::open_config(
+                &fixture,
+                &gate.address,
+                size(
+                    nsh_terminal::DevicePixels(760),
+                    nsh_terminal::DevicePixels(260),
+                ),
+                appearance,
+                Some((source.clone(), "en", "Mention a session")),
+            )
+            .await;
+            settle(&desktop).await;
+            desktop.artifact(&format!("room-default-guest-readonly-{theme_name}"));
+            desktop.close().await;
+        }
+    }
+
     fixture.finish().await;
 }

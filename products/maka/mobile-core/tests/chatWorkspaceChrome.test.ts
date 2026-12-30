@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  isActiveBotOutboxHead,
+  isActiveBakaOutboxHead,
   resolveChatSubtitleLine,
   showChatFilesEntry,
 } from '../app/screens/chats/chatWorkspaceChrome.ts';
@@ -32,12 +32,12 @@ const labels = {
   defaultWorkspace: 'Default workspace',
 };
 
-test('Bot chat hides workspace path in subtitle on single-host and shows only host name on multi-host', () => {
+test('Baka chat hides workspace path in subtitle on single-host and shows only host name on multi-host', () => {
   assert.equal(
     resolveChatSubtitleLine({
       forking: false,
       side: false,
-      isBot: true,
+      isBaka: true,
       hostName: 'Mac Studio',
       workspacePath: '/Users/alice',
       multiHost: false,
@@ -49,7 +49,7 @@ test('Bot chat hides workspace path in subtitle on single-host and shows only ho
     resolveChatSubtitleLine({
       forking: false,
       side: false,
-      isBot: true,
+      isBaka: true,
       hostName: 'Mac Studio',
       workspacePath: '/Users/alice',
       multiHost: true,
@@ -61,7 +61,7 @@ test('Bot chat hides workspace path in subtitle on single-host and shows only ho
     resolveChatSubtitleLine({
       forking: false,
       side: false,
-      isBot: false,
+      isBaka: false,
       hostName: 'Mac Studio',
       workspacePath: '/Users/alice/maka',
       multiHost: false,
@@ -73,7 +73,7 @@ test('Bot chat hides workspace path in subtitle on single-host and shows only ho
     resolveChatSubtitleLine({
       forking: false,
       side: false,
-      isBot: false,
+      isBaka: false,
       hostName: 'Mac Studio',
       workspacePath: '/Users/alice/maka',
       multiHost: true,
@@ -81,22 +81,48 @@ test('Bot chat hides workspace path in subtitle on single-host and shows only ho
     }),
     'Mac Studio · maka',
   );
+  assert.equal(
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      manualLabel: 'Manual',
+      hostName: 'Mac Studio',
+      workspacePath: '/Users/alice/maka',
+      multiHost: false,
+      labels,
+    }),
+    'Manual · maka',
+  );
+  assert.equal(
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      manualLabel: 'Manual',
+      hostName: 'Mac Studio',
+      workspacePath: '/Users/alice/maka',
+      multiHost: true,
+      labels,
+    }),
+    'Manual · Mac Studio · maka',
+  );
 });
 
-test('Bot chat hides Files & Changes header button, overflow menu, /files command, and keyboard accessory', () => {
-  assert.deepEqual(showChatFilesEntry({ isRoom: false, isBot: true }), {
+test('Baka chat hides Files & Changes header button, overflow menu, /files command, and keyboard accessory', () => {
+  assert.deepEqual(showChatFilesEntry({ isRoom: false, isBaka: true }), {
     headerButton: false,
     menuItem: false,
     composerCommand: false,
     keyboardAccessory: false,
   });
-  assert.deepEqual(showChatFilesEntry({ isRoom: false, isBot: false }), {
+  assert.deepEqual(showChatFilesEntry({ isRoom: false, isBaka: false }), {
     headerButton: true,
     menuItem: true,
     composerCommand: true,
     keyboardAccessory: true,
   });
-  assert.deepEqual(showChatFilesEntry({ isRoom: true, isBot: false }), {
+  assert.deepEqual(showChatFilesEntry({ isRoom: true, isBaka: false }), {
     headerButton: false,
     menuItem: true,
     composerCommand: true,
@@ -104,9 +130,9 @@ test('Bot chat hides Files & Changes header button, overflow menu, /files comman
   });
 });
 
-test('isActiveBotOutboxHead identifies only the current active Bot and treats restored former Bots as ordinary chats', () => {
-  assert.equal(isActiveBotOutboxHead({ sessionId: 'bot-current' }, 'bot-current'), true);
-  assert.equal(isActiveBotOutboxHead({ sessionId: 'bot-new' }, 'bot-former'), false);
-  assert.equal(isActiveBotOutboxHead({ sessionId: null }, 'bot-former'), false);
-  assert.equal(isActiveBotOutboxHead({ sessionId: 'bot-current' }, 'ordinary-1'), false);
+test('isActiveBakaOutboxHead identifies only the current active Baka and treats restored former Bakas as ordinary chats', () => {
+  assert.equal(isActiveBakaOutboxHead({ sessionId: 'baka-current' }, 'baka-current'), true);
+  assert.equal(isActiveBakaOutboxHead({ sessionId: 'baka-new' }, 'baka-former'), false);
+  assert.equal(isActiveBakaOutboxHead({ sessionId: null }, 'baka-former'), false);
+  assert.equal(isActiveBakaOutboxHead({ sessionId: 'baka-current' }, 'ordinary-1'), false);
 });

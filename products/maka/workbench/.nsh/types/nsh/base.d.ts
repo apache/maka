@@ -2469,6 +2469,8 @@ export interface TextViewClasses {
   heading5?: string | null;
   /** Level 6 headings. */
   heading6?: string | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: string | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: string | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -2697,6 +2699,8 @@ export interface TextViewImageContext {
   flow: TextViewImageFlow;
   /** Height of its surrounding text line, in points. */
   lineHeight: number;
+  /** 0-based index of this unlinked image in document reading order (`None` inside links). */
+  index?: number | null;
 }
 
 /** How an image participates in the document's text flow. */
@@ -2850,6 +2854,8 @@ export interface TextViewStyles {
   heading5?: StyleProp<TextStyle> | null;
   /** Level 6 headings. */
   heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: StyleProp<TextStyle> | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -3794,8 +3800,12 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
-  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. The preview and the `open` item press the link; other items emit `onLinkSelect`. */
   openTextLink?: boolean;
+  /** iOS: replace `items` for HTTP(S) text links. */
+  webLinkItems?: (MenuButtonItem)[];
+  /** iOS: replace `items` for relative text links. */
+  relativeLinkItems?: (MenuButtonItem)[];
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
@@ -3864,6 +3874,8 @@ export interface ContextMenuProps extends ComponentHostProps {
   onPosition?: (event: { placement: Placement; bounds: Bounds; available: Size }) => void;
   /** iOS only: the user chose the item of this `id` in the system's menu (`items`); the menu has closed. Not sent on the other platforms, whose drawn menu reports through its items' `onSelect`. */
   onSelect?: (event: { id: string }) => void;
+  /** iOS: a text link action other than `open`, after dismissal. */
+  onLinkSelect?: (event: { id: string; url: string }) => void;
   /** iOS only: the user pressed the system's preview (`preview`); the menu has closed. Not sent on the other platforms. */
   onPreviewPress?: () => void;
   /** iOS: the system requested the custom preview for this opening. */
@@ -5294,6 +5306,8 @@ export interface ResizablePanelProps extends ComponentHostProps {
   children?: JSX.Element;
   /** A drag, double-click reset, keyboard step or accessibility action changed this panel's size. Pass the new size back as `size` to keep it. */
   onResize?: (event: { size: number }) => void;
+  /** A drag of the handle after this panel went `by` points past where the panel stops (negative: below its least size), and 0 once the hand is back or lets go. The panel keeps its limit; an app can draw the give. */
+  onOverdrag?: (event: { by: number }) => void;
 }
 
 /** A panel of a `ResizablePanelGroup`, one of its direct children (`gpui-base`'s `ResizablePanel`): the group sizes it along its axis from its `size`, within `minSize` and `maxSize`, and stretches it across. Its look and its content are the app's (`class`, `style`, children); its flex basis, grow and shrink and its minimum and maximum along the axis are the group's. Outside a group it is a plain view. */

@@ -52,7 +52,13 @@ import {
 import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
-import { unquoteGitPath, workspacePatchPath } from './gitPatchPath';
+import {
+  gitFilePatches,
+  parseGitDiffHeaderPaths,
+  unquoteGitName,
+  unquoteGitPath,
+  workspacePatchPath,
+} from './gitPatchPath';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
@@ -92,7 +98,7 @@ import {
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
-import { workingFileEntries } from './workingChanges';
+import { mergeCollapsedDiffPaths, workingFileEntries } from './workingChanges';
 import {
   Button,
   bodyTextStyle,
@@ -137,17 +143,18 @@ type PatchSection = {
 function parseMultiFilePatch(patch: string): PatchSection[] {
   if (!patch.trim()) return [];
   const sections: PatchSection[] = [];
-  const chunks = patch.split(/(?=^diff --git )/m);
   let oldAt = 0;
   let newAt = 0;
 
-  for (const chunk of chunks) {
-    if (!chunk.startsWith('diff --git ')) continue;
-    let oldPath: string | null = null;
-    let newPath: string | null = null;
+  for (const chunk of gitFilePatches(patch)) {
+    const lines = chunk.split('\n');
+    const headerPaths = parseGitDiffHeaderPaths(lines[0] ?? '');
+    let oldPath: string | null = headerPaths?.oldPath ?? null;
+    let newPath: string | null = headerPaths?.newPath ?? null;
     let inHunk = false;
 
-    for (const line of chunk.split('\n')) {
+    for (const rawLine of lines.slice(1)) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
       if (line.startsWith('@@ ')) {
         inHunk = true;
         continue;
@@ -159,10 +166,12 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
         } else if (line.startsWith('+++ ')) {
           const p = unquoteGitPath(line.slice(4));
           newPath = p || null;
-        } else if (line.startsWith('rename from ')) {
-          oldPath = line.slice('rename from '.length).trim() || oldPath;
-        } else if (line.startsWith('rename to ')) {
-          newPath = line.slice('rename to '.length).trim() || newPath;
+        } else if (line.startsWith('rename from ') || line.startsWith('copy from ')) {
+          const prefix = line.startsWith('rename from ') ? 'rename from ' : 'copy from ';
+          oldPath = unquoteGitName(line.slice(prefix.length)) || oldPath;
+        } else if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
+          const prefix = line.startsWith('rename to ') ? 'rename to ' : 'copy to ';
+          newPath = unquoteGitName(line.slice(prefix.length)) || newPath;
         }
       }
     }
@@ -285,11 +294,14 @@ export function ChangesStudio(props: {
   const studioWidth = signal(800);
   const activeDraft = signal<ActiveComposerDraft | null>(null);
 
+  const diffRefSignal = signal<DiffViewRef | undefined>(undefined);
   let diffRef: DiffViewRef | undefined;
+  let diffInstanceId = 0;
+  let appliedLayoutKey = '';
+  let lastObservedKey = '';
+  let restoredScrollKey = '';
   let alive = true;
   let fetchSeq = 0;
-  let restoredForScope = '';
-  let layoutAppliedForPatch = '';
 
   cleanup(() => {
     alive = false;
@@ -555,8 +567,10 @@ export function ChangesStudio(props: {
     });
   });
 
+  const filter = computed(() => studio().filterQuery.trim());
+
   const filteredFileRows = computed(() => {
-    const q = studio().filterQuery.trim().toLowerCase();
+    const q = filter().toLowerCase();
     const rows = allFileRows();
     if (!q) return rows;
     return rows.filter((r) => r.displayPath.toLowerCase().includes(q));
@@ -594,31 +608,70 @@ export function ChangesStudio(props: {
     return Math.max(0, Math.min(studio().activeFileIndex, rows.length - 1));
   });
 
+  const displayedFileRows = computed(() => {
+    const rows = filteredFileRows();
+    if (singleFileMode()) {
+      const activeRow = rows[clampedFileIndex()];
+      return activeRow ? [activeRow] : [];
+    }
+    return rows;
+  });
+
   const displayedPatch = computed(() => {
-    const q = studio().filterQuery.trim();
+    const q = filter();
     const single = singleFileMode();
     if (!single && !q) return rawCombinedPatch();
 
     const secMap = sectionByPath();
     if (single) {
-      const activeRow = filteredFileRows()[clampedFileIndex()];
+      const activeRow = displayedFileRows()[0];
       if (!activeRow) return '';
       return secMap.get(activeRow.diffPath)?.rawPatch ?? '';
     }
-    return filteredFileRows()
+    return displayedFileRows()
       .map((r) => secMap.get(r.diffPath)?.rawPatch ?? '')
       .join('');
   });
 
   const displayedSections = computed(() => parseMultiFilePatch(displayedPatch()));
 
+  const renderedFileRows = computed(() => {
+    const renderedPaths = new Set(displayedSections().map((s) => s.path));
+    return displayedFileRows().filter((r) => renderedPaths.has(r.diffPath));
+  });
+
+  const buildDiffLayoutKey = (
+    scope: string,
+    single: boolean,
+    rows: readonly FileRowItem[],
+    patchLength: number,
+  ) =>
+    `${diffInstanceId}::${scope}::${single ? 'single' : 'multi'}::${rows.map((r) => r.diffPath).join('\0')}::${patchLength}`;
+
+  const resetDiffViewSync = () => {
+    diffRef = undefined;
+    diffInstanceId += 1;
+    appliedLayoutKey = '';
+    lastObservedKey = '';
+    restoredScrollKey = '';
+  };
+
   const applyCollapseAndScrollState = () => {
     if (!diffRef) return;
-    const patchKey = `${scopeKey()}::${displayedPatch().length}`;
+    const patch = untracked(() => displayedPatch());
+    if (patch.trim().length === 0) return;
+    const rows = untracked(() => renderedFileRows());
+    if (rows.length === 0) return;
+    const scope = untracked(() => scopeKey());
+    const single = untracked(() => singleFileMode());
+    const layoutKey = buildDiffLayoutKey(scope, single, rows, patch.length);
+    const scrollKey = `${diffInstanceId}::${scope}::${single ? 'single' : 'multi'}`;
+    if (appliedLayoutKey === layoutKey && restoredScrollKey === scrollKey) return;
     const state = untracked(() => studio());
-    if (layoutAppliedForPatch !== patchKey) {
-      layoutAppliedForPatch = patchKey;
-      for (const row of untracked(() => filteredFileRows())) {
+    if (appliedLayoutKey !== layoutKey) {
+      appliedLayoutKey = layoutKey;
+      lastObservedKey = layoutKey;
+      for (const row of rows) {
         const explicit = state.collapsedPaths[row.diffPath];
         const viewed = props.reviewStore.isViewed(
           props.sessionId,
@@ -628,19 +681,43 @@ export function ChangesStudio(props: {
         );
         const shouldCollapse =
           explicit !== undefined
-            ? explicit && !singleFileMode()
-            : !singleFileMode() && (viewed || isAutoCollapsedPath(row.diffPath));
+            ? explicit && !single
+            : !single && (viewed || isAutoCollapsedPath(row.diffPath));
         if (shouldCollapse) diffRef.collapseFile(row.diffPath);
         else diffRef.expandFile(row.diffPath);
       }
     }
-    if (restoredForScope !== patchKey) {
-      restoredForScope = patchKey;
-      if (state.scrollOffset > 0 && !singleFileMode()) {
+    if (restoredScrollKey !== scrollKey) {
+      restoredScrollKey = scrollKey;
+      if (state.scrollOffset > 0 && !single) {
         diffRef.setScrollOffset({ x: 0, y: state.scrollOffset });
       }
     }
   };
+
+  effect(() => {
+    const isLoading = loading();
+    const patch = displayedPatch();
+    const scope = scopeKey();
+    const single = singleFileMode();
+    const rows = renderedFileRows();
+    const bound = diffRefSignal();
+    if (isLoading || patch.trim().length === 0) {
+      if (diffRef !== undefined || appliedLayoutKey !== '' || restoredScrollKey !== '') {
+        resetDiffViewSync();
+      }
+      if (bound !== undefined) diffRefSignal.set(undefined);
+      return;
+    }
+    if (!bound || rows.length === 0) return;
+    const nextKey = buildDiffLayoutKey(scope, single, rows, patch.length);
+    if (nextKey === lastObservedKey && appliedLayoutKey === nextKey) return;
+    lastObservedKey = nextKey;
+    appliedLayoutKey = '';
+    queueMicrotask(() => {
+      if (alive && diffRef === bound) applyCollapseAndScrollState();
+    });
+  });
 
   effect(() => {
     const targetPath = props.focusFilePath;
@@ -791,8 +868,9 @@ export function ChangesStudio(props: {
     for (const s of secs) byPath.set(s.path, s);
 
     const list: DiffAnnotation[] = [];
+    const worktreePath = props.prDetail ? undefined : (activeWorktree() ?? undefined);
     const draft = activeDraft();
-    if (draft) {
+    if (draft && draft.target.worktreePath === worktreePath) {
       const liveSec = byPath.get(draft.section.path);
       if (liveSec) {
         const at = draft.side === 'old' ? liveSec.oldAt : liveSec.newAt;
@@ -805,7 +883,8 @@ export function ChangesStudio(props: {
     }
 
     for (const note of sessionNotes()) {
-      if (draft?.editingNoteId === note.id) continue;
+      if (draft?.editingNoteId === note.id || note.diffTarget?.worktreePath !== worktreePath)
+        continue;
       const sec = byPath.get(note.pathLabel);
       if (!sec) continue;
       const at = note.side === 'old' ? sec.oldAt : sec.newAt;
@@ -1106,9 +1185,15 @@ export function ChangesStudio(props: {
   };
 
   const toggleAllCollapsed = (collapse: boolean) => {
-    const next: Record<string, boolean> = {};
-    for (const row of filteredFileRows()) {
-      next[row.diffPath] = collapse;
+    if (singleFileMode()) return;
+    const rows = renderedFileRows();
+    const next = mergeCollapsedDiffPaths(
+      studio().collapsedPaths,
+      rows.map((row) => row.diffPath),
+      collapse,
+    );
+    if (!next) return;
+    for (const row of rows) {
       if (collapse) diffRef?.collapseFile(row.diffPath);
       else diffRef?.expandFile(row.diffPath);
     }
@@ -1321,7 +1406,6 @@ export function ChangesStudio(props: {
   );
   const foldedFolders = signal<string[]>([]);
   const foldedMatches = signal<string[]>([]);
-  const filter = computed(() => studio().filterQuery.trim());
   effect(() => {
     void props.sessionId;
     scopeKey();
@@ -1362,7 +1446,7 @@ export function ChangesStudio(props: {
   };
 
   const allCollapsed = () => {
-    const rows = filteredFileRows();
+    const rows = renderedFileRows();
     if (rows.length === 0) return false;
     const map = studio().collapsedPaths;
     return rows.every((r) => map[r.diffPath] === true);
@@ -1913,33 +1997,37 @@ export function ChangesStudio(props: {
             }
           >
             <View style={{ gap: 2 }}>
-              <Button
-                accessibilityLabel={tr('Collapse all files')}
-                onPress={() => {
-                  moreMenuOpen.set(false);
-                  toggleAllCollapsed(true);
-                }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="compaction" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Collapse all files')}
-                </Text>
-              </Button>
-              <Button
-                accessibilityLabel={tr('Expand all files')}
-                onPress={() => {
-                  moreMenuOpen.set(false);
-                  toggleAllCollapsed(false);
-                }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="expand" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Expand all files')}</Text>
-              </Button>
-              <View style={menuSeparatorStyle()} />
+              <If when={!singleFileMode() && renderedFileRows().length > 0}>
+                <Button
+                  accessibilityLabel={tr('Collapse all files')}
+                  onPress={() => {
+                    moreMenuOpen.set(false);
+                    toggleAllCollapsed(true);
+                  }}
+                  style={menuRowStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="compaction" size={14} color={C.secondary} />
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Collapse all files')}
+                  </Text>
+                </Button>
+                <Button
+                  accessibilityLabel={tr('Expand all files')}
+                  onPress={() => {
+                    moreMenuOpen.set(false);
+                    toggleAllCollapsed(false);
+                  }}
+                  style={menuRowStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="expand" size={14} color={C.secondary} />
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Expand all files')}
+                  </Text>
+                </Button>
+                <View style={menuSeparatorStyle()} />
+              </If>
               <Button
                 accessibilityLabel={tr('Wrap lines')}
                 onPress={() => {
@@ -1962,7 +2050,7 @@ export function ChangesStudio(props: {
                 </If>
               </Button>
               <Button
-                accessibilityLabel={tr('Large diff — showing one file at a time')}
+                accessibilityLabel={tr('Single-file mode')}
                 onPress={() => {
                   patchStudio({ singleFileOverride: !singleFileMode() });
                   moreMenuOpen.set(false);
@@ -1972,7 +2060,7 @@ export function ChangesStudio(props: {
               >
                 <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                  {tr('Previous file').replace(/\s.*$/, '') ? '1 / N' : '1 / N'}
+                  {tr('Single-file mode')}
                 </Text>
                 <If when={singleFileMode()}>
                   <Icon name="check" size={14} color={C.accentText} />
@@ -2030,23 +2118,27 @@ export function ChangesStudio(props: {
             />
           </Button>
 
-          <Button
-            accessibilityLabel={allCollapsed() ? tr('Expand all files') : tr('Collapse all files')}
-            tooltip={textTooltip(() =>
-              allCollapsed() ? tr('Expand all files') : tr('Collapse all files'),
-            )}
-            onPress={() => toggleAllCollapsed(!allCollapsed())}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(4),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="compaction" size={13} color={C.secondary} />
-          </Button>
+          <If when={!singleFileMode() && renderedFileRows().length > 0}>
+            <Button
+              accessibilityLabel={
+                allCollapsed() ? tr('Expand all files') : tr('Collapse all files')
+              }
+              tooltip={textTooltip(() =>
+                allCollapsed() ? tr('Expand all files') : tr('Collapse all files'),
+              )}
+              onPress={() => toggleAllCollapsed(!allCollapsed())}
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: radius(4),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="compaction" size={13} color={C.secondary} />
+            </Button>
+          </If>
 
           <Button
             accessibilityLabel={tr('Changed files')}
@@ -2178,7 +2270,7 @@ export function ChangesStudio(props: {
                   </View>
                 }
               >
-                <If when={singleFileMode()}>
+                <If when={singleFileMode() && filteredFileRows().length > 0}>
                   <View
                     style={{
                       height: 32,
@@ -2256,6 +2348,7 @@ export function ChangesStudio(props: {
                         justifyContent: 'center',
                         alignItems: 'center',
                         padding: 24,
+                        gap: 10,
                       }}
                     >
                       <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -2263,12 +2356,36 @@ export function ChangesStudio(props: {
                           ? tr('No matching changes.')
                           : tr('Diff is too large to display inline.')}
                       </Text>
+                      <If when={filteredFileRows().length === 0 && Boolean(filter())}>
+                        <Button
+                          accessibilityLabel={tr('Clear filter')}
+                          onPress={() => patchStudio({ filterQuery: '', activeFileIndex: 0 })}
+                          style={{
+                            ...controlStyle(),
+                            height: 28,
+                            paddingHorizontal: 10,
+                            borderRadius: radius(8),
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.text }}>
+                            {tr('Clear filter')}
+                          </Text>
+                        </Button>
+                      </If>
                     </View>
                   }
                 >
                   <DiffView
                     ref={(node) => {
-                      diffRef = node ?? undefined;
+                      const next = node ?? undefined;
+                      if (next !== diffRef) {
+                        resetDiffViewSync();
+                        diffRef = next;
+                        diffRefSignal.set(next);
+                      }
                       if (diffRef) applyCollapseAndScrollState();
                     }}
                     patch={displayedPatch()}
@@ -2290,6 +2407,7 @@ export function ChangesStudio(props: {
                       })
                     }
                     onFileToggle={({ file }) => {
+                      if (singleFileMode()) return;
                       patchStudio({
                         collapsedPaths: {
                           ...studio().collapsedPaths,
@@ -2298,11 +2416,8 @@ export function ChangesStudio(props: {
                       });
                     }}
                     onScroll={({ offset, contentSize }) => {
-                      if (contentSize.height > 0) {
-                        applyCollapseAndScrollState();
-                        if (!singleFileMode()) {
-                          patchStudio({ scrollOffset: offset.y });
-                        }
+                      if (contentSize.height > 0 && !singleFileMode()) {
+                        patchStudio({ scrollOffset: offset.y });
                       }
                     }}
                     style={{ flex: 1, minHeight: 0 }}

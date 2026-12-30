@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use maka_agent_facts::room::RoomParticipantActivity;
 use maka_agent_state::session_catalog::{
     ActivityFilter, Filter, Position, Record, SessionMetadata, SideQuestions,
 };
@@ -72,6 +73,7 @@ pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
         },
         exclude_incognito,
         grouped_only: matches!(input.scope, SessionListScope::Grouped),
+        exclude_scheduled: input.exclude_scheduled,
     }
 }
 
@@ -301,9 +303,17 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         configuration: serde_json::from_value::<StoredSessionConfiguration>(configuration)
             .map_err(|error| format!("agent_session_configuration_invalid: {error}"))?,
     })?;
-    let activity = if record.status.pending_interaction_since.is_some() {
+    let (home_room, home_room_title, home_room_session_id) =
+        match session.configuration.home_room.zip(record.home_room) {
+            Some((reference, room)) => (Some(reference), Some(room.title), Some(room.session_id)),
+            None => (None, None, None),
+        };
+    let activity = if record.status.pending_interaction_since.is_some()
+        || ((record.is_room || home_room.is_some())
+            && record.room_activity == RoomParticipantActivity::Waiting)
+    {
         SessionActivity::Waiting
-    } else if record.status.working {
+    } else if record.status.working || record.room_activity == RoomParticipantActivity::Working {
         SessionActivity::Working
     } else {
         SessionActivity::Idle
@@ -324,6 +334,9 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
             SessionKind::Agent
         },
         incognito: session.configuration.incognito,
+        home_room,
+        home_room_title,
+        home_room_session_id,
         parent_session_id: session.configuration.parent_session_id,
         ancestor_ids: record.ancestor_ids,
         parent_title: record.parent_title,
@@ -350,8 +363,11 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         pinned: session.configuration.pinned,
         group_id: record.group_id,
         has_unread: record.read_state.has_unread,
+        unread_count: record.read_state.unread_count,
+        muted: record.muted,
         last_read_message_id: record.read_state.last_read_message_id,
         has_active_children: record.has_active_children,
+        room_agents: record.room_agents,
         tail_message_id: record.last_message.map(|message| message.tail_message_id),
         last_run_terminal: (activity == SessionActivity::Idle)
             .then(|| {

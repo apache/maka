@@ -118,6 +118,7 @@ impl Fixture {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: blob.clone(),
@@ -159,7 +160,7 @@ fn binding() -> ModelBinding {
 }
 
 fn worker() -> Option<MessageOrigin> {
-    Some(MessageOrigin::BotWorker {
+    Some(MessageOrigin::BakaWorker {
         session_id: "worker-1".into(),
         run_id: None,
     })
@@ -209,6 +210,8 @@ fn step_spec(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),

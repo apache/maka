@@ -47,6 +47,7 @@ import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
+  WorkspaceViewInput,
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   createCurrentDiff,
@@ -57,8 +58,10 @@ import {
 import { createCurrentFile, type CurrentFileModel, type FileCodeNavigation } from '../CurrentFile';
 import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
+import type { BodyImageGallerySession } from '../bodyImageGallery';
 import type { ImagePreview } from '../ImageThumbnail';
-import type { ViewerImage } from '../ImageViewer';
+import { galleryImageKey, type GalleryImage } from '../ImageViewer';
+import type { PullRequestShown } from '../PullRequestTab';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
@@ -71,6 +74,12 @@ import {
   resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
+import {
+  appendNavStep,
+  navStepForSelectedTab,
+  pullRequestIdentity,
+  type StageNavStep,
+} from './stageHistoryCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -104,6 +113,67 @@ export type StageScope =
   | { readonly kind: 'session'; readonly sessionId: string }
   | { readonly kind: 'root' };
 
+type ImageSource = {
+  title?: string;
+  externalUrl?: string;
+  hostname?: string;
+  resolveGallery?: () => BodyImageGallerySession | null;
+};
+
+function createStageImage(uri: string) {
+  const source = signal<ImageSource | undefined>(undefined);
+  const gallery = signal<BodyImageGallerySession | null>(null);
+  const selection = signal('');
+  let lastIndex = 0;
+  const page = computed(() => {
+    const images = gallery()?.images();
+    if (!images?.length) return null;
+    const key = selection();
+    const found = images.findIndex((item) => galleryImageKey(item) === key);
+    const index = found < 0 ? Math.min(lastIndex, images.length - 1) : found;
+    return { images, index, item: images[index]! };
+  });
+  return {
+    uri,
+    visible: signal(false),
+    gallery,
+    selection,
+    page,
+    get title() {
+      return page()?.item.title ?? source()?.title;
+    },
+    get externalUrl() {
+      return source()?.externalUrl;
+    },
+    get hostname() {
+      return source()?.hostname;
+    },
+    open(next?: ImageSource) {
+      selection.set('');
+      source.set(next);
+    },
+    mountGallery() {
+      const resolve = source()?.resolveGallery;
+      if (!resolve) return;
+      const session = untracked(resolve);
+      if (!session) return;
+      if (!untracked(selection)) selection.set(session.start);
+      gallery.set(session);
+      cleanup(() => {
+        gallery.set(null);
+        session.release();
+      });
+      effect(() => {
+        const current = page();
+        if (!current) return;
+        lastIndex = current.index;
+        const key = galleryImageKey(current.item);
+        if (key !== selection()) selection.set(key);
+      });
+    },
+  };
+}
+
 export type ResourceTab = {
   instance: number;
   identity: string;
@@ -114,11 +184,7 @@ export type ResourceTab = {
   | {
       kind: 'image';
       sessionId: string;
-      image: Pick<ImagePreview, 'uri'> & {
-        title?: string;
-        externalUrl?: string;
-        hostname?: string;
-      };
+      image: ReturnType<typeof createStageImage>;
     }
   | { kind: 'media'; sessionId: string; media: MediaPreview }
   | {
@@ -126,6 +192,7 @@ export type ResourceTab = {
       sessionId: string;
       repo?: { host: string; owner: string; repo: string };
       number: number;
+      shown: PullRequestShown;
     }
   | {
       kind: 'stage';
@@ -151,14 +218,15 @@ type StageOverlayEntry = {
   };
 };
 
-type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
+type ImageViewerState = {
+  tab: ResourceTab;
+  image: GalleryImage;
+  gallery?: BodyImageGallerySession | null;
+  selection?: Signal<string>;
+  close(): void;
+};
 
-type NavStep =
-  | { kind: 'section'; section: 'launchpad' | 'files' | 'changes' }
-  | { kind: 'file'; target: WorkspaceFileTarget; rawSource?: boolean }
-  | { kind: 'diff'; target: CurrentDiffTarget }
-  | { kind: 'pr'; target: WorkspacePullRequestTarget }
-  | { kind: 'stage'; route: StageRoute };
+type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
 
@@ -173,9 +241,10 @@ export function createResources(
     runtime?: UiRuntime<JSX.Element> | null;
     sessions(): readonly string[];
     onToggle?(open: boolean): void;
+    stagePanel?(): WorkspaceViewInput['stagePanel'];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
-    botSession?(): string | null;
+    bakaSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -242,33 +311,10 @@ export function createResources(
 
   const recordStep = (step: NavStep) => {
     if (navigatingHistory) return;
-    const stack = navStack().slice(0, navIndex() + 1);
-    const last = stack.at(-1);
-    if (
-      last &&
-      last.kind === step.kind &&
-      ((last.kind === 'section' && step.kind === 'section' && last.section === step.section) ||
-        (last.kind === 'pr' && step.kind === 'pr' && last.target.number === step.target.number) ||
-        (last.kind === 'file' &&
-          step.kind === 'file' &&
-          last.target.sessionId === step.target.sessionId &&
-          filePathKey(last.target.path) === filePathKey(step.target.path) &&
-          last.target.anchor?.line === step.target.anchor?.line) ||
-        (last.kind === 'diff' &&
-          step.kind === 'diff' &&
-          last.target.area === step.target.area &&
-          last.target.path.bytesBase64 === step.target.path.bytesBase64) ||
-        (last.kind === 'stage' &&
-          step.kind === 'stage' &&
-          last.route.tabKey === step.route.tabKey &&
-          last.route.target.id === step.route.target.id &&
-          last.route.target.path.join('/') === step.route.target.path.join('/')))
-    ) {
-      return;
-    }
-    const next = [...stack, step].slice(-32);
-    navStack.set(next);
-    navIndex.set(next.length - 1);
+    const next = appendNavStep(navStack(), navIndex(), step, filePathKey);
+    if (!next) return;
+    navStack.set(next.stack);
+    navIndex.set(next.index);
   };
 
   const sameScope = (a: StageScope | null, b: StageScope | null): boolean => {
@@ -423,7 +469,7 @@ export function createResources(
       sessionId,
       options.sessions(),
       options.hideWorkspaceTools,
-      options.botSession?.() ?? null,
+      options.bakaSession?.() ?? null,
     );
 
   const terminalBackingSession = computed(() => terminalBackingFor(session()));
@@ -450,9 +496,19 @@ export function createResources(
       focusRequest.set(true);
     }
     shown.set(true);
+    options.stagePanel?.()?.reveal();
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
+  // Full screen can unmount the Stage dialog. Keep its session until both views are gone.
+  const activeImage = computed(() => {
+    const tab = activeTab();
+    return tab?.kind === 'image' && (tab.image.visible() || imageViewer()?.tab === tab)
+      ? tab.image
+      : null;
+  });
+  effect(() => activeImage()?.mountGallery());
+
   const activeSelectionQuestion = () => {
     const tab = activeTab();
     return tab?.kind === 'file' ? tab.model.selectionQuestion : undefined;
@@ -482,31 +538,15 @@ export function createResources(
     imageViewer.set(null);
     active.set(target.instance);
     const chosen = tabs().find((t) => t.instance === target.instance);
-    if (chosen?.kind === 'file') {
-      recordStep({ kind: 'file', target: chosen.model.target });
-    } else if (chosen?.kind === 'diff') {
-      recordStep({ kind: 'diff', target: chosen.model.target });
-    } else if (chosen?.kind === 'pr') {
-      recordStep({
-        kind: 'pr',
-        target: {
-          sessionId: chosen.sessionId,
-          ...(chosen.repo ? { repo: chosen.repo } : {}),
-          number: chosen.number,
-          title: chosen.title,
-        },
-      });
-    }
+    const step = navStepForSelectedTab(chosen, untracked);
+    if (step) recordStep(step);
     reveal();
   };
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
     if (deferSelectionLeave(() => openPullRequest(target))) return;
-    const repoKey = target.repo
-      ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
-      : 'default';
-    const identity = `pr:${repoKey}#${target.number}`;
+    const identity = pullRequestIdentity(target);
     const initialTitle = target.title
       ? `#${target.number} ${target.title}`
       : `PR #${target.number}`;
@@ -518,6 +558,7 @@ export function createResources(
       title: initialTitle,
       ...(target.repo ? { repo: target.repo } : {}),
       number: target.number,
+      shown: { tab: 'summary' },
     }));
     recordStep({ kind: 'pr', target });
     opener = headerOpener(target.sessionId);
@@ -807,7 +848,7 @@ export function createResources(
     if (tab?.kind === 'diff' && stampedAnchor) {
       tab.model.setAnchor?.(stampedAnchor);
     }
-    recordStep({ kind: 'diff', target: enriched });
+    recordStep({ kind: 'diff', target: enriched, identity });
     if (restoreFocus) {
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
@@ -833,25 +874,38 @@ export function createResources(
     sessionId: string,
     uri: string,
     restoreFocus?: () => boolean,
-    meta?: { title?: string; externalUrl?: string; hostname?: string },
+    meta?: ImageSource,
   ) => {
     if (!admits(sessionId)) return;
     if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
-    open(sessionId, uri, (instance) => ({
-      kind: 'image',
-      instance,
-      identity: uri,
-      sessionId,
-      get title() {
-        return meta?.title || tr('Original image');
-      },
-      image: { uri, ...(meta ?? {}) },
-    }));
+    const tab = open(sessionId, uri, (instance) => {
+      const image = createStageImage(uri);
+      return {
+        kind: 'image',
+        instance,
+        identity: uri,
+        sessionId,
+        image,
+        get title() {
+          return image.title || tr('Original image');
+        },
+      };
+    });
+    if (tab?.kind === 'image') tab.image.open(meta);
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
-  const openImage = (image: ImagePreview) =>
-    showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openImage = (image: ImagePreview) => {
+    const title = image.title?.trim();
+    const meta =
+      title || image.resolveGallery
+        ? {
+            ...(title ? { title } : {}),
+            ...(image.resolveGallery ? { resolveGallery: image.resolveGallery } : {}),
+          }
+        : undefined;
+    showImage(image.source.read.sessionId, image.uri, image.restoreFocus, meta);
+  };
   const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
     if (!admits(attachment.sessionId)) return;
     openFile(
@@ -1028,6 +1082,7 @@ export function createResources(
     fullscreen.set(false);
     shown.set(false);
     focusRequest.set(false);
+    options.stagePanel?.()?.close();
   };
 
   const openOverlay = (
@@ -1270,12 +1325,29 @@ export function createResources(
     options.onToggle?.(true);
   };
 
+  const filesOpen = (sessionId: string) =>
+    shown() &&
+    !options.stagePanel?.()?.hidden() &&
+    sameScope(scope(), scopeForSession(sessionId)) &&
+    active() === 'files';
+
   const openFiles = (target: { sessionId: string }) => {
     if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       inventory({ ...target, kind: 'files' });
       opener = headerOpener(target.sessionId);
       focusRequest.set(true);
     }
+  };
+
+  const toggleFiles = (target: { sessionId: string }) => {
+    if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
+    if (filesOpen(target.sessionId)) {
+      hide();
+      options.onToggle?.(false);
+      opener?.();
+      return;
+    }
+    openFiles(target);
   };
 
   const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
@@ -1516,15 +1588,17 @@ export function createResources(
         return err instanceof Error ? err.message : tr('Failed to post GitHub reply.');
       }
     },
-    openFileAt(line) {
-      openFile({
-        sessionId: target.sessionId,
-        path: target.path,
-        parent: parentPathOf(target.path),
-        title: target.title,
-        anchor: { line },
-      });
-    },
+    // The file editor only addresses the session's default workspace.
+    openFileAt: target.worktreePath
+      ? undefined
+      : (line) =>
+          openFile({
+            sessionId: target.sessionId,
+            path: target.path,
+            parent: parentPathOf(target.path),
+            title: target.title,
+            anchor: { line },
+          }),
     lookupSymbol(kind, symbol, line) {
       if (kind === 'definition') {
         return runDefinitionLookup(target.sessionId, target.path, { line, column: 0 }, symbol);
@@ -1537,7 +1611,7 @@ export function createResources(
   });
 
   const openImageViewer = (
-    target: { sessionId: string; instance: number; image: ViewerImage },
+    target: { sessionId: string; instance: number; image: GalleryImage; sourceUri?: string },
     restoreFocus: () => boolean,
   ) => {
     if (!admits(target.sessionId) || active() !== target.instance) return;
@@ -1545,10 +1619,13 @@ export function createResources(
       (tab) => tab.instance === target.instance && tab.sessionId === target.sessionId,
     );
     if (!tab || (tab.kind !== 'image' && tab.kind !== 'file')) return;
-    if (tab.kind === 'image' && tab.image.uri !== target.image.uri) return;
+    if (tab.kind === 'image' && tab.image.uri !== (target.sourceUri ?? target.image.uri)) return;
+    const gallery = tab.kind === 'image' ? tab.image.gallery() : null;
     const state: ImageViewerState = {
       tab,
       image: target.image,
+      gallery,
+      selection: tab.kind === 'image' && gallery ? tab.image.selection : undefined,
       close() {
         if (!alive || imageViewer() !== state || session() !== tab.sessionId) return;
         imageViewer.set(null);
@@ -1560,8 +1637,8 @@ export function createResources(
 
   const terminalSessions = () => {
     const mounted = options.sessions();
-    const bot = options.botSession?.();
-    return bot && !mounted.includes(bot) ? [...mounted, bot] : mounted;
+    const baka = options.bakaSession?.();
+    return baka && !mounted.includes(baka) ? [...mounted, baka] : mounted;
   };
 
   const terminals = createTerminals(host, {
@@ -1646,16 +1723,15 @@ export function createResources(
     const targetScope = scopeForSession(sessionId);
     if (!admitsScope(targetScope)) return;
     if (!canOpenTerminalFor(sessionId)) return;
-    if (shown() && sameScope(scope(), targetScope) && active() === 'terminals') {
-      const onlyTerminal =
-        openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
-      if (onlyTerminal) {
-        hide();
-        opener?.();
-      } else {
-        const cur = terminals.selected();
-        if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
-      }
+    if (
+      shown() &&
+      !options.stagePanel?.()?.hidden() &&
+      sameScope(scope(), targetScope) &&
+      active() === 'terminals'
+    ) {
+      hide();
+      options.onToggle?.(false);
+      opener?.();
       return;
     }
     inventory({ sessionId, kind: 'terminals' });
@@ -1782,7 +1858,9 @@ export function createResources(
     openOverlay,
     overlays,
     activeStageContext,
+    filesOpen,
     openFiles,
+    toggleFiles,
     openChanges,
     openFile,
     openFileRaw,

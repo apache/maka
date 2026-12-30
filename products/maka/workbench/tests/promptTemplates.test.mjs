@@ -19,7 +19,6 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_VISIBLE_WORKER_PILLS, shownWorkers } from '../app/botWorkerStatus.ts';
 import {
   collectReservedSlashTriggers,
   createPendingTemplateInsert,
@@ -418,7 +417,7 @@ test('upsertPromptTemplate persists pinAction canonically and preserves legacy u
   assert.equal('pinAction' in unpinnedAgain.saved, false);
 });
 
-test('pinnedPromptTemplates sorts pinned items, formats pill labels, and does not consume worker collapse budget', () => {
+test('pinnedPromptTemplates sorts pinned items and formats pill labels', () => {
   const templates = [
     makeTemplate({ id: 't-z', name: 'zeta', title: 'Zeta', pinAction: 'send' }),
     makeTemplate({ id: 't-u', name: 'unpinned', title: 'Hidden', pinAction: null }),
@@ -434,14 +433,7 @@ test('pinnedPromptTemplates sorts pinned items, formats pill labels, and does no
   assert.equal(promptTemplatePillLabel(sorted[0]), '/alpha');
   assert.equal(promptTemplatePillLabel(sorted[1]), 'Zeta');
 
-  const workers = Array.from({ length: DEFAULT_VISIBLE_WORKER_PILLS + 3 }, (_, index) => ({
-    id: `worker-${index + 1}`,
-    title: `Task ${index + 1}`,
-    activity: 'working',
-  }));
   assert.equal(sorted.length, 2);
-  assert.equal(shownWorkers(workers, false).length, DEFAULT_VISIBLE_WORKER_PILLS);
-  assert.equal(shownWorkers(workers, true).length, workers.length);
 });
 
 test('dispatchPinnedPromptTemplate handles send/insert, Alt/Shift modifier inversion, sendBlock protection, and reported failures', () => {
@@ -797,7 +789,7 @@ test('pinnedPromptPillState reflects sendBlock for send and insert pills and hid
     },
   );
 
-  // When !canInsert (reloading or read-only archived Bot), pill is truly disabled and omits executable hints.
+  // When !canInsert (reloading or read-only archived Baka), pill is truly disabled and omits executable hints.
   assert.deepEqual(
     pinnedPromptPillState({
       template: sendTpl,

@@ -223,6 +223,7 @@ impl Fixture {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: blob.clone(),
@@ -472,6 +473,8 @@ fn step_spec(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -597,7 +600,225 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
+}
+
+#[tokio::test]
+async fn calibration_survives_unmeasured_attempts_only_on_the_same_route_and_checkpoint() {
+    use ModelPurpose::{Main, Summary};
+
+    let fx = Fixture::open().await;
+    let source = "s_calibration";
+    let target = "s_calibration_fork";
+    let revision = fx.create_session(source, "Source", 1).await;
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: vec![],
+        sources: vec![],
+    })
+    .unwrap();
+    let append = async |session: &str,
+                        at,
+                        purpose,
+                        outcome,
+                        input_tokens,
+                        route: &str,
+                        checkpoint: Option<&str>| {
+        let (_, head, claim) = fx.admit_message(session, "calibrate", at).await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let mut breakdown = PreparedContextBreakdown::default();
+        breakdown.user.estimated_tokens = 150;
+        let provenance = ContentBlob::json(&json!({
+            "routeIdentity":route, "previousCheckpointId":checkpoint,
+            "estimatedInputTokens":150, "breakdown":breakdown,
+        }))
+        .unwrap();
+        let mut spec = step_spec(
+            step,
+            surface.reference().clone(),
+            provenance.reference().clone(),
+            fx.empty.reference().clone(),
+        );
+        spec.accounting.purpose = purpose;
+        let mut contents = vec![surface.clone(), provenance];
+        let mut protocol = json!({});
+        let mut compacted = None;
+        if purpose == Summary {
+            use maka_agent_facts::{
+                context::{CheckpointContent, CompactedContext, ContextCheckpoint},
+                history_snapshot::RequestSource,
+            };
+            let cut = fx.history(session).capture().await.unwrap();
+            let capture = ContentBlob::json(&RequestSource {
+                cut: cut.clone(),
+                current: cut.clone(),
+                current_revision: head.revision,
+            })
+            .unwrap();
+            spec.source_capture = capture.reference().clone();
+            let baseline = ContentBlob::json(&CompactedContext {
+                source_capture: spec.source_capture.clone(),
+                checkpoint: ContextCheckpoint {
+                    mode: Default::default(),
+                    covered_through: cut.through_sequence,
+                    source_digest: spec.source_digest.clone(),
+                    previous_checkpoint_id: None,
+                    summary: CheckpointContent::Text("summary".into()),
+                    summary_step_id: step,
+                },
+                native: None,
+                summary_origin: None,
+                memory_projection: None,
+                work_facts_delta: None,
+            })
+            .unwrap();
+            protocol = json!({"finishReason":"stop","summary":{"kind":"text","summary":{"text":"summary"}}});
+            compacted = Some(Fact::ContextCompacted {
+                baseline: baseline.reference().clone(),
+            });
+            contents.extend([capture, baseline]);
+        }
+        let request = ContentBlob::json(&spec).unwrap();
+        let mut facts = vec![
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: vec![],
+            },
+            Fact::ModelAttemptPrepared { step, attempt },
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            },
+            Fact::ModelClosed {
+                attempt,
+                outcome,
+                diagnostic: None,
+                usage: ModelUsage {
+                    input_tokens,
+                    ..Default::default()
+                },
+                protocol,
+            },
+            Fact::ModelCleanupObserved {
+                attempt,
+                cleanup: OperationCleanup::Confirmed,
+            },
+        ];
+        facts.extend(compacted);
+        facts.push(Fact::RunTerminated {
+            terminal: if outcome == Outcome::Success {
+                Terminal::Completed
+            } else {
+                Terminal::Failed
+            },
+            diagnostic: None,
+        });
+        contents.push(request);
+        fx.store
+            .append(
+                &claim,
+                head,
+                facts
+                    .into_iter()
+                    .map(|fact| Change::new(fact, UnixMillis(at as i64 + 1)))
+                    .collect(),
+                contents,
+            )
+            .await
+            .unwrap();
+    };
+    let sample = async |session: &str| {
+        let history = fx.history(session);
+        history
+            .calibration_sample(&history.capture().await.unwrap(), None)
+            .await
+            .unwrap()
+    };
+    append(source, 10, Main, Outcome::Success, Some(120), "a", None).await;
+    let measured = sample(source).await.unwrap();
+    assert_eq!(
+        (measured.input_tokens, measured.original_estimate),
+        (120, 150)
+    );
+    append(source, 20, Main, Outcome::Error, None, "a", None).await;
+    assert_eq!(sample(source).await.as_ref(), Some(&measured));
+
+    let fork = async |destination: &str, at| {
+        fx.create_session(destination, "Fork", at).await;
+        let snapshot = fx
+            .history(source)
+            .capture_fork_snapshot(
+                SnapshotId::new(),
+                ForkPosition::End,
+                fx.revision_guard(source, revision).await,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        fx.adopt_fork(source, revision, destination, &snapshot, at)
+            .await;
+    };
+    fork(target, 30).await;
+    assert_eq!(sample(target).await.as_ref(), Some(&measured));
+    append(target, 40, Main, Outcome::Aborted, None, "a", None).await;
+    append(target, 50, Main, Outcome::Success, None, "a", None).await;
+    assert_eq!(sample(target).await.as_ref(), Some(&measured));
+    append(target, 60, Main, Outcome::Error, None, "b", None).await;
+    append(target, 70, Main, Outcome::Aborted, None, "a", None).await;
+    assert!(sample(target).await.is_none());
+    append(
+        source,
+        80,
+        Main,
+        Outcome::Aborted,
+        None,
+        "a",
+        Some("new-checkpoint"),
+    )
+    .await;
+    assert!(sample(source).await.is_none());
+
+    append(source, 90, Main, Outcome::Success, Some(180), "a", None).await;
+    let child = "s_child_checkpoint";
+    fork(child, 92).await;
+    assert_eq!(sample(child).await.unwrap().input_tokens, 180);
+    append(child, 100, Summary, Outcome::Success, None, "a", None).await;
+    append(child, 110, Main, Outcome::Aborted, None, "a", None).await;
+    assert!(
+        sample(child).await.is_none(),
+        "checkpoint in the remaining live segment"
+    );
+
+    append(source, 120, Summary, Outcome::Success, None, "a", None).await;
+    let inherited = "s_inherited_checkpoint";
+    fork(inherited, 122).await;
+    append(inherited, 130, Main, Outcome::Aborted, None, "a", None).await;
+    assert!(
+        sample(inherited).await.is_none(),
+        "checkpoint at the end of the inherited segment"
+    );
+
+    append(source, 140, Main, Outcome::Aborted, None, "a", None).await;
+    let interrupted = "s_interrupted_checkpoint";
+    fork(interrupted, 142).await;
+    assert!(
+        sample(interrupted).await.is_none(),
+        "checkpoint between snapshot requests"
+    );
+    append(
+        interrupted,
+        150,
+        Main,
+        Outcome::Success,
+        Some(210),
+        "a",
+        None,
+    )
+    .await;
+    assert_eq!(sample(interrupted).await.unwrap().input_tokens, 210);
 }
 
 #[tokio::test]
@@ -668,7 +889,7 @@ async fn cold_archived_session_end_fork_thaws_and_preserves_history() {
 
     let target_history = fx.history(target);
     let target_cut = target_history.capture().await.unwrap();
-    let tree = SourceTree::live(&target_history, &target_cut)
+    let tree = SourceTree::live(&target_history, &target_cut, None)
         .await
         .unwrap();
     let hits = tree
@@ -1384,7 +1605,7 @@ async fn interrupted_cell_fork_allows_settled_cancelled_or_failed_runs_and_block
 
         let target_history = fx.history(&settled_dst);
         let target_cut = target_history.capture().await.unwrap();
-        let tree = SourceTree::live(&target_history, &target_cut)
+        let tree = SourceTree::live(&target_history, &target_cut, None)
             .await
             .unwrap();
         let hits = tree
@@ -1771,7 +1992,9 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
 
     let side_history = fx.history(side);
     let side_cut = side_history.capture().await.unwrap();
-    let tree = SourceTree::live(&side_history, &side_cut).await.unwrap();
+    let tree = SourceTree::live(&side_history, &side_cut, None)
+        .await
+        .unwrap();
     let hits = tree
         .find_page(find_request("Follow-up reply"), stop.clone())
         .await
@@ -2100,7 +2323,7 @@ async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_an
 
     let history = fx.history(src);
     let cut = history.capture().await.unwrap();
-    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let live_tree = SourceTree::live(&history, &cut, None).await.unwrap();
     let live_hits = live_tree
         .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
         .await
@@ -2696,7 +2919,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
                 .await;
             let forked_history = fx.history(&forked);
             let forked_cut = forked_history.capture().await.unwrap();
-            let tree = SourceTree::live(&forked_history, &forked_cut)
+            let tree = SourceTree::live(&forked_history, &forked_cut, None)
                 .await
                 .unwrap();
             let hits = tree

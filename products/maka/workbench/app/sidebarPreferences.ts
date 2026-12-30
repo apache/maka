@@ -19,41 +19,15 @@
 
 import { platform, signal, Storage } from 'nsh';
 import { SECOND_MIN, WORKBENCH_CELL } from './sideCardLayout';
+import {
+  SIDEBAR_PREFERENCES_STORAGE_KEY,
+  loadSidebarPreferencesFromStorage,
+  sidebarDefaults,
+  type SidebarPreferences,
+  type SidebarSortMode,
+} from './sidebarPreferencesCore';
 
-export type SidebarFeature = 'bot' | 'automations' | 'rooms';
-export type SidebarSortMode = 'project' | 'group' | 'time';
-
-export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations', 'rooms'];
-export const DEFAULT_PINNED_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations'];
-
-const VALID_FEATURES = new Set<string>(ALL_SIDEBAR_FEATURES);
-const VALID_SORT_MODES = new Set<string>(['project', 'group', 'time']);
-
-export function normalizePinnedSidebarFeatures(raw: unknown): SidebarFeature[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_PINNED_SIDEBAR_FEATURES];
-  const seen = new Set<SidebarFeature>();
-  for (const entry of raw) {
-    if (typeof entry === 'string' && VALID_FEATURES.has(entry)) {
-      seen.add(entry as SidebarFeature);
-    }
-  }
-  return ALL_SIDEBAR_FEATURES.filter((feature) => seen.has(feature));
-}
-
-export function normalizeSidebarSortMode(raw: unknown): SidebarSortMode {
-  return typeof raw === 'string' && VALID_SORT_MODES.has(raw)
-    ? (raw as SidebarSortMode)
-    : 'project';
-}
-
-export function toggleSidebarFeature(
-  current: readonly SidebarFeature[],
-  feature: SidebarFeature,
-): SidebarFeature[] {
-  const next = new Set(current);
-  if (!next.delete(feature)) next.add(feature);
-  return ALL_SIDEBAR_FEATURES.filter((item) => next.has(item));
-}
+export type { SidebarSortMode };
 
 export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
   const expanded = signal(true);
@@ -117,84 +91,60 @@ export function createStagePreference(store: Pick<typeof Storage, 'getItem' | 's
   };
 }
 
-const STORAGE_KEY = 'sidebar-preferences';
-type Field = 'pinnedFeatures' | 'sortMode';
-
-function createSidebarPreferencesOwner() {
-  const supported = platform.idiom !== 'terminal';
-  const pinnedFeatures = signal<SidebarFeature[]>([...DEFAULT_PINNED_SIDEBAR_FEATURES]);
-  const sortMode = signal<SidebarSortMode>('project');
-
-  const dirty = new Set<Field>();
-  let loading: Promise<void> | null = null;
-  let initialized = false;
+export function createSidebarPreferencesOwner(
+  store: Pick<typeof Storage, 'getItem' | 'setItem'> = Storage,
+  isSupported: boolean = platform.idiom !== 'terminal',
+) {
+  const values = signal<Partial<SidebarPreferences>>({});
+  let loading: Promise<void> | undefined;
   let saving: Promise<void> | null = null;
   let queued = false;
 
-  const persist = () => {
+  const initialize = () => {
+    if (!isSupported) return Promise.resolve();
+    return (loading ??= loadSidebarPreferencesFromStorage(store).then(
+      (saved) => {
+        values.update((changes) => ({ ...saved, ...changes }));
+      },
+      (reason) => {
+        loading = undefined;
+        throw reason;
+      },
+    ));
+  };
+  const update = (change: Partial<SidebarPreferences>) => {
+    values.update((current) => ({ ...current, ...change }));
     queued = true;
     if (saving) return;
-    saving = Promise.resolve().then(async () => {
+    saving = (async () => {
       try {
-        if (loading) await loading;
+        await initialize();
         while (queued) {
           queued = false;
-          const payload = JSON.stringify({
-            pinnedFeatures: pinnedFeatures(),
-            sortMode: sortMode(),
-          });
-          try {
-            await Storage.setItem(STORAGE_KEY, payload);
-          } catch {
-            continue;
-          }
+          await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(values()));
         }
       } finally {
         saving = null;
       }
-    });
+    })();
+    void saving.catch((reason) => console.error('Saving sidebar preferences', reason));
   };
 
   return {
-    layout: createSidebarPreference(Storage),
-    stage: createStagePreference(Storage),
-    pinnedFeatures: () => pinnedFeatures(),
-    isPinned: (feature: SidebarFeature) => pinnedFeatures().includes(feature),
-    sortMode: () => sortMode(),
-    toggleFeature(feature: SidebarFeature) {
-      dirty.add('pinnedFeatures');
-      pinnedFeatures.set(toggleSidebarFeature(pinnedFeatures(), feature));
-      persist();
+    layout: createSidebarPreference(store),
+    stage: createStagePreference(store),
+    sortMode: () => values().sortMode ?? sidebarDefaults.sortMode,
+    setSortMode(sortMode: SidebarSortMode) {
+      if (sortMode !== values().sortMode) update({ sortMode });
     },
-    setSortMode(mode: SidebarSortMode) {
-      if (mode === sortMode()) return;
-      dirty.add('sortMode');
-      sortMode.set(mode);
-      persist();
+    conversationsCollapsed: () =>
+      values().conversationsCollapsed ?? sidebarDefaults.conversationsCollapsed,
+    setConversationsCollapsed(conversationsCollapsed: boolean) {
+      if (conversationsCollapsed !== values().conversationsCollapsed)
+        update({ conversationsCollapsed });
     },
     whenIdle: () => saving ?? Promise.resolve(),
-    initialize(): Promise<void> {
-      if (!supported) return Promise.resolve();
-      if (initialized) return loading ?? Promise.resolve();
-      initialized = true;
-      loading = Storage.getItem(STORAGE_KEY)
-        .then((raw) => {
-          if (!raw) return;
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
-          if (!parsed || typeof parsed !== 'object') return;
-          if (!dirty.has('pinnedFeatures') && 'pinnedFeatures' in parsed) {
-            pinnedFeatures.set(normalizePinnedSidebarFeatures(parsed.pinnedFeatures));
-          }
-          if (!dirty.has('sortMode') && 'sortMode' in parsed) {
-            sortMode.set(normalizeSidebarSortMode(parsed.sortMode));
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          loading = null;
-        });
-      return loading;
-    },
+    initialize,
   };
 }
 
@@ -204,4 +154,7 @@ const shared = globalThis as {
   [OWNER]?: ReturnType<typeof createSidebarPreferencesOwner>;
 };
 export const sidebarPreferences = (shared[OWNER] ??= createSidebarPreferencesOwner());
-export const initializeSidebarPreferences = sidebarPreferences.initialize;
+export const initializeSidebarPreferences = () =>
+  sidebarPreferences
+    .initialize()
+    .catch((reason) => console.error('Loading sidebar preferences', reason));

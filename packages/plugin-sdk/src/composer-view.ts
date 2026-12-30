@@ -214,6 +214,8 @@ type McpConfiguration = Extract<
 export interface ComposerProjectMcp {
   proposal(): McpConfiguration | null;
   pending(): boolean;
+  pendingAction?(): 'trust' | 'decline' | null;
+  resuming?(): boolean;
   error(): string;
   notice(): string;
   trust(revision: string): Promise<void>;
@@ -241,7 +243,7 @@ export interface ComposerNoteCandidate {
 export type ComposerSessionCandidate = AgentSession & {
   readonly rootId?: string;
   readonly rootName?: string;
-  readonly isBot?: boolean;
+  readonly isBaka?: boolean;
   readonly resolveSessionId?: () => Promise<string | null>;
 };
 
@@ -292,6 +294,8 @@ export interface ComposerSession<Element = unknown> {
   focusedQuote?(): number | null;
   /** Focus or clear inline comment editing for a draft quote. */
   focusQuote?(index: number | null): void;
+  /** Jump the conversation transcript to the source message referenced by a reply/quote. */
+  jumpToQuote?(quote: QuoteRef): void;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;
@@ -370,6 +374,7 @@ export interface ComposerShelfStatus {
 }
 
 export interface ComposerViewInput<Element = unknown> {
+  messageTarget?(): string | null;
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;
@@ -403,7 +408,7 @@ export interface ComposerViewInput<Element = unknown> {
   shelfStatus?(): ComposerShelfStatus | null;
   stopAction(): () => void;
   chooseWorkspace(): void;
-  /** Hides workspace controls in empty/hero composer states (e.g. for Bot sessions). */
+  /** Hides workspace controls in empty/hero composer states (e.g. for Baka sessions). */
   hideWorkspace?(): boolean;
   /** Optional product-owned directory switcher, in the existing composer location. */
   readonly workspacePicker?: Element;
@@ -421,8 +426,6 @@ export interface ComposerViewInput<Element = unknown> {
   readonly aboveTray?: Element;
   /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
   measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
-  /** External drag-and-drop highlight state for the composer card. */
-  dropHighlight?(): ComposerDropHighlight | null;
 }
 
 export interface ComposerDropBounds {
@@ -430,11 +433,6 @@ export interface ComposerDropBounds {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-}
-
-export interface ComposerDropHighlight {
-  readonly active: boolean;
-  readonly label?: string;
 }
 
 export type ComposerContextUsage = {

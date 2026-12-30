@@ -26,23 +26,120 @@ export function workspacePatchPath(path: WorkspacePath, label: string): string {
     : label;
 }
 
-export function unquoteGitPath(raw: string): string {
+function stripPrefix(value: string, prefix: string): string {
+  return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+}
+
+function readQuotedToken(input: string): { readonly token: string; readonly rest: string } | null {
+  if (!input.startsWith('"')) return null;
+  for (let i = 1; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      return { token: input.slice(0, i + 1), rest: input.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
+/** Decodes a git path token (including quoted octal UTF-8 escapes) without stripping `a/` or `b/`. */
+export function unquoteGitName(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === '/dev/null') return '';
-  let unquoted = trimmed;
-  if (unquoted.startsWith('"') && unquoted.endsWith('"')) {
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     // Git escapes bytes, not Unicode code points. Decode after joining the octets.
     const bytes = Array.from(
-      unquoted.slice(1, -1).matchAll(/([^\\]+)|\\([0-7]{3}|.)/g),
+      trimmed.slice(1, -1).matchAll(/([^\\]+)|\\([0-7]{3}|.)/g),
       ([, plain, escape]) =>
         plain !== undefined
           ? Buffer.from(plain)
           : Buffer.from(escape.length === 3 ? [Number.parseInt(escape, 8)] : escape),
     );
-    unquoted = Buffer.concat(bytes).toString('utf8');
+    return Buffer.concat(bytes).toString('utf8');
   }
+  return trimmed;
+}
+
+export function unquoteGitPath(raw: string): string {
+  const unquoted = unquoteGitName(raw);
   if (unquoted.startsWith('a/') || unquoted.startsWith('b/')) {
     return unquoted.slice(2);
   }
   return unquoted;
+}
+
+/**
+ * Parses the old and new paths from a `diff --git <old> <new>` header line,
+ * mirroring nsh-base's `git_names` parser so header-only patches (empty files,
+ * mode-only changes, binaries) resolve to the same path keys as DiffView.
+ */
+export function parseGitDiffHeaderPaths(
+  line: string,
+): { readonly oldPath: string; readonly newPath: string } | null {
+  const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+  if (!clean.startsWith('diff --git ')) return null;
+  const names = clean.slice('diff --git '.length);
+  if (!names) return null;
+
+  if (names.startsWith('"')) {
+    const first = readQuotedToken(names);
+    if (!first || !first.rest.startsWith(' ')) return null;
+    const secondPart = first.rest.slice(1);
+    const second = secondPart.startsWith('"') ? readQuotedToken(secondPart)?.token : secondPart;
+    if (!second) return null;
+    return {
+      oldPath: stripPrefix(unquoteGitName(first.token), 'a/'),
+      newPath: stripPrefix(unquoteGitName(second), 'b/'),
+    };
+  }
+
+  const quotedNewAt = names.indexOf(' "b/');
+  if (quotedNewAt >= 0) {
+    const second = readQuotedToken(names.slice(quotedNewAt + 1))?.token;
+    if (!second) return null;
+    return {
+      oldPath: stripPrefix(names.slice(0, quotedNewAt), 'a/'),
+      newPath: stripPrefix(unquoteGitName(second), 'b/'),
+    };
+  }
+
+  const half = Math.floor(names.length / 2);
+  if (names.length % 2 === 1 && names[half] === ' ') {
+    const oldStripped = stripPrefix(names.slice(0, half), 'a/');
+    const newStripped = stripPrefix(names.slice(half + 1), 'b/');
+    if (oldStripped === newStripped) {
+      return { oldPath: oldStripped, newPath: newStripped };
+    }
+  }
+
+  const at = names.indexOf(' b/');
+  if (at < 0) return null;
+  return {
+    oldPath: stripPrefix(names.slice(0, at), 'a/'),
+    newPath: names.slice(at + 3),
+  };
+}
+
+export function* gitFilePatches(patch: string) {
+  const chunks = patch.split(/(?=^diff --git )/m);
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    if (!chunk.startsWith('diff --git ')) continue;
+
+    // Git represents a type change as adjacent deletion and creation sections with the same header.
+    const afterHeader = chunk.indexOf('\n') + 1;
+    const next = chunks[i + 1];
+    if (
+      chunk.startsWith('deleted file mode ', afterHeader) &&
+      next?.startsWith(chunk.slice(0, afterHeader) + 'new file mode ')
+    ) {
+      yield chunk + next;
+      i++;
+    } else {
+      yield chunk;
+    }
+  }
 }

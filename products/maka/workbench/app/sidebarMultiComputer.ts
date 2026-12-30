@@ -21,6 +21,9 @@ import type {
   AgentSession,
   AgentRecallPassage,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { sessionKey } from './scopedRoots.ts';
+import type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { hiddenInConversations } from './sessionNesting.ts';
 import type { BrowserProject } from './browsing';
 import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
@@ -44,12 +47,12 @@ import {
   type SessionGroupBacking,
 } from './sessionGroupCore.ts';
 import type { SidebarSortMode } from './sidebarPreferences';
-import { isBotFamilySession, type UnreadSummary } from './unread.ts';
+import { isBakaFamilySession, type UnreadSummary } from './unread.ts';
 
 const REMOTE_KEY_PREFIX = 'remote:';
 
 export function remoteRowKey(ref: Pick<ScopedSessionRef, 'rootId' | 'sessionId'>): string {
-  return `${REMOTE_KEY_PREFIX}${ref.rootId}:${ref.sessionId}`;
+  return REMOTE_KEY_PREFIX + sessionKey(ref);
 }
 
 export function isRemoteRowKey(key: string): boolean {
@@ -57,7 +60,6 @@ export function isRemoteRowKey(key: string): boolean {
 }
 
 export type SessionSubtitleToken =
-  | { kind: 'waiting'; text: string }
   | {
       kind: 'computer';
       name: string;
@@ -75,9 +77,7 @@ export type SessionSubtitleInput = {
   inProject: boolean;
   /** True when the enclosing project header already uniquely names one computer. */
   projectHeaderShowsComputer: boolean;
-  waitingLabel?: string;
   projectLabel?: string;
-  branchLabel?: string;
   pinnedFromLabel?: string;
   mirrored?: boolean;
 };
@@ -93,9 +93,6 @@ export type SessionSubtitleInput = {
  */
 export function buildSessionSubtitle(input: SessionSubtitleInput): SessionSubtitleToken[] {
   const tokens: SessionSubtitleToken[] = [];
-  if (input.waitingLabel) {
-    tokens.push({ kind: 'waiting', text: input.waitingLabel });
-  }
   const showComputer =
     input.root !== null &&
     input.hasMultipleComputers &&
@@ -114,9 +111,6 @@ export function buildSessionSubtitle(input: SessionSubtitleInput): SessionSubtit
   } else if (!input.inProject && input.projectLabel) {
     tokens.push({ kind: 'text', text: input.projectLabel });
   }
-  if (input.branchLabel) {
-    tokens.push({ kind: 'text', text: input.branchLabel });
-  }
   return tokens;
 }
 
@@ -126,6 +120,17 @@ export type ProjectHeaderComputer = {
   rootKind: RootInfo['kind'];
   offline: boolean;
 };
+
+export function projectComputerPlacement(
+  projectName: string,
+  computer: ProjectHeaderComputer | null,
+): 'none' | 'inline' | 'subtitle' {
+  if (!computer) return 'none';
+  const normalize = (name: string) => name.replace(/\s+/g, '').toLowerCase();
+  return !computer.offline && normalize(computer.name) === normalize(projectName)
+    ? 'inline'
+    : 'subtitle';
+}
 
 /**
  * Returns the computer badge to show once on a project header when that project
@@ -230,7 +235,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     for (const [id, session] of localSessionsById) {
       entriesByKey.set(id, {
         key: id,
-        ref: { rootId: localRootId, sessionId: id, kind: 'agent' },
+        ref: { rootId: localRootId, sessionId: id, kind: session.kind },
         session,
         isLocal: true,
         mirrored: false,
@@ -251,7 +256,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         (row.session.activity === 'waiting' || Boolean(row.session.hasUnread))
       );
     }
-    return !row.session.archived;
+    return !row.session.archived && !hiddenInConversations(row.session);
   });
 
   for (const row of filteredRemoteRows) {
@@ -785,7 +790,8 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
           (localRootId === null || row.ref.rootId !== localRootId) &&
           (computerFilter === null || row.ref.rootId === computerFilter) &&
           !row.session.pinned &&
-          !row.session.archived,
+          !row.session.archived &&
+          !hiddenInConversations(row.session),
       )
       .map((row) => remoteRowKey(row.ref));
 
@@ -846,7 +852,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
   return { groups: resultGroups, entriesByKey };
 }
 
-export type RootBotSummary = {
+export type RootBakaSummary = {
   readonly sessionId: string | null;
   readonly unread: boolean;
   readonly unreadThrough?: number | null;
@@ -855,52 +861,52 @@ export type RootBotSummary = {
   readonly session?: CatalogSession | null;
   readonly activeWorkers?: readonly CatalogSession[];
   readonly workers: readonly CatalogSession[];
-  readonly workerReceipts?: ReadonlyMap<string, import('./botTranscriptCore').ObservedState>;
+  readonly workerReceipts?: ReadonlyMap<string, import('./bakaTranscriptCore').ObservedState>;
 };
 
 export type FleetMarkReadTarget =
   | { readonly kind: 'session'; readonly rootId: string; readonly sessionId: string }
   | {
-      readonly kind: 'bot';
+      readonly kind: 'baka';
       readonly rootId: string;
       readonly sessionId: string;
       readonly through: number;
       readonly markSessionRead: boolean;
     };
 
-export function isAnyBotSelected(input: {
+export function isAnyBakaSelected(input: {
   automationsActive: boolean;
   localRootId: string | null;
-  localBotSessionId: string | null;
+  localBakaSessionId: string | null;
   localSelectedId: string | null;
   selectedRef: ScopedSessionRef | null;
-  botStates: ReadonlyMap<string, RootBotSummary>;
+  bakaStates: ReadonlyMap<string, RootBakaSummary>;
 }): boolean {
   if (input.automationsActive) return false;
   if (input.selectedRef) {
     const { rootId, sessionId } = input.selectedRef;
     if (input.localRootId !== null && rootId === input.localRootId) {
-      return input.localBotSessionId !== null && sessionId === input.localBotSessionId;
+      return input.localBakaSessionId !== null && sessionId === input.localBakaSessionId;
     }
-    const botId = input.botStates.get(rootId)?.sessionId ?? null;
-    return botId !== null && sessionId === botId;
+    const bakaId = input.bakaStates.get(rootId)?.sessionId ?? null;
+    return bakaId !== null && sessionId === bakaId;
   }
-  return input.localBotSessionId !== null && input.localSelectedId === input.localBotSessionId;
+  return input.localBakaSessionId !== null && input.localSelectedId === input.localBakaSessionId;
 }
 
-export function hasAnyBotUnread(input: {
+export function hasAnyBakaUnread(input: {
   localRootId: string | null;
-  localBotUnread: boolean;
+  localBakaUnread: boolean;
   roots: readonly RootInfo[];
-  botStates: ReadonlyMap<string, RootBotSummary>;
+  bakaStates: ReadonlyMap<string, RootBakaSummary>;
   computerFilter: string | null;
   excludeRootId?: string | null;
 }): boolean {
   const {
     localRootId,
-    localBotUnread,
+    localBakaUnread,
     roots,
-    botStates,
+    bakaStates,
     computerFilter,
     excludeRootId = null,
   } = input;
@@ -909,26 +915,26 @@ export function hasAnyBotUnread(input: {
     localRootId !== excludeRootId &&
     (computerFilter === null || computerFilter === localRootId)
   ) {
-    if (localBotUnread) return true;
+    if (localBakaUnread) return true;
   }
   for (const root of roots) {
     if (!root.connected) continue;
     if (localRootId !== null && root.rootId === localRootId) continue;
     if (excludeRootId !== null && root.rootId === excludeRootId) continue;
     if (computerFilter !== null && root.rootId !== computerFilter) continue;
-    if (botStates.get(root.rootId)?.unread) return true;
+    if (bakaStates.get(root.rootId)?.unread) return true;
   }
   return false;
 }
 
-export function countBotOpenChoices(input: {
+export function countBakaOpenChoices(input: {
   localRootId: string | null;
   localOpenChoiceCount: number;
   roots: readonly RootInfo[];
-  botStates: ReadonlyMap<string, RootBotSummary>;
+  bakaStates: ReadonlyMap<string, RootBakaSummary>;
   computerFilter: string | null;
 }): number {
-  const { localRootId, localOpenChoiceCount, roots, botStates, computerFilter } = input;
+  const { localRootId, localOpenChoiceCount, roots, bakaStates, computerFilter } = input;
   let total = 0;
   if (localRootId !== null && (computerFilter === null || computerFilter === localRootId)) {
     total += Math.max(0, localOpenChoiceCount);
@@ -937,7 +943,7 @@ export function countBotOpenChoices(input: {
     if (!root.connected) continue;
     if (localRootId !== null && root.rootId === localRootId) continue;
     if (computerFilter !== null && root.rootId !== computerFilter) continue;
-    const state = botStates.get(root.rootId);
+    const state = bakaStates.get(root.rootId);
     const openChoices = Math.max(0, state?.openChoiceCount ?? 0);
     const waitingWorkers =
       state?.workers.filter((w) => !w.archived && w.activity === 'waiting').length ?? 0;
@@ -946,16 +952,16 @@ export function countBotOpenChoices(input: {
   return total;
 }
 
-export async function selectBotOnRoot(input: {
+export async function selectBakaOnRoot(input: {
   rootId: string;
   activeSessionId: () => string | null;
-  ensureBotSession: (rootId: string) => Promise<string | null>;
+  ensureBakaSession: (rootId: string) => Promise<string | null>;
   switchSelection: (ref: ScopedSessionRef, current: () => boolean) => Promise<boolean>;
   current: () => boolean;
 }): Promise<boolean> {
-  const { rootId, activeSessionId, ensureBotSession, switchSelection, current } = input;
+  const { rootId, activeSessionId, ensureBakaSession, switchSelection, current } = input;
   const active = activeSessionId();
-  const sessionId = active ?? (await ensureBotSession(rootId));
+  const sessionId = active ?? (await ensureBakaSession(rootId));
   if (!sessionId || !current()) return false;
   return switchSelection(
     { rootId, sessionId, kind: 'agent' },
@@ -969,6 +975,37 @@ type ComputerTarget = {
   localRootId: string | null;
   roots: readonly RootInfo[];
 };
+
+export type NewConversationRoute =
+  | { readonly kind: 'on-root'; readonly rootId: string }
+  | { readonly kind: 'surface' };
+
+export function resolveNewConversationRoute(input: {
+  computerFilter: string | null;
+  activeRootId: string | null;
+  localRootId: string | null;
+  roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
+  isWeb?: boolean;
+}): NewConversationRoute | null {
+  const { computerFilter: filter, activeRootId, localRootId, roots, isWeb } = input;
+  if (filter) {
+    if (!isWeb && filter === localRootId && activeRootId === localRootId) {
+      return { kind: 'surface' };
+    }
+    return { kind: 'on-root', rootId: filter };
+  }
+  const target = resolveMultiComputerTargetRoot({
+    computerFilter: null,
+    activeRootId,
+    localRootId,
+    roots,
+  });
+  if (!target) return null;
+  if (!isWeb && target === localRootId && activeRootId === localRootId) {
+    return { kind: 'surface' };
+  }
+  return { kind: 'on-root', rootId: target };
+}
 
 export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
   const preferred = input.computerFilter ?? input.activeRootId;
@@ -984,15 +1021,30 @@ export type RecallResult =
   | { kind: 'title'; session: AgentSession }
   | { kind: 'passage'; passage: AgentRecallPassage };
 
-export function recallDestination(rootId: string, result: RecallResult) {
+export function recallDestination(
+  rootId: string,
+  result: RecallResult,
+): {
+  ref: ScopedSessionRef;
+  homeRoomSessionId?: string;
+  anchor?: RecallAnchor;
+} {
   const session = result.kind === 'title' ? result.session : result.passage.session;
   const ref: ScopedSessionRef = { rootId, sessionId: session.id, kind: session.kind };
-  if (result.kind === 'title') return { ref };
+  const target = session.homeRoomSessionId
+    ? { ref, homeRoomSessionId: session.homeRoomSessionId }
+    : { ref };
+  if (result.kind === 'title') return target;
   const { anchorMessageId, anchorPosition, through } = result.passage;
-  return { ref, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
+  return { ...target, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
 }
 
-export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {
+export function resolveMultiComputerTargetRoot(input: {
+  computerFilter: string | null;
+  activeRootId: string | null;
+  localRootId: string | null;
+  roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
+}): string | null {
   const { computerFilter, activeRootId, localRootId, roots } = input;
   const usable = (id: string | null): string | null => {
     if (!id) return null;
@@ -1020,23 +1072,23 @@ export function collectMultiComputerUnreadTargets<
   localUnread: UnreadSummary<T>;
   roots: readonly RootInfo[];
   remoteUnreadRows: readonly ScopedCatalogRow[];
-  botStates: ReadonlyMap<string, RootBotSummary>;
+  bakaStates: ReadonlyMap<string, RootBakaSummary>;
   computerFilter: string | null;
 }): {
   readonly includeLocal: boolean;
   readonly localSessions: readonly T[];
-  readonly localBot: { readonly sessionId: string; readonly through: number } | null;
+  readonly localBaka: { readonly sessionId: string; readonly through: number } | null;
   readonly remoteRootIds: readonly string[];
   readonly remoteTargets: readonly FleetMarkReadTarget[];
   readonly hasAny: boolean;
 } {
-  const { localRootId, localUnread, roots, remoteUnreadRows, botStates, computerFilter } = input;
+  const { localRootId, localUnread, roots, remoteUnreadRows, bakaStates, computerFilter } = input;
   const includeLocal =
     localRootId !== null && (computerFilter === null || computerFilter === localRootId);
   const localSessions = includeLocal
     ? localUnread.sessions.filter((session) => !session.archived && Boolean(session.tailMessageId))
     : [];
-  const localBot = includeLocal ? localUnread.bot : null;
+  const localBaka = includeLocal ? localUnread.baka : null;
 
   const connectedRemoteRoots = new Set<string>();
   for (const root of roots) {
@@ -1053,8 +1105,8 @@ export function collectMultiComputerUnreadTargets<
     if (!connectedRemoteRoots.has(rootId)) continue;
     const session = row.session;
     if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
-    const botId = botStates.get(rootId)?.sessionId ?? null;
-    if (isBotFamilySession(session, botId)) continue;
+    const bakaId = bakaStates.get(rootId)?.sessionId ?? null;
+    if (isBakaFamilySession(session, bakaId)) continue;
     const key = remoteRowKey(row.ref);
     if (seenSessionKeys.has(key)) continue;
     seenSessionKeys.add(key);
@@ -1062,24 +1114,24 @@ export function collectMultiComputerUnreadTargets<
   }
 
   for (const rootId of connectedRemoteRoots) {
-    const bot = botStates.get(rootId);
-    if (!bot?.unread || !bot.sessionId || bot.unreadThrough == null) continue;
+    const baka = bakaStates.get(rootId);
+    if (!baka?.unread || !baka.sessionId || baka.unreadThrough == null) continue;
     remoteTargets.push({
-      kind: 'bot',
+      kind: 'baka',
       rootId,
-      sessionId: bot.sessionId,
-      through: bot.unreadThrough,
-      markSessionRead: Boolean(bot.hasUnreadSessionRow),
+      sessionId: baka.sessionId,
+      through: baka.unreadThrough,
+      markSessionRead: Boolean(baka.hasUnreadSessionRow),
     });
   }
 
   return {
     includeLocal,
     localSessions,
-    localBot,
+    localBaka,
     remoteRootIds: [...connectedRemoteRoots],
     remoteTargets,
-    hasAny: localSessions.length > 0 || localBot !== null || remoteTargets.length > 0,
+    hasAny: localSessions.length > 0 || localBaka !== null || remoteTargets.length > 0,
   };
 }
 
@@ -1092,9 +1144,9 @@ export function collectRemoteProjectUnreadTargets(input: {
   localRootId: string | null;
   roots: readonly RootInfo[];
   remoteRows: readonly ScopedCatalogRow[];
-  botStates: ReadonlyMap<string, RootBotSummary>;
+  bakaStates: ReadonlyMap<string, RootBakaSummary>;
 }): FleetMarkReadTarget[] {
-  const { group, localRootId, roots, remoteRows, botStates } = input;
+  const { group, localRootId, roots, remoteRows, bakaStates } = input;
   const connected = new Set(
     roots
       .filter(
@@ -1114,8 +1166,8 @@ export function collectRemoteProjectUnreadTargets(input: {
     if (!connected.has(rootId)) continue;
     const session = row.session;
     if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
-    const botId = botStates.get(rootId)?.sessionId ?? null;
-    if (isBotFamilySession(session, botId)) continue;
+    const bakaId = bakaStates.get(rootId)?.sessionId ?? null;
+    if (isBakaFamilySession(session, bakaId)) continue;
     const key = remoteRowKey(row.ref);
     if (seen.has(key)) continue;
     const matchesCheckout =

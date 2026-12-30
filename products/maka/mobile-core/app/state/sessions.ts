@@ -19,12 +19,32 @@
 
 import {
   activeChoices,
-  botHead,
+  bakaHead,
   type choiceRequest,
-  type BotHead,
+  type BakaHead,
   type ChoiceResult,
-} from './botChoices';
-import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
+} from './bakaChoices';
+import {
+  activeBakaWorkError,
+  applyBakaWorkError,
+  applyBakaWorkSnapshot,
+  indexManagedWorkItems,
+  workMemberKey,
+  type BakaWorkChangeInput,
+  type BakaWorkHostState,
+  type BakaWorkItemsSnapshot,
+  type BakaWorkSessionMatch,
+} from './bakaWorkItems';
+import {
+  cleanup,
+  computed,
+  effect,
+  lifecycle,
+  resource,
+  signal,
+  untracked,
+  type Signal,
+} from 'nsh';
 import {
   hasAgentEndpoint,
   takeSessionHead,
@@ -55,7 +75,16 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
+import {
+  agentLookupInput,
+  catalogWatchGate,
+  mergeUnreadRows,
+  unreadCatalogReady,
+  readConfirmation,
+  type RemovalChoice,
+} from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
+import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
 import { hapticNotification, hapticSelection } from './preferences';
 import {
@@ -96,16 +125,97 @@ type SessionWindow =
   | (SessionRetry & { snapshot?: SessionSnapshot });
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
-type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
-const botsByHost = signal<Record<string, BotHead>>({});
+type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
+const bakasByHost = signal<Record<string, BakaHead>>({});
+const bakaWorkItemsByHost = signal<Record<string, BakaWorkHostState>>({});
+const knownBakaSessionsByHost = signal<Record<string, ReadonlySet<string>>>({});
 
-export function botChoices(rootId: string, sessionId: string) {
-  return activeChoices(botsByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
+export function rememberHostBakaSession(rootId: string, sessionId: string | null | undefined) {
+  if (!sessionId) return;
+  if (untracked(knownBakaSessionsByHost)[rootId]?.has(sessionId)) return;
+  knownBakaSessionsByHost.update((prev) => {
+    const next = new Set(prev[rootId]);
+    next.add(sessionId);
+    return { ...prev, [rootId]: next };
+  });
+}
+
+function recordBakaWorkSnapshot(
+  rootId: string,
+  generation: number,
+  snapshot: BakaWorkItemsSnapshot,
+  source: 'query' | 'watch',
+) {
+  rememberHostBakaSession(rootId, snapshot.sessionId);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkSnapshot(prev[rootId], generation, snapshot, source),
+  }));
+}
+
+function recordBakaWorkError(
+  rootId: string,
+  generation: number,
+  cause: unknown,
+  source: 'query' | 'watch',
+) {
+  const message = errorMessage(cause);
+  bakaWorkItemsByHost.update((prev) => ({
+    ...prev,
+    [rootId]: applyBakaWorkError(prev[rootId], generation, message, source),
+  }));
+}
+
+export function hostBakaWorkItems(rootId: string): BakaWorkItemsSnapshot | undefined {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return undefined;
+  return entry.snapshot;
+}
+
+export function hostBakaWorkError(rootId: string): string | null {
+  const entry = bakaWorkItemsByHost()[rootId];
+  if (!entry || entry.generation !== activeHostInfo(rootId)?.generation) return null;
+  return activeBakaWorkError(entry);
+}
+
+export function retryHostBakaWorkItems(rootId: string) {
+  const host = hostById(rootId);
+  if (!host) return;
+  void refreshHostSessions(rootId, host.hostName, 'retry');
+}
+
+const managedWorkBySession = computed(() => {
+  const entries = bakaWorkItemsByHost();
+  const snapshots: { managerRootId: string; items: BakaWorkItemsSnapshot['items'] }[] = [];
+  for (const [managerRootId, entry] of Object.entries(entries)) {
+    if (!entry.snapshot || entry.generation !== activeHostInfo(managerRootId)?.generation) continue;
+    snapshots.push({ managerRootId, items: entry.snapshot.items });
+  }
+  return indexManagedWorkItems(snapshots, (rootId) => hasAgentEndpoint(activeHostInfo(rootId)));
+});
+
+export function hostBakaWorkItemForSession(
+  rootId: string,
+  sessionId: string,
+): BakaWorkSessionMatch | undefined {
+  return managedWorkBySession().get(workMemberKey(rootId, sessionId));
+}
+
+export async function changeHostBakaWorkItem(
+  rootId: string,
+  input: BakaWorkChangeInput,
+  generation = activeHostInfo(rootId)?.generation,
+): Promise<{ id: string }> {
+  return hostMutate<{ id: string }>('agent', 'changeBakaWorkItem', input, { rootId, generation });
+}
+
+export function bakaChoices(rootId: string, sessionId: string) {
+  return activeChoices(bakasByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
 }
 
 const pendingChoices = new Set<string>();
 
-export async function settleBotChoice(
+export async function settleBakaChoice(
   rootId: string,
   generation: number,
   request: NonNullable<ReturnType<typeof choiceRequest>>,
@@ -114,7 +224,7 @@ export async function settleBotChoice(
   const key = JSON.stringify([rootId, generation, sessionId, sequence]);
   const current = () =>
     activeHostInfo(rootId)?.generation === generation &&
-    botChoices(rootId, sessionId).some(
+    bakaChoices(rootId, sessionId).some(
       (card) => card.sequence === sequence && card.choices.id === choiceId,
     );
   if (pendingChoices.has(key) || !current()) return;
@@ -128,11 +238,11 @@ export async function settleBotChoice(
     );
     if (
       activeHostInfo(rootId)?.generation !== generation ||
-      botsByHost()[rootId]?.activeSessionId !== sessionId
+      bakasByHost()[rootId]?.activeSessionId !== sessionId
     )
       return;
     if (result.kind !== 'rejected' && current()) {
-      botsByHost.update((hosts) => {
+      bakasByHost.update((hosts) => {
         const head = hosts[rootId]!;
         return {
           ...hosts,
@@ -151,27 +261,53 @@ export async function settleBotChoice(
   }
 }
 
-export function isHostBotSession(rootId: string, sessionId: string): boolean {
-  return botsByHost()[rootId]?.sessionId === sessionId;
+export function isHostBakaSession(rootId: string, sessionId: string): boolean {
+  return bakasByHost()[rootId]?.sessionId === sessionId;
 }
 
-export const scopedBots = computed(() =>
+export function isKnownHostBakaSession(rootId: string, sessionId: string): boolean {
+  return (
+    isHostBakaSession(rootId, sessionId) || !!knownBakaSessionsByHost()[rootId]?.has(sessionId)
+  );
+}
+
+// A missing live head is unknown; a live head without an active session needs an explicit open.
+export function activeHostBakaSessionId(rootId: string) {
+  const head = bakasByHost()[rootId];
+  if (!head || head.generation !== activeHostInfo(rootId)?.generation) return;
+  return head.activeSessionId ?? null;
+}
+
+export const connectedBakas = computed(() =>
   connectedHosts()
-    .filter(
-      ({ host, connection }) =>
-        hasAgentEndpoint(connection) &&
-        (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
-    )
+    .filter(({ connection }) => hasAgentEndpoint(connection))
     .map(({ host, connection }) => {
-      const outbox = botsByHost()[host.rootId];
-      const session = outbox?.sessionId
-        ? findScopedSession(host.rootId, outbox.sessionId)
-        : undefined;
-      return { host, generation: connection.generation, outbox, session };
+      const { rootId, hostName } = host;
+      const outbox = bakasByHost()[rootId];
+      const pending = pendingHeads()[rootId];
+      const live =
+        outbox?.sessionId && pending?.generation === connection.generation
+          ? pending.page.sessions.find((s) => s.id === outbox.sessionId)
+          : undefined;
+      const session = live
+        ? { key: rootId + '::' + live.id, rootId, hostName, session: live }
+        : outbox?.sessionId
+          ? findScopedSession(rootId, outbox.sessionId)
+          : undefined;
+      const unread =
+        (outbox?.through ?? 0) > (outbox?.readThrough ?? 0) || !!session?.session.hasUnread;
+      return { host, generation: connection.generation, outbox, session, unread };
     }),
 );
 
-export async function markHostBotRead(target: {
+export const scopedBakas = computed(() => {
+  const scope = selectedScopeRootId();
+  return scope === null
+    ? connectedBakas()
+    : connectedBakas().filter(({ host }) => host.rootId === scope);
+});
+
+export async function markHostBakaRead(target: {
   rootId: string;
   generation: number;
   sessionId: string;
@@ -180,36 +316,68 @@ export async function markHostBotRead(target: {
 }) {
   const { rootId, generation, sessionId, through, messageId } = target;
   await Promise.all([
-    through && hostMutate('agent', 'markBotRead', { sessionId, through }, { rootId, generation }),
+    through && hostMutate('agent', 'markBakaRead', { sessionId, through }, { rootId, generation }),
     messageId && markSessionRead(rootId, generation, sessionId, messageId),
   ]);
 }
 
-export async function openHostBot(
+export async function openHostBaka(
   rootId: string,
   hostName: string,
   generation = activeHostInfo(rootId)?.generation,
 ): Promise<ScopedSession> {
-  const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
+  const sub = activeSubscriptions.get(rootId);
+  if (sub && sub.connectionGeneration === generation && sub.restartingBaka) {
+    const item = await sub.restartingBaka;
+    if (
+      activeSubscriptions.get(rootId) === sub &&
+      activeHostBakaSessionId(rootId) === item.session.id
+    )
+      return item;
+  }
+  return requestHostBaka(rootId, hostName, generation);
+}
+
+async function requestHostBaka(
+  rootId: string,
+  hostName: string,
+  generation: number | undefined,
+): Promise<ScopedSession> {
+  const previous = untracked(bakasByHost)[rootId];
+  const result = await hostMutate<ServiceMethods['agent']['openBaka']['output']>(
     'agent',
-    'openBot',
+    'openBaka',
     {},
     { rootId, generation },
   );
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
-  const observed = await hostQuery<{ session: AgentSession }>(
-    'agent',
-    'observe',
-    { sessionId: result.sessionId },
-    rootId,
-    generation,
-  );
-  await refreshHostSessions(rootId, hostName, 'mutation');
+  rememberHostBakaSession(rootId, result.sessionId);
+  const [observed] = await Promise.all([
+    hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId: result.sessionId },
+      rootId,
+      generation,
+    ),
+    refreshHostSessions(rootId, hostName, 'mutation'),
+  ]);
+  // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
+  const heads = untracked(bakasByHost);
+  if (
+    previous?.activeSessionId &&
+    previous.generation === generation &&
+    previous.activeSessionId !== result.sessionId &&
+    heads[rootId] === previous
+  ) {
+    const { [rootId]: _, ...rest } = heads;
+    bakasByHost.set(rest);
+  }
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
-export async function restartHostBot(
+export async function restartHostBaka(
   target: {
     rootId: string;
     hostName: string;
@@ -220,8 +388,8 @@ export async function restartHostBot(
   stillCurrent: () => boolean,
 ): Promise<ScopedSession> {
   const { rootId, hostName, generation, sessionId, expectedRevision } = target;
-  // Only an unscoped head identifies the session openBot would reuse.
-  const head = await hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId, generation);
+  // Only an unscoped head identifies the session openBaka would reuse.
+  const head = await hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId, generation);
   if (!stillCurrent() || head.activeSessionId !== sessionId)
     throw new Error(tr('Refresh and try again.'));
   const result = await submitSessionChange(rootId, generation, {
@@ -232,13 +400,22 @@ export async function restartHostBot(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
-  try {
-    const next = await openHostBot(rootId, hostName, generation);
+  rememberHostBakaSession(rootId, sessionId);
+  const sub = activeSubscriptions.get(rootId);
+  // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
+  const opening = Promise.resolve().then(async () => {
+    const next = await requestHostBaka(rootId, hostName, generation);
     if (next.session.id === sessionId || next.session.archived)
       throw new Error(tr('Could not open the conversation.'));
     return next;
+  });
+  if (sub && sub.connectionGeneration === generation) sub.restartingBaka = opening;
+  try {
+    return await opening;
   } catch (cause) {
     throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  } finally {
+    if (sub?.restartingBaka === opening) sub.restartingBaka = undefined;
   }
 }
 
@@ -249,10 +426,13 @@ interface SessionSubscription {
   connectionGeneration: number;
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  stopBot: HostWatch;
+  stopBaka: HostWatch;
+  stopBakaWork: HostWatch;
   headRequest?: { watchRevision?: string };
-  botRequest?: object;
-  roomsRequest?: Promise<JoinedRooms>;
+  bakaRequest?: object;
+  bakaWorkRequest?: object;
+  restartingBaka?: Promise<ScopedSession>;
+  roomsRequest?: { computer: RoomComputer };
 }
 
 interface CatalogHead {
@@ -362,12 +542,212 @@ export const scopedCatalogComplete = computed(() => scopedCatalog().complete);
 
 export const catalogSessions = computed(() => {
   const archived = showArchived();
-  const bots = botsByHost();
+  const bakas = bakasByHost();
   return scopedCatalog().rows.filter(
     ({ rootId, session }) =>
-      bots[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+      bakas[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
   );
 });
+
+type UnreadPage = { generation: number } & (
+  | { kind: 'syncing'; items?: ScopedSession[] }
+  | { kind: 'failed'; error: string; items?: ScopedSession[] }
+  | { kind: 'idle'; items: ScopedSession[] }
+);
+
+export function watchUnreadChats(enabled: () => boolean, active: () => boolean) {
+  const pages = signal(new Map<string, UnreadPage>());
+  const watches = new Map<
+    string,
+    {
+      generation: number;
+      hostName: string;
+      stop: () => void;
+      setAvailable: (value: boolean) => void;
+      pause: () => void;
+      resume: () => void;
+    }
+  >();
+  let batchActive = false;
+  let available = false;
+  const roots = computed(
+    () =>
+      scopedHosts().flatMap(({ rootId, hostName }) => {
+        const host = activeHostInfo(rootId);
+        return host && hasAgentEndpoint(host)
+          ? [{ rootId, hostName, generation: host.generation }]
+          : [];
+      }),
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+  const start = ({
+    rootId,
+    hostName,
+    generation,
+  }: {
+    rootId: string;
+    hostName: string;
+    generation: number;
+  }) => {
+    let request = 0;
+    let stopped = false;
+    const publish = (page: UnreadPage) => pages.update((prev) => new Map(prev).set(rootId, page));
+    const retained = () => pages().get(rootId)?.items;
+    publish({ generation, kind: 'syncing', items: retained() });
+    const fail = (cause: unknown) => {
+      if (stopped) return;
+      request++;
+      gate.reset();
+      publish({ generation, kind: 'failed', error: errorMessage(cause), items: retained() });
+    };
+    const gate = catalogWatchGate((page: AgentSessionPage) => {
+      if (stopped || activeHostInfo(rootId)?.generation !== generation) return;
+      const id = ++request;
+      if (page.after != null) publish({ generation, kind: 'syncing', items: retained() });
+      const current = () =>
+        !stopped && id === request && activeHostInfo(rootId)?.generation === generation;
+      void readCatalog(rootId, 'active_or_unread', current, { kind: 'head', page }).then(
+        (catalog) => {
+          if (!catalog || !current()) return;
+          gate.complete(catalog.revision);
+          const { items } = sessionSnapshot(rootId, hostName, generation, catalog);
+          publish({ generation, kind: 'idle', items });
+        },
+        (cause) => {
+          if (current()) fail(cause);
+        },
+      );
+    });
+    if (batchActive) gate.pause();
+    const watch = watchHost<AgentSessionPage>(
+      rootId,
+      generation,
+      'unread:' + ++subSeq,
+      'catalog',
+      catalogInput('active_or_unread'),
+      (page) => {
+        if (!stopped && activeHostInfo(rootId)?.generation === generation) gate.receive(page);
+      },
+      fail,
+    );
+    watch.setAvailable(available);
+    watches.set(rootId, {
+      generation,
+      hostName,
+      setAvailable: watch.setAvailable,
+      pause: gate.pause,
+      resume: gate.resume,
+      stop: () => {
+        stopped = true;
+        request++;
+        watch();
+      },
+    });
+  };
+  onWatchAvailability((value) => {
+    available = value;
+    for (const watch of watches.values()) watch.setAvailable(value);
+  });
+  effect(() => {
+    const targets = roots();
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
+    const inUnread = enabled();
+    const watching = inUnread && active();
+    const agentless = new Set(
+      scopedHosts()
+        .filter(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host && !hasAgentEndpoint(host);
+        })
+        .map(({ rootId }) => rootId),
+    );
+    untracked(() => {
+      pages.update((prev) =>
+        inUnread
+          ? new Map([...prev].filter(([rootId]) => scoped.has(rootId) && !agentless.has(rootId)))
+          : new Map(),
+      );
+      for (const [rootId, watch] of watches) {
+        const target = targets.find((item) => item.rootId === rootId);
+        if (
+          !watching ||
+          !target ||
+          target.generation !== watch.generation ||
+          target.hostName !== watch.hostName
+        ) {
+          watch.stop();
+          watches.delete(rootId);
+        }
+      }
+      if (watching) for (const target of targets) if (!watches.has(target.rootId)) start(target);
+    });
+  });
+  cleanup(() => {
+    for (const watch of watches.values()) watch.stop();
+  });
+  const rows = computed(() => {
+    const base = catalogSessions();
+    if (!enabled()) return base;
+    const scoped = new Set(scopedHosts().map(({ rootId }) => rootId));
+    const loaded = new Map<string, ScopedSession[]>();
+    for (const { rootId } of scopedHosts()) {
+      if (activeHostInfo(rootId)) loaded.set(rootId, []);
+    }
+    for (const [rootId, page] of pages()) {
+      const host = activeHostInfo(rootId);
+      if (scoped.has(rootId) && page.items && (!host || hasAgentEndpoint(host)))
+        loaded.set(
+          rootId,
+          page.items.filter(
+            ({ rootId, session }) =>
+              session.hasUnread && !isKnownHostBakaSession(rootId, session.id),
+          ),
+        );
+    }
+    return mergeUnreadRows(base, loaded)
+      .filter(({ rootId, session }) => !isKnownHostBakaSession(rootId, session.id))
+      .sort(compareSessionHeads);
+  });
+  return {
+    rows,
+    sync: (rootId: string) => {
+      const host = activeHostInfo(rootId);
+      const page = pages().get(rootId);
+      return host && hasAgentEndpoint(host) && page?.generation === host.generation
+        ? page
+        : { kind: 'idle' as const };
+    },
+    ready: () =>
+      unreadCatalogReady(
+        scopedHosts().map(({ rootId }) => {
+          const host = activeHostInfo(rootId);
+          return host
+            ? {
+                generation: host.generation,
+                hasAgent: hasAgentEndpoint(host),
+                page: pages().get(rootId),
+              }
+            : null;
+        }),
+      ),
+    retry: (rootId?: string) => {
+      for (const target of roots()) {
+        if (rootId && target.rootId !== rootId) continue;
+        watches.get(target.rootId)?.stop();
+        watches.delete(target.rootId);
+        if (enabled() && active()) start(target);
+      }
+    },
+    pause: () => {
+      batchActive = true;
+      for (const watch of watches.values()) watch.pause();
+    },
+    resume: () => {
+      batchActive = false;
+      for (const watch of watches.values()) watch.resume();
+    },
+  };
+}
 
 export const runningChats = computed(() => {
   if (showArchived()) return [];
@@ -384,11 +764,11 @@ export const runningChats = computed(() => {
       )
         return [];
       const { sessions } = 'page' in head ? head.page : head.catalog;
-      const botSessionId = botsByHost()[rootId]?.sessionId;
+      const bakaSessionId = bakasByHost()[rootId]?.sessionId;
       const rows: ScopedSession[] = [];
       for (const session of sessions) {
         if (
-          session.id === botSessionId ||
+          session.id === bakaSessionId ||
           session.archived ||
           chatSection({ session }) !== 'working'
         )
@@ -400,10 +780,58 @@ export const runningChats = computed(() => {
     .sort(compareSessionHeads);
 });
 
-export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
+export async function findRoomAgents(rootId: string, title: string, generation: number) {
+  const page = await hostQuery<AgentSessionPage>(
+    'agent',
+    'list',
+    agentLookupInput(title),
+    rootId,
+    generation,
+  );
+  return page.sessions.filter((session) => session.homeRoom);
+}
+
+export function roomInviteCandidates(rootId: () => string | undefined) {
+  const query = signal('');
+  const page = resource(
+    () => {
+      const root = rootId();
+      if (!root) return;
+      const generation = activeHostInfo(root)?.generation;
+      if (generation !== undefined) return { root, generation, title: query().trim() };
+    },
+    ({ root, generation, title }) => findRoomAgents(root, title, generation),
+  );
+  const agents = computed(() => {
+    const root = rootId();
+    if (!root) return [];
+    const title = query().trim().toLowerCase();
+    const visible = hostSessions(root)
+      .map(({ session }) => session)
+      .filter(
+        (session) =>
+          session.kind === 'agent' &&
+          !session.archived &&
+          session.title.toLowerCase().includes(title),
+      );
+    const merged = new Map(visible.map((session) => [session.id, session]));
+    if (page.state() === 'ready') {
+      for (const session of page()!) {
+        if (!merged.has(session.id)) merged.set(session.id, session);
+      }
+    }
+    return [...merged.values()];
+  });
+  return { query, agents, error: page.error };
+}
+
+export function filteredSessions(
+  rows: ScopedSession[],
+  projectName: (item: ScopedSession) => string | undefined,
+) {
   const q = searchQuery().trim().toLowerCase();
-  if (!q) return catalogSessions();
-  return catalogSessions().filter((item) => {
+  if (!q) return rows;
+  return rows.filter((item) => {
     const hay = [
       item.session.title,
       item.session.workspace?.path ?? '',
@@ -422,6 +850,15 @@ export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
   return session.pinned && !session.archived ? 'pinned' : 'recent';
 }
 
+export function mentionDirectory(rootId: string, generation: number) {
+  const baka = bakasByHost()[rootId];
+  const snapshot = sessionsByHost()[rootId]?.snapshot;
+  return {
+    bakaId: baka?.generation === generation ? baka.sessionId : undefined,
+    items: snapshot?.generation === generation ? snapshot.items : [],
+  };
+}
+
 export function hostSessions(rootId: string): readonly ScopedSession[] {
   return sessionsByHost()[rootId]?.snapshot?.items ?? [];
 }
@@ -430,7 +867,7 @@ export function findScopedSession(rootId: string, sessionId: string): ScopedSess
   return hostSessions(rootId).find((s) => s.session.id === sessionId);
 }
 
-export async function markSessionRead(
+async function submitRead(
   rootId: string,
   generation: number,
   sessionId: string,
@@ -442,28 +879,74 @@ export async function markSessionRead(
     { sessionId, messageId },
     { rootId, generation },
   );
-  if (result.kind === 'rejected')
-    throw new Error('Host rejected markRead', { cause: result.reason });
-  if (activeHostInfo(rootId)?.generation !== generation) return;
-  const { session } = result;
-  if (session.id !== sessionId || session.hasUnread || session.lastReadMessageId !== messageId)
-    return;
-  // A scrolled catalog defers new heads. Update only the acknowledged tail,
-  // keeping the cursor, row order and any newer pending head intact.
+  return readConfirmation(result, sessionId, messageId);
+}
+
+function applyReadConfirmations(
+  rootId: string,
+  generation: number,
+  confirmed: ReadonlyMap<string, string>,
+) {
+  if (!confirmed.size || activeHostInfo(rootId)?.generation !== generation) return;
   const window = sessionsByHost()[rootId];
   const snapshot = window?.snapshot;
   if (!snapshot || snapshot.generation !== generation || window.kind === 'extending') return;
-  const index = snapshot.catalog.sessions.findIndex((row) => row.id === sessionId);
-  const row = snapshot.catalog.sessions[index];
-  if (!row?.hasUnread || row.tailMessageId !== messageId) return;
-  const sessions = snapshot.catalog.sessions.slice();
-  sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
-  const items = snapshot.items.slice();
-  items[index] = { ...items[index], session: sessions[index] };
-  setWindow(rootId, {
-    ...window,
-    snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
-  });
+  let sessions: typeof snapshot.catalog.sessions | undefined;
+  let items: typeof snapshot.items | undefined;
+  for (let index = 0; index < snapshot.catalog.sessions.length; index++) {
+    const row = snapshot.catalog.sessions[index];
+    const messageId = confirmed.get(row.id);
+    if (!messageId || !row.hasUnread || row.tailMessageId !== messageId) continue;
+    sessions ??= snapshot.catalog.sessions.slice();
+    items ??= snapshot.items.slice();
+    sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
+    items[index] = { ...items[index], session: sessions[index] };
+  }
+  if (sessions && items)
+    setWindow(rootId, {
+      ...window,
+      snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
+    });
+}
+
+export async function markSessionRead(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  messageId: string,
+) {
+  if (await submitRead(rootId, generation, sessionId, messageId))
+    applyReadConfirmations(rootId, generation, new Map([[sessionId, messageId]]));
+}
+
+export async function markSessionsRead(
+  rootId: string,
+  generation: number,
+  messages: readonly { sessionId: string; messageId: string }[],
+) {
+  const confirmed = new Map<string, string>();
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(4, messages.length) }, async () => {
+      while (next < messages.length) {
+        if (activeHostInfo(rootId)?.generation !== generation) {
+          failed = true;
+          return;
+        }
+        const { sessionId, messageId } = messages[next++];
+        try {
+          if (await submitRead(rootId, generation, sessionId, messageId))
+            confirmed.set(sessionId, messageId);
+        } catch (cause) {
+          failed = true;
+          console.warn('Could not mark chat as read', cause);
+        }
+      }
+    }),
+  );
+  applyReadConfirmations(rootId, generation, confirmed);
+  return !failed && activeHostInfo(rootId)?.generation === generation;
 }
 
 const sessionFilter = () => (showArchived() ? 'archived' : 'all');
@@ -722,6 +1205,8 @@ const liveHeads = new Map<string, number>();
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
   liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
+  const revision = pendingHeads()[rootId]?.page.revision ?? window?.snapshot?.catalog.revision;
+  if (revision !== undefined && revision !== head.page.revision) void refreshJoinedRooms(rootId);
   if (
     holdsCatalog(rootId) &&
     window?.snapshot &&
@@ -784,11 +1269,13 @@ export async function refreshHostSessions(
   const retry = reason === 'retry';
   if (retry) {
     sub.stopCatalog?.retry();
+    sub.stopBakaWork.retry();
     void refreshJoinedRooms(rootId);
   }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
-  sub.botRequest = request;
+  sub.bakaRequest = request;
+  sub.bakaWorkRequest = request;
   const current = () =>
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
@@ -840,16 +1327,33 @@ export async function refreshHostSessions(
           console.warn('Could not refresh sessions', cause);
         }
       }),
-    hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
+    hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
-        if (current() && sub.botRequest === request)
-          botsByHost.update((prev) => ({
+        if (current() && sub.bakaRequest === request) {
+          rememberHostBakaSession(rootId, outbox.sessionId);
+          rememberHostBakaSession(rootId, outbox.activeSessionId);
+          bakasByHost.update((prev) => ({
             ...prev,
-            [rootId]: botHead(prev[rootId], outbox, sub.connectionGeneration),
+            [rootId]: bakaHead(prev[rootId], outbox, sub.connectionGeneration),
           }));
+        }
       })
       .catch((cause) => {
-        if (current()) console.warn('Bot outbox unavailable', cause);
+        if (current()) console.warn('Baka outbox unavailable', cause);
+      }),
+    hostQuery<BakaWorkItemsSnapshot>('agent', 'bakaWorkItems', {}, rootId)
+      .then((snapshot) => {
+        if (current() && sub.bakaWorkRequest === request) {
+          recordBakaWorkSnapshot(rootId, sub.connectionGeneration, snapshot, 'query');
+        }
+      })
+      .catch((cause) => {
+        if (current()) {
+          if (sub.bakaWorkRequest === request) {
+            recordBakaWorkError(rootId, sub.connectionGeneration, cause, 'query');
+          }
+          console.warn('Baka work items unavailable', cause);
+        }
       }),
   ]);
 }
@@ -907,7 +1411,18 @@ export async function changeSessionArchive(
   await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
-export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+export function togglePinSession(item: ScopedSession) {
+  return updatePlacement(item, { pinned: !item.session.pinned });
+}
+
+export function moveToConversations(item: ScopedSession) {
+  return updatePlacement(item, { pinned: item.session.pinned, moveToConversations: true });
+}
+
+async function updatePlacement(
+  item: ScopedSession,
+  placement: Pick<ServiceMethods['agent']['metadata']['input'], 'pinned' | 'moveToConversations'>,
+): Promise<boolean> {
   const { rootId } = item;
   const generation = activeHostInfo(rootId)?.generation;
   try {
@@ -919,7 +1434,7 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
         expectedRevision: item.session.revision,
         title: item.session.title,
         labels: item.session.labels ?? [],
-        pinned: !item.session.pinned,
+        ...placement,
       },
       { rootId, generation },
     );
@@ -1007,7 +1522,7 @@ function changeRejection(
 
 export async function deleteSession(
   item: ScopedSession,
-  confirm: (title: string, computer: string) => Promise<boolean>,
+  confirm: (title: string, computer: string, generation: number) => Promise<RemovalChoice>,
 ) {
   const { rootId, hostName } = item;
   const generation = activeHostInfo(rootId)?.generation;
@@ -1017,14 +1532,15 @@ export async function deleteSession(
   }
   const { id, title, revision } =
     pendingHeads()[rootId]?.page.sessions.find((s) => s.id === item.session.id) ?? item.session;
-  if (!(await confirm(title, hostName))) return;
+  const remove = await confirm(title, hostName, generation);
+  if (!remove) return;
 
   let res: SessionChange['output'] | undefined;
   try {
     res = await submitSessionChange(rootId, generation, {
       sessionId: id,
       expectedRevision: revision,
-      action: 'remove',
+      ...remove(item.key),
     });
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
@@ -1059,15 +1575,15 @@ export async function editCatalogSession(
     generation: number;
     session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
   },
-  action: SessionChange['input']['action'] | { path: string },
+  change: Omit<SessionChange['input'], 'sessionId' | 'expectedRevision'> | { path: string },
 ): Promise<'changed' | 'unchanged'> {
   const sessionId = session.id;
   const expectedRevision = session.revision;
-  // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
+  // The catalog can arrive before the Baka outbox. Archiving a Baka also archives its descendants.
   if (session.kind === 'agent') {
-    const head = await hostQuery<BotOutbox>(
+    const head = await hostQuery<BakaOutbox>(
       'agent',
-      'botOutbox',
+      'bakaOutbox',
       { sessionId, limit: 0 },
       rootId,
       generation,
@@ -1075,7 +1591,7 @@ export async function editCatalogSession(
     if (head.sessionId === sessionId) throw new Error(tr('Baka can’t be edited in bulk.'));
   }
   // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
-  if (typeof action !== 'string' && session.workspace.path === action.path) {
+  if ('path' in change && session.workspace.path === change.path) {
     const { session: live } = await hostQuery<{ session: AgentSession }>(
       'agent',
       'observe',
@@ -1083,18 +1599,19 @@ export async function editCatalogSession(
       rootId,
       generation,
     );
-    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+    if (live.revision !== expectedRevision || live.workspace.path !== change.path)
       throw new Error(tr('Refresh and try again.'));
     return 'unchanged';
   }
-  const deleting = action === 'remove';
+  const action = 'action' in change ? change.action : undefined;
+  const deleting = action === 'remove' || action === 'remove_keep_members';
   let result: SessionChange['output'] | WorkspaceChange['output'];
   try {
-    if (typeof action === 'string') {
+    if ('action' in change) {
       const lifecycle = await submitSessionChange(rootId, generation, {
         sessionId,
         expectedRevision,
-        action,
+        ...change,
       });
       if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
         return 'changed';
@@ -1110,7 +1627,7 @@ export async function editCatalogSession(
       result = await hostMutate<WorkspaceChange['output']>(
         'agent',
         'changeSessionWorkspace',
-        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { sessionId, expectedRevision, path: change.path } satisfies WorkspaceChange['input'],
         { rootId, generation },
       );
       if (result.kind === 'changed') return 'changed';
@@ -1198,21 +1715,34 @@ export type JoinedRoom = { rootId: string } & Pick<
   'sessionId' | 'membershipId' | 'title' | 'hostName' | 'mode' | 'localSessionId'
 >;
 const joinedByHost = signal<
-  Record<string, { generation: number } & (JoinedRooms | { error: string })>
+  Record<string, { generation: number; computer: RoomComputer } & (JoinedRooms | { error: string })>
 >({});
 
 export const scopedJoinedRooms = computed(() =>
   scopedHosts().flatMap(({ rootId, hostName }) => {
     const group = joinedByHost()[rootId];
-    return group && activeHostInfo(rootId)?.generation === group.generation
+    const connection = activeHostInfo(rootId);
+    return group &&
+      connection?.generation === group.generation &&
+      group.computer.matches(hostById(rootId), connection.generation)
       ? [{ rootId, hostName, ...group }]
       : [];
   }),
 );
 
+export function joinedRoomForMember(rootId: string, membershipId: string) {
+  const group = joinedByHost()[rootId];
+  if (!group || !('rooms' in group) || activeHostInfo(rootId)?.generation !== group.generation)
+    return;
+  const room = group.rooms.find((r) => r.membershipId === membershipId);
+  if (room) return { room: { rootId, ...room }, computer: group.computer };
+}
+
 export async function refreshJoinedRooms(rootId: string) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
+  const computer = roomComputer(hostById(rootId), sub.connectionGeneration);
+  if (!computer || !computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation)) return;
   const request = hostQuery<JoinedRooms>(
     'agent',
     'joinedRooms',
@@ -1220,12 +1750,17 @@ export async function refreshJoinedRooms(rootId: string) {
     rootId,
     sub.connectionGeneration,
   );
-  sub.roomsRequest = request;
+  const current = { computer };
+  sub.roomsRequest = current;
   const group = await request.catch((cause) => ({ error: errorMessage(cause) }));
-  if (activeSubscriptions.get(rootId) === sub && sub.roomsRequest === request)
+  if (
+    activeSubscriptions.get(rootId) === sub &&
+    sub.roomsRequest === current &&
+    computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation)
+  )
     joinedByHost.update((previous) => ({
       ...previous,
-      [rootId]: { generation: sub.connectionGeneration, ...group },
+      [rootId]: { generation: sub.connectionGeneration, computer, ...group },
     }));
 }
 
@@ -1292,6 +1827,7 @@ export async function spawnRoomMember(
   const path = room.session.workspace?.path;
   try {
     const created = await createHostSession({
+      homeRoom: { kind: 'local', roomSessionId: room.session.id },
       rootId: room.rootId,
       generation,
       operationId,
@@ -1334,7 +1870,10 @@ export async function createHostSession(params: {
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
+  bakaWorkMode?: ServiceMethods['agent']['create']['input']['bakaWorkMode'];
   role?: string | null;
+  homeRoom?: ServiceMethods['agent']['create']['input']['homeRoom'];
+  guestAgent?: boolean;
   roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
   backend?: AgentBackendPreference | null;
 }): Promise<ScopedSession> {
@@ -1344,10 +1883,13 @@ export async function createHostSession(params: {
     {
       incognito: false,
       kind: params.kind,
+      ...(params.homeRoom && { homeRoom: params.homeRoom }),
+      ...(params.guestAgent && { guestAgent: true }),
       role: params.role ?? null,
       roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
       automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
+      ...(params.bakaWorkMode && { bakaWorkMode: params.bakaWorkMode }),
       tools: null,
       title: params.title,
       labels: [],
@@ -1428,7 +1970,8 @@ export function startSessionsStore() {
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {
       sub.stopCatalog?.setAvailable(available);
-      sub.stopBot.setAvailable(available);
+      sub.stopBaka.setAvailable(available);
+      sub.stopBakaWork.setAvailable(available);
     }
   });
 
@@ -1441,7 +1984,8 @@ export function startSessionsStore() {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
-      sub.stopBot();
+      sub.stopBaka();
+      sub.stopBakaWork();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -1456,30 +2000,55 @@ export function startSessionsStore() {
     const saved = new Set(savedHosts().map(({ rootId }) => rootId));
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
-    pruneForgottenHosts(botsByHost, saved);
+    pruneForgottenHosts(bakasByHost, saved);
+    pruneForgottenHosts(bakaWorkItemsByHost, saved);
+    pruneForgottenHosts(knownBakaSessionsByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
-      host: { rootId, hostName },
+      host,
       connection: { generation },
     } of current) {
-      if (activeSubscriptions.has(rootId)) continue;
+      const { rootId, hostName } = host;
+      const existing = activeSubscriptions.get(rootId);
+      if (existing) {
+        if (!existing.roomsRequest?.computer.matches(host, generation))
+          untracked(() => void refreshJoinedRooms(rootId));
+        continue;
+      }
       const sub: SessionSubscription = {
         connectionGeneration: generation,
         catalogWatchError: signal<string | null>(null),
-        stopBot: watchHost<BotOutbox>(
+        stopBaka: watchHost<BakaOutbox>(
           rootId,
           generation,
-          'bot:' + rootId + ':' + ++subSeq,
-          'watchBotOutbox',
+          'baka:' + rootId + ':' + ++subSeq,
+          'watchBakaOutbox',
           { limit: 0 },
           (outbox) => {
-            sub.botRequest = undefined;
-            botsByHost.update((prev) => ({
+            sub.bakaRequest = undefined;
+            rememberHostBakaSession(rootId, outbox.sessionId);
+            rememberHostBakaSession(rootId, outbox.activeSessionId);
+            bakasByHost.update((prev) => ({
               ...prev,
-              [rootId]: botHead(prev[rootId], outbox, generation),
+              [rootId]: bakaHead(prev[rootId], outbox, generation),
             }));
           },
-          (cause) => console.warn('Could not watch Bot outbox', cause),
+          (cause) => console.warn('Could not watch Baka outbox', cause),
+        ),
+        stopBakaWork: watchHost<BakaWorkItemsSnapshot>(
+          rootId,
+          generation,
+          'bakaWork:' + rootId + ':' + ++subSeq,
+          'watchBakaWorkItems',
+          {},
+          (snapshot) => {
+            sub.bakaWorkRequest = undefined;
+            recordBakaWorkSnapshot(rootId, generation, snapshot, 'watch');
+          },
+          (cause) => {
+            recordBakaWorkError(rootId, generation, cause, 'watch');
+            console.warn('Could not watch Baka work items', cause);
+          },
         ),
       };
       activeSubscriptions.set(rootId, sub);

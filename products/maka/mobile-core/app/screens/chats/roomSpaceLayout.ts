@@ -23,14 +23,29 @@ import {
   type RoomLayout,
 } from '../../../../workbench/app/roomSpacesCore.ts';
 
+export function roomSpaceBottomPadding(input: {
+  fullscreen: boolean;
+  keyboardHeight: number;
+  bottomInset: number;
+}): number {
+  const keyboard = Math.max(0, input.keyboardHeight);
+  const inset = Math.max(0, input.bottomInset);
+  return input.fullscreen ? keyboard : Math.max(keyboard, inset);
+}
+
 export type RoomLayoutUpdateOutcome =
   | { updated: true; layout?: RoomLayout | null }
   | { updated: false };
+
+export interface RoomSpaceLayoutSnapshot {
+  layout?: RoomLayout | null;
+}
 
 export interface RoomSpaceLayoutControllerDeps {
   guest: boolean;
   generation: () => number | undefined;
   isEnabled: () => boolean;
+  readState?: () => RoomSpaceLayoutSnapshot | null | undefined;
   readCore: () => Promise<RoomLayout | null | undefined>;
   readInstalled: () => Promise<InstalledRoomSpaceOption[]>;
   writeLayout: (next: RoomLayout) => Promise<RoomLayoutUpdateOutcome>;
@@ -51,12 +66,42 @@ export function createRoomSpaceLayoutController(deps: RoomSpaceLayoutControllerD
   let alive = true;
   let layoutSeq = 0;
   let catalogSeq = 0;
+  let initialSynced = false;
 
   const dispose = () => {
     alive = false;
   };
 
   const isAlive = () => alive;
+
+  const applyNormalized = (raw: RoomLayout | null | undefined) => {
+    deps.setLayoutError(null);
+    const next = normalizeRoomLayout(raw);
+    const prevPrimary = deps.getLayout().primary;
+    deps.setLayout(next);
+    const chosen = deps.getLocalSpaceId();
+    if (chosen && !next.spaces.some((s) => s.id === chosen)) {
+      deps.setLocalSpaceId(null);
+    }
+    if (next.primary !== prevPrimary) {
+      deps.setLocalSpaceId(null);
+      deps.setLocalEscapedToChat(false);
+    }
+  };
+
+  const syncInitialLayout = () => {
+    if (!alive || !deps.isEnabled() || deps.generation() === undefined) return;
+    if (!initialSynced) {
+      initialSynced = true;
+      const initial = deps.readState?.()?.layout;
+      if (initial) {
+        ++layoutSeq;
+        applyNormalized(initial);
+        return;
+      }
+    }
+    void loadLayout();
+  };
 
   const loadLayout = async () => {
     const gen = deps.generation();
@@ -66,18 +111,7 @@ export function createRoomSpaceLayoutController(deps: RoomSpaceLayoutControllerD
     try {
       const raw = await deps.readCore();
       if (!current()) return;
-      deps.setLayoutError(null);
-      const next = normalizeRoomLayout(raw);
-      const prevPrimary = deps.getLayout().primary;
-      deps.setLayout(next);
-      const chosen = deps.getLocalSpaceId();
-      if (chosen && !next.spaces.some((s) => s.id === chosen)) {
-        deps.setLocalSpaceId(null);
-      }
-      if (next.primary !== prevPrimary) {
-        deps.setLocalSpaceId(null);
-        deps.setLocalEscapedToChat(false);
-      }
+      applyNormalized(raw);
     } catch (cause) {
       if (current()) {
         deps.setLayoutError(cause instanceof Error ? cause.message : String(cause));
@@ -131,6 +165,7 @@ export function createRoomSpaceLayoutController(deps: RoomSpaceLayoutControllerD
   return {
     dispose,
     isAlive,
+    syncInitialLayout,
     loadLayout,
     refreshInstalled,
     updateLayout,

@@ -26,6 +26,7 @@ mod diagrams;
 mod dictation;
 mod file_search;
 mod files;
+mod input_source;
 mod links;
 mod media_viewer;
 mod message_export;
@@ -1250,7 +1251,7 @@ impl ApplicationHost {
                 write.endpoint == "agent"
                     && matches!(
                         write.method.as_str(),
-                        "create" | "send" | "respond" | "openBot"
+                        "create" | "send" | "respond" | "openBaka"
                     )
             });
             serde_json::to_value(writes).map_err(|error| error.to_string())
@@ -1606,7 +1607,16 @@ impl ApplicationHost {
     }
 
     pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
-        dictation::microphones()
+        match maka_audio_duplex::microphones() {
+            Ok(devices) => devices
+                .into_iter()
+                .map(|mic| serde_json::json!(mic))
+                .collect(),
+            Err(error) => {
+                log::warn!("Microphone enumeration failed: {error}");
+                Vec::new()
+            }
+        }
     }
 
     pub fn legacy_dictation_key(&self) -> bool {
@@ -1646,6 +1656,21 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::frontmost_application()).await
+    }
+
+    pub async fn list_input_sources(this: Instance<Self>) -> Vec<input_source::InputSourceInfo> {
+        drop(this);
+        input_source::list_input_sources().await
+    }
+
+    pub async fn current_input_source(this: Instance<Self>) -> Option<String> {
+        drop(this);
+        input_source::current_input_source().await
+    }
+
+    pub async fn select_input_source(this: Instance<Self>, id: String) -> bool {
+        drop(this);
+        input_source::select_input_source(id).await
     }
 
     pub async fn clipboard_text_change(
@@ -1976,6 +2001,20 @@ impl ApplicationHost {
                 .await
                 .is_ok();
             Ok(ok)
+        })
+        .await
+    }
+
+    pub async fn has_method(
+        this: Instance<Self>,
+        endpoint: String,
+        method: String,
+    ) -> Result<bool, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            Ok(client.has_method(&endpoint, &method).await)
         })
         .await
     }

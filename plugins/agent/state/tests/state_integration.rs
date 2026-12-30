@@ -20,10 +20,10 @@
 #[path = "support/recall_corpus.rs"]
 mod recall_corpus;
 
+#[path = "state_integration/baka_landmarks.rs"]
+mod baka_landmarks;
 #[path = "state_integration/baka_memory_v2.rs"]
 mod baka_memory_v2;
-#[path = "state_integration/bot_landmarks.rs"]
-mod bot_landmarks;
 #[path = "state_integration/cold_archive.rs"]
 mod cold_archive;
 #[path = "state_integration/computer_migration.rs"]
@@ -42,6 +42,8 @@ mod recall_head_divergence;
 mod replay_plan_differential;
 #[path = "state_integration/retirement_migration.rs"]
 mod retirement_migration;
+#[path = "state_integration/room_stop.rs"]
+mod room_stop;
 #[path = "state_integration/run_steering_refs.rs"]
 mod run_steering_refs;
 #[path = "state_integration/session_activity.rs"]

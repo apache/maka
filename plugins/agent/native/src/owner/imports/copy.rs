@@ -223,6 +223,8 @@ impl Owner {
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id: parent_session_id.clone(),
+            home_room: None,
+            schedule_id: None,
             backend,
             applied_role: None,
             compaction_prompt: None,

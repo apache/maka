@@ -568,7 +568,8 @@ rectangles (`id`, `parent`), each leaf's area its `value`, colored by category o
 
 Panels side by side or stacked, with a handle between each two that the user drags to share the room. The group owns
 the drag, which runs natively, each panel's limits (`minSize`, `maxSize`) and the resize cursor; the sizes are the
-app's (`size`, reported with `onResize`), and so are the handles' look and the panels' content. See
+app's (`size`, reported with `onResize`), and so are the handles' look and the panels' content. `onOverdrag` tells how
+far a drag is past a panel's limit, so an app can draw the give. See
 [Resizable](../elements/resizable.md).
 
 ### DockArea

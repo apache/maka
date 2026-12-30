@@ -33,10 +33,10 @@ use crate::{
     store::invalid,
 };
 
-fn live_baseline(
+pub(super) fn live_baseline(
     c: &Connection,
     namespace: &HistoryNamespace,
-    cut: &HistoryCut,
+    through: u64,
 ) -> Result<Option<(RunId, u64)>, StoreError> {
     let Some(namespace_id) =
         crate::namespace::find_owner_id(c, &namespace.owner, &namespace.session)?
@@ -47,7 +47,7 @@ fn live_baseline(
         "SELECT h.run,h.sequence FROM agent_session_history h INDEXED BY agent_session_history_historical
         WHERE h.namespace_id=? AND h.sequence<=? AND h.historical=1
         ORDER BY h.sequence DESC LIMIT 1",
-        params![namespace_id, sql::bind_u64(cut.through_sequence)?],
+        params![namespace_id, sql::bind_u64(through)?],
         |row| Ok((row.get(0)?, sql::read_u64(row, 1)?)),
     ).optional()?;
     row.map(|(run, sequence)| {
@@ -66,7 +66,7 @@ fn live_baseline(
     .transpose()
 }
 
-fn snapshot_baseline(
+pub(super) fn snapshot_baseline(
     c: &Connection,
     snapshot: &TransactionSnapshot<'_>,
     cut: &HistoryCut,
@@ -123,7 +123,7 @@ pub(crate) fn checkpoint_member(
             "checkpoint membership has no original target source namespace",
         ));
     }
-    let baseline = live_baseline(c, &namespace, &source.current)?;
+    let baseline = live_baseline(c, &namespace, source.current.through_sequence)?;
     let floor = baseline.map_or(0, |(_, sequence)| sequence);
     let run: Option<String> = c
         .query_row(

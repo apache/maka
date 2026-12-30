@@ -28,10 +28,11 @@ import type {
   AgentSessionPosition,
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { indexWorkMembers } from './bakaWorkbenchCore';
 import type { Host } from './host';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
-import { workspaceSessions } from './sessionNesting';
+import { hiddenInConversations } from './sessionNesting';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
 export type ProjectControlHost = Pick<
@@ -237,16 +238,42 @@ export async function archiveProject(
   throw new UiError(PROJECT_ERRORS[result.kind]);
 }
 
+function underActiveNativeWorker(
+  session: Pick<AgentSession, 'id' | 'parentSessionId' | 'ancestorIds'>,
+  activeNativeWorkers: ReadonlySet<string>,
+  activeSessions: ReadonlySet<string>,
+  parents: ReadonlyMap<string, string | null>,
+): boolean {
+  if (activeNativeWorkers.has(session.id)) return true;
+  if (session.ancestorIds?.length) {
+    for (const ancestor of session.ancestorIds) {
+      if (activeNativeWorkers.has(ancestor)) return true;
+      if (!activeSessions.has(ancestor)) return false;
+    }
+    return false;
+  }
+  const seen = new Set<string>([session.id]);
+  let at = parents.get(session.id) ?? null;
+  while (at !== null) {
+    if (activeNativeWorkers.has(at)) return true;
+    if (!activeSessions.has(at) || seen.has(at)) return false;
+    seen.add(at);
+    at = parents.get(at) ?? null;
+  }
+  return false;
+}
+
 /**
- * Lists all active, unpinned non-Bot conversations under a sidebar project or workspace path group.
- * Always reads the authoritative Bot session id from the Host after collecting the session snapshot
- * so a Bot (or its workers) opened in another client is never swept into project removal.
+ * Lists active, unpinned sidebar-visible conversations under a project or workspace path group.
+ * Queries the Host for authoritative Baka and work-item state after collecting the session snapshot
+ * so Baka and active native workers (including their unbroken active descendants) are never swept.
  */
 export async function listActiveGroupSessions(
-  host: Pick<Host, 'query'>,
+  host: Pick<Host, 'query' | 'rootId'> & Partial<Pick<Host, 'hasMethod'>>,
   target:
     | { kind: 'project'; project: Pick<AgentProject, 'reference'> }
     | { kind: 'path'; path: string; seedSessionId: string },
+  nativeWorkers?: ReadonlySet<string>,
 ): Promise<AgentSession[]> {
   const scope: AgentSessionListScope =
     target.kind === 'project'
@@ -287,12 +314,20 @@ export async function listActiveGroupSessions(
     position = { kind: 'after', revision, cursor: page.after };
   }
   if (byId.size === 0) return [];
-  const resolvedBotId = (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
-  // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
-  // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
-  const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
-  return nonBot.filter((session) => {
+  const outbox = await host.query('agent', 'bakaOutbox', { limit: 0 });
+  const resolvedBakaId = outbox.sessionId ?? null;
+  const activeNativeWorkers = new Set<string>(nativeWorkers);
+  if (outbox.enabled && (await host.hasMethod?.('agent', 'bakaWorkItems'))) {
+    const work = await host.query('agent', 'bakaWorkItems', {});
+    for (const id of indexWorkMembers(work).native.get(host.rootId) ?? []) {
+      activeNativeWorkers.add(id);
+    }
+  }
+  const sessions = [...byId.values()];
+  const candidates = sessions.filter((session) => {
     if (session.archived || session.pinned) return false;
+    if (session.id === resolvedBakaId) return false;
+    if (hiddenInConversations(session)) return false;
     // Workspace scope matches every conversation at the same path; keep unregistered path
     // removal scoped strictly to conversations outside any registered project.
     if (
@@ -303,6 +338,40 @@ export async function listActiveGroupSessions(
     }
     return true;
   });
+  if (activeNativeWorkers.size === 0 || candidates.length === 0) return candidates;
+
+  const activeSessions = new Set<string>();
+  for (const session of sessions) {
+    if (!session.archived) activeSessions.add(session.id);
+  }
+  const unknownAncestors = new Set<string>();
+  for (const session of candidates) {
+    if (activeNativeWorkers.has(session.id) || !session.ancestorIds?.length) continue;
+    const hit = session.ancestorIds.findIndex((id) => activeNativeWorkers.has(id));
+    if (hit <= 0) continue;
+    for (let i = 0; i < hit; i++) {
+      const ancestorId = session.ancestorIds[i];
+      if (!activeSessions.has(ancestorId)) unknownAncestors.add(ancestorId);
+    }
+  }
+  // ancestorIds crosses archived parents, while sidebar roots_only promotes children of archived
+  // parents into top-level rows; resolve out-of-scope intermediates so only unbroken active chains
+  // under an active native worker stay protected.
+  if (unknownAncestors.size > 0) {
+    const ids = [...unknownAncestors];
+    for (let i = 0; i < ids.length; i += 128) {
+      const page = await host.query('agent', 'sessionMetadata', {
+        sessionIds: ids.slice(i, i + 128),
+      });
+      for (const meta of page.sessions) {
+        if (!meta.archived) activeSessions.add(meta.id);
+      }
+    }
+  }
+  const parents = new Map(sessions.map((session) => [session.id, session.parentSessionId]));
+  return candidates.filter(
+    (session) => !underActiveNativeWorker(session, activeNativeWorkers, activeSessions, parents),
+  );
 }
 
 /**

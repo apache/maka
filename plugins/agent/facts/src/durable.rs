@@ -195,6 +195,8 @@ pub struct RunSpec {
     pub compaction_prompt: Option<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_projection: Option<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_facts_delta: Option<ContentRef>,
     /// Historical tool output obtained under ordinary memory permission needs
     /// the same permission at replay even when the Run had no pinned entries.
     #[serde(
@@ -234,6 +236,10 @@ pub struct RequestSpec {
     pub composition: RequestComposition,
     pub summary_repair_of: Option<ModelAttemptId>,
     pub compaction_recovery: Option<ModelAttemptId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_tool_choice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_tool_fallback_of: Option<ModelAttemptId>,
     pub source_capture: ContentRef,
     pub source_digest: String,
     pub effective_source_digest: String,
@@ -928,6 +934,7 @@ impl RunSpec {
             BackendSpec::Historical {} => {}
         }
         refs.extend(self.memory_projection.iter());
+        refs.extend(self.work_facts_delta.iter());
         refs.extend(self.budget_basis.iter());
         refs.extend(self.compaction_prompt.iter());
         match &self.origin {

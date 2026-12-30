@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, View } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentFileEntry,
@@ -61,8 +61,12 @@ import {
   PILL,
 } from './ui';
 import {
+  buildLaunchpadSearchEntries,
+  filterLaunchpadPulls,
   filterLaunchpadStages,
+  isInvalidExplicitPrQuery,
   isLaunchpadWorkspaceAllowed,
+  parseLaunchpadPrNumber,
   WORKSPACE_FILES_PACKAGE_ID,
 } from './stage/launchpadCore';
 import { orderWorktrees } from './WorktreePicker';
@@ -90,8 +94,16 @@ export function StageLaunchpad(props: {
   const revisions = signal<GitRevisions | null>(null);
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const pulls = signal<GitHubPullSummary[]>([]);
-  const fileResults = signal<AgentFileEntry[]>([]);
-  const stageResults = signal<readonly StageSearchItem[]>([]);
+  const fileResults = signal<{ readonly query: string; readonly items: readonly AgentFileEntry[] }>(
+    {
+      query: '',
+      items: [],
+    },
+  );
+  const stageResults = signal<{
+    readonly query: string;
+    readonly items: readonly StageSearchItem[];
+  }>({ query: '', items: [] });
   let searchInput: { focus(): void } | null = null;
   let alive = true;
   let searchSeq = 0;
@@ -164,9 +176,13 @@ export function StageLaunchpad(props: {
     const sid = props.sessionId;
     const allowWorkspace = workspaceAllowed();
     const seq = ++searchSeq;
-    if (!q || (allowWorkspace && /^#?\d+$/.test(q))) {
-      fileResults.set([]);
-      stageResults.set([]);
+    // Immediately invalidate previous async results so Enter or clicks cannot open stale hits.
+    fileResults.set({ query: '', items: [] });
+    stageResults.set({ query: '', items: [] });
+    if (
+      !q ||
+      (allowWorkspace && (parseLaunchpadPrNumber(q, true) !== null || isInvalidExplicitPrQuery(q)))
+    ) {
       return;
     }
     const rt = props.runtime;
@@ -189,13 +205,10 @@ export function StageLaunchpad(props: {
         ),
       ).then((batches) => {
         if (!alive || seq !== searchSeq) return;
-        stageResults.set(batches.flat().slice(0, 8));
+        stageResults.set({ query: q, items: batches.flat().slice(0, 8) });
       });
-    } else {
-      stageResults.set([]);
     }
     if (!sid || !allowWorkspace) {
-      fileResults.set([]);
       return;
     }
     void (async () => {
@@ -211,34 +224,16 @@ export function StageLaunchpad(props: {
         const files = (next?.entries ?? [])
           .filter((e: AgentFileEntry) => e.kind === 'file')
           .slice(0, 8);
-        fileResults.set(files);
+        fileResults.set({ query: q, items: files });
       } catch {
-        if (alive && seq === searchSeq) fileResults.set([]);
+        if (alive && seq === searchSeq) fileResults.set({ query: q, items: [] });
       } finally {
         void sub?.close().catch(() => undefined);
       }
     })();
   });
 
-  const parsedPrNumber = computed(() => {
-    if (!workspaceAllowed()) return null;
-    const m = /^#?(\d+)$/.exec(query().trim());
-    return m ? Number(m[1]) : null;
-  });
-
-  const matchingPulls = computed(() => {
-    const q = query().trim().toLowerCase();
-    if (!q) return [];
-    const stripped = q.startsWith('#') ? q.slice(1) : q;
-    return pulls()
-      .filter(
-        (pr) =>
-          String(pr.number).includes(stripped) ||
-          pr.title.toLowerCase().includes(q) ||
-          pr.headRef.toLowerCase().includes(q),
-      )
-      .slice(0, 5);
-  });
+  const matchingPulls = computed(() => filterLaunchpadPulls(pulls(), query()));
 
   const matchingWorktrees = computed(() => {
     const q = query().trim().toLowerCase();
@@ -253,40 +248,45 @@ export function StageLaunchpad(props: {
       .slice(0, 5);
   });
 
+  const searchEntries = computed(() =>
+    buildLaunchpadSearchEntries({
+      query: query(),
+      workspaceAllowed: workspaceAllowed(),
+      stageResults: stageResults(),
+      pulls: matchingPulls(),
+      worktrees: matchingWorktrees(),
+      fileResults: fileResults(),
+    }),
+  );
+
+  const openSearchEntry = (entry: ReturnType<typeof searchEntries>[number]) => {
+    if (entry.kind === 'stage') {
+      props.openStageRoute?.(entry.item.route);
+    } else if (entry.kind === 'direct-pr') {
+      const repo = githubRepo();
+      props.openPullRequest({
+        ...(repo ? { repo } : {}),
+        number: entry.number,
+      });
+    } else if (entry.kind === 'pull') {
+      const repo = githubRepo();
+      props.openPullRequest({
+        ...(repo ? { repo } : {}),
+        number: entry.item.number,
+        title: entry.item.title,
+      });
+    } else if (entry.kind === 'worktree') {
+      props.openChanges(entry.item.isCurrent ? null : entry.item.path);
+    } else {
+      openFileEntry(entry.item.path);
+    }
+  };
+
   const submitSearch = () => {
-    const prNum = parsedPrNumber();
-    if (prNum !== null && prNum > 0) {
-      const repo = githubRepo();
-      props.openPullRequest({
-        ...(repo ? { repo } : {}),
-        number: prNum,
-      });
-      return;
-    }
-    const firstPr = matchingPulls()[0];
-    if (firstPr) {
-      const repo = githubRepo();
-      props.openPullRequest({
-        ...(repo ? { repo } : {}),
-        number: firstPr.number,
-        title: firstPr.title,
-      });
-      return;
-    }
-    const firstWt = matchingWorktrees()[0];
-    if (firstWt) {
-      props.openChanges(firstWt.isCurrent ? null : firstWt.path);
-      return;
-    }
-    const firstStage = stageResults()[0];
-    if (firstStage && props.openStageRoute) {
-      props.openStageRoute(firstStage.route);
-      return;
-    }
-    const firstFile = fileResults()[0];
-    if (firstFile) {
-      openFileEntry(firstFile.path);
-    }
+    const first = searchEntries().find(
+      (entry) => entry.kind !== 'stage' || Boolean(props.openStageRoute),
+    );
+    if (first) openSearchEntry(first);
   };
 
   const openFileEntry = (path: WorkspacePath) => {
@@ -473,16 +473,7 @@ export function StageLaunchpad(props: {
           </View>
 
           {/* Instant Search Results */}
-          <If
-            when={
-              query().trim().length > 0 &&
-              (stageResults().length > 0 ||
-                parsedPrNumber() !== null ||
-                matchingPulls().length > 0 ||
-                matchingWorktrees().length > 0 ||
-                fileResults().length > 0)
-            }
-          >
+          <If when={searchEntries().length > 0}>
             <View
               style={{
                 ...sheetStyle(12),
@@ -490,165 +481,166 @@ export function StageLaunchpad(props: {
                 gap: 2,
               }}
             >
-              <Each of={stageResults()} key={(item) => `stage-q:${item.id}`}>
-                {(item) => (
-                  <Button
-                    accessibilityLabel={item().title}
-                    onPress={() => props.openStageRoute?.(item().route)}
-                    style={{
-                      minHeight: 32,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(8),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <Icon name={resolveStageCardIcon(item().icon)} size={14} color={C.accentText} />
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {item().title}
-                    </Text>
-                    <If when={Boolean(item().detail)}>
-                      <Text
-                        style={[
-                          { ...menuDetailTextStyle, color: C.muted, maxWidth: 180 },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {item().detail!}
-                      </Text>
-                    </If>
-                  </Button>
-                )}
-              </Each>
-
-              <If
-                when={
-                  parsedPrNumber() !== null &&
-                  !matchingPulls().some((p) => p.number === parsedPrNumber())
-                }
+              <Each
+                of={searchEntries()}
+                key={(entry) => {
+                  if (entry.kind === 'stage') return `stage-q:${entry.item.id}`;
+                  if (entry.kind === 'direct-pr') return `direct-pr:${entry.number}`;
+                  if (entry.kind === 'pull') return `pr-q:${entry.item.number}`;
+                  if (entry.kind === 'worktree') return `wt-q:${entry.item.path}`;
+                  return `file-q:${entry.item.path.bytesBase64}`;
+                }}
               >
-                <Button
-                  accessibilityLabel={`PR #${parsedPrNumber()}`}
-                  onPress={() => {
-                    const repo = githubRepo();
-                    props.openPullRequest({
-                      ...(repo ? { repo } : {}),
-                      number: parsedPrNumber()!,
-                    });
-                  }}
-                  style={{
-                    minHeight: 32,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(8),
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Icon name="pullRequest" size={14} color={C.accentText} />
-                  <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                    {`PR #${parsedPrNumber()}`}
-                  </Text>
-                </Button>
-              </If>
-
-              <Each of={matchingPulls()} key={(pr) => pr.number}>
-                {(pr) => (
-                  <Button
-                    accessibilityLabel={`${pr().title} #${pr().number}`}
-                    onPress={() => {
-                      const repo = githubRepo();
-                      props.openPullRequest({
-                        ...(repo ? { repo } : {}),
-                        number: pr().number,
-                        title: pr().title,
-                      });
-                    }}
-                    style={{
-                      minHeight: 32,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(8),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <Icon
-                      name="pullRequest"
-                      size={14}
-                      color={pr().state === 'closed' ? C.accentText : C.success}
-                    />
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {pr().title}
-                    </Text>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                      {`#${pr().number}`}
-                    </Text>
-                  </Button>
-                )}
-              </Each>
-
-              <Each of={matchingWorktrees()} key={(w) => `wt-q:${w.path}`}>
-                {(w) => (
-                  <Button
-                    accessibilityLabel={w().name}
-                    tooltip={textTooltip(() => w().path)}
-                    onPress={() => props.openChanges(w().isCurrent ? null : w().path)}
-                    style={{
-                      minHeight: 32,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(8),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <Icon name="gitBranch" size={14} color={C.secondary} />
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {w().name}
-                    </Text>
-                    <If when={Boolean(w().branch)}>
-                      <Text
-                        style={[
-                          { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {w().branch!}
-                      </Text>
-                    </If>
-                  </Button>
-                )}
-              </Each>
-
-              <Each of={fileResults()} key={(entry) => entry.path.bytesBase64}>
                 {(entry) => {
-                  const full = () => host.pathLabel(entry().path);
+                  type SearchEntry = ReturnType<typeof searchEntries>[number];
+                  const kind = entry().kind;
+                  if (kind === 'stage') {
+                    const item = () => (entry() as Extract<SearchEntry, { kind: 'stage' }>).item;
+                    return (
+                      <Button
+                        accessibilityLabel={item().title}
+                        onPress={() => openSearchEntry(entry())}
+                        style={{
+                          minHeight: 32,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon
+                          name={resolveStageCardIcon(item().icon)}
+                          size={14}
+                          color={C.accentText}
+                        />
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {item().title}
+                        </Text>
+                        <If when={Boolean(item().detail)}>
+                          <Text
+                            style={[
+                              { ...menuDetailTextStyle, color: C.muted, maxWidth: 180 },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {item().detail!}
+                          </Text>
+                        </If>
+                      </Button>
+                    );
+                  }
+                  if (kind === 'direct-pr') {
+                    const prNumber = () =>
+                      (entry() as Extract<SearchEntry, { kind: 'direct-pr' }>).number;
+                    return (
+                      <Button
+                        accessibilityLabel={`PR #${prNumber()}`}
+                        onPress={() => openSearchEntry(entry())}
+                        style={{
+                          minHeight: 32,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="pullRequest" size={14} color={C.accentText} />
+                        <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                          {`PR #${prNumber()}`}
+                        </Text>
+                      </Button>
+                    );
+                  }
+                  if (kind === 'pull') {
+                    const pr = () => (entry() as Extract<SearchEntry, { kind: 'pull' }>).item;
+                    return (
+                      <Button
+                        accessibilityLabel={`${pr().title} #${pr().number}`}
+                        onPress={() => openSearchEntry(entry())}
+                        style={{
+                          minHeight: 32,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon
+                          name="pullRequest"
+                          size={14}
+                          color={pr().state === 'closed' ? C.accentText : C.success}
+                        />
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {pr().title}
+                        </Text>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                          {`#${pr().number}`}
+                        </Text>
+                      </Button>
+                    );
+                  }
+                  if (kind === 'worktree') {
+                    const w = () => (entry() as Extract<SearchEntry, { kind: 'worktree' }>).item;
+                    return (
+                      <Button
+                        accessibilityLabel={w().name}
+                        tooltip={textTooltip(() => w().path)}
+                        onPress={() => openSearchEntry(entry())}
+                        style={{
+                          minHeight: 32,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="gitBranch" size={14} color={C.secondary} />
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {w().name}
+                        </Text>
+                        <If when={Boolean(w().branch)}>
+                          <Text
+                            style={[
+                              { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {w().branch!}
+                          </Text>
+                        </If>
+                      </Button>
+                    );
+                  }
+                  const fileItem = () => (entry() as Extract<SearchEntry, { kind: 'file' }>).item;
+                  const full = () => host.pathLabel(fileItem().path);
                   return (
                     <Button
                       accessibilityLabel={full()}
                       tooltip={textTooltip(full)}
-                      onPress={() => openFileEntry(entry().path)}
+                      onPress={() => openSearchEntry(entry())}
                       style={{
                         minHeight: 32,
                         paddingHorizontal: 8,
@@ -712,7 +704,21 @@ export function StageLaunchpad(props: {
                   activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Icon name={card().icon} size={16} color={C.secondary} />
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignSelf: 'stretch',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <Icon name={card().icon} size={16} color={C.secondary} />
+                    <If when={card().id === 'root-quick-terminal'}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        {keymap.label('ctrl+`')}
+                      </Text>
+                    </If>
+                  </View>
                   <Text
                     style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
                   >

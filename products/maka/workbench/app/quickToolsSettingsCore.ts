@@ -17,6 +17,11 @@
  * under the License.
  */
 
+import {
+  INPUT_SOURCE_STORAGE_KEYS,
+  KEEP_INPUT_SOURCE_VALUE,
+  normalizeInputSourceId,
+} from './inputSourceCore.ts';
 import type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
@@ -49,6 +54,7 @@ import {
 export const QUICK_TOOLS_STORAGE_KEYS = {
   toolsEnabled: 'maka.quick-launcher.tools-enabled',
   launcherShortcut: 'maka.quick-launcher.shortcut',
+  defaultInputSource: INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
   commands: 'maka.quick-launcher.commands',
   clipboardHistoryLimit: 'maka.clipboard-history.limit',
   quickQaSyncQuestions: 'maka.quick-launcher.sync-questions',
@@ -77,6 +83,7 @@ export const DEFAULT_SCREENSHOT_PREFERENCES: QuickToolsScreenshotPreferences = {
 export const DEFAULT_QUICK_TOOLS_PREFERENCES: QuickToolsPreferences = {
   toolsEnabled: false,
   launcherShortcut: DEFAULT_LAUNCHER_SHORTCUT,
+  defaultInputSource: null,
   commands: {},
   clipboardHistoryLimit: DEFAULT_CLIPBOARD_LIMIT,
   quickQaSyncQuestions: false,
@@ -243,10 +250,11 @@ export async function readQuickToolsPreferences(
   platform: QuickToolsPlatform,
 ): Promise<QuickToolsPreferences> {
   const apple = platform === 'macos';
-  const [rawEnabled, rawLauncher, rawCommands, rawLimit, rawSync, rawScreenshot] =
+  const [rawEnabled, rawLauncher, rawInputSource, rawCommands, rawLimit, rawSync, rawScreenshot] =
     await Promise.all([
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.toolsEnabled),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.launcherShortcut),
+      storage.getItem(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.commands),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.quickQaSyncQuestions),
@@ -277,9 +285,12 @@ export async function readQuickToolsPreferences(
   const quickQaSyncQuestions = rawSync === 'true';
   const screenshot = parseScreenshotPreferences(rawScreenshot);
 
+  const defaultInputSource = apple ? normalizeInputSourceId(rawInputSource) : null;
+
   return {
     toolsEnabled,
     launcherShortcut,
+    ...(defaultInputSource ? { defaultInputSource } : {}),
     commands: parsedCommands,
     clipboardHistoryLimit,
     quickQaSyncQuestions,
@@ -298,6 +309,14 @@ export async function writeQuickToolsPreferences(
   }
   if (changedFields.has('launcherShortcut')) {
     writes.push(storage.setItem(QUICK_TOOLS_STORAGE_KEYS.launcherShortcut, next.launcherShortcut));
+  }
+  if (changedFields.has('defaultInputSource')) {
+    writes.push(
+      storage.setItem(
+        QUICK_TOOLS_STORAGE_KEYS.defaultInputSource,
+        normalizeInputSourceId(next.defaultInputSource) ?? KEEP_INPUT_SOURCE_VALUE,
+      ),
+    );
   }
   if ([...changedFields].some((field) => field.startsWith('commands.'))) {
     writes.push(
@@ -337,6 +356,9 @@ export async function writeQuickToolsPreferences(
 function valueAtField(settings: QuickToolsPreferences, field: string): unknown {
   if (field === 'toolsEnabled') return settings.toolsEnabled;
   if (field === 'launcherShortcut') return settings.launcherShortcut;
+  if (field === 'defaultInputSource') {
+    return normalizeInputSourceId(settings.defaultInputSource);
+  }
   if (field === 'clipboardHistoryLimit') return settings.clipboardHistoryLimit;
   if (field === 'quickQaSyncQuestions') return settings.quickQaSyncQuestions;
   if (field === 'screenshot.color') return settings.screenshot.color;
@@ -364,9 +386,11 @@ export function applyChangesToPreferences(
   for (const [key, choice] of Object.entries(current.commands ?? {})) {
     nextCommands[key] = { ...choice };
   }
+  const initialInputSource = normalizeInputSourceId(current.defaultInputSource);
   const next: QuickToolsPreferences = {
     toolsEnabled: current.toolsEnabled,
     launcherShortcut: current.launcherShortcut,
+    ...(initialInputSource ? { defaultInputSource: initialInputSource } : {}),
     commands: nextCommands,
     clipboardHistoryLimit: current.clipboardHistoryLimit,
     quickQaSyncQuestions: current.quickQaSyncQuestions,
@@ -378,6 +402,13 @@ export function applyChangesToPreferences(
       next.toolsEnabled = Boolean(change.after);
     } else if (change.field === 'launcherShortcut') {
       next.launcherShortcut = String(change.after);
+    } else if (change.field === 'defaultInputSource') {
+      const updatedSource = normalizeInputSourceId(change.after);
+      if (updatedSource) {
+        next.defaultInputSource = updatedSource;
+      } else {
+        delete next.defaultInputSource;
+      }
     } else if (change.field === 'clipboardHistoryLimit') {
       next.clipboardHistoryLimit = change.after as ClipboardHistoryLimit;
     } else if (change.field === 'quickQaSyncQuestions') {
@@ -620,7 +651,11 @@ export interface LocalQuickToolsApplyParams {
   readonly expectedBefore: QuickToolsPreferences;
   readonly changes: readonly QuickToolsPreferenceChange[];
   readonly reconcileShortcuts?: QuickToolsShortcutReconciler;
-  readonly onApplied?: (next: QuickToolsPreferences, revision: number) => void | Promise<void>;
+  readonly onApplied?: (
+    next: QuickToolsPreferences,
+    revision: number,
+    changedFields: ReadonlySet<string>,
+  ) => void | Promise<void>;
   readonly onConflict?: (current: QuickToolsPreferences, revision: number) => void | Promise<void>;
 }
 
@@ -679,7 +714,7 @@ export async function applyQuickToolsSettingsLocally(
   }
 
   const nextRevision = params.advanceRevision();
-  await params.onApplied?.(next, nextRevision);
+  await params.onApplied?.(next, nextRevision, changedFields);
   return {
     status: 'applied',
     revision: nextRevision,
@@ -877,8 +912,8 @@ export function startQuickToolsSyncEngine(params: QuickToolsSyncEngineParams): (
         expectedBefore,
         changes,
         reconcileShortcuts: getQuickToolsShortcutReconciler() ?? undefined,
-        onApplied: async (next, nextRevision) => {
-          publishQuickToolsExternalApply(next);
+        onApplied: async (next, nextRevision, changedFields) => {
+          publishQuickToolsExternalApply(next, changedFields);
           await pushSnapshot(next, nextRevision);
         },
         onConflict: async (current, currentRevision) => {
