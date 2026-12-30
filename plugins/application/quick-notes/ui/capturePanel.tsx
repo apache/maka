@@ -23,6 +23,7 @@ import type { Host, Output } from '../../../../products/maka/workbench/app/host'
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { getToastStore } from '../../../../products/maka/workbench/app/toastStore';
 import { WorkbenchInput as Input } from '../../../../products/maka/workbench/app/WorkbenchInput';
 import {
   ActionButton,
@@ -42,6 +43,8 @@ import {
 import {
   buildCapturedNotePayload,
   type CaptureDraftState,
+  type CaptureSaveAction,
+  clearCaptureDraftIfUnchanged,
   createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
   hasCaptureDraftContent,
@@ -54,6 +57,7 @@ type NoteDocument = NonNullable<Output<'notes', 'read'>['note']>;
 export interface QuickNoteCapturePanelProps {
   readonly host: Host;
   readonly draft: Signal<CaptureDraftState>;
+  readonly savingAction: Signal<CaptureSaveAction>;
   readonly initialTitle?: string;
   readonly folders: () => readonly string[];
   readonly back: () => void;
@@ -62,15 +66,16 @@ export interface QuickNoteCapturePanelProps {
 }
 
 export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
-  const seeded = resolveInitialCaptureDraft(untracked(props.draft), props.initialTitle);
-  if (seeded !== untracked(props.draft)) {
-    props.draft.set(seeded);
+  if (untracked(props.savingAction) === null) {
+    const seeded = resolveInitialCaptureDraft(untracked(props.draft), props.initialTitle);
+    if (seeded !== untracked(props.draft)) {
+      props.draft.set(seeded);
+    }
   }
 
-  const savingAction = signal<'save' | 'open' | null>(null);
+  const savingAction = props.savingAction;
   const errorMessage = signal<string | null>(null);
   let alive = true;
-  let submitSeq = 0;
 
   cleanup(() => {
     alive = false;
@@ -96,7 +101,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
   };
 
   const submit = async (openAfter: boolean) => {
-    if (saving()) return;
+    if (untracked(savingAction) !== null) return;
     const snapshot = untracked(props.draft);
     const payload = buildCapturedNotePayload({
       title: snapshot.title,
@@ -115,7 +120,6 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       return;
     }
     errorMessage.set(null);
-    const seq = ++submitSeq;
     savingAction.set(openAfter ? 'open' : 'save');
     try {
       const attempt = await props.host.mutation('notes', 'create', {
@@ -126,9 +130,13 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       const out = settingsValue(attempt.reply) as { note?: NoteDocument } | undefined;
       const created = out?.note;
       if (!created) throw new Error(tr('Could not create note'));
-      // Creation succeeded on Host: clear plugin-level draft even if the panel unmounted in flight.
-      props.draft.set(createEmptyCaptureDraft());
-      if (!alive || seq !== submitSeq) return;
+      // Clear plugin-level draft only if it still matches the submitted snapshot.
+      const currentDraft = untracked(props.draft);
+      const nextDraft = clearCaptureDraftIfUnchanged(currentDraft, snapshot);
+      if (nextDraft !== currentDraft) {
+        props.draft.set(nextDraft);
+      }
+      if (!alive) return;
       if (openAfter) {
         let opened = false;
         try {
@@ -136,20 +144,26 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
         } catch {
           opened = false;
         }
-        if (!alive || seq !== submitSeq) return;
         if (!opened) {
-          errorMessage.set(tr('Note saved, but it could not be opened.'));
+          // Launcher may already be closed by openMainStageUri (alive === false):
+          // surface a main-window toast unconditionally, plus inline error if still mounted.
+          const msg = tr('Note saved, but it could not be opened.');
+          getToastStore().show({ tone: 'warning', message: msg });
+          if (alive) errorMessage.set(msg);
         }
       } else {
         props.close();
       }
     } catch (reason) {
-      if (!alive || seq !== submitSeq) return;
-      errorMessage.set(reason instanceof Error ? reason.message : tr('Could not create note'));
-    } finally {
-      if (alive && seq === submitSeq) {
-        savingAction.set(null);
+      const msg = reason instanceof Error ? reason.message : tr('Could not create note');
+      if (alive) {
+        errorMessage.set(msg);
+      } else {
+        getToastStore().show({ tone: 'danger', message: msg });
       }
+    } finally {
+      // Single-flight plugin-scoped save state must always reset even if the panel unmounted in flight.
+      savingAction.set(null);
     }
   };
 

@@ -104,6 +104,8 @@ const VALID_FOLDER_SEGMENT_RE = /^[^\\/:*?"<>|\x00-\x1f\x7f-\x9f]+$/;
 const MAX_NOTE_ID_UTF8_BYTES = 512;
 const MAX_FOLDER_SEGMENT_UTF8_BYTES = 128;
 
+export type CaptureSaveAction = 'save' | 'open' | null;
+
 export interface CaptureDraftState {
   readonly title: string;
   readonly body: string;
@@ -118,6 +120,18 @@ export function createEmptyCaptureDraft(): CaptureDraftState {
     folder: DEFAULT_CAPTURE_FOLDER,
     tags: '',
   };
+}
+
+export function captureDraftsEqual(a: CaptureDraftState, b: CaptureDraftState): boolean {
+  return a.title === b.title && a.body === b.body && a.folder === b.folder && a.tags === b.tags;
+}
+
+/** Clear the plugin-level draft only when it still matches the submitted snapshot. */
+export function clearCaptureDraftIfUnchanged(
+  current: CaptureDraftState,
+  submitted: CaptureDraftState,
+): CaptureDraftState {
+  return captureDraftsEqual(current, submitted) ? createEmptyCaptureDraft() : current;
 }
 
 export function hasCaptureDraftContent(draft: CaptureDraftState): boolean {

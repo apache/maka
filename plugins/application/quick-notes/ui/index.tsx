@@ -39,6 +39,7 @@ import { settingsValue } from '../../../../products/maka/workbench/app/settingsO
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
   type CaptureDraftState,
+  type CaptureSaveAction,
   collectUniqueNoteFolders,
   createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
@@ -559,8 +560,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const bridge: QuickNotesBridge = {
     folders: () => [],
   };
-  // Persist uncommitted capture draft at plugin scope across launcher blur/unmount cycles.
+  // Persist uncommitted capture draft and single-flight save state under the same plugin scope
+  // across launcher blur/unmount cycles.
   const captureDraft = signal<CaptureDraftState>(createEmptyCaptureDraft());
+  const captureSavingAction = signal<CaptureSaveAction>(null);
   return {
     exports: {
       tool: {
@@ -596,6 +599,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             <QuickNoteCapturePanel
               host={host}
               draft={captureDraft}
+              savingAction={captureSavingAction}
               initialTitle={params?.initialTitle}
               folders={() => bridge.folders()}
               back={input.back}

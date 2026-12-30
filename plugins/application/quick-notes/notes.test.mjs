@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildCapturedNotePayload,
+  captureDraftsEqual,
+  clearCaptureDraftIfUnchanged,
   collectUniqueNoteFolders,
   createEmptyCaptureDraft,
   DEFAULT_CAPTURE_FOLDER,
@@ -293,4 +295,25 @@ test('capture draft lifecycle helpers preserve uncommitted drafts and seed only 
     hasCaptureDraftContent({ title: '', body: '', folder: 'projects/wiki', tags: '' }),
     true,
   );
+});
+
+test('captureDraftsEqual and clearCaptureDraftIfUnchanged prevent wiping newer draft edits on late save completion', () => {
+  const submitted = {
+    title: 'First Note',
+    body: 'Body v1',
+    folder: 'inbox',
+    tags: 'wiki',
+  };
+  assert.equal(captureDraftsEqual(submitted, { ...submitted }), true);
+  assert.equal(captureDraftsEqual(submitted, { ...submitted, body: 'Body v2' }), false);
+
+  // Unchanged draft is cleared back to empty default
+  assert.deepEqual(
+    clearCaptureDraftIfUnchanged({ ...submitted }, submitted),
+    createEmptyCaptureDraft(),
+  );
+
+  // Modified draft is preserved intact (reference unchanged)
+  const edited = { ...submitted, body: 'Body v1\nNew edit after reopen' };
+  assert.strictEqual(clearCaptureDraftIfUnchanged(edited, submitted), edited);
 });

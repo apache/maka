@@ -2209,7 +2209,7 @@ export function QuickLauncher(
         }
         openStageUri={async (uri) => {
           const opened = await openToolStageUri(current.tool, uri);
-          if (opened) back();
+          if (opened && untracked(panel)?.id === current.id) back();
           return opened;
         }}
         openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
