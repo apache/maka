@@ -161,10 +161,17 @@ test('late worker publications keep their title and exact text on the original t
     through: 2,
   } as const;
   const text = '   one\n    two';
-  outbox.messages[1] = { ...outbox.messages[1]!, turnId: 't1', workerResult: result, text };
+  outbox.messages[1] = {
+    ...outbox.messages[1]!,
+    turnId: 't1',
+    workerResult: result,
+    replyToMessageId: 'request-1',
+    text,
+  };
   const rows = bakaRows(7, outbox.messages);
   const delivered = rows.get('t1')![1];
   assert.equal(delivered.workerTitle, 'Tests');
+  assert.equal(delivered.replyToMessageId, 'request-1');
   assert.equal(delivered.text, text);
   assert.equal(pendingWorkerReply(7, outbox)?.workerKey, delivered.key);
   assert.equal(visibleBakaRead(7, 'baka', outbox, rows.get('t3')!), undefined);

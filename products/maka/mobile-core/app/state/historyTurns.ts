@@ -20,7 +20,12 @@
 import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
 import type { HistoryRow } from './chat';
 
-export type BakaReplyRow = { key: string; text: string; workerTitle?: string };
+export type BakaReplyRow = {
+  key: string;
+  text: string;
+  workerTitle?: string;
+  replyToMessageId?: string;
+};
 
 export interface DisplayTurn {
   kind: 'agent';
@@ -41,6 +46,7 @@ export interface DisplayTurn {
   };
   bakaText?: string;
   workerTitle?: string;
+  replyToMessageId?: string;
   goalObjective?: string;
 }
 
@@ -141,7 +147,7 @@ export function groupHistoryTurns(
     append(row);
     const { turnId } = row.first;
     if (!turnId || anchors.get(turnId) !== row) continue;
-    for (const { key, text, workerTitle } of replies.get(turnId)!) {
+    for (const { key, text, workerTitle, replyToMessageId } of replies.get(turnId)!) {
       turns.push({
         kind: 'agent',
         role: 'assistant',
@@ -149,6 +155,7 @@ export function groupHistoryTurns(
         first: row.first,
         bakaText: text,
         ...(workerTitle ? { workerTitle } : {}),
+        ...(replyToMessageId ? { replyToMessageId } : {}),
         activityKey: key,
         activity: [],
         groups: [],

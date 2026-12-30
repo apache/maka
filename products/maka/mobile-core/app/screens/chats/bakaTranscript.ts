@@ -27,7 +27,7 @@ export function bakaRows(
   generation: number,
   messages: readonly Pick<
     Message,
-    'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult'
+    'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult' | 'replyToMessageId'
   >[],
 ) {
   const byTurn = new Map<string, BakaReplyRow[]>();
@@ -46,6 +46,7 @@ export function bakaRows(
     rows.push({
       key: bakaRowKey(generation, message.sequence),
       text,
+      ...(worker && message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
       ...(worker ? { workerTitle: worker.title.trim() || worker.sessionId } : {}),
     });
     byTurn.set(message.turnId, rows);

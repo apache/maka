@@ -93,7 +93,19 @@ test('Baka publications follow the last live segment once, without moving reply 
   });
   const turns = groupHistoryTurns(
     [row('before', '1'), row('steer', '1', 'user'), row('after', '1'), imported],
-    new Map([['1', [{ key: 'baka/7/3', text: 'Published' }]]]),
+    new Map([
+      [
+        '1',
+        [
+          {
+            key: 'baka/7/3',
+            text: 'Published',
+            workerTitle: 'Build',
+            replyToMessageId: 'request-1',
+          },
+        ],
+      ],
+    ]),
   );
   assert.deepEqual(
     turns.map(({ key }) => key),
@@ -101,6 +113,7 @@ test('Baka publications follow the last live segment once, without moving reply 
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
   assert.equal(turns[3].bakaText, 'Published');
+  assert.equal(turns[3].replyToMessageId, 'request-1');
 });
 
 test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {

@@ -4092,10 +4092,10 @@ export function ChatScreen(
       const target = pendingWorkerReply(page.generation, page.outbox);
       if (target && !visibleRows().some(({ key }) => key === target.workerKey)) return target;
     });
-    const showLatest = () => !ctrl.roomWindow() && (awaySince() !== null || !!unreadWorker());
+    const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const workerJump = () =>
+      !compact() && !showPending() && !ctrl.roomWindow() ? unreadWorker() : undefined;
     const newMessages = computed(() => {
-      const pending = unreadWorker();
-      if (pending) return pending.count;
       const through = awaySince();
       if (through === null) return 0;
       let count = 0;
@@ -4121,19 +4121,17 @@ export function ChatScreen(
     const showJumps = () =>
       !searching() &&
       !selection.active() &&
-      (quoteJump() || sectionOrigin() || sections() || latestControl() !== 'absent') &&
+      (quoteJump() ||
+        sectionOrigin() ||
+        sections() ||
+        workerJump() ||
+        latestControl() !== 'absent') &&
       !suggestions.visible();
     const latestLabel = () =>
-      unreadWorker()
-        ? tr('New messages: {count}', { count: newMessages() })
-        : newMessages()
-          ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
-          : tr('Scroll to latest');
-    const jumpToLatest = () => {
-      const target = unreadWorker();
-      if (target) void locateQuote(target);
-      else scrollToBottom(!reduceMotion());
-    };
+      newMessages()
+        ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
+        : tr('Scroll to latest');
+    const jumpToLatest = () => scrollToBottom(!reduceMotion());
     effect(() => {
       if (!searchKeyScope(false) || searching() || !showLatest()) return;
       return keymap.bind('mod+l', jumpToLatest, {
@@ -4315,7 +4313,11 @@ export function ChatScreen(
         cancelJump();
     });
     const locateQuote = async (
-      target: SideAnchor | SentTarget | { turnId: string; workerKey: string },
+      target:
+        | SideAnchor
+        | SentTarget
+        | { turnId: string; workerKey: string }
+        | { requestId: string },
     ) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
@@ -4324,6 +4326,9 @@ export function ChatScreen(
       let matches: (row: AgentHistoryChunk) => boolean;
       if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
+      } else if ('requestId' in target) {
+        matches = (row) =>
+          row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
       } else if ('quote' in target) {
         const source = sentQuoteSource(target.quote, sessionId);
         if (!source) return unavailable();
@@ -4371,7 +4376,9 @@ export function ChatScreen(
           turns().findLastIndex((turn) =>
             'workerKey' in target
               ? turn.key === target.workerKey
-              : turn.bodies.some(({ first }) => matches(first)),
+              : 'requestId' in target
+                ? turn.role === 'user' && matches(turn.first)
+                : turn.bodies.some(({ first }) => matches(first)),
           );
         let index = findSource();
         if (index < 0 && head && hasMoreBefore() && !reached(head)) {
@@ -5495,15 +5502,24 @@ export function ChatScreen(
                                 <>
                                   <If when={turn().workerTitle}>
                                     {(title) => (
-                                      <Text
-                                        style={{
-                                          ...type.footnote,
-                                          color: token('muted-foreground'),
-                                          marginBottom: 4,
+                                      <Button
+                                        disabled={!turn().replyToMessageId}
+                                        style={{ alignSelf: 'flex-start', marginBottom: 4 }}
+                                        onPress={() => {
+                                          const requestId = turn().replyToMessageId;
+                                          if (requestId) void locateQuote({ requestId });
                                         }}
                                       >
-                                        {tr('Agent')} · {title()}
-                                      </Text>
+                                        <Text
+                                          style={{
+                                            ...type.footnote,
+                                            color: token('muted-foreground'),
+                                          }}
+                                        >
+                                          {tr('Agent')} · {title()}
+                                          {turn().replyToMessageId ? ' ↩' : ''}
+                                        </Text>
+                                      </Button>
                                     )}
                                   </If>
                                   <ReplyMarkdown
@@ -5824,6 +5840,31 @@ export function ChatScreen(
                     </MenuButton>
                   )}
                 </If>
+                <If when={workerJump()}>
+                  {(target) => (
+                    <Button
+                      testID="chat-unread-worker"
+                      accessibilityLabel={
+                        tr('Agent') + ' · ' + tr('New messages: {count}', { count: target().count })
+                      }
+                      onPress={() => void locateQuote(target())}
+                      style={{
+                        ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                        minHeight: spacing.rowMinHeight,
+                        paddingHorizontal: 10,
+                        flexDirection: 'row',
+                        gap: 6,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
+                        {formatCount(target().count)}
+                      </Text>
+                      <Icon name="chat" color={token('glass-foreground')} size={20} />
+                    </Button>
+                  )}
+                </If>
                 <If when={!!quoteJump() || !!sectionOrigin()}>
                   <QuoteReturnButton
                     latest={latestControl()}
@@ -5866,11 +5907,7 @@ export function ChatScreen(
                         {formatCount(newMessages())}
                       </Text>
                     </If>
-                    <Icon
-                      name={unreadWorker() ? 'chat' : 'arrowDown'}
-                      color={token('glass-foreground')}
-                      size={20}
-                    />
+                    <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
                   </Button>
                 </Presence>
               </View>
