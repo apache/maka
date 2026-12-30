@@ -69,7 +69,7 @@ import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/C
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
-import { BakaHome } from './screens/chats/BakaHome';
+import { BakaHome, bakaRoot } from './screens/chats/BakaHome';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -179,6 +179,7 @@ import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbo
 import { hapticSelection } from './state/preferences';
 import {
   activeHostBakaSessionId,
+  watchBakaAppearance,
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
@@ -386,6 +387,12 @@ function MainTabShell() {
   const homeNav = createNavStack<ChatsRoute>([
     nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
   ]);
+  const homeRoot = computed(() => {
+    const page = homeNav.routes()[0];
+    if (page?.name === 'baka') return bakaRoot(page.rootId);
+    if (page?.name === 'chat') return page.item.rootId;
+  });
+  if (nativeTabs) watchBakaAppearance(homeRoot);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const routes = homeNav.routes().slice();
     if (routes.at(-1)?.name === 'review') routes.pop();
