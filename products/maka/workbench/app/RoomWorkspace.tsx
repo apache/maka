@@ -1292,7 +1292,13 @@ export function createRoomWorkspace(options: {
                     width: 6,
                     height: 6,
                     borderRadius: 3,
-                    backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
+                    backgroundColor: waiting()
+                      ? C.warning
+                      : unread()
+                        ? muted()
+                          ? C.danger
+                          : C.accent
+                        : 'transparent',
                   }}
                 />
               }
@@ -2063,6 +2069,8 @@ export function createRoomWorkspace(options: {
   return {
     title,
     open,
+    viewing: (sessionId: string) =>
+      shown() && options.foreground() && currentRoomId() === sessionId,
     evictRoom: evictMountedRoom,
     navigation: navigationView,
     navigationExpanded: () => expanded(),

@@ -2791,6 +2791,9 @@ export function createConversationUi(
     const head = resolvedBakaHead();
     return collectUnread(appSessions ?? browsing.sessions(), head);
   });
+  const conversationUnreadSessions = computed(() =>
+    unreadSummary().sessions.filter((session) => session.kind !== 'room'),
+  );
   const unreadReady = computed(
     () =>
       !ownTitleBar ||
@@ -2799,7 +2802,7 @@ export function createConversationUi(
   );
   const unreadIds = computed(() => {
     const ids = new Set<string>();
-    for (const session of unreadSummary().sessions) {
+    for (const session of conversationUnreadSessions()) {
       if (!session.archived && session.hasUnread) ids.add(session.id);
     }
     for (const session of browsing.sessions()) {
@@ -2824,7 +2827,7 @@ export function createConversationUi(
     const lineage = notificationSessionsSource();
     const waitingById = new Map<string, AgentSession>();
     for (const session of waitingChildren()) waitingById.set(session.id, session);
-    for (const session of unreadSummary().sessions) {
+    for (const session of conversationUnreadSessions()) {
       if (session.activity !== 'waiting' || session.parentSessionId === null) continue;
       const existing = waitingById.get(session.id);
       if (!existing || session.revision >= existing.revision) waitingById.set(session.id, session);
@@ -2843,7 +2846,7 @@ export function createConversationUi(
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
-            unreadSummary().sessions,
+            conversationUnreadSessions(),
             bubbledChildren(),
           )
         : loaded;
@@ -3390,7 +3393,8 @@ export function createConversationUi(
       watchNotifications({
         sessions: notificationSessions,
         baka: bakaHead,
-        viewing: (id) => viewing(id) || window.sideViewing(id),
+        viewing: (id) =>
+          viewing(id) || window.sideViewing(id) || (shell()?.roomViewing?.(id) ?? false),
         rootId: host.rootId,
         async readSession(sessionId) {
           const detail = await host.query('agent', 'sessionRead', {

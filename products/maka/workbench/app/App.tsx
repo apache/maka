@@ -2769,6 +2769,7 @@ function App(
     sessionId: selected,
     visible: () => workspaceSurface() === 'conversations' && !settingsOpened(),
     paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
+    roomViewing: (id) => activeRooms()?.viewing?.(id) ?? false,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&

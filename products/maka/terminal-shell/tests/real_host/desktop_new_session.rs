@@ -5812,81 +5812,58 @@ async fn desktop_new_conversation_leaves_the_direct_draft() {
 
 async fn desktop_room_notifications_reach_badge_and_honor_mute() {
     use nsh_core::{
-        ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue,
-        ROOT_ID,
+        Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, ROOT_ID,
         notifications::{NotificationCommand, NotificationEvent},
+        platform::{Idiom, Os},
     };
-    use nsh_engine::{Engine, MountSink};
-    use std::sync::mpsc::Receiver;
 
-    struct Sink(Mutex<std::sync::mpsc::Sender<MountBatch>>);
-    impl MountSink for Sink {
-        fn submit(&self, batch: MountBatch) {
-            let _ = self.0.lock().unwrap().send(batch);
-        }
+    fn notifications(screen: &nsh_testing::Screen) -> Vec<NotificationCommand> {
+        screen
+            .commands()
+            .iter()
+            .filter_map(|(_, command)| match command {
+                Command::Notification(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
-    #[derive(Default)]
-    struct Observed {
-        badges: Vec<u32>,
-        shown: Vec<(String, String)>,
-    }
-
-    fn drain(rx: &Receiver<MountBatch>, engine: &Engine, observed: &mut Observed) {
-        while let Ok(batch) = rx.try_recv() {
-            for item in &batch.items {
-                let MountItem::Command {
-                    id: ROOT_ID,
-                    command: Command::Notification(command),
-                } = item
-                else {
-                    continue;
-                };
-                match command {
-                    NotificationCommand::Permission { id, .. } => {
-                        engine.control().dispatch_event(
-                            ROOT_ID,
-                            EventKind::Notification,
-                            EventPayload::Map(vec![
-                                (NotificationEvent::ID, PayloadValue::Number(*id as f64)),
-                                (
-                                    NotificationEvent::PERMISSION,
-                                    PayloadValue::Str("granted".into()),
-                                ),
-                            ]),
-                        );
-                    }
-                    NotificationCommand::SetBadge(count) => observed.badges.push(*count),
-                    NotificationCommand::Show { notification, .. } => observed
-                        .shown
-                        .push((notification.title.clone(), notification.body.clone())),
-                    _ => {}
+    fn room_shows(screen: &nsh_testing::Screen) -> Vec<(String, String)> {
+        notifications(screen)
+            .into_iter()
+            .filter_map(|command| match command {
+                NotificationCommand::Show { notification, .. }
+                    if notification.title == "Probe room" =>
+                {
+                    Some((notification.title, notification.body))
                 }
-            }
-        }
+                _ => None,
+            })
+            .collect()
     }
 
-    async fn wait_for(
-        rx: &Receiver<MountBatch>,
-        engine: &Engine,
-        observed: &mut Observed,
+    fn badge(screen: &nsh_testing::Screen) -> Option<u32> {
+        notifications(screen)
+            .into_iter()
+            .rev()
+            .find_map(|command| match command {
+                NotificationCommand::SetBadge(count) => Some(count),
+                _ => None,
+            })
+    }
+
+    fn wait(
+        app: &mut nsh_testing::Headless,
         label: &str,
-        mut ready: impl FnMut(&Observed) -> bool,
+        ready: impl Fn(&nsh_testing::Screen) -> bool,
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            drain(rx, engine, observed);
-            if ready(observed) {
-                return;
-            }
-            if tokio::time::Instant::now() >= deadline {
+        app.wait_until(label, super::support::WAIT_TIMEOUT, ready)
+            .unwrap_or_else(|error| {
                 panic!(
-                    "timed out waiting for {label}: badges={:?} shown={:?}",
-                    observed.badges, observed.shown
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+                    "{label}: {error}; notifications={:?}",
+                    notifications(app.screen())
+                )
+            });
     }
 
     async fn agent_room_message(
@@ -5932,6 +5909,16 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
             .find(|row| row["id"] == room_id)
             .and_then(|row| row["unreadCount"].as_u64())
             .unwrap()
+    }
+
+    async fn wait_room_unread(client: &Client, room_id: &str, expected: u64) {
+        tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
+            while room_unread_count(client, room_id).await != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Room unread count did not reach {expected}"));
     }
 
     let mut fixture = Fixture::open_with_configuration(
@@ -5991,23 +5978,57 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
     );
     config.assets = Some(bindings.assets());
     config.chunk_loader = Some(bindings.chunk_loader());
-    config.environment.os = nsh_core::platform::Os::MacOs;
-    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
     config.environment.lifecycle = nsh_core::platform::Lifecycle::Active;
     config.environment.notifications = true;
     config.viewport = size(px(960.), px(640.));
+    config
+        .host
+        .set_params(json!({"locale": "en"}).as_object().unwrap().clone());
     let (_foreground, receiver) = watch::channel(true);
     config.context = config
         .context
         .with(bindings.reload())
         .with(maka_workbench::Foreground(receiver));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let engine = Engine::start(config, || ApproxTextEngine, Sink(Mutex::new(tx))).unwrap();
-    let mut observed = Observed::default();
-    wait_for(&rx, &engine, &mut observed, "initial badge", |o| {
-        o.badges.last() == Some(&0)
-    })
-    .await;
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let control = app.engine().control();
+    let answered = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let seen_permissions = answered.clone();
+    app.observe(move |_, batch: &MountBatch| {
+        for item in &batch.items {
+            let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Notification(NotificationCommand::Permission { id, .. }),
+            } = item
+            else {
+                continue;
+            };
+            if !seen_permissions.lock().unwrap().insert(*id) {
+                continue;
+            }
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::Notification,
+                EventPayload::Map(vec![
+                    (NotificationEvent::ID, PayloadValue::Number(*id as f64)),
+                    (
+                        NotificationEvent::PERMISSION,
+                        PayloadValue::Str("granted".into()),
+                    ),
+                ]),
+            );
+        }
+    });
+    wait(&mut app, "Workbench with Room sidebar", |screen| {
+        screen.matches("role:button[Probe room]").unwrap()
+    });
+    wait(&mut app, "initial zero badge", |screen| {
+        badge(screen) == Some(0)
+    });
+    wait(&mut app, "English settings label", |screen| {
+        screen.matches("role:button[Open settings]").unwrap()
+    });
 
     agent_room_message(
         &mut fixture,
@@ -6018,23 +6039,34 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
         "Agent probe reply",
     )
     .await;
-    assert_eq!(room_unread_count(&client, &room_id).await, 1);
-    wait_for(&rx, &engine, &mut observed, "room notification", |o| {
-        o.shown.iter().any(|(title, _)| title == "Probe room")
-            && o.badges.last().is_some_and(|count| *count >= 1)
-    })
-    .await;
+    wait_room_unread(&client, &room_id, 1).await;
+    wait(&mut app, "Room notification shown", |screen| {
+        !room_shows(screen).is_empty()
+    });
+    let room_notices = room_shows(app.screen());
+    assert_eq!(room_notices.len(), 1, "{:?}", notifications(app.screen()));
+    assert_eq!(room_notices[0].1, "New messages");
 
-    drain(&rx, &engine, &mut observed);
-    let badge_before_mute = *observed.badges.last().unwrap();
-    assert!(badge_before_mute >= 1, "badges={:?}", observed.badges);
-    let room_shows = |o: &Observed| {
-        o.shown
-            .iter()
-            .filter(|(title, _)| title == "Probe room")
-            .count()
-    };
-    let room_shows_before_muted = room_shows(&observed);
+    // A human self-post advances the tail while unread stays the same: no new notice.
+    let shown_before = room_shows(app.screen()).len();
+    let sent = mutate(
+        &client,
+        "send",
+        json!({"sessionId": room_id, "message": "Self post while unread"}),
+    )
+    .await;
+    assert_eq!(sent["kind"], "posted", "{sent}");
+    wait_room_unread(&client, &room_id, 1).await;
+    let _ = app.wait_until("quiet after self post", Duration::from_millis(700), |_| {
+        false
+    });
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+
+    // Muting removes the Room from the badge and suppresses later messages.
+    wait(&mut app, "notification badge includes the Room", |screen| {
+        badge(screen).is_some_and(|count| count >= 1)
+    });
+    let badge_before_mute = badge(app.screen()).unwrap();
     let muted = mutate(
         &client,
         "roomManage",
@@ -6042,10 +6074,9 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
     )
     .await;
     assert_eq!(muted["kind"], "muted_updated", "{muted}");
-    wait_for(&rx, &engine, &mut observed, "badge drops on mute", |o| {
-        o.badges.last() == Some(&(badge_before_mute - 1))
-    })
-    .await;
+    wait(&mut app, "badge drops on mute", |screen| {
+        badge(screen) == Some(badge_before_mute - 1)
+    });
     agent_room_message(
         &mut fixture,
         &client,
@@ -6055,11 +6086,10 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
         "Agent muted reply",
     )
     .await;
-    assert_eq!(room_unread_count(&client, &room_id).await, 2);
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    drain(&rx, &engine, &mut observed);
-    assert_eq!(room_shows(&observed), room_shows_before_muted);
-    assert_eq!(observed.badges.last(), Some(&(badge_before_mute - 1)));
+    wait_room_unread(&client, &room_id, 2).await;
+    let _ = app.wait_until("quiet while muted", Duration::from_millis(700), |_| false);
+    assert_eq!(room_shows(app.screen()).len(), shown_before);
+    assert_eq!(badge(app.screen()), Some(badge_before_mute - 1));
 
     let unmuted = mutate(
         &client,
@@ -6068,23 +6098,46 @@ async fn desktop_room_notifications_reach_badge_and_honor_mute() {
     )
     .await;
     assert_eq!(unmuted["kind"], "muted_updated", "{unmuted}");
-    wait_for(
-        &rx,
-        &engine,
-        &mut observed,
-        "badge returns on unmute",
-        |o| o.badges.last() == Some(&badge_before_mute),
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    drain(&rx, &engine, &mut observed);
+    wait(&mut app, "badge returns on unmute", |screen| {
+        badge(screen) == Some(badge_before_mute)
+    });
+    let _ = app.wait_until("quiet after unmute", Duration::from_millis(700), |_| false);
     assert_eq!(
-        room_shows(&observed),
-        room_shows_before_muted,
+        room_shows(app.screen()).len(),
+        shown_before,
         "unmuting must not replay old unread notifications"
     );
 
-    drop(engine);
+    // Foreground Room: opening it suppresses notifications for new messages.
+    app.press("role:button[Probe room, unread]").unwrap();
+    wait(&mut app, "Room view visible", |screen| {
+        screen.matches("text:Agent muted reply").unwrap()
+    });
+    wait_room_unread(&client, &room_id, 0).await;
+    agent_room_message(
+        &mut fixture,
+        &client,
+        &room_id,
+        &member,
+        "Probe ping while viewing",
+        "Agent viewed reply",
+    )
+    .await;
+    wait(&mut app, "Room shows the viewed message", |screen| {
+        screen.matches("text:Agent viewed reply").unwrap()
+    });
+    let _ = app.wait_until(
+        "quiet while viewing Room",
+        Duration::from_millis(700),
+        |_| false,
+    );
+    assert_eq!(
+        room_shows(app.screen()).len(),
+        shown_before,
+        "a foreground Room must not notify for its own new messages"
+    );
+
+    drop(app);
     bindings.close().await.unwrap();
     workbench_client.close().await.unwrap();
     client.close().await.unwrap();

@@ -86,6 +86,8 @@ export interface ConversationShell {
   sidebarShown(): boolean;
   /** Drives the collapsed sidebar's hover-peek, where the shell floats one on the desktop. */
   sidebarHover?(entered: boolean, unmounted?: boolean): void;
+  /** Whether the Room is the active, visible, foreground surface in this shell. */
+  roomViewing?(sessionId: string): boolean;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -498,6 +500,8 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
+  /** Whether the Room is the active, visible, foreground surface in this workspace. */
+  viewing?(sessionId: string): boolean;
   /** Evict a hidden room from the hot pool before a split pane mounts it. */
   evictRoom?(sessionId: string): void;
   flush(): Promise<void>;

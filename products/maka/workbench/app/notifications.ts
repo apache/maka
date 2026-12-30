@@ -134,6 +134,7 @@ function formatNotice(
   notice: SessionNotice,
   title: string,
   detail: SessionDetail | null,
+  room = false,
 ): { title: string; body: string } | null {
   if (!detail) {
     if (notice.kind === 'waiting') {
@@ -143,6 +144,7 @@ function formatNotice(
     if (notice.terminal === 'failed') {
       return { title: `${title} · ${tr('Failed')}`, body: tr('Delivery failed') };
     }
+    if (room) return { title, body: tr('New messages available') };
     return { title, body: tr('Turn finished') };
   }
   if (detail.session?.archived) return null;
@@ -150,6 +152,9 @@ function formatNotice(
     const pending = detail.pendingInteractions?.find((entry) => entry.outcome === null);
     if (!pending) return null;
     return { title, body: waitingBody(pending) };
+  }
+  if (room || detail.session?.kind === 'room') {
+    return { title, body: tr('New messages available') };
   }
   const state = detail.run?.state ?? notice.terminal;
   if (state && state !== 'completed' && state !== 'failed') return null;
@@ -235,15 +240,30 @@ export function watchNotifications(props: {
       if (props.viewing(id)) return;
       const current = seen?.get(id);
       if (current) {
-        if (current.archived || current.muted || current.activity !== notice.kind) return;
-        const formatted = formatNotice(notice, sessionTitle(current, seen), detail);
+        if (
+          current.archived ||
+          current.muted ||
+          (current.kind !== 'room' && current.activity !== notice.kind)
+        )
+          return;
+        const formatted = formatNotice(
+          notice,
+          sessionTitle(current, seen),
+          detail,
+          current.kind === 'room',
+        );
         if (formatted) show(id, formatted.title, formatted.body);
         return;
       }
       // A working session that finished without unread exits active_or_unread: confirm via detail.
       if (notice.kind !== 'idle' || !fallback || !detail) return;
       if (detail.session?.archived || detail.session?.activity === 'working') return;
-      const formatted = formatNotice(notice, sessionTitle(fallback, seen), detail);
+      const formatted = formatNotice(
+        notice,
+        sessionTitle(fallback, seen),
+        detail,
+        fallback.kind === 'room',
+      );
       if (formatted) show(id, formatted.title, formatted.body);
     });
   }
@@ -284,7 +304,7 @@ export function watchNotifications(props: {
     pending = new Map();
     if (!sessions) cancelInFlight();
     for (const session of sessions ?? []) {
-      const { id, activity, hasUnread, tailMessageId } = session;
+      const { id, activity, hasUnread, tailMessageId, unreadCount, kind } = session;
       if (id === head.sessionId || session.archived || session.muted) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
@@ -292,6 +312,16 @@ export function watchNotifications(props: {
       if (activity === 'waiting' && previous && (!before || before.activity !== activity)) {
         pending.set(id, { kind: 'waiting' });
       } else if (
+        kind === 'room' &&
+        previous &&
+        hasUnread &&
+        (unreadCount ?? 0) > (before?.unreadCount ?? 0)
+      ) {
+        if (session.lastRunTerminal !== 'cancelled') {
+          pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
+        }
+      } else if (
+        kind !== 'room' &&
         activity === 'idle' &&
         previous &&
         (before?.activity === 'working' ||
@@ -301,10 +331,10 @@ export function watchNotifications(props: {
           pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
         }
       } else if (
-        before?.activity === activity &&
+        (before === undefined || before.activity === activity || kind === 'room') &&
         queued.has(id) &&
         (queued.get(id)!.kind === 'waiting' ||
-          (session.lastRunTerminal !== 'cancelled' && !(before.hasUnread && !hasUnread)))
+          (session.lastRunTerminal !== 'cancelled' && !(before?.hasUnread && !hasUnread)))
       ) {
         pending.set(id, queued.get(id)!);
       }
@@ -338,7 +368,7 @@ export function watchNotifications(props: {
           id === head.sessionId ||
           props.viewing(id) ||
           pending.has(id) ||
-          current.activity !== entry.kind ||
+          (current.kind !== 'room' && current.activity !== entry.kind) ||
           (entry.kind === 'idle' && current.lastRunTerminal === 'cancelled') ||
           markedRead
         ) {

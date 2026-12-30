@@ -134,6 +134,20 @@ test('muted Rooms keep unread visibility and the notification baseline without a
   );
 });
 
+test('mergeUnreadSessions keeps Rooms out of the conversation list', () => {
+  const loaded = [makeSession('s-loaded')];
+  const unread = [
+    makeSession('s-room', { kind: 'room', hasUnread: true, unreadCount: 3 }),
+    makeSession('s-room-muted', { kind: 'room', hasUnread: true, unreadCount: 2, muted: true }),
+    makeSession('s-offpage', { hasUnread: true }),
+  ];
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['s-loaded', 's-offpage'],
+  );
+});
+
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 10 }, (_, index) =>

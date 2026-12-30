@@ -297,6 +297,7 @@ export function RoomView(props: {
       </HostProvider>
     ),
     open: rooms.open,
+    viewing: rooms.viewing,
     evictRoom: rooms.evictRoom,
     get openBeside() {
       return canOpenSide() && !input.blocked() ? openBeside : undefined;

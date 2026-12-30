@@ -235,7 +235,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     for (const [id, session] of localSessionsById) {
       entriesByKey.set(id, {
         key: id,
-        ref: { rootId: localRootId, sessionId: id, kind: 'agent' },
+        ref: { rootId: localRootId, sessionId: id, kind: session.kind },
         session,
         isLocal: true,
         mirrored: false,
