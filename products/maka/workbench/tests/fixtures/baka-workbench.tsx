@@ -211,7 +211,7 @@ function Fixture() {
   });
   nshHost.on('many-tasks', () => {
     const extra: WorkItem[] = [];
-    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 30; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
     for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
     items = [...items, ...extra];
     notify({ sessionId: 'baka-root', items });
@@ -468,6 +468,7 @@ function Fixture() {
     selection.set(typeof id === 'string' ? { rootId: 'local', sessionId: id, kind: 'agent' } : id);
   };
   const work: BakaWorkbench = {
+    desktopCapsule: () => false,
     ...workCatalog,
     panel,
     visualState: () => visualState(work.avatar()),

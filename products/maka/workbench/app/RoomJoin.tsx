@@ -23,7 +23,7 @@ import type {
   AgentSession,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { HostProvider, searchSessions, useHost, type Host, type Output } from './host';
+import { HostProvider, searchRoomAgents, useHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -597,7 +597,7 @@ function SessionSearch(props: {
     });
     error.set('');
     sessions.set([]);
-    void searchSessions(host, 'agent', query()).then(
+    void searchRoomAgents((input) => host.query('agent', 'list', input), query()).then(
       (list) => {
         if (current)
           sessions.set(list.filter((s) => !s.archived && !s.incognito && s.id !== props.baka()));

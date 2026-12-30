@@ -58,6 +58,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub mod realtime;
 pub(crate) mod room_avatar;
 mod rooms;
 mod send;
@@ -939,12 +940,22 @@ impl Owner {
                 owner,
             ));
         }
+        if owner.settings.baka
+            && let Err(error) = owner.finish_interrupted_calls().await
+        {
+            return Err(initialization::InitializationError::instance(error, owner));
+        }
         if let Err(error) = owner.restore_discovery().await {
             return Err(initialization::InitializationError::instance(error, owner));
         }
         owner
             .remote_inference
             .install_handlers(&context, Arc::downgrade(&owner));
+        if owner.settings.baka
+            && let Some(bind) = resources.realtime
+        {
+            bind(realtime::Host(Arc::downgrade(&owner)));
+        }
         Ok(owner)
     }
 
@@ -1726,6 +1737,7 @@ impl Owner {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
                 home_room: input.home_room.clone(),
+                schedule_id: None,
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,
@@ -1918,7 +1930,6 @@ impl Owner {
             basis.allowed_tools.as_deref(),
             editing,
             basis.model.is_some(),
-            basis.memory_admission,
         ))
     }
     fn select_run_tools(
@@ -1928,16 +1939,13 @@ impl Owner {
         allowed_tools: Option<&[String]>,
         editing: Option<maka_agent_facts::execution::EditingTools>,
         is_model: bool,
-        memory_admission: maka_agent_facts::memory::MemoryAdmission,
     ) -> crate::tools::Declarations {
         let selected = self.select_catalog_tools(catalog, Some(session), allowed_tools, editing);
         let mut excluded = Vec::new();
         if !is_model {
             excluded.push(compaction::TOOL);
         }
-        if !self.is_baka_memory_session(session)
-            || memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
-        {
+        if !self.is_baka_memory_session(session) {
             excluded.extend(self.baka_memory_tool_names());
         }
         if excluded.is_empty() {

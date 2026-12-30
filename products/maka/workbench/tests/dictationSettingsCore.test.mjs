@@ -32,9 +32,17 @@ import {
   createVoiceAssetsController,
   summarizeVoiceAssetGroup,
   hasQwen3AsrAssets,
+  isOnnxWhisperModelId,
   QWEN3_ASR_BUNDLE_IDS,
   QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  qwen3AssetDescriptionKey,
+  qwen3ModelDescriptionKey,
+  qwen3ModelOptionTitleKey,
+  resolveQwen3Acceleration,
   selectedLocalVoiceModelId,
+  WHISPER_BASE_BUNDLE_IDS,
+  WHISPER_SMALL_BUNDLE_IDS,
+  WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
@@ -2050,6 +2058,22 @@ test('createDictationPreferences persists polish settings and fails open on poli
     dictionaryTerms: ['Maka', 'Qwen3-ASR'],
   });
 
+  // One-click enablePolishWithModel commits { enabled: true, connectionId, modelId } atomically in one write.
+  await prefs.setPolishEnabled(false);
+  const revBeforeAtomic = serverStatus.revision;
+  const atomicOutcome = await prefs.enablePolishWithModel({
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+  });
+  assert.equal(atomicOutcome?.committedRevision, revBeforeAtomic + 1);
+  assert.equal(serverStatus.revision, revBeforeAtomic + 1);
+  assert.deepEqual(serverStatus.policy.polish, {
+    enabled: true,
+    connectionId: 'conn-builtin-local',
+    modelId: 'qwen3-0.6b-q4km',
+    dictionaryTerms: ['Maka', 'Qwen3-ASR'],
+  });
+
   // Enabled polish succeeds and returns { text, rawText, polished: true }.
   const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
   assert.deepEqual(okRes, polishReply);
@@ -2159,15 +2183,11 @@ test('createPolishEpochTracker bounds tracked composers and clears idle entries'
   assert.equal(tracker.isCurrent('c', c1), true);
 });
 
-test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsupported platform block', () => {
+test('Qwen3-ASR tier helpers resolve model ID, bundle states, and cross-platform acceleration modes', () => {
   assert.equal(selectedLocalVoiceModelId(null), 'whisper-base-int8');
   assert.equal(
     selectedLocalVoiceModelId({ kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID }),
     'qwen3-asr-0.6b-q8',
-  );
-  assert.equal(
-    blockedReasonMessageKey('local_metal_unsupported'),
-    'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
   );
 
   const qwenAssets = QWEN3_ASR_BUNDLE_IDS.map((id, idx) => ({
@@ -2214,18 +2234,115 @@ test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsuppor
     modelId: 'qwen3-asr-0.6b-q8',
   });
 
-  const unsupportedStatus = {
+  const missingAssetsStatus = {
     ...readyStatus,
     localNative: {
       ...readyStatus.localNative,
       ready: false,
       assetsReady: false,
-      blockedReason: 'local_metal_unsupported',
-      detail: 'Qwen3-ASR Metal requires Apple Silicon (macOS arm64)',
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing required Qwen3-ASR assets',
     },
   };
-  assert.deepEqual(resolveRecordingTarget(unsupportedStatus, false), {
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, false), {
     kind: 'blocked',
-    messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
+  });
+
+  // Cross-platform Qwen3-ASR acceleration mode differentiation (Apple Silicon Metal vs CPU)
+  assert.equal(
+    resolveQwen3Acceleration({ qwen3Acceleration: 'metal', assets: qwenAssets }),
+    'metal',
+  );
+  assert.equal(resolveQwen3Acceleration({ qwen3Acceleration: 'cpu', assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration({ assets: qwenAssets }), 'cpu');
+  assert.equal(resolveQwen3Acceleration(null), 'cpu');
+
+  assert.equal(
+    qwen3ModelOptionTitleKey('metal'),
+    'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)',
+  );
+  assert.equal(qwen3ModelOptionTitleKey('cpu'), 'Qwen3-ASR 0.6B (CPU · High quality, slower)');
+  assert.equal(
+    qwen3ModelDescriptionKey('metal'),
+    'High-quality offline recognition accelerated by Apple Silicon Metal GPU.',
+  );
+  assert.equal(
+    qwen3ModelDescriptionKey('cpu'),
+    'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', true),
+    'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('metal', false),
+    'Apple Silicon Metal GPU high-quality recognition',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', true),
+    'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)',
+  );
+  assert.equal(
+    qwen3AssetDescriptionKey('cpu', false),
+    'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)',
+  );
+});
+
+test('Whisper Small INT8 tier helpers resolve model ID, bundle states, and ONNX runtime classification', () => {
+  assert.equal(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID, 'whisper-small-int8');
+  assert.equal(WHISPER_BASE_BUNDLE_IDS.length, 3);
+  assert.equal(WHISPER_SMALL_BUNDLE_IDS.length, 3);
+  assert.equal(isOnnxWhisperModelId(null), true);
+  assert.equal(isOnnxWhisperModelId('whisper-base-int8'), true);
+  assert.equal(isOnnxWhisperModelId(WHISPER_SMALL_LOCAL_VOICE_MODEL_ID), true);
+  assert.equal(isOnnxWhisperModelId(QWEN3_ASR_LOCAL_VOICE_MODEL_ID), false);
+  assert.equal(
+    selectedLocalVoiceModelId({
+      kind: 'local_native',
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+    }),
+    'whisper-small-int8',
+  );
+
+  const smallAssets = WHISPER_SMALL_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'openai-whisper-small-int8-8f3c18b3',
+    license: 'MIT',
+    expectedBytes: 1000,
+    installedBytes: idx < 2 ? 1000 : 0,
+    downloadedBytes: idx < 2 ? 1000 : 0,
+    state: idx < 2 ? 'installed' : 'not_installed',
+    verified: idx < 2,
+    error: null,
+  }));
+  const partial = summarizeVoiceAssetGroup(smallAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 2000);
+
+  const readyStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: WHISPER_SMALL_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-small-int8',
   });
 });

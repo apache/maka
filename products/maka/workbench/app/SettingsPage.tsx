@@ -36,6 +36,7 @@ import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
 import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
+import { useSettingsReadingPlace } from './SettingsAnchor';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { sidebarIconSize, sidebarRowHeight } from './chrome';
@@ -225,11 +226,16 @@ export function SettingsBody(props: {
 }) {
   const hasFooter = 'footer' in props;
   const constrain = () => props.constrained !== false;
+  const place = untracked(useSettingsReadingPlace);
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll
         ref={props.ref}
-        onScroll={props.onScroll}
+        contentOffset={place?.start()}
+        onScroll={({ offset }) => {
+          place?.keep(offset);
+          props.onScroll?.();
+        }}
         accessibilityLabel={props.accessibilityLabel}
         style={{ flex: 1, minHeight: 0 }}
       >

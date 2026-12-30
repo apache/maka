@@ -744,6 +744,8 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: dummy_ref.clone(),
         source_digest: dummy_ref.digest.clone(),
         effective_source_digest: dummy_ref.digest.clone(),

@@ -1,0 +1,1451 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  PILL,
+  STATUS_DOT_RADIUS,
+  STATUS_DOT_SIZE,
+  actionPressColorOf,
+  alphaHex,
+  capsuleRadius,
+  compositeOver,
+  concentricRadius,
+  contrast,
+  darkBackground,
+  layeredColor,
+  lookChoice,
+  mix,
+  outerConcentricRadius,
+  resolveElevationShadow,
+  resolveStatusDot,
+  withAlpha,
+  type CornerRadiusRole,
+  type ResolvedTheme,
+  type StatusDotTone,
+  type SurfaceLevel,
+} from '../tokens/index.ts';
+import { resolveThemeCornerRadius, resolveThemeNominalRadius } from '../runtime/contract.ts';
+
+/**
+ * Orthogonal visual emphasis levels for `Button` and `IconButton`.
+ * Separated from destructive `tone` (`neutral | danger`) so any emphasis can carry either tone.
+ */
+export type ButtonEmphasis = 'primary' | 'default' | 'subtle' | 'quiet' | 'bare';
+
+/** Orthogonal semantic tone for buttons and actionable rows. */
+export type ButtonTone = 'neutral' | 'danger';
+
+/** Standard button control heights (touch idioms expand minimum hit targets at render time). */
+export type ButtonSize = 'sm' | 'md';
+
+export type ButtonPressScale = 'default' | 'icon' | 'none';
+
+/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars). */
+export type ControlSurface = 'panel' | 'canvas' | 'group';
+
+export type ButtonRecipeInput = {
+  emphasis?: ButtonEmphasis;
+  tone?: ButtonTone;
+  size?: ButtonSize;
+  surface?: ControlSurface;
+  /** Optional opaque backing color (e.g. tinted card fill) used to verify rest/hover/press contrast. */
+  backdrop?: string;
+  disabled?: boolean;
+  loading?: boolean;
+  selected?: boolean;
+  iconOnly?: boolean;
+  fill?: string;
+};
+
+export type ButtonRecipe = {
+  emphasis: ButtonEmphasis;
+  tone: ButtonTone;
+  size: ButtonSize;
+  surface: ControlSurface;
+  minHeight: number;
+  paddingHorizontal: number;
+  paddingVertical: number;
+  borderRadius: number;
+  backgroundColor: string | undefined;
+  hoverBackgroundColor: string | undefined;
+  pressBackgroundColor: string | undefined;
+  terminalFocusBackgroundColor: string;
+  borderColor: string | undefined;
+  borderWidth: number;
+  foregroundColor: string;
+  iconColor: string;
+  boxShadow: string | undefined;
+  focusRingColor: string;
+  focusBorderColor: string;
+  pressScale: ButtonPressScale;
+  fontWeight: '400' | '500';
+};
+
+/** Picks a contrast-safe foreground (#ffffff or dark ink) for solid fills like danger primary CTAs. */
+export function resolveOnSolidColor(
+  fill: string,
+  theme: Pick<ResolvedTheme, 'colors' | 'highContrast'>,
+): { fill: string; foreground: string } {
+  const minContrast = theme.highContrast ? 7.0 : 4.5;
+  const darkInk = '#0d1016';
+  const lightInk = '#ffffff';
+  const chooseInk = (bg: string): { fg: string; ratio: number } => {
+    const cLight = contrast(lightInk, bg);
+    const cDark = contrast(darkInk, bg);
+    return cLight >= cDark ? { fg: lightInk, ratio: cLight } : { fg: darkInk, ratio: cDark };
+  };
+  let adjustedFill = fill;
+  let best = chooseInk(adjustedFill);
+  if (best.ratio >= minContrast) {
+    return { fill: adjustedFill, foreground: best.fg };
+  }
+  for (let step = 1; step <= 8; step += 1) {
+    const delta = step * 0.08;
+    const candidate =
+      best.fg === lightInk ? mix(fill, '#000000', delta) : mix(fill, '#ffffff', delta);
+    const next = chooseInk(candidate);
+    if (next.ratio >= minContrast) {
+      return { fill: candidate, foreground: next.fg };
+    }
+    adjustedFill = candidate;
+    best = next;
+  }
+  return { fill: adjustedFill, foreground: best.fg };
+}
+
+/** Flattens an optional `#rrggbbaa` overlay against an opaque backdrop for WCAG checks. */
+export function resolveOpaqueLayer(layer: string | undefined, backdrop: string): string {
+  if (!layer || layer === 'transparent') return backdrop;
+  const trimmed = layer.trim();
+  if (trimmed.length === 9 && trimmed.startsWith('#')) {
+    return compositeOver(trimmed, backdrop);
+  }
+  return trimmed;
+}
+
+/**
+ * Ensures a semantic text color (e.g. danger label) maintains WCAG contrast across every
+ * supplied opaque background state (rest, selected, hover, press).
+ */
+export function resolveReadableToneAcross(
+  toneColor: string,
+  surfaceBackgrounds: readonly string[],
+  theme: Pick<ResolvedTheme, 'dark' | 'highContrast'>,
+  minRatioOverride?: number,
+): string {
+  const minContrast = minRatioOverride ?? (theme.highContrast ? 7.0 : 4.5);
+  const worst = (fg: string) =>
+    surfaceBackgrounds.reduce(
+      (acc, bg) => Math.min(acc, contrast(fg, bg)),
+      Number.POSITIVE_INFINITY,
+    );
+  if (worst(toneColor) >= minContrast) return toneColor;
+  const towardLight = '#ffffff';
+  const towardDark = '#0d1016';
+  const primaryToward = theme.dark ? towardLight : towardDark;
+  const secondaryToward = theme.dark ? towardDark : towardLight;
+  for (const toward of [primaryToward, secondaryToward]) {
+    for (let step = 1; step <= 25; step += 1) {
+      const candidate = mix(toneColor, toward, step * 0.04);
+      if (worst(candidate) >= minContrast) return candidate;
+    }
+  }
+  return worst(towardLight) >= worst(towardDark) ? towardLight : towardDark;
+}
+
+/** Ensures a semantic text color (e.g. danger label) stays legible on a given opaque surface. */
+export function resolveReadableToneForeground(
+  toneColor: string,
+  surfaceBackground: string,
+  theme: Pick<ResolvedTheme, 'dark' | 'highContrast'>,
+  minRatioOverride?: number,
+): string {
+  const effectiveDark = darkBackground(surfaceBackground);
+  return resolveReadableToneAcross(
+    toneColor,
+    [surfaceBackground],
+    { dark: effectiveDark, highContrast: theme.highContrast },
+    minRatioOverride,
+  );
+}
+
+/**
+ * Resolves orthogonal `emphasis x tone` visual recipe for `Button` and `IconButton`.
+ * Intentionally does NOT enforce Single Primary CTA inside `Button` (reserved for PR 3 Task Patterns).
+ */
+export function resolveButtonRecipe(
+  theme: ResolvedTheme,
+  input: ButtonRecipeInput = {},
+): ButtonRecipe {
+  const emphasis: ButtonEmphasis = input.emphasis ?? 'default';
+  const tone: ButtonTone = input.tone ?? 'neutral';
+  const size: ButtonSize = input.size ?? 'md';
+  const surface: ControlSurface = input.surface ?? 'panel';
+  const terminal = theme.terminal;
+  const disabled = Boolean(input.disabled);
+  const loading = Boolean(input.loading);
+  const selected = Boolean(input.selected);
+  const iconOnly = Boolean(input.iconOnly);
+  const c = theme.colors;
+  const surfaceRecipe = theme.surfaces[surface];
+  const actualBackdrop = input.backdrop ?? surfaceRecipe.background;
+  const hasExplicitBackdrop = Boolean(input.backdrop);
+  const surfaceDark = darkBackground(actualBackdrop);
+  const surfaceFg = surfaceRecipe.foregrounds;
+
+  const minHeight = terminal ? 24 : size === 'sm' ? 24 : 28;
+  const paddingVertical = terminal ? 0 : size === 'sm' ? 3 : 4;
+  const paddingHorizontal = iconOnly
+    ? size === 'sm'
+      ? 4
+      : 6
+    : emphasis === 'quiet' || emphasis === 'subtle' || emphasis === 'bare'
+      ? 8
+      : size === 'sm'
+        ? 10
+        : 12;
+  const borderRadius = terminal
+    ? 0
+    : emphasis === 'bare'
+      ? 0
+      : resolveThemeCornerRadius(theme, { kind: 'control' });
+
+  const pressScale: ButtonPressScale =
+    loading || selected || emphasis === 'bare' || emphasis === 'subtle'
+      ? 'none'
+      : iconOnly
+        ? 'icon'
+        : emphasis === 'primary' || emphasis === 'default'
+          ? 'default'
+          : 'none';
+
+  const focusRingColor =
+    tone === 'danger' ? withAlpha(c.danger, theme.highContrast ? 1 : 0.65) : theme.states.focusRing;
+  const focusBorderColor = tone === 'danger' ? c.danger : c.accent;
+
+  if (emphasis === 'primary') {
+    const primaryDisabledTerminal = terminal && disabled;
+    if (tone === 'danger') {
+      const minRatio = theme.highContrast ? 7.0 : 4.5;
+      const solid = resolveOnSolidColor(c.danger, theme);
+      const rawHover = layeredColor(
+        solid.fill,
+        solid.foreground,
+        'hover',
+        theme.dark,
+        theme.highContrast,
+      );
+      const hoverBg =
+        contrast(solid.foreground, rawHover) >= minRatio
+          ? rawHover
+          : mix(
+              solid.fill,
+              contrast(solid.foreground, '#000000') >= contrast(solid.foreground, '#ffffff')
+                ? '#000000'
+                : '#ffffff',
+              theme.highContrast ? 0.14 : 0.1,
+            );
+      const pressBg = actionPressColorOf(hoverBg, solid.foreground, theme.dark, minRatio);
+      const fg = primaryDisabledTerminal ? c.muted : solid.foreground;
+      return {
+        emphasis,
+        tone,
+        size,
+        surface,
+        minHeight,
+        paddingHorizontal,
+        paddingVertical,
+        borderRadius,
+        backgroundColor: primaryDisabledTerminal ? c.raised : solid.fill,
+        hoverBackgroundColor: primaryDisabledTerminal ? c.raised : hoverBg,
+        pressBackgroundColor: primaryDisabledTerminal ? c.raised : pressBg,
+        terminalFocusBackgroundColor: primaryDisabledTerminal ? c.raised : hoverBg,
+        borderColor: undefined,
+        borderWidth: 0,
+        foregroundColor: fg,
+        iconColor: fg,
+        boxShadow:
+          !terminal && !primaryDisabledTerminal
+            ? (resolveElevationShadow(
+                1,
+                theme.isCustomLook ? theme.look : null,
+                c,
+                theme.dark,
+                false,
+              ) ?? undefined)
+            : undefined,
+        focusRingColor,
+        focusBorderColor,
+        pressScale,
+        fontWeight: '500',
+      };
+    }
+
+    const minTextRatio = theme.highContrast ? 7.0 : 4.5;
+    const minUiRatio = theme.highContrast ? 4.5 : 3.0;
+    const needsInvertedCanvasPrimary =
+      !terminal &&
+      !primaryDisabledTerminal &&
+      surface === 'canvas' &&
+      contrast(c.action, actualBackdrop) < minUiRatio;
+
+    if (needsInvertedCanvasPrimary) {
+      const targetDark = darkBackground(actualBackdrop);
+      const fillCandidate = resolveReadableToneAcross(
+        surfaceRecipe.foregrounds.text,
+        [actualBackdrop],
+        { dark: targetDark, highContrast: theme.highContrast },
+        minUiRatio,
+      );
+      const solid = resolveOnSolidColor(fillCandidate, theme);
+      const solidDark = darkBackground(solid.fill);
+      const rawHover = layeredColor(
+        solid.fill,
+        solid.foreground,
+        'hover',
+        solidDark,
+        theme.highContrast,
+      );
+      const hoverBg =
+        contrast(solid.foreground, rawHover) >= minTextRatio &&
+        contrast(rawHover, actualBackdrop) >= minUiRatio
+          ? rawHover
+          : mix(solid.fill, solid.foreground, theme.highContrast ? 0.14 : 0.1);
+      const pressBg = actionPressColorOf(hoverBg, solid.foreground, solidDark, minTextRatio);
+      return {
+        emphasis,
+        tone,
+        size,
+        surface,
+        minHeight,
+        paddingHorizontal,
+        paddingVertical,
+        borderRadius,
+        backgroundColor: solid.fill,
+        hoverBackgroundColor: hoverBg,
+        pressBackgroundColor: pressBg,
+        terminalFocusBackgroundColor: hoverBg,
+        borderColor: undefined,
+        borderWidth: 0,
+        foregroundColor: solid.foreground,
+        iconColor: solid.foreground,
+        boxShadow:
+          resolveElevationShadow(1, theme.isCustomLook ? theme.look : null, c, theme.dark, false) ??
+          undefined,
+        focusRingColor,
+        focusBorderColor,
+        pressScale,
+        fontWeight: '500',
+      };
+    }
+
+    const fg = primaryDisabledTerminal ? c.muted : c.onAction;
+    return {
+      emphasis,
+      tone,
+      size,
+      surface,
+      minHeight,
+      paddingHorizontal,
+      paddingVertical,
+      borderRadius,
+      backgroundColor: primaryDisabledTerminal ? c.raised : c.action,
+      hoverBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionHover,
+      pressBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionPress,
+      terminalFocusBackgroundColor: primaryDisabledTerminal ? c.raised : c.actionHover,
+      borderColor: undefined,
+      borderWidth: 0,
+      foregroundColor: fg,
+      iconColor: fg,
+      boxShadow:
+        !terminal && !primaryDisabledTerminal
+          ? (resolveElevationShadow(
+              1,
+              theme.isCustomLook ? theme.look : null,
+              c,
+              theme.dark,
+              false,
+            ) ?? undefined)
+          : undefined,
+      focusRingColor,
+      focusBorderColor,
+      pressScale,
+      fontWeight: '500',
+    };
+  }
+
+  if (emphasis === 'default') {
+    const baseFill =
+      input.fill ??
+      (surface === 'canvas' ? surfaceRecipe.states.hover : theme.surfaces.inline.background);
+    const baseDark = darkBackground(baseFill);
+    const selectedBg =
+      surface === 'canvas'
+        ? surfaceRecipe.states.selected
+        : !terminal
+          ? theme.surfaces.sheet.background
+          : baseFill;
+    const hoverBg = terminal
+      ? c.pressed
+      : layeredColor(
+          baseFill,
+          tone === 'danger' ? c.danger : surfaceFg.text,
+          'hover',
+          baseDark,
+          theme.highContrast,
+        );
+    const pressBg = terminal
+      ? c.pressed
+      : layeredColor(
+          baseFill,
+          tone === 'danger' ? c.danger : surfaceFg.text,
+          'press',
+          baseDark,
+          theme.highContrast,
+        );
+    const fg =
+      terminal && disabled
+        ? c.muted
+        : tone === 'danger'
+          ? resolveReadableToneAcross(c.danger, [baseFill, selectedBg, hoverBg, pressBg], {
+              dark: baseDark,
+              highContrast: theme.highContrast,
+            })
+          : surface === 'canvas'
+            ? surfaceFg.text
+            : c.text;
+    return {
+      emphasis,
+      tone,
+      size,
+      surface,
+      minHeight,
+      paddingHorizontal,
+      paddingVertical,
+      borderRadius,
+      backgroundColor: selected ? selectedBg : baseFill,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
+      terminalFocusBackgroundColor: c.pressed,
+      borderColor:
+        tone === 'danger'
+          ? withAlpha(c.danger, theme.highContrast ? 0.8 : 0.35)
+          : surface === 'canvas'
+            ? withAlpha(surfaceFg.text, theme.highContrast ? 0.35 : 0.16)
+            : c.lineSoft,
+      borderWidth: terminal ? 0 : theme.geometry.lineWidth,
+      foregroundColor: fg,
+      iconColor: tone === 'danger' ? fg : surface === 'canvas' ? surfaceFg.secondary : c.secondary,
+      boxShadow: undefined,
+      focusRingColor,
+      focusBorderColor,
+      pressScale,
+      fontWeight: selected ? '500' : '400',
+    };
+  }
+
+  if (emphasis === 'subtle') {
+    const restBg = actualBackdrop;
+    const groupBg =
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.group.background;
+    const selectedBg =
+      surface === 'canvas' ? surfaceRecipe.states.selected : theme.surfaces.group.states.selected;
+    const clampTintedState = (candidate: string, state: 'hover' | 'press'): string => {
+      if (!hasExplicitBackdrop || terminal) return candidate;
+      const minRatio = theme.highContrast ? 7.0 : 4.5;
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return candidate;
+      }
+      const toward = surfaceDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const hoverBg = clampTintedState(
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, surfaceDark ? 0.12 : 0.08)
+        : surface === 'canvas'
+          ? surfaceRecipe.states.quiet
+          : theme.states.quiet,
+      'hover',
+    );
+    const pressBg = clampTintedState(
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, surfaceDark ? 0.18 : 0.13)
+        : surface === 'canvas'
+          ? surfaceRecipe.states.press
+          : theme.states.press,
+      'press',
+    );
+    const sheetBg =
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.sheet.background;
+    const fg =
+      terminal && disabled
+        ? c.muted
+        : tone === 'danger'
+          ? resolveReadableToneAcross(
+              c.danger,
+              [
+                restBg,
+                groupBg,
+                sheetBg,
+                resolveOpaqueLayer(selectedBg, groupBg),
+                ...(hasExplicitBackdrop || surface === 'canvas'
+                  ? []
+                  : [
+                      resolveOpaqueLayer(theme.surfaces.group.states.hover, groupBg),
+                      resolveOpaqueLayer(theme.surfaces.group.states.press, groupBg),
+                    ]),
+                resolveOpaqueLayer(hoverBg, restBg),
+                resolveOpaqueLayer(pressBg, restBg),
+                resolveOpaqueLayer(hoverBg, groupBg),
+                resolveOpaqueLayer(pressBg, groupBg),
+              ],
+              { dark: surfaceDark, highContrast: theme.highContrast },
+            )
+          : hasExplicitBackdrop
+            ? resolveReadableToneAcross(
+                surfaceFg.text,
+                [
+                  restBg,
+                  resolveOpaqueLayer(selectedBg, restBg),
+                  resolveOpaqueLayer(hoverBg, restBg),
+                  resolveOpaqueLayer(pressBg, restBg),
+                ],
+                { dark: surfaceDark, highContrast: theme.highContrast },
+              )
+            : surfaceFg.text;
+    return {
+      emphasis,
+      tone,
+      size,
+      surface,
+      minHeight,
+      paddingHorizontal,
+      paddingVertical,
+      borderRadius,
+      backgroundColor: selected ? selectedBg : undefined,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
+      terminalFocusBackgroundColor: c.raised,
+      borderColor: undefined,
+      borderWidth: 0,
+      foregroundColor: fg,
+      iconColor: tone === 'danger' ? fg : selected ? surfaceFg.accentText : surfaceFg.secondary,
+      boxShadow: undefined,
+      focusRingColor,
+      focusBorderColor,
+      pressScale,
+      fontWeight: selected ? '500' : '400',
+    };
+  }
+
+  if (emphasis === 'quiet') {
+    const restBg = actualBackdrop;
+    const groupBg =
+      hasExplicitBackdrop || surface === 'canvas'
+        ? actualBackdrop
+        : theme.surfaces.group.background;
+    const selectedBg = surface === 'canvas' ? surfaceRecipe.states.selected : theme.states.selected;
+    const clampTintedState = (candidate: string, state: 'hover' | 'press'): string => {
+      if (!hasExplicitBackdrop || terminal) return candidate;
+      const minRatio = theme.highContrast ? 7.0 : 4.5;
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return candidate;
+      }
+      const toward = surfaceDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const hoverBg = clampTintedState(
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, surfaceDark ? 0.12 : 0.08)
+        : surface === 'canvas'
+          ? surfaceRecipe.states.hover
+          : theme.states.hover,
+      'hover',
+    );
+    const pressBg = clampTintedState(
+      tone === 'danger' && !terminal
+        ? withAlpha(c.danger, surfaceDark ? 0.18 : 0.13)
+        : surface === 'canvas'
+          ? surfaceRecipe.states.press
+          : theme.states.press,
+      'press',
+    );
+    const fg =
+      terminal && disabled
+        ? c.muted
+        : tone === 'danger'
+          ? resolveReadableToneAcross(
+              c.danger,
+              [
+                restBg,
+                groupBg,
+                resolveOpaqueLayer(selectedBg, restBg),
+                resolveOpaqueLayer(selectedBg, groupBg),
+                resolveOpaqueLayer(hoverBg, restBg),
+                resolveOpaqueLayer(pressBg, restBg),
+                resolveOpaqueLayer(hoverBg, groupBg),
+                resolveOpaqueLayer(pressBg, groupBg),
+              ],
+              { dark: surfaceDark, highContrast: theme.highContrast },
+            )
+          : selected
+            ? resolveReadableToneAcross(
+                surfaceFg.accentText,
+                [
+                  restBg,
+                  resolveOpaqueLayer(selectedBg, restBg),
+                  resolveOpaqueLayer(hoverBg, restBg),
+                  resolveOpaqueLayer(pressBg, restBg),
+                ],
+                { dark: surfaceDark, highContrast: theme.highContrast },
+              )
+            : hasExplicitBackdrop
+              ? resolveReadableToneAcross(
+                  surfaceFg.secondary,
+                  [
+                    restBg,
+                    resolveOpaqueLayer(hoverBg, restBg),
+                    resolveOpaqueLayer(pressBg, restBg),
+                  ],
+                  { dark: surfaceDark, highContrast: theme.highContrast },
+                )
+              : surfaceFg.secondary;
+    return {
+      emphasis,
+      tone,
+      size,
+      surface,
+      minHeight,
+      paddingHorizontal,
+      paddingVertical,
+      borderRadius,
+      backgroundColor: selected ? selectedBg : undefined,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
+      terminalFocusBackgroundColor: c.raised,
+      borderColor: undefined,
+      borderWidth: 0,
+      foregroundColor: fg,
+      iconColor: tone === 'danger' ? fg : selected ? surfaceFg.accentText : surfaceFg.muted,
+      boxShadow: undefined,
+      focusRingColor,
+      focusBorderColor,
+      pressScale,
+      fontWeight: selected ? '500' : '400',
+    };
+  }
+
+  // emphasis === 'bare'
+  const bareBackdrops = hasExplicitBackdrop
+    ? [actualBackdrop]
+    : surface === 'canvas'
+      ? [surfaceRecipe.background]
+      : [
+          theme.surfaces.panel.background,
+          theme.surfaces.group.background,
+          theme.surfaces.sheet.background,
+        ];
+  const fg =
+    terminal && disabled
+      ? c.muted
+      : tone === 'danger'
+        ? resolveReadableToneAcross(c.danger, bareBackdrops, {
+            dark: surfaceDark,
+            highContrast: theme.highContrast,
+          })
+        : surfaceFg.text;
+  return {
+    emphasis,
+    tone,
+    size,
+    surface,
+    minHeight: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    borderRadius: 0,
+    backgroundColor: undefined,
+    hoverBackgroundColor: undefined,
+    pressBackgroundColor: undefined,
+    terminalFocusBackgroundColor: c.raised,
+    borderColor: undefined,
+    borderWidth: 0,
+    foregroundColor: fg,
+    iconColor: fg,
+    boxShadow: undefined,
+    focusRingColor,
+    focusBorderColor,
+    pressScale: 'none',
+    fontWeight: '400',
+  };
+}
+
+/**
+ * Canonical badge anchor offsets solving #9112 item 5 drift between icon dots and numeric pills.
+ * - `dot`: 6pt StatusDot inset cleanly on the top-end corner of a 28-32pt icon control.
+ * - `count`: compact numeric pill offset cleanly outside the top-end corner.
+ */
+export const BADGE_ANCHOR_OFFSETS = {
+  dot: { top: 2, end: 2 },
+  count: { top: -4, end: -4 },
+} as const;
+
+export type BadgeAnchorKind = keyof typeof BADGE_ANCHOR_OFFSETS;
+
+export function resolveBadgeAnchor(kind: BadgeAnchorKind): { top: number; end: number } {
+  return BADGE_ANCHOR_OFFSETS[kind];
+}
+
+export type PillTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+
+export type PillRecipe = {
+  height: number;
+  borderRadius: number;
+  paddingHorizontal: number;
+  backgroundColor: string;
+  hoverBackgroundColor: string;
+  pressBackgroundColor: string;
+  borderColor: string;
+  borderWidth: number;
+  foregroundColor: string;
+  dotColor: string;
+};
+
+export function resolvePillRecipe(
+  theme: ResolvedTheme,
+  options: { tone?: PillTone; selected?: boolean; size?: 'sm' | 'md'; surface?: SurfaceLevel } = {},
+): PillRecipe {
+  const tone: PillTone = options.tone ?? 'neutral';
+  const size = options.size ?? 'md';
+  const surface: SurfaceLevel = options.surface ?? 'panel';
+  const height = size === 'sm' ? 20 : 24;
+  const borderRadius = theme.terminal ? 0 : capsuleRadius(height);
+  const c = theme.colors;
+  const isCanvas = surface === 'canvas';
+  const canvasSurface = theme.surfaces.canvas;
+  const backingBg = isCanvas ? canvasSurface.background : theme.surfaces.panel.background;
+  const effectiveDark = isCanvas ? darkBackground(backingBg) : theme.dark;
+  const effectiveTheme = { dark: effectiveDark, highContrast: theme.highContrast };
+  const inkForLayers = isCanvas ? canvasSurface.foregrounds.text : c.text;
+  const statusMap: Record<Exclude<PillTone, 'neutral'>, StatusDotTone> = {
+    accent: 'accent',
+    success: 'success',
+    warning: 'warning',
+    danger: 'danger',
+  };
+
+  if (tone === 'neutral') {
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    const rawBg = isCanvas
+      ? resolveOpaqueLayer(
+          options.selected
+            ? theme.highContrast && effectiveDark
+              ? withAlpha(canvasSurface.foregrounds.text, 0.1)
+              : canvasSurface.states.selected
+            : withAlpha(canvasSurface.foregrounds.text, effectiveDark ? 0.08 : 0.06),
+          backingBg,
+        )
+      : options.selected
+        ? theme.surfaces.sheet.background
+        : theme.surfaces.inline.background;
+    const clampForContrast = (candidate: string, step: number): string =>
+      theme.terminal ||
+      Math.max(contrast('#ffffff', candidate), contrast('#0d1016', candidate)) >= minRatio
+        ? candidate
+        : mix(candidate, effectiveDark ? '#000000' : '#ffffff', step);
+    const bg = clampForContrast(rawBg, 0.25);
+    const hoverBg = theme.terminal
+      ? c.pressed
+      : clampForContrast(
+          layeredColor(bg, inkForLayers, 'hover', effectiveDark, theme.highContrast),
+          0.3,
+        );
+    const pressBg = theme.terminal
+      ? c.pressed
+      : clampForContrast(
+          layeredColor(bg, inkForLayers, 'press', effectiveDark, theme.highContrast),
+          0.4,
+        );
+    const baseFg = isCanvas
+      ? options.selected
+        ? canvasSurface.foregrounds.text
+        : canvasSurface.foregrounds.secondary
+      : options.selected
+        ? c.text
+        : c.secondary;
+    const fg = resolveReadableToneAcross(baseFg, [bg, hoverBg, pressBg], effectiveTheme);
+    const dotColor = resolveStatusDotColor(theme, 'muted', surface, bg);
+    return {
+      height,
+      borderRadius,
+      paddingHorizontal: size === 'sm' ? 7 : 9,
+      backgroundColor: bg,
+      hoverBackgroundColor: hoverBg,
+      pressBackgroundColor: pressBg,
+      borderColor: isCanvas
+        ? resolveDividerColor(theme, { surface: 'canvas', strong: Boolean(options.selected) })
+        : options.selected
+          ? c.line
+          : c.lineSoft,
+      borderWidth: theme.terminal ? 0 : theme.geometry.lineWidth,
+      foregroundColor: fg,
+      dotColor,
+    };
+  }
+
+  const dot = resolveStatusDot(statusMap[tone], c);
+  const tintAlpha = effectiveDark
+    ? options.selected
+      ? theme.highContrast
+        ? 0.12
+        : 0.22
+      : theme.highContrast
+        ? 0.08
+        : 0.16
+    : options.selected
+      ? theme.highContrast
+        ? 0.12
+        : 0.16
+      : 0.1;
+  const bg = theme.terminal ? c.raised : mix(backingBg, dot.color, tintAlpha);
+  const hoverBg = theme.terminal
+    ? c.pressed
+    : layeredColor(bg, inkForLayers, 'hover', effectiveDark, theme.highContrast);
+  const rawPress = theme.terminal
+    ? c.pressed
+    : layeredColor(bg, inkForLayers, 'press', effectiveDark, theme.highContrast);
+  const minRatio = theme.highContrast ? 7.0 : 4.5;
+  const pressBg =
+    theme.terminal ||
+    Math.max(contrast('#ffffff', rawPress), contrast('#0d1016', rawPress)) >= minRatio
+      ? rawPress
+      : mix(bg, effectiveDark ? '#000000' : '#ffffff', theme.highContrast ? 0.16 : 0.12);
+  const fg = resolveReadableToneAcross(
+    tone === 'accent'
+      ? isCanvas
+        ? canvasSurface.foregrounds.accentText
+        : c.accentText
+      : dot.color,
+    [bg, hoverBg, pressBg],
+    effectiveTheme,
+  );
+  const dotColor = resolveStatusDotColor(theme, statusMap[tone], surface, bg);
+  return {
+    height,
+    borderRadius,
+    paddingHorizontal: size === 'sm' ? 7 : 9,
+    backgroundColor: bg,
+    hoverBackgroundColor: hoverBg,
+    pressBackgroundColor: pressBg,
+    borderColor: theme.terminal
+      ? c.line
+      : resolveOpaqueLayer(withAlpha(dotColor, options.selected ? 0.45 : 0.28), backingBg),
+    borderWidth: theme.terminal ? 0 : theme.geometry.lineWidth,
+    foregroundColor: fg,
+    dotColor,
+  };
+}
+
+export type SegmentedRecipe = {
+  wellPadding: number;
+  wellBackgroundColor: string;
+  wellBorderColor: string | undefined;
+  wellBorderWidth: number;
+  wellRadius: number;
+  segmentRadius: number;
+  segmentMinHeight: number;
+  /** Dedicated selected thumb surface, strictly distinct from `hoverBackgroundColor`. */
+  selectedBackgroundColor: string;
+  selectedBoxShadow: string | undefined;
+  selectedForegroundColor: string;
+  unselectedForegroundColor: string;
+  hoverBackgroundColor: string;
+  pressBackgroundColor: string;
+};
+
+/** Computes the elevated thumb shadow/ring for `SegmentedControl`. */
+export function resolveSegmentedThumbShadow(theme: ResolvedTheme): string | undefined {
+  if (theme.terminal) return undefined;
+  const c = theme.colors;
+  const high = theme.highContrast || lookChoice(theme.look, 'contrast') === 'high';
+  const inkRing = `inset 0 0 0 1px ${high ? c.line : withAlpha(c.text, 0.07)}`;
+  const lifted = theme.geometry.elevation === 'lifted';
+  if (!lifted) return inkRing;
+  if (high) {
+    return `${inkRing}, 0 1px 2px ${theme.dark ? '#0000004d' : withAlpha(c.text, 0.06)}`;
+  }
+  return theme.dark
+    ? `inset 0 1px 0 ${c.highlight}, ${inkRing}, 0 1px 2px #0000004d`
+    : `0 1px 2px ${withAlpha(c.text, 0.045)}`;
+}
+
+/**
+ * Resolves `SegmentedControl` visual recipe with dedicated `selected` semantics.
+ * Never reuses `hover` state fill to denote selection (#9112 item 2).
+ */
+export function resolveSegmentedRecipe(
+  theme: ResolvedTheme,
+  options: { size?: 'sm' | 'md' } = {},
+): SegmentedRecipe {
+  const terminal = theme.terminal;
+  const size = options.size ?? 'md';
+  const wellPadding = 2;
+  const c = theme.colors;
+  const segmentRadius = terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'control' });
+  const wellRadius = terminal ? 0 : outerConcentricRadius(segmentRadius, wellPadding);
+
+  return {
+    wellPadding,
+    wellBackgroundColor: terminal ? c.surface : withAlpha(c.text, theme.dark ? 0.08 : 0.055),
+    wellBorderColor: terminal ? c.line : undefined,
+    wellBorderWidth: terminal ? theme.geometry.lineWidth : 0,
+    wellRadius,
+    segmentRadius,
+    segmentMinHeight: terminal ? 22 : size === 'sm' ? 24 : 28,
+    selectedBackgroundColor: terminal ? c.raised : theme.surfaces.sheet.background,
+    selectedBoxShadow: resolveSegmentedThumbShadow(theme),
+    selectedForegroundColor: c.text,
+    unselectedForegroundColor: c.secondary,
+    hoverBackgroundColor: theme.states.hover,
+    pressBackgroundColor: theme.states.press,
+  };
+}
+
+export type SurfaceStyleOptions = {
+  level: SurfaceLevel;
+  lifted?: boolean;
+  bordered?: boolean;
+  radius?: CornerRadiusRole | number;
+};
+
+export type ResolvedSurfaceStyle = {
+  backgroundColor: string;
+  borderColor: string | undefined;
+  borderWidth: number;
+  borderRadius: number;
+  boxShadow: string | undefined;
+};
+
+const DEFAULT_SURFACE_RADIUS_ROLE: Record<SurfaceLevel, CornerRadiusRole> = {
+  canvas: { kind: 'group' },
+  panel: { kind: 'group' },
+  group: { kind: 'group' },
+  sheet: { kind: 'sheet' },
+  inline: { kind: 'row' },
+  floating: { kind: 'floating' },
+  modal: { kind: 'modal' },
+};
+
+export function resolveSurfaceStyle(
+  theme: ResolvedTheme,
+  options: SurfaceStyleOptions,
+): ResolvedSurfaceStyle {
+  const recipe = theme.surfaces[options.level];
+  const bordered = options.bordered ?? (options.level !== 'canvas' && options.level !== 'panel');
+  const radiusRole: CornerRadiusRole =
+    typeof options.radius === 'number'
+      ? { kind: 'concentric', outer: options.radius, inset: 0 }
+      : (options.radius ??
+        (options.level === 'modal'
+          ? { kind: 'modal', terminal: theme.terminal }
+          : DEFAULT_SURFACE_RADIUS_ROLE[options.level]));
+  const borderRadius =
+    typeof options.radius === 'number'
+      ? resolveThemeNominalRadius(theme, options.radius)
+      : theme.terminal && options.level !== 'modal'
+        ? 0
+        : resolveThemeCornerRadius(theme, radiusRole);
+
+  let boxShadow: string | undefined = recipe.boxShadow ?? undefined;
+  if (options.level === 'sheet' && options.lifted && !theme.terminal) {
+    boxShadow =
+      resolveElevationShadow(
+        1,
+        theme.isCustomLook ? theme.look : null,
+        theme.colors,
+        theme.dark,
+        false,
+      ) ?? undefined;
+  }
+
+  return {
+    backgroundColor: recipe.background,
+    borderColor: bordered ? recipe.border : undefined,
+    borderWidth: bordered ? recipe.borderWidth : 0,
+    borderRadius,
+    boxShadow,
+  };
+}
+
+export type TextFieldRecipe = {
+  backgroundColor: string;
+  borderColor: string;
+  borderWidth: number;
+  borderRadius: number;
+  textColor: string;
+  placeholderColor: string;
+  errorTextColor: string;
+  focusRingColor: string;
+  minHeight: number;
+};
+
+export function resolveTextFieldRecipe(
+  theme: ResolvedTheme,
+  options: {
+    focused?: boolean;
+    invalid?: boolean;
+    disabled?: boolean;
+    surface?: 'inline' | 'sheet' | 'group';
+  } = {},
+): TextFieldRecipe {
+  const c = theme.colors;
+  const surface = options.surface ?? 'inline';
+  const baseBg = theme.surfaces[surface].background;
+  const borderColor = options.invalid ? c.danger : options.focused ? c.accent : c.line;
+  const errorTextColor = resolveReadableToneAcross(
+    c.danger,
+    [
+      theme.surfaces.panel.background,
+      theme.surfaces.group.background,
+      theme.surfaces.sheet.background,
+    ],
+    theme,
+  );
+  return {
+    backgroundColor: baseBg,
+    borderColor,
+    borderWidth: theme.geometry.lineWidth,
+    borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'row' }),
+    textColor: options.disabled ? c.muted : c.text,
+    placeholderColor: c.muted,
+    errorTextColor,
+    focusRingColor: options.invalid
+      ? withAlpha(c.danger, theme.highContrast ? 1 : 0.55)
+      : theme.states.focusRing,
+    minHeight: theme.terminal ? 24 : 32,
+  };
+}
+
+export type SwitchRecipe = {
+  trackWidth: number;
+  trackHeight: number;
+  trackPadding: number;
+  trackRadius: number;
+  trackBackgroundColor: string;
+  trackBorderColor: string | undefined;
+  thumbSize: number;
+  thumbRadius: number;
+  thumbBackgroundColor: string;
+  /** Horizontal thumb offset in points (0 unchecked, +/-travel checked for LTR/RTL). */
+  thumbTranslateX: number;
+};
+
+/**
+ * Resolves `Switch` geometry, thumb displacement, and contrast-verified track/thumb colors.
+ * Guarantees >= 3.0:1 non-text contrast (WCAG 1.4.11) between thumb and track in both
+ * checked and unchecked states across all light and dark Looks.
+ */
+export function resolveSwitchRecipe(
+  theme: ResolvedTheme,
+  options: { checked: boolean; disabled?: boolean; rtl?: boolean },
+): SwitchRecipe {
+  const trackWidth = 32;
+  const trackHeight = 16;
+  const trackPadding = 3;
+  const thumbSize = trackHeight - trackPadding * 2;
+  const travel = trackWidth - trackPadding * 2 - thumbSize;
+  const thumbTranslateX = options.checked ? (options.rtl ? -travel : travel) : 0;
+  const c = theme.colors;
+  const panelBg = theme.surfaces.panel.background;
+  const groupBg = theme.surfaces.group.background;
+
+  if (options.checked) {
+    const thumbColor =
+      contrast(c.onAccent, c.accent) >= 3.0
+        ? c.onAccent
+        : resolveOnSolidColor(c.accent, theme).foreground;
+    return {
+      trackWidth,
+      trackHeight,
+      trackPadding,
+      trackRadius: capsuleRadius(trackHeight),
+      trackBackgroundColor: c.accent,
+      trackBorderColor: undefined,
+      thumbSize,
+      thumbRadius: concentricRadius(
+        capsuleRadius(trackHeight),
+        trackPadding,
+        capsuleRadius(thumbSize),
+      ),
+      thumbBackgroundColor: thumbColor,
+      thumbTranslateX,
+    };
+  }
+
+  // Unchecked state: ensure thumb vs composited track >= 3.0:1 on both panel and group surfaces.
+  const trackAlpha = theme.dark
+    ? theme.highContrast
+      ? 0.34
+      : 0.26
+    : theme.highContrast
+      ? 0.44
+      : 0.36;
+  const trackBg = withAlpha(c.text, trackAlpha);
+  const opaqueOnPanel = compositeOver(trackBg, panelBg);
+  const opaqueOnGroup = compositeOver(trackBg, groupBg);
+  const preferredThumb = theme.dark ? c.text : '#ffffff';
+  const thumbColor = resolveReadableToneAcross(
+    preferredThumb,
+    [opaqueOnPanel, opaqueOnGroup],
+    theme,
+    3.0,
+  );
+
+  return {
+    trackWidth,
+    trackHeight,
+    trackPadding,
+    trackRadius: capsuleRadius(trackHeight),
+    trackBackgroundColor: trackBg,
+    trackBorderColor: theme.highContrast ? c.line : undefined,
+    thumbSize,
+    thumbRadius: concentricRadius(
+      capsuleRadius(trackHeight),
+      trackPadding,
+      capsuleRadius(thumbSize),
+    ),
+    thumbBackgroundColor: thumbColor,
+    thumbTranslateX,
+  };
+}
+
+export type ListRowDangerRecipe = {
+  foregroundColor: string;
+};
+
+/**
+ * Resolves danger text/icon color for `ListRow` and sheet-hosted error titles by delegating
+ * directly to the hosting `Button(emphasis="subtle", tone="danger")` recipe so static and
+ * interactive rows share a single contrast-verified derivation across panel, group, and sheet.
+ */
+export function resolveListRowDangerRecipe(
+  theme: ResolvedTheme,
+  options: { selected?: boolean; disabled?: boolean } = {},
+): ListRowDangerRecipe {
+  const button = resolveButtonRecipe(theme, {
+    emphasis: 'subtle',
+    tone: 'danger',
+    selected: options.selected,
+    disabled: options.disabled,
+  });
+  return { foregroundColor: button.foregroundColor };
+}
+
+export type MenuItemRecipe = {
+  hoverBackgroundColor: string;
+  pressBackgroundColor: string;
+  labelColor: string;
+  iconColor: string;
+  rowRadius: number;
+};
+
+/** Solves `MenuItem` colors and concentric row radius on `surfaces.floating`. */
+export function resolveMenuItemRecipe(
+  theme: ResolvedTheme,
+  options: { destructive?: boolean; disabled?: boolean; popupPadding?: number } = {},
+): MenuItemRecipe {
+  const floating = theme.surfaces.floating;
+  const floatingDark = darkBackground(floating.background);
+  const c = theme.colors;
+  const destructive = Boolean(options.destructive);
+  const hoverBg =
+    destructive && !theme.terminal
+      ? withAlpha(c.danger, floatingDark ? 0.12 : 0.08)
+      : floating.states.hover;
+  const pressBg =
+    destructive && !theme.terminal
+      ? withAlpha(c.danger, floatingDark ? 0.18 : 0.13)
+      : floating.states.press;
+  const dangerFg = resolveReadableToneAcross(
+    c.danger,
+    [
+      floating.background,
+      resolveOpaqueLayer(hoverBg, floating.background),
+      resolveOpaqueLayer(pressBg, floating.background),
+    ],
+    { dark: floatingDark, highContrast: theme.highContrast },
+  );
+  const popupOuterRadius = theme.terminal
+    ? 0
+    : resolveThemeCornerRadius(theme, { kind: 'floating' });
+  const rowRadius = theme.terminal
+    ? 0
+    : concentricRadius(popupOuterRadius, options.popupPadding ?? 4, 4);
+
+  return {
+    hoverBackgroundColor: hoverBg,
+    pressBackgroundColor: pressBg,
+    labelColor: options.disabled
+      ? floating.foregrounds.muted
+      : destructive
+        ? dangerFg
+        : floating.foregrounds.text,
+    iconColor: options.disabled
+      ? floating.foregrounds.muted
+      : destructive
+        ? dangerFg
+        : floating.foregrounds.secondary,
+    rowRadius,
+  };
+}
+
+export type CalloutTone = 'info' | 'warning' | 'danger' | 'success' | 'neutral';
+
+export type CalloutRecipe = {
+  backgroundColor: string;
+  borderColor: string;
+  borderWidth: number;
+  borderRadius: number;
+  accentColor: string;
+  textColor: string;
+  titleColor: string;
+  detailColor: string;
+  iconBoxBackgroundColor: string;
+  iconBoxBorderColor: string;
+  defaultIcon: string;
+};
+
+export function resolveCalloutRecipe(
+  theme: ResolvedTheme,
+  options: { tone?: CalloutTone; surface?: 'panel' | 'canvas' } = {},
+): CalloutRecipe {
+  const tone: CalloutTone = options.tone ?? 'info';
+  const surface = options.surface ?? 'panel';
+  const c = theme.colors;
+  const isCanvas = surface === 'canvas';
+  const hostSurface = isCanvas ? theme.surfaces.canvas : theme.surfaces.panel;
+  const surfaceDark = darkBackground(hostSurface.background);
+  const baseBg = isCanvas ? hostSurface.states.quiet : theme.surfaces.group.background;
+  const iconBoxBg = isCanvas ? hostSurface.states.hover : theme.surfaces.group.background;
+
+  const toneInfo: Record<CalloutTone, { accent: string; icon: string }> = {
+    info: { accent: isCanvas ? hostSurface.foregrounds.accentText : c.accentText, icon: 'info' },
+    warning: { accent: c.warning, icon: 'warning' },
+    danger: { accent: c.danger, icon: 'warning' },
+    success: { accent: c.success, icon: 'check' },
+    neutral: { accent: hostSurface.foregrounds.secondary, icon: 'info' },
+  };
+  const chosen = toneInfo[tone];
+  const bg =
+    tone === 'neutral' || theme.terminal
+      ? baseBg
+      : mix(baseBg, chosen.accent, surfaceDark ? 0.14 : 0.08);
+  const bgDark = darkBackground(bg);
+  const readableAccent =
+    tone === 'neutral'
+      ? hostSurface.foregrounds.secondary
+      : resolveReadableToneAcross(chosen.accent, [bg, iconBoxBg, hostSurface.background], {
+          dark: bgDark,
+          highContrast: theme.highContrast,
+        });
+  const textColor = tone === 'neutral' ? hostSurface.foregrounds.text : readableAccent;
+  const titleColor = resolveReadableToneAcross(
+    hostSurface.foregrounds.text,
+    [bg, hostSurface.background],
+    { dark: bgDark, highContrast: theme.highContrast },
+  );
+  const detailColor = resolveReadableToneAcross(
+    hostSurface.foregrounds.muted,
+    [bg, hostSurface.background],
+    { dark: bgDark, highContrast: theme.highContrast },
+  );
+
+  return {
+    backgroundColor: bg,
+    borderColor:
+      tone === 'neutral'
+        ? isCanvas
+          ? withAlpha(hostSurface.foregrounds.text, theme.highContrast ? 0.35 : 0.14)
+          : c.lineSoft
+        : withAlpha(readableAccent, theme.highContrast ? 0.8 : 0.32),
+    borderWidth: theme.geometry.lineWidth,
+    borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'row' }),
+    accentColor: readableAccent,
+    textColor,
+    titleColor,
+    detailColor,
+    iconBoxBackgroundColor: iconBoxBg,
+    iconBoxBorderColor: isCanvas
+      ? withAlpha(hostSurface.foregrounds.text, theme.highContrast ? 0.35 : 0.14)
+      : c.lineSoft,
+    defaultIcon: chosen.icon,
+  };
+}
+
+export const MODAL_WIDTHS = {
+  sm: 380,
+  md: 480,
+  lg: 640,
+  xl: 780,
+} as const;
+
+export type ModalSize = keyof typeof MODAL_WIDTHS;
+
+export type DelayedLoadingTimerHandle = unknown;
+
+export type DelayedLoadingControllerOptions = {
+  /** Milliseconds before showing a spinner (default 300ms). */
+  delay?: number;
+  /** Minimum milliseconds to hold spinner visible once revealed (default 500ms). */
+  minHold?: number;
+  now?: () => number;
+  schedule?: (fn: () => void, ms: number) => DelayedLoadingTimerHandle;
+  cancel?: (handle: DelayedLoadingTimerHandle) => void;
+  onChange: (visible: boolean) => void;
+};
+
+/**
+ * Pure deterministic 300ms-delay / 500ms-min-hold loading visibility controller.
+ * Keeps fast actions flicker-free while preventing abrupt spinner flashes once shown.
+ */
+export function createDelayedLoadingController(options: DelayedLoadingControllerOptions): {
+  setLoading(active: boolean): void;
+  isVisible(): boolean;
+  dispose(): void;
+} {
+  const delay = options.delay ?? 300;
+  const minHold = options.minHold ?? 500;
+  const now = options.now ?? (() => Date.now());
+  const schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancel = options.cancel ?? ((id) => clearTimeout(id as ReturnType<typeof setTimeout>));
+
+  let visible = false;
+  let shownAt: number | null = null;
+  let revealTimer: DelayedLoadingTimerHandle | null = null;
+  let hideTimer: DelayedLoadingTimerHandle | null = null;
+
+  const setVisible = (next: boolean) => {
+    if (visible === next) return;
+    visible = next;
+    options.onChange(next);
+  };
+
+  const clearTimers = () => {
+    if (revealTimer !== null) {
+      cancel(revealTimer);
+      revealTimer = null;
+    }
+    if (hideTimer !== null) {
+      cancel(hideTimer);
+      hideTimer = null;
+    }
+  };
+
+  return {
+    setLoading(active: boolean) {
+      if (active) {
+        if (hideTimer !== null) {
+          cancel(hideTimer);
+          hideTimer = null;
+        }
+        if (visible || revealTimer !== null) return;
+        if (delay <= 0) {
+          shownAt = now();
+          setVisible(true);
+          return;
+        }
+        revealTimer = schedule(() => {
+          revealTimer = null;
+          shownAt = now();
+          setVisible(true);
+        }, delay);
+        return;
+      }
+
+      if (revealTimer !== null) {
+        cancel(revealTimer);
+        revealTimer = null;
+      }
+      if (!visible) return;
+      const elapsed = shownAt === null ? minHold : now() - shownAt;
+      const remaining = minHold - elapsed;
+      if (remaining <= 0) {
+        shownAt = null;
+        setVisible(false);
+        return;
+      }
+      if (hideTimer === null) {
+        hideTimer = schedule(() => {
+          hideTimer = null;
+          shownAt = null;
+          setVisible(false);
+        }, remaining);
+      }
+    },
+    isVisible: () => visible,
+    dispose: clearTimers,
+  };
+}
+
+/**
+ * Resolves a WCAG-verified `StatusDot` color against the actual backing surface (or an explicit
+ * opaque background), guaranteeing >= 3.0:1 UI contrast (>= 4.5:1 under high contrast) across
+ * all 36 built-in themes and mixed-polarity dark sidebars (`surface="canvas"`).
+ */
+export function resolveStatusDotColor(
+  theme: ResolvedTheme,
+  tone: StatusDotTone = 'muted',
+  surface: SurfaceLevel = 'panel',
+  backgroundOverride?: string,
+): string {
+  const baseColor = resolveStatusDot(tone, theme.colors).color;
+  const backdrop = backgroundOverride ?? theme.surfaces[surface].background;
+  const minUiContrast = theme.highContrast ? 4.5 : 3.0;
+  return resolveReadableToneAcross(
+    baseColor,
+    [backdrop],
+    { dark: darkBackground(backdrop), highContrast: theme.highContrast },
+    minUiContrast,
+  );
+}
+
+/**
+ * Resolves a semantic hairline divider color scoped to `surface`, preventing light-theme opaque
+ * hairlines (e.g. Paper Light `#e5ddcc`) from flaring harshly on dark `canvas` sidebars.
+ */
+export function resolveDividerColor(
+  theme: ResolvedTheme,
+  options: { readonly surface?: SurfaceLevel; readonly strong?: boolean } = {},
+): string {
+  const surface = options.surface ?? 'panel';
+  if (surface === 'canvas') {
+    const canvas = theme.surfaces.canvas;
+    const isDark = darkBackground(canvas.background);
+    const alpha = isDark ? (options.strong ? 0.24 : 0.14) : options.strong ? 0.18 : 0.1;
+    return resolveOpaqueLayer(withAlpha(canvas.foregrounds.text, alpha), canvas.background);
+  }
+  return options.strong ? theme.colors.line : theme.colors.lineSoft;
+}
+
+export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

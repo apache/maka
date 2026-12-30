@@ -4062,7 +4062,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {
@@ -8494,6 +8494,10 @@ export interface AgentList {
    * Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
    */
   rootsOnly?: boolean;
+  /**
+   * Leave out conversations a schedule started. Its run history lists them.
+   */
+  excludeScheduled?: boolean;
   position: AgentSessionPosition;
   scope?: AgentSessionListScope;
   /**
@@ -8841,9 +8845,21 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
+   * Number of unread Room messages for Room sessions; zero for other sessions.
+   */
+  unreadCount?: number;
+  /**
+   * Whether notifications for this Room are muted.
+   */
+  muted?: boolean;
+  /**
    * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
+  /**
+   * How many Agents are in this Room; absent for a conversation.
+   */
+  roomAgents?: number | null;
   /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
@@ -10245,10 +10261,18 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentRoomMemberPlan | null;
 }
 export interface AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentHistorySearch {
   sessionId: string;

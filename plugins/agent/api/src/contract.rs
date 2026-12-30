@@ -259,6 +259,9 @@ pub struct List {
     /// Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
     #[serde(default)]
     pub roots_only: bool,
+    /// Leave out conversations a schedule started. Its run history lists them.
+    #[serde(default)]
+    pub exclude_scheduled: bool,
     pub position: SessionPosition,
     #[serde(default)]
     pub scope: SessionListScope,
@@ -903,6 +906,7 @@ pub struct Send {
 #[schemars(rename = "AgentOnComplete")]
 pub enum OnComplete {
     NotifyCaller,
+    DeliverToUser,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1049,9 +1053,18 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub has_unread: bool,
+    /// Number of unread Room messages for Room sessions; zero for other sessions.
+    #[serde(default)]
+    pub unread_count: u64,
+    /// Whether notifications for this Room are muted.
+    #[serde(default)]
+    pub muted: bool,
     /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
+    /// How many Agents are in this Room; absent for a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_agents: Option<u32>,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
@@ -2114,9 +2127,13 @@ pub struct RoomStateView {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2128,8 +2145,10 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
         Self {
             session_id: state.session_id,
             topic: state.topic,
+            default_responder: state.default_responder,
             owner_display_name: state.owner_display_name,
             owner_avatar_id: state.owner_avatar_id,
+            muted: state.muted,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
             layout: state.layout,
@@ -2188,6 +2207,13 @@ pub enum RoomManageAction {
     },
     SetTopic {
         topic: String,
+    },
+    SetDefaultResponder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_session_id: Option<String>,
+    },
+    SetMuted {
+        muted: bool,
     },
     AddMembers {
         member_session_ids: Vec<String>,
@@ -2324,6 +2350,13 @@ pub enum RoomManageResult {
     },
     TopicUpdated {
         topic: String,
+    },
+    DefaultResponderUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_responder: Option<String>,
+    },
+    MutedUpdated {
+        muted: bool,
     },
     MembersAdded {
         added: Vec<String>,
@@ -2816,6 +2849,10 @@ pub fn contract() -> Contract {
                 (
                     "bakaOutbox".into(),
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
+                ),
+                (
+                    "watchDesktopOverlay".into(),
+                    method::<DesktopOverlayRead, DesktopOverlayState>(MethodMode::Subscription),
                 ),
                 (
                     "watchBakaOutbox".into(),

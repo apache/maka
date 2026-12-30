@@ -69,7 +69,7 @@ test('stationary left mouse hold triggers after 400ms and stops to transcribe on
   const machine = createHoldDictationMachine(
     {
       isEligible: () => true,
-      onStartRecording: (anchor) => events.push(['start', anchor]),
+      onStartRecording: () => events.push(['start']),
       onStopAndTranscribe: () => events.push(['stop']),
       onCancelRecording: () => events.push(['cancel']),
     },
@@ -94,7 +94,7 @@ test('stationary left mouse hold triggers after 400ms and stops to transcribe on
 
   clock.fireAll();
   assert.equal(machine.phase(), 'recording');
-  assert.deepEqual(events, [['start', { x: 120, y: 200 }]]);
+  assert.deepEqual(events, [['start']]);
 
   // Drift after recording has started does not abort Push-to-Talk.
   assert.equal(machine.pointerMove({ pageX: 180, pageY: 240 }), false);
@@ -102,7 +102,7 @@ test('stationary left mouse hold triggers after 400ms and stops to transcribe on
 
   assert.equal(machine.pointerUp(), true);
   assert.equal(machine.phase(), 'transcribing');
-  assert.deepEqual(events, [['start', { x: 120, y: 200 }], ['stop']]);
+  assert.deepEqual(events, [['start'], ['stop']]);
 
   machine.finishTranscription();
   assert.equal(machine.phase(), 'idle');

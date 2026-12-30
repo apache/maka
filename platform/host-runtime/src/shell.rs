@@ -38,7 +38,10 @@ use maka_plugin_core::terminal::TerminalSize;
 use maka_process::pty::PtyCommand;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -73,17 +76,17 @@ pub struct ShellResources {
     active: Active,
     workers: TaskTracker,
     shutdown: CancellationToken,
-    host_drain: CancellationToken,
+    cleanup_unconfirmed: Arc<AtomicBool>,
 }
 
 impl ShellResources {
-    pub fn new(log: Arc<RootStore>, host_drain: CancellationToken) -> Self {
+    pub fn new(log: Arc<RootStore>, shutdown: CancellationToken) -> Self {
         Self {
             log,
             active: Arc::default(),
             workers: TaskTracker::new(),
-            shutdown: host_drain.child_token(),
-            host_drain,
+            shutdown,
+            cleanup_unconfirmed: Arc::default(),
         }
     }
 
@@ -144,7 +147,7 @@ impl ShellResources {
             _tracked: self.workers.token(),
         };
         let log = self.log.clone();
-        let host_drain = self.host_drain.clone();
+        let cleanup_unconfirmed = self.cleanup_unconfirmed.clone();
         active.insert(key, handle.clone());
         // Release the map before spawn: failure drops Residency on this thread.
         drop(active);
@@ -164,13 +167,13 @@ impl ShellResources {
                             updates: updates.clone(),
                             cancellation,
                             stop,
-                            host_drain: host_drain.clone(),
+                            cleanup_unconfirmed: cleanup_unconfirmed.clone(),
                             persistence_failed: false,
                             output: output.clone(),
                         }
                         .run(command, size)
                         .await;
-                        finish_work(lease, &result);
+                        finish_work(lease, &result, &cleanup_unconfirmed);
                         result
                     })
                 }));
@@ -180,7 +183,7 @@ impl ShellResources {
                         updates.send_replace(Some(Err(Arc::new(error))));
                     }
                     Err(_) => {
-                        host_drain.cancel();
+                        cleanup_unconfirmed.store(true, Ordering::Relaxed);
                         updates.send_replace(Some(Err(Arc::new(ShellError::Rejected(
                             "PTY worker panicked; outcome unknown",
                         )))));
@@ -250,7 +253,7 @@ impl ShellResources {
             _tracked: self.workers.token(),
         };
         let log = self.log.clone();
-        let drain = self.host_drain.clone();
+        let cleanup_unconfirmed = self.cleanup_unconfirmed.clone();
         active.insert(key, handle.clone());
         drop(active);
         scheduler.spawn(async move {
@@ -263,11 +266,11 @@ impl ShellResources {
                     process,
                     &updates,
                     &cancellation,
-                    &drain,
+                    &cleanup_unconfirmed,
                     &stop,
                 )
                 .await;
-                finish_work(lease, &result);
+                finish_work(lease, &result, &cleanup_unconfirmed);
                 result
             })
             .catch_unwind()
@@ -276,7 +279,7 @@ impl ShellResources {
                 Ok(Ok(())) => return,
                 Ok(Err(error)) => error,
                 Err(_) => {
-                    drain.cancel();
+                    cleanup_unconfirmed.store(true, Ordering::Relaxed);
                     ShellError::Rejected("pipe worker panicked; outcome unknown")
                 }
             };
@@ -287,6 +290,10 @@ impl ShellResources {
 
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap().len()
+    }
+
+    pub fn cleanup_unconfirmed(&self) -> bool {
+        self.cleanup_unconfirmed.load(Ordering::Relaxed)
     }
 
     pub async fn shutdown(&self) {
@@ -316,7 +323,11 @@ impl Drop for Residency {
     }
 }
 
-fn finish_work(lease: maka_event_log::root_store::SessionWorkLease, result: &Result<()>) {
+fn finish_work(
+    lease: maka_event_log::root_store::SessionWorkLease,
+    result: &Result<()>,
+    cleanup_unconfirmed: &AtomicBool,
+) {
     if matches!(
         result,
         Err(ShellError::Process(
@@ -324,6 +335,7 @@ fn finish_work(lease: maka_event_log::root_store::SessionWorkLease, result: &Res
                 | maka_agent_facts::tools::ToolError::OperationCleanupUnconfirmed { .. }
         ))
     ) {
+        cleanup_unconfirmed.store(true, Ordering::Relaxed);
         lease.retain_unconfirmed(());
     } else {
         lease.finish();

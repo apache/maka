@@ -110,6 +110,7 @@ import { tr } from './locale';
 import {
   appendRoomPrompt,
   buildRoomMentionChoices,
+  effectiveRoomDeliveryTargets,
   extractInlineMentionIds,
   extractInlineRoleMentions,
   formatInlineMention,
@@ -121,6 +122,7 @@ import {
   planReplyAutoMention,
   replaceInlineRoleMention,
   roomAuthorMember,
+  roomDefaultResponderCandidates,
   roomMemberId,
   roomSessionId,
   roomMentionAt,
@@ -167,6 +169,8 @@ export function RoomComposer(props: {
   workspacePath?(): string | undefined;
   activeStageContext?(sessionId: string): StageActiveContext | null;
   members(): readonly AgentRoomMember[];
+  defaultResponder?(): string | null;
+  onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
   waitingMembers?(): readonly AgentRoomMember[];
   promptHistory?(): readonly string[];
   streamError?(): string;
@@ -239,6 +243,9 @@ export function RoomComposer(props: {
   const searchField = signal<InputRef | null>(null);
   const searchFocused = signal(false);
   const composerCard = signal<ViewRef | null>(null);
+  const defaultPickerOpen = signal(false);
+  const defaultResponderAnchor = signal<ViewRef | null>(null);
+  const settingDefaultResponder = signal(false);
   let alive = true;
   let revision = 0;
   let dirty = false;
@@ -1200,16 +1207,62 @@ export function RoomComposer(props: {
     };
   });
 
+  const defaultResponderCandidates = computed(() =>
+    roomDefaultResponderCandidates(props.members(), props.sessionId),
+  );
+  const activeDefaultResponder = () => {
+    const id = props.defaultResponder?.() ?? null;
+    if (!id) return null;
+    return defaultResponderCandidates().some((member) => roomMemberId(member) === id) ? id : null;
+  };
+  const defaultResponderOverridden = () =>
+    activeDefaultResponder() !== null &&
+    (effectiveMentions().length > 0 || inlineRoles().length > 0 || replyTo() !== null);
+
   const openPicker = () => {
     const next = !choosing();
-    choosing.set(next);
-    query.set('');
-    dismissedAt.set(null);
+    batch(() => {
+      choosing.set(next);
+      query.set('');
+      dismissedAt.set(null);
+      if (next) defaultPickerOpen.set(false);
+    });
+  };
+
+  const toggleDefaultPicker = () => {
+    const next = !defaultPickerOpen();
+    batch(() => {
+      defaultPickerOpen.set(next);
+      if (next) {
+        choosing.set(false);
+        query.set('');
+      }
+    });
+  };
+
+  const chooseDefaultResponder = async (memberSessionId: string | null) => {
+    if (!props.onSetDefaultResponder || settingDefaultResponder()) return;
+    defaultPickerOpen.set(false);
+    if (memberSessionId === (props.defaultResponder?.() ?? null)) return;
+    settingDefaultResponder.set(true);
+    error.set('');
+    try {
+      await props.onSetDefaultResponder(memberSessionId);
+    } catch (reason) {
+      if (alive) error.set(describe(reason));
+    } finally {
+      if (alive) settingDefaultResponder.set(false);
+    }
   };
 
   const hasBusyTarget = () => {
     const memberMap = new Map(props.members().map((m) => [roomMemberId(m), m.activity]));
-    return effectiveMentions().some((id) => memberMap.get(id) === 'working');
+    return effectiveRoomDeliveryTargets({
+      mentions: effectiveMentions(),
+      inlineRoles: inlineRoles(),
+      replyTo: replyTo(),
+      defaultResponder: activeDefaultResponder(),
+    }).some((id) => memberMap.get(id) === 'working');
   };
 
   const duplicateTitles = () => {
@@ -1587,6 +1640,164 @@ export function RoomComposer(props: {
         </If>
       </AnimatedOverlay>
 
+      <AnimatedOverlay
+        open={defaultPickerOpen() && defaultResponderAnchor() !== null}
+        anchor={defaultResponderAnchor()}
+        placement="top"
+        align="start"
+        offset={8}
+        margin={8}
+        onPressOutside={() => defaultPickerOpen.set(false)}
+        onCancel={() => {
+          defaultPickerOpen.set(false);
+          editor()?.focus();
+        }}
+        accessibilityLabel={tr('Default Agent')}
+        style={{
+          ...floatingStyle(),
+          width: Math.min(280, Math.max(210, windowSize().width - 32)),
+          maxHeight: Math.min(320, Math.max(160, windowSize().height - 120)),
+          padding: 4,
+          gap: 2,
+        }}
+      >
+        <Text
+          style={{
+            ...captionTextStyle,
+            color: C.muted,
+            paddingHorizontal: 10,
+            paddingTop: 4,
+            paddingBottom: 2,
+          }}
+        >
+          {tr('Default Agent')}
+        </Text>
+        <Button
+          testID="room-default-responder-option-none"
+          accessibilityLabel={tr('No default Agent')}
+          disabled={settingDefaultResponder()}
+          onPress={() => void chooseDefaultResponder(null)}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: radius(8),
+            backgroundColor:
+              activeDefaultResponder() === null ? stateLayer('selected') : 'transparent',
+          }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
+          focusVisibleStyle={controlFocusStyle()}
+        >
+          <View
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 11,
+              backgroundColor: C.surface,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="close" size={11} color={C.muted} />
+          </View>
+          <Text style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
+            {tr('No default Agent')}
+          </Text>
+          <If when={activeDefaultResponder() === null}>
+            <Icon name="check" size={14} color={C.accentText} />
+          </If>
+        </Button>
+        <If when={defaultResponderCandidates().length > 0}>
+          <View
+            style={{
+              height: lineWidth(),
+              backgroundColor: C.lineSoft,
+              marginVertical: 2,
+              marginHorizontal: 6,
+            }}
+          />
+          <Scroll
+            style={{
+              maxHeight: Math.min(220, Math.max(100, windowSize().height - 220)),
+              minHeight: 0,
+              flexShrink: 1,
+              flexGrow: 0,
+            }}
+            contentStyle={{ gap: 2 }}
+          >
+            <Each of={defaultResponderCandidates()} key={roomMemberId}>
+              {(member) => {
+                const id = () => roomMemberId(member());
+                const selected = () => activeDefaultResponder() === id();
+                const subtitle = () =>
+                  [member().roleName, member().backendLabel].filter(Boolean).join(' · ');
+                return (
+                  <Button
+                    testID={`room-default-responder-option-${id()}`}
+                    accessibilityLabel={props.name(id())}
+                    disabled={settingDefaultResponder()}
+                    onPress={() => void chooseDefaultResponder(id())}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: radius(8),
+                      backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                    }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                    activeStyle={{ backgroundColor: stateLayer('press') }}
+                    focusVisibleStyle={controlFocusStyle()}
+                  >
+                    <RoomAvatar
+                      id={id}
+                      name={() => props.name(id())}
+                      size={22}
+                      fontSize={fontSizes.caption}
+                      sessionId={props.sessionId}
+                      avatarId={() => member().avatarId ?? props.avatarId?.(id())}
+                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                        {props.name(id())}
+                      </Text>
+                      <If when={Boolean(subtitle())}>
+                        <Text
+                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                        >
+                          {subtitle()}
+                        </Text>
+                      </If>
+                    </View>
+                    <If when={selected()}>
+                      <Icon name="check" size={14} color={C.accentText} />
+                    </If>
+                  </Button>
+                );
+              }}
+            </Each>
+          </Scroll>
+        </If>
+        <If when={defaultResponderCandidates().length === 0}>
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.muted,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+            }}
+          >
+            {tr('No members yet')}
+          </Text>
+        </If>
+      </AnimatedOverlay>
+
       <View
         style={{
           flexShrink: 0,
@@ -1789,11 +2000,15 @@ export function RoomComposer(props: {
               if (candidate) void selectChoice(candidate);
               else if (!pickerOpen() || !searching()) void send();
             }}
-            onEscape={() => dismissPicker()}
+            onEscape={() => {
+              defaultPickerOpen.set(false);
+              dismissPicker();
+            }}
             onPaste={paste ? (event) => paste.paste(pasteOwner!, event) : undefined}
             onFileDrop={paste ? (event) => paste.drop(pasteOwner!, event) : undefined}
             onFocus={() => {
               if (choosing()) dismissPicker();
+              if (defaultPickerOpen()) defaultPickerOpen.set(false);
               editorFocused.set(true);
               paste?.focus(pasteOwner!);
             }}
@@ -1843,6 +2058,118 @@ export function RoomComposer(props: {
                 @
               </Text>
             </Button>
+            <If
+              when={
+                !guest &&
+                Boolean(props.onSetDefaultResponder) &&
+                defaultResponderCandidates().length > 0
+              }
+            >
+              <View ref={(node) => defaultResponderAnchor.set(node)}>
+                <Button
+                  testID="room-default-responder-button"
+                  accessibilityLabel={
+                    activeDefaultResponder()
+                      ? tr('Default: {name}', {
+                          name: props.name(activeDefaultResponder()!),
+                        })
+                      : tr('Default Agent')
+                  }
+                  disabled={!ready() || settingDefaultResponder()}
+                  onPress={toggleDefaultPicker}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    height: isTouchIdiom() ? 34 : 26,
+                    maxWidth: 196,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(PILL),
+                    backgroundColor: defaultPickerOpen()
+                      ? stateLayer('selected')
+                      : activeDefaultResponder()
+                        ? C.surface
+                        : 'transparent',
+                    opacity: defaultResponderOverridden()
+                      ? 0.52
+                      : activeDefaultResponder() || defaultPickerOpen()
+                        ? 1
+                        : 0.72,
+                  }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover'), opacity: 1 }}
+                  activeStyle={{ backgroundColor: stateLayer('press'), opacity: 1 }}
+                  focusVisibleStyle={controlFocusStyle()}
+                >
+                  <If
+                    when={activeDefaultResponder()}
+                    else={<Icon name="bot" size={13} color={C.muted} />}
+                  >
+                    {(id) => (
+                      <RoomAvatar
+                        id={id}
+                        name={() => props.name(id())}
+                        size={15}
+                        fontSize={9}
+                        sessionId={props.sessionId}
+                        avatarId={() => props.avatarId?.(id())}
+                      />
+                    )}
+                  </If>
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: activeDefaultResponder() ? C.text : C.muted,
+                        flexShrink: 1,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {activeDefaultResponder()
+                      ? tr('Default: {name}', {
+                          name: props.name(activeDefaultResponder()!),
+                        })
+                      : tr('Default')}
+                  </Text>
+                  <Icon name="down" size={12} color={C.muted} />
+                </Button>
+              </View>
+            </If>
+            <If when={Boolean(guest && guest.mode !== 'chat_only' && activeDefaultResponder())}>
+              <View
+                testID="room-default-responder-readonly"
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  height: isTouchIdiom() ? 34 : 26,
+                  maxWidth: 196,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(PILL),
+                  backgroundColor: C.surface,
+                  opacity: defaultResponderOverridden() ? 0.52 : 1,
+                }}
+              >
+                <RoomAvatar
+                  id={() => activeDefaultResponder()!}
+                  name={() => props.name(activeDefaultResponder()!)}
+                  size={15}
+                  fontSize={9}
+                  sessionId={props.sessionId}
+                  avatarId={() => props.avatarId?.(activeDefaultResponder()!)}
+                />
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.secondary, flexShrink: 1 },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {tr('Default: {name}', {
+                    name: props.name(activeDefaultResponder()!),
+                  })}
+                </Text>
+              </View>
+            </If>
             <If when={!guest && hasBusyTarget()}>
               <Button
                 accessibilityLabel={

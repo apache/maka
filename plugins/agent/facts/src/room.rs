@@ -337,6 +337,17 @@ pub struct RoomMember {
     pub added_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_id: Option<String>,
+    /// Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<RoomMemberPlan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomMemberPlan")]
+pub struct RoomMemberPlan {
+    pub id: String,
+    pub checked_at: u64,
 }
 
 impl RoomMember {
@@ -358,6 +369,7 @@ impl RoomMember {
             archived: false,
             unavailable: false,
             avatar_id: None,
+            plan: None,
         }
     }
 
@@ -452,9 +464,13 @@ pub struct RoomState {
     pub session_id: String,
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_avatar_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

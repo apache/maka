@@ -230,7 +230,6 @@ impl Owner {
             }
             BackendPreference::Executor { selection } => {
                 let grant = ExecutorApproval {
-                    allow_baka_memory: false,
                     language: self.native_language,
                     target: approval.target,
                     selection,

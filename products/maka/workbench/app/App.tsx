@@ -131,7 +131,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
-import { HoldDictationOverlay } from './holdDictation';
+import { BakaCapsuleWindow } from './floating/BakaCapsuleWindow';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -161,7 +161,7 @@ import {
   BakaNavigationProvider,
   isTouchIdiom,
 } from './ui';
-import { createHost, HostProvider, uiHost, type Output } from './host';
+import { createHost, HostProvider, searchRoomAgents, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
@@ -1322,7 +1322,6 @@ function App(
     launcherClosed();
     return true;
   };
-  // A conversation is open in one pane at a time, and the popup is one of them.
   const inAssistant = (ref: ScopedSessionRef) => sameSession(assistant()?.ref ?? null, ref);
   const releaseAssistant = (ref: ScopedSessionRef | null, current?: () => boolean) =>
     ref && inAssistant(ref) ? closeLauncher(ref, current) : Promise.resolve(true);
@@ -2434,12 +2433,13 @@ function App(
       cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
   });
   const vacate = (id: string) => {
-    const side = sideFor(agentRef(id));
+    const ref = agentRef(id, localRootId);
+    const side = sideFor(ref);
     if (side) return openSide(side, null);
-    return selected() === id ? openSession(null) : Promise.resolve(true);
+    return sameSession(scopedSelection(), ref) ? openSession(null) : Promise.resolve(true);
   };
   const showSession = async (id: string) => {
-    if (!(await openSession(id))) return false;
+    if (!(await openSessionOn(localRootId, id))) return false;
     mainWindow?.focus();
     return true;
   };
@@ -2582,16 +2582,8 @@ function App(
     rootId,
     roots,
     mentionWindow: rootCatalog.mentionWindow,
-    async searchAgents(rootId, query) {
-      const page = await rootClient(rootId).query('agent', 'list', {
-        kind: 'agent',
-        filter: 'all',
-        scope: { kind: 'all' },
-        position: { kind: 'start' },
-        titleQuery: query,
-      });
-      return page.sessions;
-    },
+    searchAgents: (rootId, query) =>
+      searchRoomAgents((input) => rootClient(rootId).query('agent', 'list', input), query),
     async sessionMetadata(rootId, sessionIds) {
       if (sessionIds.length === 0) return [];
       const sessions = [];
@@ -2769,6 +2761,7 @@ function App(
     sessionId: selected,
     visible: () => workspaceSurface() === 'conversations' && !settingsOpened(),
     paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
+    roomViewing: (id) => activeRooms()?.viewing?.(id) ?? false,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2992,7 +2985,9 @@ function App(
     if (root !== null) managerRootId.set(root);
   });
   const taskRoot = () => computerFilter() ?? rootId();
+  const desktopCapsule = signal(false);
   const work: BakaWorkbench = {
+    desktopCapsule,
     ...workCatalog,
     panel,
     openBakaOn,
@@ -3235,12 +3230,19 @@ function App(
       },
     };
   }
-  const openAssistant = (id: string, message?: string): boolean => {
+  const openLauncherComposer = (id: string, message?: string): boolean => {
+    const ref = agentRef(id, localRootId);
     // Navigation or dismissal may have won while the launcher was preparing the draft.
-    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(agentRef(id)))
+    if (
+      !alive ||
+      blocked() ||
+      !launcherOpened() ||
+      sameSession(scopedSelection(), ref) ||
+      sideFor(ref)
+    )
       return false;
     assistant.set(
-      createSide(agentRef(id), assistantShell, message, {
+      createSide(ref, assistantShell, message, {
         expand: () => void expandAssistant(),
         close: () => void closeLauncher(),
       }),
@@ -3502,7 +3504,6 @@ function App(
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
             ).query('agent', 'list', {
-              kind: 'agent' as const,
               filter: 'active_or_unread' as const,
               rootsOnly: false,
               includeArchived: false,
@@ -3752,7 +3753,7 @@ function App(
           }}
           prepareUsage={ensureLegacyNotesMigrated}
           vacate={vacate}
-          open={openAssistant}
+          open={openLauncherComposer}
           opened={launcherOpened}
           conversing={() => assistant() !== null}
           conversation={() => assistant()!.render()}
@@ -4436,7 +4437,25 @@ function App(
         />
       </HostProvider>
       <Toaster />
-      <HoldDictationOverlay />
+      <If
+        when={
+          desktopAvailable &&
+          (platform.os === 'macos' || platform.os === 'windows') &&
+          nativeShell.available()
+        }
+      >
+        <HostProvider value={appHost}>
+          <BakaNavigationProvider value={bakaNavigation}>
+            <BakaCapsuleWindow
+              work={work}
+              visible={desktopCapsule.set}
+              conversation={(input) =>
+                runtime.renderView(configuration.session, conversationSessionView, input)
+              }
+            />
+          </BakaNavigationProvider>
+        </HostProvider>
+      </If>
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>

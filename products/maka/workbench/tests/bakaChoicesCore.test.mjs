@@ -104,14 +104,14 @@ test('single choice draft supports selection switch, optional deselect with allo
   assert.deepEqual(draft.selectedIds, []);
   assert.equal(canSubmitChoice(singlePrompt, draft), false);
 
-  draft = setChoiceNote(draft, '  Wait until tomorrow morning  ');
+  draft = setChoiceNote(draft, '  Wait until tomorrow morning.\nThen start the rollout.  ');
   assert.equal(canSubmitChoice(singlePrompt, draft), true);
   assert.deepEqual(buildChoiceRespondInput('s-baka', 12, singlePrompt, draft), {
     sessionId: 's-baka',
     sequence: 12,
     choiceId: 'D12',
     selectedOptionIds: [],
-    note: 'Wait until tomorrow morning',
+    note: 'Wait until tomorrow morning.\nThen start the rollout.',
   });
 
   const afterBad = toggleChoiceOption(singlePrompt, draft, 'unknown');
@@ -2313,4 +2313,43 @@ test('coversBefore suppresses premature baka/<turn>/note across 320 paged outbox
   assert.equal(emptyCore.coversBefore(100_000), true);
   assert.ok(emptyChanges > changesBeforeEmptyPage);
   assert.ok(changes > 0);
+});
+
+test('voice-only changes publish summaries and fetch a transcript page only on demand', async (t) => {
+  const mock = createMockBakaHost([]);
+  let revision = 0;
+  const bodyReads = [];
+  const query = mock.host.query;
+  const call = { callId: 'v', startedAt: 3, count: 129 };
+  mock.host.query = async (endpoint, method, input) => {
+    if (input.callId) {
+      bodyReads.push(input);
+      return { utterances: [{ sequence: input.after + 1 }] };
+    }
+    return {
+      ...(await query(endpoint, method, input)),
+      callRevision: revision,
+      calls: revision && input.tail ? [call] : [],
+    };
+  };
+  let changed = 0;
+  const core = createBakaTranscriptCore(
+    mock.host,
+    'baka-1',
+    () => changed++,
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  const previous = changed;
+  const read = core.readThrough();
+  revision++;
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.ok(changed > previous);
+  assert.deepEqual(core.calls(), [call]);
+  assert.deepEqual(bodyReads, []);
+  assert.deepEqual(await core.callPage('v', 32), [{ sequence: 33 }]);
+  assert.deepEqual(bodyReads, [{ callId: 'v', sessionId: 'baka-1', after: 32, limit: 32 }]);
+  assert.equal(core.readThrough(), read);
 });

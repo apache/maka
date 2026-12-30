@@ -71,6 +71,8 @@ export type CatalogSession = Pick<
       | 'archived'
       | 'hasActiveChildren'
       | 'hasUnread'
+      | 'unreadCount'
+      | 'muted'
       | 'tailMessageId'
       | 'lastReadMessageId'
       | 'lastRunTerminal'

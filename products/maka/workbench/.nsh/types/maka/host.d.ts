@@ -495,12 +495,14 @@ export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element)
 
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
+  initialScrollY?: number;
   linkColor: string;
   accessibilityLabel: string;
   styles: RichEditorStyles;
   previewStyles?: TextViewStyles;
   renderDiagram?: (value: string) => JSX.Element;
   onChange?: (event: { value: string }) => void;
+  onScroll?: (event: { y: number }) => void;
   onSave?: () => void;
   onFind?: () => void;
 }
@@ -683,7 +685,7 @@ export declare class ApplicationHost {
   /** The optional WSL distribution initially requested by the launcher. */
   get initialWslDistro(): string | null;
   /** Capture a session without rebinding another view's editor or sends. */
-  session(sessionId: string): ScopedHost;
+  session(sessionId: string, draftSlot?: string | null): ScopedHost;
   refresh(): Promise<void>;
   /** Whether this Host published the service in its captured catalogue. */
   hasService(endpoint: string): Promise<boolean>;

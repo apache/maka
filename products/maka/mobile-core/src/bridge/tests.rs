@@ -1217,6 +1217,7 @@ async fn progress_fixture(
     let bundle = nsh_engine::Bundle::source(
         r#"
         import { host } from 'nsh';
+        host.on('ios.connectionDiagnostic', event => { if(event.source==='background')host.post('test.event', event); });
         host.on('ios.mutationProgress', event => host.post('test.event', event));
         host.on('test.ack', ack => host.post('ios.ackMutationProgress', ack));
         import { randomUUID } from 'crypto';
@@ -2302,4 +2303,35 @@ async fn ensure_intent_connected_timeout_does_not_abort_in_flight_admission_or_r
 
     server_task.abort();
     attached.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_refresh_reports_waiting_for_connected_on_deadline() {
+    let (_dir, host, _app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+    let dial = host.bridge.background_dial(
+        "root",
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        RemoteHostConnection::connect_websocket(
+            &endpoint,
+            TlsTrust::System,
+            "fixture".into(),
+            "root",
+            "test".into(),
+        ),
+    );
+    let (result, _anchor) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(dial, open_anchor(&listener))
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["stage"], "waitConnected");
+    assert_eq!(event["outcome"], "timedOut");
+    assert!(event["at"].as_u64().is_some());
 }

@@ -923,6 +923,16 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+        // Verify migration 0125 notification mute default and live continuation.
+        assert!(!rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), true))
+            .await
+            .unwrap();
+        assert!(rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), false))
+            .await
+            .unwrap();
+        assert!(!rooms.state(room).await.unwrap().muted);
 
         let compat_remote_root = "bb".repeat(32);
         data.write(
@@ -1259,6 +1269,8 @@ struct CapsuleManifest {
     room_id: String,
     #[serde(default)]
     room_agent_id: Option<String>,
+    #[serde(default)]
+    room_default_responder: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -2093,6 +2105,13 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "negative activity_at after v100 upgrade in {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&127) {
+                let mismatches: u64 = conn.query_row(
+                    "SELECT count(*) FROM agent_runs r JOIN agent_run_specs s ON s.run=r.run JOIN contents c ON c.id=s.spec_content_id WHERE r.realtime IS NOT (maka_content_text(c.payload,c.encoding)->>'$.backend.kind'='realtime')",
+                    [],|row| row.get(0)
+                ).unwrap();
+                assert_eq!(mismatches, 0, "wrong realtime projection in {rel}");
+            }
             if has_runs > 0 && versions.contains(&114) {
                 let legacy_memory_objects: u32 = conn
                     .query_row(
@@ -2115,6 +2134,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     baka_memory_tables, 2,
                     "Baka Memory v2 tables missing after v114 upgrade in {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&126) {
+                let inconsistent: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions s
+                         WHERE EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=s.owner AND r.session=s.session)
+                           AND s.unread_count <> (
+                               SELECT COUNT(*) FROM agent_room_messages m
+                               LEFT JOIN agent_catalog_controls k
+                                 ON k.owner=m.owner AND k.session=m.session
+                               WHERE m.owner=s.owner AND m.session=s.session
+                                 AND m.sequence > COALESCE(k.read_through,0)
+                                 AND m.deleted_at IS NULL
+                                 AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+                           )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v126 Room unread projection mismatch in {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&72) {
@@ -2682,6 +2724,20 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     legacy_scheduler, 0,
                     "v115 left legacy bot fields in scheduler plugin_data on {rel}"
+                );
+                let unmarked_checks: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM session_control s JOIN agent_queue_items q
+                           ON q.session = s.id AND q.request GLOB substr(s.id, -32) || '*'
+                         WHERE q.entry_json ->> '$.request.spec.trigger.kind' = 'schedule'
+                           AND json_extract(s.configuration, '$.scheduleId') IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    unmarked_checks, 0,
+                    "v124 left a check without its schedule on {rel}"
                 );
                 let legacy_active_manifests: i64 = conn
                     .query_row(
@@ -4668,6 +4724,12 @@ async fn produce_capsule(
             "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
         }), Attachments::new()).await;
         assert_eq!(added["kind"], "members_added", "{added}");
+        let set_default = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"set_default_responder","memberSessionId":room_agent_id}
+        }), Attachments::new()).await;
+        assert_eq!(set_default["kind"], "default_responder_updated", "{set_default}");
+        assert_eq!(set_default["defaultResponder"], room_agent_id);
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4768,7 +4830,8 @@ async fn produce_capsule(
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
-            room_agent_id: Some(room_agent_id),
+            room_agent_id: Some(room_agent_id.clone()),
+            room_default_responder: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5562,6 +5625,45 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
             assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
             assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let room_state = call(
+                &client,
+                "agent",
+                "roomState",
+                json!({"sessionId": manifest.room_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(
+                room_state.get("defaultResponder").and_then(Value::as_str),
+                manifest.room_default_responder.as_deref(),
+                "roomState defaultResponder mismatch after upgrade: {room_state}"
+            );
+            let cleared = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": null}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cleared["kind"], "default_responder_updated", "{cleared}");
+            assert!(cleared.get("defaultResponder").is_none(), "{cleared}");
+            let restored = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": id}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(restored["kind"], "default_responder_updated", "{restored}");
+            assert_eq!(restored["defaultResponder"], *id);
             let page = call(&client, "agent", "list", json!({
                 "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
             }), Attachments::new()).await;
@@ -7307,6 +7409,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&126));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,
@@ -8314,10 +8418,29 @@ async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Cl
 
 fn revert_room_agent_migration(db: &Connection) {
     db.execute_batch(
-        "DROP INDEX agent_session_home_room;
+        "DROP INDEX agent_active_call;
+         ALTER TABLE agent_runs DROP COLUMN realtime;
+         ALTER TABLE agent_runs DROP COLUMN utterance_count;
+         DROP INDEX agent_room_members_plan;
+         ALTER TABLE agent_room_members DROP COLUMN plan_id;
+         ALTER TABLE agent_catalog_sessions DROP COLUMN unread_count;
+         DROP TRIGGER agent_room_muted_update;
+         ALTER TABLE agent_rooms DROP COLUMN muted;
+         UPDATE session_control SET configuration=json_remove(configuration, '$.scheduleId')
+             WHERE configuration ->> '$.scheduleId' IS NOT NULL;
+         DROP TRIGGER agent_room_default_responder_update;
+         DROP TRIGGER agent_room_member_delete_default_responder;
+         DROP TRIGGER agent_room_remote_member_delete_default_responder;
+         DROP TRIGGER agent_room_session_archive_default_responder;
+         DROP TRIGGER agent_room_session_retire_default_responder;
+         DROP TRIGGER agent_room_membership_inactive_default_responder;
+         DROP TRIGGER agent_room_membership_delete_default_responder;
+         DROP TRIGGER agent_room_actor_delete_default_responder;
+         ALTER TABLE agent_rooms DROP COLUMN default_responder;
+         DROP INDEX agent_session_home_room;
          DROP INDEX agent_joined_room_actors_session;
          ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
-         DELETE FROM _sqlx_migrations WHERE version=119;",
+         DELETE FROM _sqlx_migrations WHERE version IN (119,123,124,125,126,127,128);",
     )
     .unwrap();
 }
@@ -8676,19 +8799,20 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=117", [])
+                .unwrap();
+            if version == 117 {
+                maka_event_log::migration::run(&db, &maka_product_native::root_migrations())
+                    .unwrap();
+            }
             revert_room_agent_migration(&db);
             db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
                 .unwrap();
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120,121,122)",
+                "DELETE FROM _sqlx_migrations WHERE version IN (118,120,121,122)",
                 [],
             )
             .unwrap();
-            if version == 117 {
-                let mut migrations = maka_product_native::root_migrations();
-                migrations.retain(|m| m.version <= 117);
-                maka_event_log::migration::run(&db, &migrations).unwrap();
-            }
         }
 
         let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
@@ -9498,7 +9622,15 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         let msgs = outbox["messages"].as_array().expect("messages");
         assert_eq!(msgs.len(), 2, "{outbox}");
         assert_eq!(msgs[0]["text"], "Legacy open choice");
+        assert!(
+            outbox.get("firstUnreadWorkerSequence").is_none(),
+            "{outbox}"
+        );
         assert!(msgs[0].get("workerSessionId").is_none(), "{outbox}");
+        assert!(
+            msgs.iter().all(|m| m.get("workerResult").is_none()),
+            "{outbox}"
+        );
         assert_eq!(
             msgs[1]["choices"]["resolution"]["dismissedBy"],
             json!("baka"),
@@ -10165,6 +10297,55 @@ async fn upgrade_draft_reply_auto_mention_schema_and_older_writer_compat() {
     );
 
     verify_reply_auto_mention_older_writer(&app, &db_path, session).await;
+
+    let composer = app
+        .save_draft("agent", session, "composer", None, "unfinished".into())
+        .await
+        .unwrap();
+    let relay = app
+        .save_draft("agent", session, "voice_relay", None, "review".into())
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let send = app
+        .reserve_send_draft(
+            id,
+            "agent",
+            session,
+            "voice_relay",
+            relay.revision,
+            json!({"delivery":"steer"}),
+        )
+        .await
+        .unwrap();
+    drop(send);
+    assert!(
+        app.operation_for_draft("agent", session, "composer", id)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.operation_for_draft("agent", session, "voice_relay", id)
+            .await
+            .is_ok()
+    );
+    let kept = app
+        .load_draft("agent", session, "composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (kept.text, kept.revision),
+        (composer.text, composer.revision)
+    );
+    assert!(
+        app.load_draft("agent", session, "voice_relay")
+            .await
+            .unwrap()
+            .unwrap()
+            .text
+            .is_empty()
+    );
 
     app.close().await.unwrap();
     host.quit(&mut client).await.expect("Host quit");

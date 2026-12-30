@@ -60,6 +60,7 @@ import type { SettingsOperations } from './settingsOperations';
 import { contributionTitle } from './plugins/context';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { readingPlace } from './readingPlace';
 import {
   inlineTitleBar,
   PANEL_INSET,
@@ -85,6 +86,7 @@ import { toast } from './toastStore';
 import {
   SettingsAnchorHighlightProvider,
   SettingsAnchorProvider,
+  SettingsReadingPlaceProvider,
   type AnchorRequest,
 } from './SettingsAnchor';
 import {
@@ -1104,22 +1106,31 @@ export function ModelSettings(props: {
           nested={() => Boolean(page()?.nested())}
         >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
-            {(item) => (
-              <SettingsWideProvider value={wide.set}>
-                <SettingsAnchorProvider value={() => anchor()}>
-                  <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
-                    <SettingsDraftFocusProvider value={{}}>
-                      {(() => {
-                        const current = item();
-                        return untracked(() =>
-                          runtime.render(current, { sessionId: null, input: input(current) }),
-                        );
-                      })()}
-                    </SettingsDraftFocusProvider>
-                  </SettingsAnchorHighlightProvider>
-                </SettingsAnchorProvider>
-              </SettingsWideProvider>
-            )}
+            {(item) => {
+              // Coming back from a page opened here finds this one where it was left. A page
+              // opened from it, and a section chosen from the rail, start at their top.
+              const place = {};
+              return (
+                <SettingsWideProvider value={wide.set}>
+                  <SettingsAnchorProvider value={() => anchor()}>
+                    <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
+                      <SettingsReadingPlaceProvider
+                        value={() => (page()?.nested() ? null : readingPlace(place, 'page'))}
+                      >
+                        <SettingsDraftFocusProvider value={{}}>
+                          {(() => {
+                            const current = item();
+                            return untracked(() =>
+                              runtime.render(current, { sessionId: null, input: input(current) }),
+                            );
+                          })()}
+                        </SettingsDraftFocusProvider>
+                      </SettingsReadingPlaceProvider>
+                    </SettingsAnchorHighlightProvider>
+                  </SettingsAnchorProvider>
+                </SettingsWideProvider>
+              );
+            }}
           </Each>
         </SettingsPageTransition>
       </View>

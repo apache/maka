@@ -86,6 +86,8 @@ pub enum RoomRequest {
 pub struct RoomProjection {
     pub title: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_responder: Option<String>,
     pub members: Vec<ProjectedMember>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub historical_members: Vec<ProjectedMember>,
@@ -281,6 +283,7 @@ impl Query for Project {
                 None,
                 None,
                 None,
+                member.chat_only,
             )?,
             RoomRequest::Page {
                 position,
@@ -306,6 +309,7 @@ impl Query for Project {
                     Some(page.through),
                     page.before,
                     page.after,
+                    member.chat_only,
                 )?
             }
             RoomRequest::Search { query, limit } => {
@@ -330,6 +334,7 @@ impl Query for Project {
                     None,
                     None,
                     None,
+                    member.chat_only,
                 )?
             }
             _ => unreachable!(),
@@ -380,7 +385,8 @@ impl Statement for Project {
                 updated.agent,
             )?;
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -420,7 +426,8 @@ impl Statement for Project {
                     != Some(*old)
             });
             let members = roster(db, &owner, room)?;
-            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            let mut view =
+                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -524,6 +531,7 @@ impl Statement for Project {
             None,
             None,
             None,
+            member.chat_only,
         )?;
         view.self_agent = self_agent;
         Ok(Prepared {
@@ -642,7 +650,7 @@ fn load_historical_guest_members(
                         avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
                     });
                 }
-            } else if member.archived
+            } else if (member.archived || member.plan.is_some())
                 && member.added_at.is_some()
                 && member.root_id.is_none()
                 && !is_guest
@@ -675,12 +683,13 @@ fn load_historical_guest_members(
              FROM agent_room_members m
              JOIN session_control s ON s.id = m.member_session
              WHERE m.owner = ?1 AND m.session = ?2 AND m.member_session = ?3
-               AND s.archived = 1
+               AND (s.archived = 1 OR ?4)
                AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)",
         )?;
         for session_id in missing_archived_hosts {
+            let seat = super::seat_of(db, owner, room, &session_id)?;
             if let Some((name, avatar_id)) = host_stmt
-                .query_row(params![owner, room, &session_id], |row| {
+                .query_row(params![owner, room, &seat, seat != session_id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })
                 .optional()?
@@ -912,6 +921,7 @@ impl RoomProjection {
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         if !super::core::has_chat(db, owner, room)? {
             return Ok(Self {
@@ -931,6 +941,7 @@ impl RoomProjection {
             None,
             None,
             None,
+            chat_only,
         )
     }
 
@@ -946,6 +957,7 @@ impl RoomProjection {
         through_override: Option<u64>,
         before: Option<String>,
         after: Option<String>,
+        chat_only: bool,
     ) -> Result<Self, StoreError> {
         let members = project_members(room, members);
         const MAX_PINNED_MESSAGES: u32 = 32;
@@ -986,6 +998,14 @@ impl RoomProjection {
                 item
             })
             .collect();
+        let default_responder = if chat_only {
+            None
+        } else {
+            super::active_default_responder_tx(db, owner, room)?
+                .filter(|address| !address.starts_with("maka://root/"))
+                .map(|address| member_id(room, &address))
+                .filter(|projected_id| members.iter().any(|m| m.id == *projected_id))
+        };
         Ok(Self {
             title,
             topic: db.query_row(
@@ -993,6 +1013,7 @@ impl RoomProjection {
                 params![owner, room],
                 |r| r.get(0),
             )?,
+            default_responder,
             members,
             historical_members,
             through,

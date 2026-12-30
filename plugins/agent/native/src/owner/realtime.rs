@@ -1,0 +1,574 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+use super::*;
+use maka_agent_authority::permissions::Access;
+use maka_agent_facts::{
+    durable::{CallSpeaker, CallUtterance, Fact, FactId, Terminal, Trigger, UnixMillis},
+    input::RunInput,
+    tool_call::{ToolCallIdentity, ToolOrigin, ToolSettlement},
+    tools::{ToolCallContext, ToolError},
+};
+use maka_agent_state::{Change, DriverClaim, Head};
+use maka_capabilities::call::Scope;
+use maka_host_runtime::application::{Attachments, NativeRequest};
+use std::sync::Weak;
+
+mod context;
+pub use context::*;
+
+#[derive(Clone)]
+pub struct Host(pub(super) Weak<Owner>);
+
+pub struct Call {
+    owner: Arc<Owner>,
+    execution: ExecutionIdentity,
+    claim: DriverClaim,
+    spec: Arc<RunSpec>,
+    actions: [maka_model::ToolDefinition; 2],
+    head: Head,
+    closed: bool,
+    tools: maka_tools::ToolCatalog,
+    parent: Scope,
+    memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
+    main: Option<crate::model::AcceptedModel>,
+}
+
+pub enum Played {
+    Complete,
+    Interrupted { aligned_prefix: Option<String> },
+}
+
+pub enum FinalSpeech {
+    User {
+        text: String,
+        backchannel: bool,
+    },
+    Baka {
+        text: String,
+        played: Played,
+        outbox_ref: Option<u64>,
+    },
+}
+
+impl FinalSpeech {
+    fn seal(
+        self,
+        consequential: bool,
+    ) -> Result<Option<(CallSpeaker, String, bool, Option<u64>)>, String> {
+        let line = match self {
+            Self::User {
+                backchannel: true, ..
+            } if !consequential => return Ok(None),
+            Self::User { text, .. } => (CallSpeaker::User, text, false, None),
+            Self::Baka {
+                text,
+                played: Played::Complete,
+                outbox_ref,
+            } => (CallSpeaker::Baka, text, false, outbox_ref),
+            Self::Baka {
+                played:
+                    Played::Interrupted {
+                        aligned_prefix: None,
+                    },
+                ..
+            } => return Ok(None),
+            Self::Baka {
+                text,
+                played:
+                    Played::Interrupted {
+                        aligned_prefix: Some(prefix),
+                    },
+                outbox_ref,
+            } => {
+                if !text.starts_with(&prefix) {
+                    return Err("invalid_playout_alignment".into());
+                }
+                (CallSpeaker::Baka, prefix, true, outbox_ref)
+            }
+        };
+        Ok((!line.1.trim().is_empty()).then_some(line))
+    }
+}
+
+fn timestamp() -> UnixMillis {
+    UnixMillis(now() as i64)
+}
+fn failure(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl Owner {
+    pub(super) async fn finish_interrupted_calls(&self) -> Result<(), String> {
+        for run in self
+            .durable
+            .interrupted_calls(self.run_owner())
+            .await
+            .map_err(failure)?
+        {
+            let claim = self.durable.claim(run).await.map_err(failure)?;
+            abort_call(&self.durable, &claim).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn abort_call(store: &maka_agent_state::Store, claim: &DriverClaim) -> Result<(), String> {
+    let view = store.driver_frontier(claim).await.map_err(failure)?;
+    if view.terminal.is_none() {
+        store
+            .append(
+                claim,
+                Head::from(&view),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Failed,
+                        diagnostic: Some("call_disconnected".into()),
+                    },
+                    timestamp(),
+                )],
+                vec![],
+            )
+            .await
+            .map_err(failure)?;
+    }
+    Ok(())
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let claim = self.claim.clone();
+        let store = self.owner.durable.clone();
+        let baka = self.owner.baka.clone();
+        let session = self.execution.session_id.clone();
+        self.owner.workers.spawn(async move {
+            if let Err(error) = abort_call(&store, &claim).await {
+                tracing::error!(%error,"Unable to settle disconnected call");
+            } else {
+                baka.call_revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                baka.sessions_changed(&session, None);
+            }
+        });
+    }
+}
+
+impl Host {
+    pub async fn open(
+        &self,
+        parent: &Scope,
+        provider: String,
+        model: String,
+    ) -> Result<Call, String> {
+        let owner = self.0.upgrade().ok_or("agent_closed")?;
+        let session = owner.require_work_baka().await?;
+        if !matches!(
+            parent.identity,
+            maka_capabilities::call::Identity::Native
+                | maka_capabilities::call::Identity::Remote { .. }
+        ) {
+            return Err("call_user_action_required".into());
+        }
+        let turn_id = format!("call:{}", Uuid::new_v4());
+        let basis = owner
+            .capture_current_run(
+                &session,
+                None,
+                turn_id.clone(),
+                send::PinCapture::NewRun,
+                parent,
+            )
+            .await
+            .map_err(String::from)?;
+        let budget = owner
+            .capture_budget(&session, &basis, &Trigger::Realtime, "")
+            .await?;
+        let (spec, contents) = owner
+            .freeze_run_values(
+                &session,
+                turn_id.clone(),
+                &basis,
+                Trigger::Realtime,
+                RunInput::Realtime { provider, model },
+                budget,
+                parent,
+            )
+            .await?;
+        let frozen = owner.selected_tools(&session, &basis, None)?;
+        let tools = maka_tools::ToolCatalog::new(owner.baka.tools().into_iter().filter(|tool| {
+            let name = &tool.definition.name;
+            name != baka::SLEEP && frozen.definitions().any(|def| def.name == *name)
+        }))
+        .map_err(failure)?;
+        let parent = parent.clone();
+        let workers = owner.workers.clone();
+        workers
+            .spawn(async move {
+                let snapshot = Arc::new(spec.clone());
+                let (claim, head) = owner
+                    .durable
+                    .admit_call(spec, timestamp(), contents)
+                    .await
+                    .map_err(failure)?;
+                let execution = ExecutionIdentity {
+                    session_id: session,
+                    turn_id,
+                    run_id: claim.run(),
+                };
+                let call = Call {
+                    owner,
+                    closed: false,
+                    execution,
+                    claim,
+                    head,
+                    tools,
+                    parent,
+                    spec: snapshot,
+                    actions: [
+                        action::<DelegateToMainModel>(
+                            "DelegateToMainModel",
+                            "Queue work in this conversation.",
+                        ),
+                        action::<VoiceChoice>(
+                            "RespondBakaChoice",
+                            "Submit the user's decision with their sealed utterance ID.",
+                        ),
+                    ],
+                    memory: basis.memory,
+                    main: basis.model,
+                };
+                if call.parent.cancellation.is_cancelled() || call.owner.stop.is_cancelled() {
+                    return Err("call_cancelled".to_owned());
+                }
+                Ok(call)
+            })
+            .await
+            .map_err(failure)?
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateToMainModel {
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VoiceChoice {
+    pub sequence: u64,
+    pub choice_id: String,
+    pub utterance_id: FactId,
+    pub selected_option_ids: Vec<String>,
+    pub note: Option<String>,
+}
+
+fn action<T: schemars::JsonSchema>(name: &str, description: &str) -> maka_model::ToolDefinition {
+    maka_model::ToolDefinition {
+        provider: None,
+        name: name.into(),
+        description: description.into(),
+        input_schema: serde_json::to_value(schemars::schema_for!(T)).expect("tool schema"),
+        output_schema: None,
+        freeform: None,
+    }
+}
+
+impl Call {
+    pub async fn respond_baka_choice(
+        &self,
+        choice: VoiceChoice,
+        request: &NativeRequest,
+    ) -> Result<maka_plugin_core::operation::OperationReply, String> {
+        let mut input = serde_json::to_value(&choice).map_err(failure)?;
+        input["sessionId"] = Value::String(self.execution.session_id.clone());
+        request
+            .mutate(
+                "agent",
+                0,
+                "respondBakaChoice".into(),
+                input,
+                Uuid::new_v4(),
+                serde_json::json!({}),
+                Attachments::new(),
+            )
+            .map_err(failure)?
+            .await
+            .map_err(failure)
+    }
+
+    fn notify(&self) {
+        self.owner
+            .baka
+            .call_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.owner
+            .baka
+            .sessions_changed(&self.execution.session_id, None);
+    }
+
+    pub fn execution(&self) -> &ExecutionIdentity {
+        &self.execution
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &maka_agent_facts::tools::ToolDefinition> {
+        self.tools.definitions().chain(&self.actions)
+    }
+
+    async fn append(&mut self, change: Change) -> Result<(), String> {
+        self.head = self
+            .owner
+            .durable
+            .append(&self.claim, self.head, vec![change], vec![])
+            .await
+            .map_err(failure)?
+            .head;
+        Ok(())
+    }
+
+    pub async fn finalize(
+        &mut self,
+        id: FactId,
+        occurred_at: UnixMillis,
+        speech: FinalSpeech,
+        action_result: bool,
+    ) -> Result<Option<FactId>, String> {
+        let pending = matches!(
+            speech,
+            FinalSpeech::User {
+                backchannel: true,
+                ..
+            }
+        ) && !self
+            .owner
+            .baka
+            .open_choices(&self.execution.session_id)
+            .await
+            .map_err(failure)?
+            .is_empty();
+        let Some((speaker, text, interrupted, outbox_ref)) =
+            speech.seal(pending || action_result)?
+        else {
+            return Ok(None);
+        };
+        let call_id = self.execution.run_id;
+        let mut line = CallUtterance {
+            call_id,
+            sequence: self.head.revision + 1,
+            occurred_at,
+            speaker,
+            text,
+            interrupted,
+            outbox_ref,
+        };
+        if let Some(old) = self
+            .owner
+            .durable
+            .fact(call_id, id)
+            .await
+            .map_err(failure)?
+        {
+            line.sequence = old.revision;
+            if old.fact != Fact::CallUtterance(line) {
+                return Err("call_utterance_conflict".into());
+            }
+            return Ok(Some(id));
+        }
+        self.append(Change {
+            id,
+            at: timestamp(),
+            fact: Fact::CallUtterance(line),
+        })
+        .await?;
+        self.notify();
+        Ok(Some(id))
+    }
+
+    pub async fn delegate_to_main_model(
+        &self,
+        request_id: &str,
+        message: String,
+        request: &NativeRequest,
+    ) -> Result<maka_plugin_core::operation::OperationReply, String> {
+        if request_id.is_empty()
+            || !self
+                .owner
+                .is_baka_session(&self.execution.session_id)
+                .await?
+        {
+            return Err("invalid_call_delegation".into());
+        }
+        let key = format!("call:{}:{request_id}", self.execution.run_id);
+        let input = serde_json::json!({"sessionId":self.execution.session_id,"idempotencyKey":key,"message":message});
+        request
+            .mutate(
+                "agent",
+                0,
+                "submitMessage".into(),
+                input,
+                Uuid::new_v4(),
+                serde_json::json!({}),
+                Attachments::new(),
+            )
+            .map_err(failure)?
+            .await
+            .map_err(failure)
+    }
+
+    pub async fn tool(
+        &mut self,
+        call_id: &str,
+        name: String,
+        input: Value,
+    ) -> Result<(ToolSettlement, Value), String> {
+        if call_id.is_empty() {
+            return Err("empty_call_operation".into());
+        }
+        let run = self.execution.run_id;
+        let operation_id = format!("{run}:{call_id}");
+        let id = |kind: &str| {
+            FactId::try_from(Uuid::from_bytes(
+                Sha256::digest(format!("{kind}:{operation_id}"))[..16]
+                    .try_into()
+                    .expect("digest prefix"),
+            ))
+            .expect("operation identity")
+        };
+        let operation = id("admit");
+        let result = id("settle");
+        let admission = Fact::CallToolAdmitted {
+            name: name.clone(),
+            input_digest: hex::encode(Sha256::digest(serde_json::to_vec(&input).map_err(failure)?)),
+        };
+        if let Some(record) = self
+            .owner
+            .durable
+            .fact(run, operation)
+            .await
+            .map_err(failure)?
+        {
+            if record.fact != admission {
+                return Err("call_operation_conflict".into());
+            }
+            return match self
+                .owner
+                .durable
+                .fact(run, result)
+                .await
+                .map_err(failure)?
+                .map(|r| r.fact)
+            {
+                Some(Fact::CallToolSettled {
+                    settlement, output, ..
+                }) => Ok((settlement, output)),
+                _ => Ok((ToolSettlement::Unknown, Value::Null)),
+            };
+        }
+        let lease = self
+            .owner
+            .auxiliary_lease(&self.parent, &self.execution.session_id)
+            .await
+            .map_err(|e| failure(ToolError::from(e)))?;
+        let result_value = async {
+            let access = self
+                .owner
+                .run_access(self.spec.clone(), self.claim.clone(), &lease)?;
+            access.live_configuration().await.map_err(failure)?;
+            let context = ToolCallContext {
+                execution: self.execution.clone(),
+                operation_id,
+                call: ToolCallIdentity {
+                    tool_call_id: call_id.into(),
+                    origin: ToolOrigin::Standalone,
+                },
+                custody: Some(access.custody().clone()),
+            };
+            let cancel = self.parent.cancellation.child_token();
+            let prepared = self
+                .tools
+                .prepare(name, input, context, cancel.clone())
+                .await;
+            self.append(Change {
+                id: operation,
+                at: timestamp(),
+                fact: admission,
+            })
+            .await?;
+            let mut custody = None;
+            let (settlement, output) = match prepared {
+                Err(e) => (ToolSettlement::Rejected, Value::String(e.to_string())),
+                Ok(effect) => {
+                    let outcome = match effect.begin(self.head.revision, cancel) {
+                        Ok(effect) => {
+                            let (guard, work) = effect.execute();
+                            custody = Some(guard);
+                            work.await
+                                .and_then(|s| s.into_json().map_err(ToolError::Failed))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match outcome {
+                        Ok(v) => (ToolSettlement::Returned, v),
+                        Err(e) => {
+                            let status = match e {
+                                ToolError::OutcomeUnknown(_)
+                                | ToolError::OperationUnknown { .. }
+                                | ToolError::OperationCleanupUnconfirmed { .. }
+                                | ToolError::CleanupUnconfirmed(_) => ToolSettlement::Unknown,
+                                _ => ToolSettlement::Failed,
+                            };
+                            (status, Value::String(e.to_string()))
+                        }
+                    }
+                }
+            };
+            self.append(Change {
+                id: result,
+                at: timestamp(),
+                fact: Fact::CallToolSettled {
+                    operation,
+                    settlement,
+                    output: output.clone(),
+                },
+            })
+            .await?;
+            drop(custody);
+            Ok((settlement, output))
+        }
+        .await;
+        lease.finish();
+        result_value
+    }
+
+    pub async fn close(mut self) -> Result<(), String> {
+        self.append(Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Completed,
+                diagnostic: None,
+            },
+            timestamp(),
+        ))
+        .await?;
+        self.closed = true;
+        self.notify();
+        Ok(())
+    }
+}

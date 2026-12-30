@@ -30,8 +30,12 @@ pub enum ProviderKind {
     OpenaiChatCompletions,
     OpenaiResponses,
     OpenResponses(PlaintextResponses),
-    OpenaiCompatible { name: String },
+    OpenaiCompatible {
+        name: String,
+    },
     Anthropic,
+    /// In-process built-in open-weight local inference backed by Pure-Rust Candle.
+    BuiltinLocal,
 }
 
 /// Resolved credentials for one admitted adapter call; never canonical history.
@@ -128,6 +132,7 @@ pub enum ToolChoiceMode {
     #[default]
     Auto,
     None,
+    Required,
 }
 
 impl ToolChoiceMode {
@@ -148,4 +153,17 @@ pub struct Request {
     pub tool_choice: ToolChoiceMode,
     pub provider_options: Value,
     pub max_output_tokens: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolChoiceMode;
+
+    #[test]
+    fn tool_choice_mode_required_round_trips() {
+        let json = serde_json::to_string(&ToolChoiceMode::Required).expect("serialize");
+        assert_eq!(json, "\"required\"");
+        let parsed: ToolChoiceMode = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, ToolChoiceMode::Required);
+    }
 }

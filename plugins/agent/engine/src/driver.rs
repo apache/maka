@@ -105,7 +105,7 @@ pub struct PendingPublication {
     head: Head,
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
-    steering: Option<maka_agent_state::queue::Consume>,
+    steering: Option<maka_agent_state::queue::SteeringAdmission>,
 }
 #[derive(Debug)]
 pub enum PublicationResolution {
@@ -1277,7 +1277,9 @@ impl Engine {
                     Action::Prepare(preparation) => {
                         let try_attempt = matches!(
                             preparation,
-                            Preparation::Initial | Preparation::ToolContinuation { .. },
+                            Preparation::Initial
+                                | Preparation::ToolContinuation { .. }
+                                | Preparation::RequiredToolFallback { .. },
                         );
                         live.work.insert(WorkKey::Prepare);
                         let ports = ports.clone();

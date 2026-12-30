@@ -890,4 +890,12 @@ test('filtered folder collapse state stays isolated from regular folder state an
   );
   assert.deepEqual([...committed.regular], []);
   assert.deepEqual([...committed.filteredCollapsed], []);
+
+  assert.deepEqual(
+    resolveNotesStageRoute(
+      { uri: '  NOTE://projects/roadmap  ' },
+      { workspaceAllowed: true, hasCurrentDoc: false },
+    ),
+    { kind: 'personal-uri', uri: 'NOTE://projects/roadmap' },
+  );
 });

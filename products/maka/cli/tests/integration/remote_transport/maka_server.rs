@@ -24,7 +24,7 @@ mod mirror;
 use super::{output, read_logs, spawn_ready, stop};
 use crate::{
     candidate::CandidateFixture,
-    host_support::{Host, Sandbox, command_for_in},
+    host_support::{Host, Sandbox, agent_call, command_for_in, plugin_call},
 };
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{
@@ -59,58 +59,6 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-
-async fn agent_call(client: &Client, method: &str, input: Value) -> Result<Value, String> {
-    plugin_call(client, "agent", method, input).await
-}
-
-async fn plugin_call(
-    client: &Client,
-    plugin: &str,
-    method: &str,
-    input: Value,
-) -> Result<Value, String> {
-    use maka_host_runtime::application::transport::Reply;
-    use maka_plugin_core::operation::{
-        OperationCleanup, OperationOutcome, OperationResult, Receipt,
-    };
-
-    let mut call = client
-        .call(plugin, method.into(), input, Default::default())
-        .await?;
-    if let Err(error) = call.start().await {
-        call.close().await.unwrap();
-        return Err(error);
-    }
-    let reply = match call.receive().await.unwrap() {
-        Reply::Prepared { .. } => call
-            .confirm(json!({"fixture":"enrolled-root"}))
-            .await
-            .unwrap(),
-        reply => reply,
-    };
-    call.close().await.unwrap();
-    match reply {
-        Reply::Finished { result, cleanup } => {
-            cleanup.unwrap();
-            result
-        }
-        Reply::Mutation { reply, cleanup } => {
-            cleanup.unwrap();
-            match reply.receipt {
-                Receipt::Recorded {
-                    outcome: OperationOutcome::Returned { result },
-                    cleanup: OperationCleanup::Confirmed,
-                } => match result {
-                    OperationResult::Success { value } => Ok(value),
-                    OperationResult::Failure { diagnostic } => Err(diagnostic),
-                },
-                unexpected => panic!("unsettled {plugin}.{method} mutation: {unexpected:?}"),
-            }
-        }
-        unexpected => panic!("unexpected {plugin}.{method} reply: {unexpected:?}"),
-    }
-}
 
 #[tokio::test]
 async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restart() {

@@ -52,14 +52,17 @@ test('product tests are explicit sorted modules rather than ambient Node discove
   ]);
 });
 
-test('missing bundle tests directory still discovers explicit plugin and workbench pure-core tests', async (t) => {
+test('missing bundle tests directory still discovers explicit package, plugin, and workbench pure-core tests', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'maka-product-plugins-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'packages/maka-ui/tests'), { recursive: true });
   await mkdir(join(root, 'plugins/application/notes'), { recursive: true });
   await mkdir(join(root, 'products/maka/workbench/tests'), { recursive: true });
+  await writeFile(join(root, 'packages/maka-ui/tests/contrast.test.mjs'), '');
   await writeFile(join(root, 'plugins/application/notes/codec.test.mjs'), '');
   await writeFile(join(root, 'products/maka/workbench/tests/dragDropCore.test.mjs'), '');
   assert.deepEqual(await productTests(root), [
+    'packages/maka-ui/tests/contrast.test.mjs',
     'plugins/application/notes/codec.test.mjs',
     'products/maka/workbench/tests/dragDropCore.test.mjs',
   ]);

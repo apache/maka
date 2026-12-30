@@ -104,6 +104,50 @@ test('collectUnread aligns badge count with non-archived sessions and Baka outbo
   assert.equal(bakaRead.baka, null);
 });
 
+test('muted Rooms keep unread visibility and the notification baseline without adding to the badge count', () => {
+  const sessions = [
+    makeSession('s-room-muted', {
+      hasUnread: true,
+      tailMessageId: 'm-1',
+      unreadCount: 5,
+      muted: true,
+      activity: 'idle',
+    }),
+    makeSession('s-chat', {
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      activity: 'idle',
+    }),
+  ];
+
+  const candidates = filterNotificationSessions(sessions, null);
+  assert.deepEqual(
+    candidates.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
+  );
+  assert.equal(candidates[0].muted, true);
+  const summary = collectUnread(sessions, null);
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-room-muted', 's-chat'],
+  );
+});
+
+test('mergeUnreadSessions keeps Rooms out of the conversation list', () => {
+  const loaded = [makeSession('s-loaded')];
+  const unread = [
+    makeSession('s-room', { kind: 'room', hasUnread: true, unreadCount: 3 }),
+    makeSession('s-room-muted', { kind: 'room', hasUnread: true, unreadCount: 2, muted: true }),
+    makeSession('s-offpage', { hasUnread: true }),
+  ];
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['s-loaded', 's-offpage'],
+  );
+});
+
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 10 }, (_, index) =>
@@ -125,14 +169,14 @@ test('withinLimit keeps unread sessions past the project fold visible along with
   const keep = new Set(['s-8', 's-10']);
 
   const shown = withinLimit(group, group.sessions, projectSessionLimit(group), keep);
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8', 'child-8', 's-10']);
-  assert.equal(group.sessions.length - shown.length, 2);
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8', 's-10']);
+  assert.equal(group.sessions.length - shown.length, 3);
 });
 
 test('withinLimit leaves zero hidden rows when all overflow rows are unread', () => {
   const projects = [makeProject('proj-1', 'Maka')];
   const sessions = Array.from({ length: 8 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index >= 6 }),
+    makeSession(`s-${index + 1}`, { hasUnread: index >= 5 }),
   );
   const [group] = desktopSidebarGroups(sessions, projects, [], {
     mode: 'project',
@@ -144,7 +188,7 @@ test('withinLimit leaves zero hidden rows when all overflow rows are unread', ()
     group,
     group.sessions,
     projectSessionLimit(group),
-    new Set(['s-7', 's-8']),
+    new Set(['s-6', 's-7', 's-8']),
   );
   assert.equal(shown.length, group.sessions.length);
 });
@@ -168,7 +212,6 @@ test('browserOrder steps through unread rows above the fold but still skips coll
     'a-3',
     'a-4',
     'a-5',
-    'a-6',
     'a-8',
     'b-1',
   ]);
@@ -216,7 +259,7 @@ test('withinLimit surfaces an older parent when its nested waiting child is unre
     projectSessionLimit(group),
     new Set(['child-8']),
   );
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8', 'child-8']);
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8']);
 });
 
 test('projectUnreadSessions includes pinned unread sessions owned by the project and respects path groups', () => {

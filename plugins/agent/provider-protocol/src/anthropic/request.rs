@@ -575,7 +575,7 @@ fn prepare_inner(
             structured_output: !json_tool && native_supported,
             strict: config.strict_tools && profile.structured,
             eager_streaming: request.streaming && options.tool_streaming.unwrap_or(true),
-            forced_choice: !profile.reject_forced && !budgeted,
+            forced_choice: !profile.reject_forced && !active_thinking,
         },
         &mut cache,
     );
@@ -721,4 +721,93 @@ fn documents(messages: &[Message]) -> Vec<Document> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anthropic::tools::FunctionTool;
+
+    fn sample_tool() -> ToolBinding {
+        ToolBinding {
+            name: "SendUser".into(),
+            definition: Tool::Function(FunctionTool {
+                name: "SendUser".into(),
+                description: Some("Send a message".into()),
+                input_schema: json!({"type": "object"}),
+                cache_control: None,
+                strict: None,
+                defer_loading: None,
+                eager_input_streaming: None,
+                allowed_callers: None,
+                input_examples: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn adaptive_thinking_downgrades_required_tool_choice_statically() {
+        let messages = [Message::User {
+            parts: vec![UserPart::Text {
+                text: "Hi".into(),
+                extensions: Default::default(),
+            }],
+            extensions: Default::default(),
+        }];
+        let adaptive = ProviderOptions::parse(
+            Some(&json!({
+                "thinking": {"type": "adaptive"},
+                "disableParallelToolUse": true
+            })),
+            None,
+        )
+        .unwrap();
+        let body = prepare(
+            Request {
+                model: "claude-opus-4-7".into(),
+                messages: &messages,
+                tools: vec![sample_tool()],
+                choice: Some(ToolChoice::Required),
+                sampling: Sampling::default(),
+                reasoning: Reasoning::default(),
+                format: Format::Text,
+                options: adaptive,
+                custom_namespace_used: false,
+                streaming: false,
+                header_betas: Vec::new(),
+            },
+            &Config::default(),
+        )
+        .unwrap()
+        .body;
+        assert_eq!(
+            serde_json::to_value(body.tool_choice).unwrap(),
+            json!({"type": "auto", "disable_parallel_tool_use": true})
+        );
+
+        let disabled =
+            ProviderOptions::parse(Some(&json!({"thinking": {"type": "disabled"}})), None).unwrap();
+        let body_disabled = prepare(
+            Request {
+                model: "claude-opus-4-7".into(),
+                messages: &messages,
+                tools: vec![sample_tool()],
+                choice: Some(ToolChoice::Required),
+                sampling: Sampling::default(),
+                reasoning: Reasoning::default(),
+                format: Format::Text,
+                options: disabled,
+                custom_namespace_used: false,
+                streaming: false,
+                header_betas: Vec::new(),
+            },
+            &Config::default(),
+        )
+        .unwrap()
+        .body;
+        assert_eq!(
+            serde_json::to_value(body_disabled.tool_choice).unwrap(),
+            json!({"type": "any"})
+        );
+    }
 }

@@ -19,7 +19,7 @@
 
 import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
-import { pathLabel } from '../../bridge';
+import { hasAgentEndpoint, pathLabel } from '../../bridge';
 import { tr } from '../../locale';
 import {
   activeHostInfo,
@@ -59,7 +59,9 @@ import { hostSourceLabels } from './hostDisplay';
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenLog(): void;
   onOpenNotes: (rootId: string) => void;
+  onOpenAutomations?: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -329,6 +331,15 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
+            <If when={platform.os === 'ios' && props.onOpenAutomations && hasAgentEndpoint(conn())}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Automations')}
+                  chevron
+                  onPress={() => props.onOpenAutomations?.(props.rootId)}
+                />
+              </InsetGroup>
+            </If>
             {props.settings}
             <If when={canRename()}>
               <InsetGroup header={tr('Computer name')}>
@@ -391,6 +402,14 @@ export function DeviceDetailScreen(props: {
               </InsetGroup>
             </If>
             <InsetGroup header={tr('Diagnostics')}>
+              <If when={platform.os === 'ios'}>
+                <GroupRow
+                  title={tr('All connection records')}
+                  chevron
+                  divider
+                  onPress={props.onOpenLog}
+                />
+              </If>
               <GroupRow
                 title={tr('Connection details')}
                 value={showDiagnostics() ? tr('Hide') : tr('Show')}

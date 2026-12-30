@@ -61,6 +61,14 @@ export function roomMemberId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId
   return roomSessionId(member.sessionId, member.rootId);
 }
 
+/**
+ * One place in the roster. Every check of a scheduled plan is a conversation of its own, so the
+ * conversation behind a plan's place changes while the place stays.
+ */
+export function roomSeatId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId' | 'plan'>): string {
+  return member.plan ? `plan:${member.plan.id}` : roomMemberId(member);
+}
+
 export function roomAuthorSession(message: AgentRoomMessage): string | null {
   const author = message.author;
   switch (author.kind) {
@@ -106,6 +114,31 @@ export function guestMember(id: string) {
 
 export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
   return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomDefaultResponderCandidates(
+  members: readonly AgentRoomMember[],
+  roomId: string,
+): AgentRoomMember[] {
+  return members.filter(
+    (member) =>
+      !member.unavailable &&
+      !member.archived &&
+      !isHumanRoomMember(member) &&
+      roomMemberId(member) !== roomId,
+  );
+}
+
+export function effectiveRoomDeliveryTargets(input: {
+  mentions: readonly string[];
+  inlineRoles?: readonly string[];
+  replyTo: string | null;
+  defaultResponder: string | null | undefined;
+}): string[] {
+  if (input.mentions.length > 0) return [...input.mentions];
+  if ((input.inlineRoles?.length ?? 0) > 0) return [];
+  if (input.replyTo !== null) return [];
+  return input.defaultResponder ? [input.defaultResponder] : [];
 }
 
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
@@ -165,7 +198,7 @@ export function formatGuestMemberLabel(
   return member ? `${member.title} · ${labels.guest}` : labels.guest;
 }
 
-function roomAuthorKey(message: AgentRoomMessage): string {
+function roomAuthorKey(message: AgentRoomMessage, seat: (id: string) => string): string {
   const author = message.author;
   switch (author.kind) {
     case 'human':
@@ -177,7 +210,7 @@ function roomAuthorKey(message: AgentRoomMessage): string {
     case 'guest_agent':
       return `guest_agent:${author.membershipId}`;
     case 'session':
-      return `session:${author.execution.sessionId}`;
+      return `session:${seat(author.execution.sessionId)}`;
     case 'remote':
       return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
     case 'scheduled':
@@ -185,8 +218,12 @@ function roomAuthorKey(message: AgentRoomMessage): string {
   }
 }
 
-export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  return roomAuthorKey(a) === roomAuthorKey(b);
+export function sameRoomAuthor(
+  a: AgentRoomMessage,
+  b: AgentRoomMessage,
+  seat: (id: string) => string = (id) => id,
+): boolean {
+  return roomAuthorKey(a, seat) === roomAuthorKey(b, seat);
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -198,11 +235,12 @@ const GROUP_WINDOW_MS = 5 * 60 * 1000;
 export function isSameDayGroupContinuation(
   prev: AgentRoomMessage | undefined,
   curr: AgentRoomMessage,
+  seat?: (id: string) => string,
 ): boolean {
   if (!prev) return false;
   if (prev.deletedAt || curr.deletedAt) return false;
   if (curr.replyTo) return false;
-  if (!sameRoomAuthor(prev, curr)) return false;
+  if (!sameRoomAuthor(prev, curr, seat)) return false;
   return curr.at >= prev.at && curr.at - prev.at < GROUP_WINDOW_MS;
 }
 

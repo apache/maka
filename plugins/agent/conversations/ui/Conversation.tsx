@@ -366,6 +366,8 @@ import {
   BakaWorking,
   createMergedBakaHeaderProps,
 } from '../../../../products/maka/workbench/app/BakaReply';
+import { VoiceCallCard } from '../../../../products/maka/workbench/app/VoiceCallCard';
+import type { VoiceCall } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import {
   firstVisibleBakaGroupHeader,
   isTurnSummaryMergeable,
@@ -388,6 +390,8 @@ import {
   quoteBakaMessage,
   replyToBakaMessage,
   reportedImageSession,
+  nextBakaReadTarget,
+  nextWorkerReply,
   shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
@@ -420,6 +424,7 @@ import {
   visibleSideNotes,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
+  isStandardBodyUserRow,
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
@@ -495,6 +500,17 @@ import {
   predictionTrigger,
   subscribePredictionPreferences,
 } from '../../../../products/maka/workbench/app/messagePrediction';
+import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
+import { userMessagePresentation } from '../../../../products/maka/workbench/app/SkillMessage';
+import {
+  BodyImageGalleryProvider,
+  createActiveSegmentMemo,
+  createBodyImageGallery,
+} from '../../../../products/maka/workbench/app/bodyImageGallery';
+import {
+  buildBodyImageDescriptors,
+  type BodyImageMessageInput,
+} from '../../../../products/maka/workbench/app/bodyImageGalleryCore';
 import {
   groupWork,
   QuietRunSummary,
@@ -2032,9 +2048,14 @@ export function Conversation(props: ConversationProps) {
     props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
+  // The turn whose answer just started below its work, for the moment before the work folds.
+  const foldingTurn = signal<string | null>(null);
   const turnExpanded = (turn: TurnPresentation) => {
     const fold = workFold(turn);
-    return fold === 'unavailable' || (turnState(turn.turnKey).expanded() ?? fold === 'open');
+    return (
+      fold === 'unavailable' ||
+      (turnState(turn.turnKey).expanded() ?? (fold === 'open' || foldingTurn() === turn.turnKey))
+    );
   };
   // Showing something in a folded turn opens it; an open turn keeps folding by default.
   const unfoldTurn = (turn: TurnPresentation) => {
@@ -2216,6 +2237,7 @@ export function Conversation(props: ConversationProps) {
       }
     | { kind: 'baka'; key: string; turnId: string }
     | { kind: 'bakaNote'; key: string; turnId: string }
+    | { kind: 'call'; key: string; call: VoiceCall }
     | { kind: 'bakaWorking'; key: string };
   const chatSections = new WeakMap<
     ProcessProjection,
@@ -2283,7 +2305,22 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return bakaChatDisplay();
+    const chat = bakaChatDisplay();
+    const calls = baka.calls();
+    if (!calls.length) return chat;
+    const entries: DisplayEntry[] = [];
+    let next = 0;
+    const insert = (call: VoiceCall) =>
+      entries.push({ kind: 'call', key: 'call/' + call.callId, call });
+    for (const entry of chat) {
+      const at = entryAccess.time(entry);
+      if (at !== undefined) {
+        while (next < calls.length && calls[next]!.startedAt <= at) insert(calls[next++]!);
+      }
+      entries.push(entry);
+    }
+    while (next < calls.length) insert(calls[next++]!);
+    return entries;
   });
   const ordinaryChat = () => reading() === 'chat' && bakaView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
@@ -2737,22 +2774,62 @@ export function Conversation(props: ConversationProps) {
     return result;
   }
   const expandedByTurn = new Map<string, boolean>();
+  // A turn folds its work by itself once its answer starts. Work the reader opened, or has
+  // stopped at, stays.
+  const seenRunning = new Set<string>();
+  const keepsWorkOpen = (turn: TurnPresentation, work: { key: string }[]) =>
+    platform.idiom !== 'terminal' &&
+    seenRunning.has(turn.turnKey) &&
+    turnState(turn.turnKey).expanded() === null &&
+    (work.some((entry) => groupStates.get(entry.key)?.open()) ||
+      (historyFollowPaused() && visibleTurns().has(turn.turnKey)));
+  // The answer takes its place below the work first, so that folding moves it up from there.
+  let foldedTurn: string | null = null;
+  let foldTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(foldTimer));
+  const foldsInSight = (turn: TurnPresentation) => {
+    if (
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !turn.active ||
+      turnState(turn.turnKey).expanded() !== null ||
+      foldedTurn === turn.turnKey
+    )
+      return false;
+    foldedTurn = turn.turnKey;
+    foldingTurn.set(turn.turnKey);
+    clearTimeout(foldTimer);
+    foldTimer = setTimeout(() => {
+      animateDisclosure();
+      foldingTurn.set(null);
+    }, 80);
+    return true;
+  };
   effect(() => {
     const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
         activeTurns.add(turn.turnKey);
+        if (turn.active) seenRunning.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
-          for (const entry of section.entries)
-            if (entry.kind === 'process' && entry.turnKey === turn.turnKey)
-              groupStates.get(entry.key)?.open.set(false);
+          const work = section.entries.filter(
+            (entry) => entry.kind === 'process' && entry.turnKey === turn.turnKey,
+          );
+          if (untracked(() => keepsWorkOpen(turn, work))) {
+            unfoldTurn(turn);
+            continue;
+          }
+          if (untracked(() => foldsInSight(turn))) continue;
+          for (const entry of work) groupStates.get(entry.key)?.open.set(false);
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
     }
     for (const key of expandedByTurn.keys()) {
-      if (!activeTurns.has(key)) expandedByTurn.delete(key);
+      if (activeTurns.has(key)) continue;
+      expandedByTurn.delete(key);
+      seenRunning.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2873,6 +2950,144 @@ export function Conversation(props: ConversationProps) {
     return list.length ? list.at(list.length - 1) : undefined;
   };
   const displayKeys = () => keySections().flat();
+  const activeBodySegmentMemo = createActiveSegmentMemo();
+  const collectBodyImageEntries = () => {
+    const items: BodyImageMessageInput[] = [];
+    const seenMemoKeys = new Set<string>();
+    for (const section of displaySections()) {
+      for (const entry of section) {
+        if (entry.kind === 'baka') {
+          const turnRows = historyRows().byTurn.get(entry.turnId) ?? [];
+          for (const message of baka.forTurn(entry.turnId)) {
+            if (!isVisibleBakaMessage(message, sessionId)) continue;
+            const ownerKey = `baka:${entry.turnId}:${message.sequence}`;
+            seenMemoKeys.add(ownerKey);
+            const markdownSegments = activeBodySegmentMemo.extract(ownerKey, message.text, {
+              streaming: false,
+              interactiveBlocks: true,
+              roomInvites: false,
+            });
+            const attachments =
+              message.attachments && message.attachments.length > 0
+                ? message.attachments.map((attachment) => ({
+                    key: attachment.id,
+                    name: attachment.name,
+                    mimeType: attachment.mimeType,
+                    kind: attachment.kind,
+                    read: {
+                      sessionId,
+                      offset: 0,
+                      source: {
+                        kind: 'artifact' as const,
+                        id: attachment.id,
+                      },
+                    },
+                  }))
+                : undefined;
+            if (markdownSegments.length === 0 && (!attachments || attachments.length === 0))
+              continue;
+            items.push({
+              ownerKey,
+              sessionId,
+              imageSession: (target) => reportedImageSession(turnRows, target) ?? sessionId,
+              markdownSegments,
+              attachments,
+            });
+          }
+          continue;
+        }
+        if (entry.kind !== 'row') continue;
+        const row = currentRow(entry.rowId);
+        if (!row) continue;
+        if (
+          row.field === 'thinking' ||
+          row.role === 'thinking' ||
+          row.tool ||
+          row.role === 'failure' ||
+          row.role === 'compaction' ||
+          row.sourceCitation
+        )
+          continue;
+        const ownerKey = `row:${entry.rowId}`;
+        let markdownSegments: ReturnType<typeof activeBodySegmentMemo.extract> | undefined;
+        let attachmentsFirst = false;
+        if (row.role === 'assistant' && row.field === 'body' && hasTextPrefix(row)) {
+          seenMemoKeys.add(ownerKey);
+          markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+            streaming: row.closedAt === null || Boolean(row.preview),
+            interactiveBlocks: true,
+          });
+        } else if (isStandardBodyUserRow(row) && hasTextPrefix(row)) {
+          const isAgentSender =
+            !(row.origin?.kind === 'room' && row.origin.rootId) &&
+            senderSession(row.origin) !== null;
+          if (isAgentSender) {
+            seenMemoKeys.add(ownerKey);
+            markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+              streaming: false,
+              interactiveBlocks: true,
+            });
+          } else {
+            attachmentsFirst = true;
+            if (userMessagePresentation(row).kind === 'markdown') {
+              seenMemoKeys.add(ownerKey);
+              markdownSegments = activeBodySegmentMemo.extract(ownerKey, row.text, {
+                streaming: false,
+                interactiveBlocks: false,
+              });
+            }
+          }
+        }
+        const attachments =
+          row.position &&
+          row.attachments &&
+          row.attachments.length > 0 &&
+          (row.role !== 'user' || isStandardBodyUserRow(row))
+            ? row.attachments.map((attachment, index) => ({
+                key: index,
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                kind: attachment.kind,
+                read: {
+                  sessionId,
+                  offset: 0,
+                  source: {
+                    kind: 'history' as const,
+                    through: row.metadataThrough ?? latestKnown,
+                    position: { ...row.position! },
+                    attachmentIndex: index,
+                  },
+                },
+              }))
+            : undefined;
+        if (
+          (!markdownSegments || markdownSegments.length === 0) &&
+          (!attachments || attachments.length === 0)
+        )
+          continue;
+        items.push({
+          ownerKey,
+          sessionId,
+          attachmentsFirst,
+          markdownSegments,
+          attachments,
+        });
+      }
+    }
+    activeBodySegmentMemo.prune(seenMemoKeys);
+    return buildBodyImageDescriptors(items);
+  };
+  const bodyGallery = createBodyImageGallery({
+    host,
+    collectEntries: collectBodyImageEntries,
+    canOpen: props.visible,
+    onIdle: () => activeBodySegmentMemo.clear(),
+  });
+  effect(() => {
+    if (!props.visible() && untracked(bodyGallery.viewing) !== null) {
+      bodyGallery.close();
+    }
+  });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
     const view = bakaView();
     const history = historyRows();
@@ -2919,6 +3134,7 @@ export function Conversation(props: ConversationProps) {
     key: (entry: DisplayEntry) => entry.key,
     turn: turnOf,
     time: (entry: DisplayEntry) => {
+      if (entry.kind === 'call') return entry.call.startedAt;
       if (entry.kind === 'baka') return baka.forTurn(entry.turnId)[0]?.at;
       if (entry.kind === 'quietSummary') {
         for (const key of entry.turnKeys) {
@@ -2941,7 +3157,8 @@ export function Conversation(props: ConversationProps) {
       return undefined;
     },
     rows: entryRowIds,
-    skip: (entry: DisplayEntry) => entry.kind === 'bakaWorking' || ownEntry(entry),
+    skip: (entry: DisplayEntry) =>
+      entry.kind === 'call' || entry.kind === 'bakaWorking' || ownEntry(entry),
   };
   // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
   const sectionHeads = new WeakMap<
@@ -3043,9 +3260,10 @@ export function Conversation(props: ConversationProps) {
       raw = null;
       try {
         const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
-        if (alive && ticket === chatVisits) bakaReadThrough.set(outbox.readThrough);
-        if (outbox.through > outbox.readThrough)
-          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+        if (!alive || ticket !== chatVisits) return;
+        if (outbox.readThrough > bakaReadThrough()) localBakaReadThrough.set(outbox.readThrough);
+        const through = bakaReadThrough();
+        if (outbox.through > through) raw = { kind: 'reply', through, latest: outbox.through };
       } catch {
         // Without the outbox position the visit shows no line.
       }
@@ -3599,6 +3817,26 @@ export function Conversation(props: ConversationProps) {
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
     list?.scrollToEnd({ animated: animated && !reduceMotion() });
+  };
+  // What the reader opened while the list followed its end. The end stays put until all of it
+  // is closed again, unless they have scrolled since.
+  const opened = new Set<string>();
+  let openedAt = 0;
+  const holdWhileOpen = (key: string, open: boolean) => {
+    const here = historyEnd.offset;
+    if (open) {
+      if (!historyFollowPaused()) {
+        opened.clear();
+        openedAt = here;
+      }
+      if (!historyFollowPaused() || opened.size > 0) opened.add(key);
+      historyFollowPaused.set(true);
+      // Replace the source reading anchor before the opened rows come in.
+      list?.scrollToOffset({ offset: here, animated: false });
+    } else if (opened.delete(key) && opened.size === 0) {
+      if (historyFollowPaused() && Math.abs(here - openedAt) <= historyEndTolerance)
+        resumeHistoryFollowing();
+    }
   };
   const latestActivity = (turnId = runTurn()) =>
     reading() === 'chat'
@@ -4710,6 +4948,7 @@ export function Conversation(props: ConversationProps) {
       case 'baka':
       case 'bakaNote':
         return turnAnchor(entry.turnId);
+      case 'call':
       case 'bakaWorking':
         return null;
     }
@@ -4754,6 +4993,7 @@ export function Conversation(props: ConversationProps) {
             ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
           false
         );
+      case 'call':
       case 'bakaWorking':
         return false;
     }
@@ -5935,6 +6175,7 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (node) {
       bakaMessageNodes.set(sequence, node);
+      if (untracked(unreadWorker)?.sequence === sequence) scheduleChoiceVisibilityMeasure();
       if (
         pendingBakaReplyRefine !== null &&
         pendingBakaReplyRefine.sequence === sequence &&
@@ -8482,6 +8723,11 @@ export function Conversation(props: ConversationProps) {
   };
 
   const choiceCardNodes = new Map<string, ViewRef>();
+  const localBakaReadThrough = signal(0);
+  const bakaReadThrough = computed(() => Math.max(localBakaReadThrough(), baka.readThrough()));
+  const unreadWorker = computed(() =>
+    bakaView() === 'baka' ? nextWorkerReply(stableBakaTurns(), bakaReadThrough()) : undefined,
+  );
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
   const measuredChoicePlacement = signal<ReadonlyMap<string, BakaChoiceViewportPlacement>>(
@@ -8595,7 +8841,8 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const open = untracked(bakaOpenChoices).filter((item) => !item.choices.resolution);
-    if (open.length === 0) {
+    const pending = untracked(unreadWorker);
+    if (open.length === 0 && !pending) {
       if (untracked(measuredChoicePlacement).size > 0) {
         measuredChoicePlacement.set(new Map());
       }
@@ -8603,6 +8850,12 @@ export function Conversation(props: ConversationProps) {
     }
     const visible = untracked(visibleRows);
     const targets: Array<{ key: string; node: ViewRef }> = [];
+    // A single visible turn can contain multiple long results. Reuse the throttled
+    // card measurement to acknowledge only the worker message actually on screen.
+    if (pending?.turnId && visible.has(bakaTurnRowKey(pending.turnId))) {
+      const node = bakaMessageNodes.get(pending.sequence);
+      if (node) targets.push({ key: `worker/${pending.sequence}`, node });
+    }
     for (const item of open) {
       const turnId = item.turnId?.trim();
       if (!turnId || !visible.has(bakaChoiceEntryKey(turnId))) continue;
@@ -8669,6 +8922,7 @@ export function Conversation(props: ConversationProps) {
     readingSize();
     reading();
     choiceCardNodesVersion();
+    unreadWorker();
     choiceScrollTick();
     scheduleChoiceVisibilityMeasure();
   });
@@ -10041,7 +10295,37 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  const bakaReadThrough = signal(0);
+  const workerVisible = (sequence: number) =>
+    platform.idiom === 'terminal' ||
+    measuredChoicePlacement().get(`worker/${sequence}`) === 'visible';
+  const workerJump = () => {
+    const message = unreadWorker();
+    if (
+      !message?.turnId ||
+      reading() !== 'chat' ||
+      (visibleRows().has(bakaTurnRowKey(message.turnId)) && workerVisible(message.sequence))
+    )
+      return;
+    return {
+      visible: true,
+      label: `${tr('Agent')} · ${summarizeTextExcerpt(message.workerResult!.title || tr('Task'), 18)}`,
+      result: true,
+      activate: () => {
+        const target = replyToBakaMessage(message, sessionId, tr('Agent'), Date.now());
+        if (target) void jumpToQuoteTarget(target);
+      },
+    };
+  };
+  const bakaReadTarget = computed(() =>
+    nextBakaReadTarget(
+      stableBakaTurns(),
+      bakaReadThrough(),
+      unreadWorker(),
+      baka.latest(),
+      baka.firstUnreadWorker(),
+      baka.continuousFrom(),
+    ),
+  );
   let bakaReadInFlight = 0;
   let bakaReadFailedThrough = 0;
   let bakaReadVisit = 0;
@@ -10052,7 +10336,7 @@ export function Conversation(props: ConversationProps) {
       bakaReadFailedThrough = 0;
       return;
     }
-    const latest = baka.latest();
+    const latest = bakaReadTarget();
     if (
       latest === null ||
       latest.sequence <= bakaReadThrough() ||
@@ -10069,6 +10353,7 @@ export function Conversation(props: ConversationProps) {
     if (
       !shouldAcknowledgeBakaReply({
         latest,
+        workerVisible: latest.workerResult ? workerVisible(latest.sequence) : undefined,
         displayKeys: displayKeys(),
         visibleRows: visibleRows(),
         reading: reading(),
@@ -10096,7 +10381,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > bakaReadThrough()) bakaReadThrough.set(through);
+      if (through > bakaReadThrough()) localBakaReadThrough.set(through);
       if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
@@ -10347,6 +10632,10 @@ export function Conversation(props: ConversationProps) {
       const current = currentEntry();
       return current?.kind === 'process' ? current : null;
     };
+    const callEntry = () => {
+      const entry = currentEntry();
+      return entry?.kind === 'call' ? entry : null;
+    };
     const bakaEntry = () => {
       const current = currentEntry();
       return current?.kind === 'baka' ? current : null;
@@ -10472,10 +10761,8 @@ export function Conversation(props: ConversationProps) {
                 )
               }
               toggle={(open) => {
-                if (open) {
-                  historyFollowPaused.set(true);
-                  list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
-                } else {
+                holdWhileOpen(currentGroup().key, open);
+                if (!open) {
                   for (const turnKey of currentGroup().turnKeys) {
                     if (turnStates.get(turnKey)?.expanded() === true) {
                       turnStates.get(turnKey)?.expanded.set(false);
@@ -10533,10 +10820,9 @@ export function Conversation(props: ConversationProps) {
                       const turnKey = currentItem().turnKey;
                       if (open) {
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10634,11 +10920,9 @@ export function Conversation(props: ConversationProps) {
                       if (open) {
                         // Reopened work starts from its group rows again.
                         for (const group of groups()) groupStates.get(group.key)?.open.set(false);
-                        historyFollowPaused.set(true);
                         if (turn().foldedWork) loadTurnWork(turnKey);
-                        // Replace the source reading anchor before the folded rows return.
-                        list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                       }
+                      holdWhileOpen(turnKey, open);
                       animateDisclosure();
                       turnState(turnKey).expanded.set(open);
                     }}
@@ -10761,6 +11045,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <BakaReply
               bakaChat={bakaMainChat}
+              galleryOwner={(sequence) => `baka:${turnId()}:${sequence}`}
               hideFirstGroupHeader={() =>
                 mergedSummaryHeaders().bakaTurnIdToSummaryKey.has(turnId())
               }
@@ -10981,6 +11266,7 @@ export function Conversation(props: ConversationProps) {
                     toolProgress={toolProgress}
                     inspectTool={inspectToolInTrajectory}
                     ownerKey={rowId}
+                    galleryOwner={() => `row:${rowId()}`}
                     viewState={rowState(rowId())}
                     sessionId={sessionId}
                     through={() => latestKnown}
@@ -10991,6 +11277,7 @@ export function Conversation(props: ConversationProps) {
                     openSession={canOpenWorker() ? openWorker : undefined}
                     senders={senders}
                     userScroll={() => cancelNavigation()}
+                    onOpen={(open) => holdWhileOpen(rowId(), open)}
                     onToolReading={(key) => {
                       if (
                         !alive ||
@@ -11339,6 +11626,7 @@ export function Conversation(props: ConversationProps) {
                     label={label}
                     open={open()}
                     onPress={() => {
+                      holdWhileOpen(current().key, !open());
                       animateDisclosure();
                       rowState(current().key).expanded.set(!open());
                     }}
@@ -11377,6 +11665,9 @@ export function Conversation(props: ConversationProps) {
         <If when={entryKind() === 'bakaNote'}>
           <BakaNote text={() => tr('Baka did not reply this time')} />
         </If>
+        <If when={callEntry()}>
+          {(entry) => <VoiceCallCard call={() => entry().call} load={baka.callPage} />}
+        </If>
         <If when={entryKind() === 'baka'}>{renderBaka()}</If>
         <If when={entryKind() === 'row'}>{renderRow()}</If>
       </View>
@@ -11384,98 +11675,107 @@ export function Conversation(props: ConversationProps) {
   };
   if (props.compact)
     return (
-      <View
-        onFocusIn={() => focused.set(true)}
-        onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => {
-          readingSize.set(frame.size);
-          readingSizeMeasured.set(true);
-        }}
-        style={{
-          flexShrink: 1,
-          minHeight: 0,
-          borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.lineSoft,
-        }}
-      >
-        <List
-          ref={list}
-          each={historyList()}
-          alignment="bottom"
-          estimatedItemSize={96}
-          maintainVisibleContentPosition={
-            historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
-          }
+      <BodyImageGalleryProvider value={bodyGallery}>
+        <View
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
+          onLayout={({ bounds: frame }) => {
+            readingSize.set(frame.size);
+            readingSizeMeasured.set(true);
+          }}
           style={{
-            height: transcriptSize!.height(historyList().length, historyList().at),
             flexShrink: 1,
             minHeight: 0,
-          }}
-          contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
-          loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
-          onLoadMoreAtStart={prefetchOlder}
-          onScrollDragStart={() => {
-            stopPlacing();
-            historyScrollInput = 'dragging';
-          }}
-          onScrollEnd={({ offset }) => {
-            const next = compactScrollEndState(
-              historyScrollInput,
-              offset.y,
-              historyEnd.offset,
-              placingInterrupted,
-            );
-            historyScrollInput = next.scrollInput;
-            placingInterrupted = next.interrupted;
-          }}
-          onScrollIntent={({ intent, delta }) => {
-            if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
-              cancelPlacing();
-            else stopPlacing();
-            if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
-            else if (intent === 'scroll') {
-              if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-              if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
-            }
-            if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
-              deferOlderUntilScroll = false;
-              if (nearHistoryStart()) prefetchOlder();
-            }
-          }}
-          onScroll={(event) => {
-            const scrolled = historyScrollInput !== 'idle';
-            historyEnd.offset = event.offset.y;
-            historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
-            const movement = historyScrollMovement(
-              event.offset.y,
-              event.delta.y,
-              historyEnd.maxOffset,
-            );
-            if (event.delta.y !== 0 && historyScrollInput === 'pending')
-              historyScrollInput = 'idle';
-            // Until the visit has settled, scrolling up means the user has picked a place.
-            if (scrolled && movement < 0) {
-              pausedAtUnread = false;
-              if (
-                !props.side &&
-                (placingInterrupted || chatVisit().phase !== 'reading') &&
-                historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
-              )
-                historyFollowPaused.set(true);
-            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
-            if (scrolled && movement !== 0) placingInterrupted = false;
-            selectionScrollTick.set(selectionScrollTick() + 1);
-            changedReadExposure();
-          }}
-          onViewableItemsChange={(event) => {
-            visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
-            changedReadExposure();
+            borderTopWidth: historyList().length && !props.side ? 1 : 0,
+            borderTopColor: C.lineSoft,
           }}
         >
-          {entryRow}
-        </List>
-        <MessageSelectionBar controller={batchExport} />
-      </View>
+          <List
+            ref={list}
+            each={historyList()}
+            alignment="bottom"
+            estimatedItemSize={96}
+            maintainVisibleContentPosition={
+              historyFollowPaused() ? {} : { autoscrollToBottomThreshold: 32 }
+            }
+            style={{
+              height: transcriptSize!.height(historyList().length, historyList().at),
+              flexShrink: 1,
+              minHeight: 0,
+            }}
+            contentStyle={{ paddingVertical: historyList().length ? historyPadding : 0 }}
+            loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
+            onLoadMoreAtStart={prefetchOlder}
+            onScrollDragStart={() => {
+              stopPlacing();
+              historyScrollInput = 'dragging';
+            }}
+            onScrollEnd={({ offset }) => {
+              const next = compactScrollEndState(
+                historyScrollInput,
+                offset.y,
+                historyEnd.offset,
+                placingInterrupted,
+              );
+              historyScrollInput = next.scrollInput;
+              placingInterrupted = next.interrupted;
+            }}
+            onScrollIntent={({ intent, delta }) => {
+              if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
+                cancelPlacing();
+              else stopPlacing();
+              if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
+              else if (intent === 'scroll') {
+                if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
+                if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
+              }
+              if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
+                deferOlderUntilScroll = false;
+                if (nearHistoryStart()) prefetchOlder();
+              }
+            }}
+            onScroll={(event) => {
+              const scrolled = historyScrollInput !== 'idle';
+              historyEnd.offset = event.offset.y;
+              historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
+              const movement = historyScrollMovement(
+                event.offset.y,
+                event.delta.y,
+                historyEnd.maxOffset,
+              );
+              if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                historyScrollInput = 'idle';
+              // Until the visit has settled, scrolling up means the user has picked a place.
+              if (scrolled && movement < 0) {
+                pausedAtUnread = false;
+                if (
+                  !props.side &&
+                  (placingInterrupted || chatVisit().phase !== 'reading') &&
+                  historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
+                )
+                  historyFollowPaused.set(true);
+              } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
+              if (scrolled && movement !== 0) placingInterrupted = false;
+              selectionScrollTick.set(selectionScrollTick() + 1);
+              changedReadExposure();
+            }}
+            onViewableItemsChange={(event) => {
+              visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
+              changedReadExposure();
+            }}
+          >
+            {entryRow}
+          </List>
+          <MessageSelectionBar controller={batchExport} />
+          <If when={props.visible() && bodyGallery.viewing() !== null}>
+            <ImageViewer
+              images={bodyGallery.images}
+              start={bodyGallery.viewing()!.id}
+              close={bodyGallery.close}
+            />
+          </If>
+        </View>
+      </BodyImageGalleryProvider>
     );
   const headerWorkspace = computed(() =>
     resolveConversationHeaderWorkspace({
@@ -11699,710 +11999,727 @@ export function Conversation(props: ConversationProps) {
     );
   };
   return (
-    <View
-      onFocusIn={() => focused.set(true)}
-      onFocusOut={() => focused.set(false)}
-      style={{
-        flex: ownHandle.empty() ? 0 : 1,
-        flexBasis: 'auto',
-        flexShrink: 0,
-        minHeight: 0,
-        backgroundColor: C.panel,
-        opacity: arriving,
-      }}
-    >
-      <If when={!floatingBaka()}>{header()}</If>
+    <BodyImageGalleryProvider value={bodyGallery}>
       <View
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
         style={{
-          // The desktop's header holds these views.
-          display: ownHandle.empty() || platform.idiom !== 'terminal' ? 'none' : 'flex',
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          paddingHorizontal: 16,
-          gap: 8,
-          paddingVertical: 4,
-          borderBottomWidth: 1,
-          borderBottomColor: C.surface,
-        }}
-      >
-        <Button
-          role="tab"
-          accessibilityLabel={tr('Chat')}
-          selected={reading() === 'chat'}
-          style={toolbarControlStyle()}
-          onPress={inputAction(chooseReading, {
-            owner: sessionId,
-            mode: 'chat',
-          })}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={{ backgroundColor: C.raised }}
-          activeStyle={{ backgroundColor: C.pressed }}
-        >
-          <Text
-            style={{
-              color: reading() === 'chat' ? C.accentText : C.muted,
-              fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
-            }}
-          >
-            {tr('Chat')}
-          </Text>
-        </Button>
-        <Button
-          role="tab"
-          accessibilityLabel={tr('Trajectory')}
-          selected={reading() === 'trajectory'}
-          style={toolbarControlStyle()}
-          onPress={inputAction(chooseReading, {
-            owner: sessionId,
-            mode: 'trajectory',
-          })}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={{ backgroundColor: C.raised }}
-          activeStyle={{ backgroundColor: C.pressed }}
-        >
-          <Text
-            style={{
-              color: reading() === 'trajectory' ? C.accentText : C.muted,
-              fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
-            }}
-          >
-            {tr('Trajectory')}
-          </Text>
-        </Button>
-      </View>
-      <View
-        onLayout={({ bounds }) => {
-          trajectoryContainerWidth.set(bounds.size.width);
-          trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
-          inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
-        }}
-        style={{
-          position: 'relative',
-          display: ownHandle.empty() ? 'none' : 'flex',
-          flex: 1,
-          flexDirection:
-            selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
-              ? 'column'
-              : 'row',
+          flex: ownHandle.empty() ? 0 : 1,
+          flexBasis: 'auto',
+          flexShrink: 0,
           minHeight: 0,
-          width: '100%',
+          backgroundColor: C.panel,
+          opacity: arriving,
         }}
       >
+        <If when={!floatingBaka()}>{header()}</If>
         <View
           style={{
+            // The desktop's header holds these views.
+            display: ownHandle.empty() || platform.idiom !== 'terminal' ? 'none' : 'flex',
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            paddingHorizontal: 16,
+            gap: 8,
+            paddingVertical: 4,
+            borderBottomWidth: 1,
+            borderBottomColor: C.surface,
+          }}
+        >
+          <Button
+            role="tab"
+            accessibilityLabel={tr('Chat')}
+            selected={reading() === 'chat'}
+            style={toolbarControlStyle()}
+            onPress={inputAction(chooseReading, {
+              owner: sessionId,
+              mode: 'chat',
+            })}
+            hoverStyle={{ backgroundColor: C.surface }}
+            focusStyle={{ backgroundColor: C.raised }}
+            activeStyle={{ backgroundColor: C.pressed }}
+          >
+            <Text
+              style={{
+                color: reading() === 'chat' ? C.accentText : C.muted,
+                fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
+              }}
+            >
+              {tr('Chat')}
+            </Text>
+          </Button>
+          <Button
+            role="tab"
+            accessibilityLabel={tr('Trajectory')}
+            selected={reading() === 'trajectory'}
+            style={toolbarControlStyle()}
+            onPress={inputAction(chooseReading, {
+              owner: sessionId,
+              mode: 'trajectory',
+            })}
+            hoverStyle={{ backgroundColor: C.surface }}
+            focusStyle={{ backgroundColor: C.raised }}
+            activeStyle={{ backgroundColor: C.pressed }}
+          >
+            <Text
+              style={{
+                color: reading() === 'trajectory' ? C.accentText : C.muted,
+                fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
+              }}
+            >
+              {tr('Trajectory')}
+            </Text>
+          </Button>
+        </View>
+        <View
+          onLayout={({ bounds }) => {
+            trajectoryContainerWidth.set(bounds.size.width);
+            trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
+            inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
+          }}
+          style={{
+            position: 'relative',
+            display: ownHandle.empty() ? 'none' : 'flex',
             flex: 1,
-            flexDirection: 'column',
+            flexDirection:
+              selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
+                ? 'column'
+                : 'row',
             minHeight: 0,
-            minWidth: 0,
             width: '100%',
           }}
         >
-          <Presence
-            when={reading() === 'trajectory'}
-            {...readingMotion}
-            style={
-              reading() === 'trajectory'
-                ? { flexShrink: 0 }
-                : { position: 'absolute', top: 0, left: 0, right: 0, pointerEvents: 'none' }
-            }
-          >
-            <TrajectoryToolbar
-              capsuleInset={capsuleInset()}
-              query={trajectoryQuery}
-              search={(value) => trajectoryQuery.set(value)}
-              durationMode={trajectoryDurationMode}
-              toggleDurationMode={() => {
-                trajectoryDurationMode.set(!trajectoryDurationMode());
-                selectTrajectoryRange(null);
-              }}
-              allCollapsed={allTrajectoryTurnsCollapsed}
-              canFold={() => !trajectoryFiltering() && trajectoryTurns().length > 0}
-              toggleAll={() =>
-                trajectoryCollapsed.set(
-                  new Set(allTrajectoryTurnsCollapsed() ? [] : trajectoryTurns()),
-                )
-              }
-              canFoldSubcalls={() => !trajectoryFiltering() && trajectoryParents().size > 0}
-              subcallsCollapsed={allTrajectorySubcallsCollapsed}
-              toggleSubcalls={() =>
-                trajectoryCollapsedTools.set(
-                  new Set(allTrajectorySubcallsCollapsed() ? [] : trajectoryParents()),
-                )
-              }
-              hasOlder={() => historyWindow()?.before != null}
-              loadOlder={loadOlder}
-              hasRange={() => trajectoryResolvedRange() !== null}
-              clearRange={() => selectTrajectoryRange(null)}
-            />
-            <TrajectoryOverview
-              timeline={trajectoryOverview}
-              selection={trajectoryRange}
-              select={selectTrajectoryRange}
-              jump={jumpTrajectoryEntry}
-              selectedKey={trajectorySelection}
-              searchMatches={trajectorySearchKeys}
-            />
-          </Presence>
           <View
-            onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
             style={{
               flex: 1,
+              flexDirection: 'column',
               minHeight: 0,
-              flexDirection: 'row',
-              paddingLeft: leftTurnRail() ? railInset() : 0,
-              paddingRight: leftTurnRail() ? 0 : railInset(),
+              minWidth: 0,
+              width: '100%',
             }}
           >
-            <List
-              ref={list}
-              onLayout={({ bounds: frame }) => {
-                historyEnd.onLayout(frame.size);
-                fillReadingViewport();
-                if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
-                  const index = displayKeys().indexOf(pendingTrajectoryAnchor);
-                  pendingTrajectoryAnchor = null;
-                  if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
-                }
-                flushPendingChatChoiceJump();
-                changedReadExposure();
-                turnToc.onViewportChange();
-              }}
-              onContentSizeChange={({ size }) => {
-                historyEnd.onContentSizeChange(size.height);
-                fillReadingViewport();
-              }}
-              each={historyList()}
-              initialScrollAtEnd={!opensAwayFromTail}
-              loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
-              onLoadMoreAtStart={prefetchOlder}
-              onScrollDragStart={() => {
-                cancelPendingChoiceJump();
-                cancelPendingRestore();
-                stopPlacing();
-                pendingJump.clear();
-                turnToc.cancelPendingJump();
-                cancelNavigation();
-                historyScrollInput = 'dragging';
-                historyDirection = null;
-              }}
-              onScrollEnd={({ offset }) => {
-                // Native scroll-end can arrive ahead of the last offset report.
-                if (historyScrollInput !== 'idle')
-                  historyScrollInput = offset.y === historyEnd.offset ? 'idle' : 'pending';
-                void captureScrollPosition();
-              }}
-              onScrollIntent={(event) => {
-                cancelPendingChoiceJump();
-                cancelPendingRestore();
-                stopPlacing();
-                pendingJump.clear();
-                turnToc.cancelPendingJump();
-                if (event.intent === 'start') void navigateStart().catch(report);
-                else {
-                  cancelNavigation();
-                  if (event.intent === 'scroll') {
-                    if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-                    if (event.delta === undefined || event.delta === 0) return;
-                    historyDirection = event.delta > 0 ? 'after' : 'before';
-                    if (historyDirection === 'before') {
-                      deferOlderUntilScroll = false;
-                      if (nearHistoryStart()) prefetchOlder();
-                    } else {
-                      if (nearHistoryEnd()) prefetchNewer();
-                      resumeHistoryAtEnd(historyEnd.offset);
-                    }
-                  } else if (atHistoryTail()) {
-                    followLatestActivity();
-                    resumeHistoryFollowing();
-                  } else ownHandle.jumpLatest(null);
-                }
-              }}
-              onBlur={() => {
-                // Latest returns to editing immediately; its expected blur does
-                // not revoke the pending history read or later steal focus back.
-                if (navigation()?.kind !== 'tail') cancelNavigation();
-              }}
-              onViewableItemsChange={(event) => {
-                const turns = new Set<string>();
-                const keys = event.viewableItems.map(({ item }) => {
-                  const turn = entryTurn(item);
-                  if (turn !== null) turns.add(turn);
-                  return item;
-                });
-                if (turns.size > 0) {
-                  visibleTurns.set(turns);
-                }
-                visibleRows.set(new Set(keys));
-                changedReadExposure();
-                turnToc.onVisibleRowsChange(keys);
-              }}
-              estimatedItemSize={
-                reading() === 'trajectory' ? (platform.idiom === 'terminal' ? 16 : 32) : 96
-              }
-              maintainVisibleContentPosition={
-                atHistoryTail() &&
-                !historyFollowPaused() &&
-                innerReader() === null &&
-                selectedTrajectory() === null &&
-                (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
-                navigation() === null
-                  ? { autoscrollToBottomThreshold: historyFollowThreshold }
-                  : {}
-              }
-              fadingEdgeLength={historyInset() ? { start: 32 } : undefined}
-              // The list spans the margins too, so the wheel scrolls it anywhere
-              // beside the reading column; the opposite content inset keeps that
-              // column centered in the window.
-              contentStyle={{
-                paddingLeft: leftTurnRail() ? 0 : railInset(),
-                paddingRight: leftTurnRail() ? railInset() : 0,
-                paddingTop: historyInset(),
-                paddingBottom: historyPadding,
-              }}
-              style={{ flex: 1, minHeight: 0 }}
-              onScroll={(event) => {
-                const offset = event.offset.y;
-                // Programmatic jumps and native prepend corrections must not
-                // change whether the reader is following the live tail.
-                const scrolled = historyScrollInput !== 'idle';
-                if (event.size.height > 0) historyLayoutMeasured = true;
-                const previousOffset = historyEnd.offset;
-                const distance = historyEnd.onScroll(event);
-                const movement = historyScrollMovement(offset, event.delta.y, historyEnd.maxOffset);
-                historyAbove.set(offset > 1);
-                if (untracked(bakaOpenChoices).length > 0) {
-                  choiceScrollTick.set(untracked(choiceScrollTick) + 1);
-                }
-                if (event.delta.y !== 0 && historyScrollInput === 'pending')
-                  historyScrollInput = 'idle';
-                let jumpDirection: 'before' | 'after' | null = null;
-                if (scrolled) {
-                  pendingJump.clear();
-                } else {
-                  jumpDirection = pendingJump.resolve(offset);
-                }
-                if (scrolled && movement !== 0) {
-                  historyDirection = movement > 0 ? 'after' : 'before';
-                  if (movement < 0) deferOlderUntilScroll = false;
-                } else if (jumpDirection !== null) {
-                  historyDirection = jumpDirection;
-                  if (jumpDirection === 'before') deferOlderUntilScroll = false;
-                }
-                if (scrolled && movement < 0) {
-                  pausedAtUnread = false;
-                  if (distance > historyEndTolerance) historyFollowPaused.set(true);
-                } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
-                const effectiveDelta = scrolled ? movement : offset - previousOffset;
-                if (historyDirection === null) fillReadingViewport();
-                else if (
-                  (scrolled || historyDirection === 'before') &&
-                  effectiveDelta < 0 &&
-                  nearHistoryStart()
-                )
-                  prefetchOlder();
-                else if (
-                  (scrolled || historyDirection === 'after') &&
-                  effectiveDelta > 0 &&
-                  nearHistoryEnd()
-                )
-                  prefetchNewer();
-                const reader = innerReader();
-                const row = reader === null ? undefined : currentRow(reader);
-                const toolReader =
-                  reader !== null &&
-                  displayEntry(reader)?.kind === 'row' &&
-                  (row?.tool != null || row?.role === 'tool_call' || row?.role === 'tool_result') &&
-                  rowStates.get(reader)?.expanded() === true;
-                if (
-                  reader !== null &&
-                  !groupStates.get(reader)?.list &&
-                  !toolReader &&
-                  distance <= historyEndTolerance
-                )
-                  innerReader.set(null);
-                selectionScrollTick.set(selectionScrollTick() + 1);
-                changedReadExposure();
-                turnToc.onScroll();
-                scheduleScrollSave();
-              }}
-              empty={
-                <If
-                  when={showHistoryLoading()}
-                  else={
-                    <If when={ready() && reading() === 'trajectory'}>
-                      <View style={{ ...readingColumn, paddingVertical: 12 }}>
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
-                          {trajectoryFiltering()
-                            ? tr('No matching execution records')
-                            : tr('No execution records')}
-                        </Text>
-                      </View>
-                    </If>
-                  }
-                >
-                  <ConversationSkeleton delay={0} label={tr('Loading session history…')} />
-                </If>
+            <Presence
+              when={reading() === 'trajectory'}
+              {...readingMotion}
+              style={
+                reading() === 'trajectory'
+                  ? { flexShrink: 0 }
+                  : { position: 'absolute', top: 0, left: 0, right: 0, pointerEvents: 'none' }
               }
             >
-              {entryRow}
-            </List>
-            <If when={platform.idiom !== 'terminal' && !historyInset() && historyAbove()}>
-              <HistoryEdgeFade inset={railInset} />
-            </If>
-            <If when={platform.idiom !== 'terminal' && historyBelow()}>
-              <HistoryEdgeFade inset={railInset} bottom />
-            </If>
-            <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
+              <TrajectoryToolbar
+                capsuleInset={capsuleInset()}
+                query={trajectoryQuery}
+                search={(value) => trajectoryQuery.set(value)}
+                durationMode={trajectoryDurationMode}
+                toggleDurationMode={() => {
+                  trajectoryDurationMode.set(!trajectoryDurationMode());
+                  selectTrajectoryRange(null);
+                }}
+                allCollapsed={allTrajectoryTurnsCollapsed}
+                canFold={() => !trajectoryFiltering() && trajectoryTurns().length > 0}
+                toggleAll={() =>
+                  trajectoryCollapsed.set(
+                    new Set(allTrajectoryTurnsCollapsed() ? [] : trajectoryTurns()),
+                  )
+                }
+                canFoldSubcalls={() => !trajectoryFiltering() && trajectoryParents().size > 0}
+                subcallsCollapsed={allTrajectorySubcallsCollapsed}
+                toggleSubcalls={() =>
+                  trajectoryCollapsedTools.set(
+                    new Set(allTrajectorySubcallsCollapsed() ? [] : trajectoryParents()),
+                  )
+                }
+                hasOlder={() => historyWindow()?.before != null}
+                loadOlder={loadOlder}
+                hasRange={() => trajectoryResolvedRange() !== null}
+                clearRange={() => selectTrajectoryRange(null)}
+              />
+              <TrajectoryOverview
+                timeline={trajectoryOverview}
+                selection={trajectoryRange}
+                select={selectTrajectoryRange}
+                jump={jumpTrajectoryEntry}
+                selectedKey={trajectorySelection}
+                searchMatches={trajectorySearchKeys}
+              />
+            </Presence>
+            <View
+              onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
+              style={{
+                flex: 1,
+                minHeight: 0,
+                flexDirection: 'row',
+                paddingLeft: leftTurnRail() ? railInset() : 0,
+                paddingRight: leftTurnRail() ? 0 : railInset(),
+              }}
+            >
+              <List
+                ref={list}
+                onLayout={({ bounds: frame }) => {
+                  historyEnd.onLayout(frame.size);
+                  fillReadingViewport();
+                  if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
+                    const index = displayKeys().indexOf(pendingTrajectoryAnchor);
+                    pendingTrajectoryAnchor = null;
+                    if (index >= 0)
+                      list?.scrollToIndex({ index, viewPosition: 0, animated: false });
+                  }
+                  flushPendingChatChoiceJump();
+                  changedReadExposure();
+                  turnToc.onViewportChange();
+                }}
+                onContentSizeChange={({ size }) => {
+                  historyEnd.onContentSizeChange(size.height);
+                  fillReadingViewport();
+                }}
+                each={historyList()}
+                initialScrollAtEnd={!opensAwayFromTail}
+                loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
+                onLoadMoreAtStart={prefetchOlder}
+                onScrollDragStart={() => {
+                  cancelPendingChoiceJump();
+                  cancelPendingRestore();
+                  stopPlacing();
+                  pendingJump.clear();
+                  turnToc.cancelPendingJump();
+                  cancelNavigation();
+                  historyScrollInput = 'dragging';
+                  historyDirection = null;
+                }}
+                onScrollEnd={({ offset }) => {
+                  // Native scroll-end can arrive ahead of the last offset report.
+                  if (historyScrollInput !== 'idle')
+                    historyScrollInput = offset.y === historyEnd.offset ? 'idle' : 'pending';
+                  void captureScrollPosition();
+                }}
+                onScrollIntent={(event) => {
+                  cancelPendingChoiceJump();
+                  cancelPendingRestore();
+                  stopPlacing();
+                  pendingJump.clear();
+                  turnToc.cancelPendingJump();
+                  if (event.intent === 'start') void navigateStart().catch(report);
+                  else {
+                    cancelNavigation();
+                    if (event.intent === 'scroll') {
+                      if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
+                      if (event.delta === undefined || event.delta === 0) return;
+                      historyDirection = event.delta > 0 ? 'after' : 'before';
+                      if (historyDirection === 'before') {
+                        deferOlderUntilScroll = false;
+                        if (nearHistoryStart()) prefetchOlder();
+                      } else {
+                        if (nearHistoryEnd()) prefetchNewer();
+                        resumeHistoryAtEnd(historyEnd.offset);
+                      }
+                    } else if (atHistoryTail()) {
+                      followLatestActivity();
+                      resumeHistoryFollowing();
+                    } else ownHandle.jumpLatest(null);
+                  }
+                }}
+                onBlur={() => {
+                  // Latest returns to editing immediately; its expected blur does
+                  // not revoke the pending history read or later steal focus back.
+                  if (navigation()?.kind !== 'tail') cancelNavigation();
+                }}
+                onViewableItemsChange={(event) => {
+                  const turns = new Set<string>();
+                  const keys = event.viewableItems.map(({ item }) => {
+                    const turn = entryTurn(item);
+                    if (turn !== null) turns.add(turn);
+                    return item;
+                  });
+                  if (turns.size > 0) {
+                    visibleTurns.set(turns);
+                  }
+                  visibleRows.set(new Set(keys));
+                  changedReadExposure();
+                  turnToc.onVisibleRowsChange(keys);
+                }}
+                estimatedItemSize={
+                  reading() === 'trajectory' ? (platform.idiom === 'terminal' ? 16 : 32) : 96
+                }
+                maintainVisibleContentPosition={
+                  atHistoryTail() &&
+                  !historyFollowPaused() &&
+                  innerReader() === null &&
+                  selectedTrajectory() === null &&
+                  (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
+                  navigation() === null
+                    ? { autoscrollToBottomThreshold: historyFollowThreshold }
+                    : {}
+                }
+                fadingEdgeLength={historyInset() ? { start: 32 } : undefined}
+                // The list spans the margins too, so the wheel scrolls it anywhere
+                // beside the reading column; the opposite content inset keeps that
+                // column centered in the window.
+                contentStyle={{
+                  paddingLeft: leftTurnRail() ? 0 : railInset(),
+                  paddingRight: leftTurnRail() ? railInset() : 0,
+                  paddingTop: historyInset(),
+                  paddingBottom: historyPadding,
+                }}
+                style={{ flex: 1, minHeight: 0 }}
+                onScroll={(event) => {
+                  const offset = event.offset.y;
+                  // Programmatic jumps and native prepend corrections must not
+                  // change whether the reader is following the live tail.
+                  const scrolled = historyScrollInput !== 'idle';
+                  if (event.size.height > 0) historyLayoutMeasured = true;
+                  const previousOffset = historyEnd.offset;
+                  const distance = historyEnd.onScroll(event);
+                  const movement = historyScrollMovement(
+                    offset,
+                    event.delta.y,
+                    historyEnd.maxOffset,
+                  );
+                  historyAbove.set(offset > 1);
+                  if (untracked(bakaOpenChoices).length > 0 || untracked(unreadWorker)) {
+                    choiceScrollTick.set(untracked(choiceScrollTick) + 1);
+                  }
+                  if (event.delta.y !== 0 && historyScrollInput === 'pending')
+                    historyScrollInput = 'idle';
+                  let jumpDirection: 'before' | 'after' | null = null;
+                  if (scrolled) {
+                    pendingJump.clear();
+                  } else {
+                    jumpDirection = pendingJump.resolve(offset);
+                  }
+                  if (scrolled && movement !== 0) {
+                    historyDirection = movement > 0 ? 'after' : 'before';
+                    if (movement < 0) deferOlderUntilScroll = false;
+                  } else if (jumpDirection !== null) {
+                    historyDirection = jumpDirection;
+                    if (jumpDirection === 'before') deferOlderUntilScroll = false;
+                  }
+                  if (scrolled && movement < 0) {
+                    pausedAtUnread = false;
+                    if (distance > historyEndTolerance) historyFollowPaused.set(true);
+                  } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
+                  const effectiveDelta = scrolled ? movement : offset - previousOffset;
+                  if (historyDirection === null) fillReadingViewport();
+                  else if (
+                    (scrolled || historyDirection === 'before') &&
+                    effectiveDelta < 0 &&
+                    nearHistoryStart()
+                  )
+                    prefetchOlder();
+                  else if (
+                    (scrolled || historyDirection === 'after') &&
+                    effectiveDelta > 0 &&
+                    nearHistoryEnd()
+                  )
+                    prefetchNewer();
+                  const reader = innerReader();
+                  const row = reader === null ? undefined : currentRow(reader);
+                  const toolReader =
+                    reader !== null &&
+                    displayEntry(reader)?.kind === 'row' &&
+                    (row?.tool != null ||
+                      row?.role === 'tool_call' ||
+                      row?.role === 'tool_result') &&
+                    rowStates.get(reader)?.expanded() === true;
+                  if (
+                    reader !== null &&
+                    !groupStates.get(reader)?.list &&
+                    !toolReader &&
+                    distance <= historyEndTolerance
+                  )
+                    innerReader.set(null);
+                  selectionScrollTick.set(selectionScrollTick() + 1);
+                  changedReadExposure();
+                  turnToc.onScroll();
+                  scheduleScrollSave();
+                }}
+                empty={
+                  <If
+                    when={showHistoryLoading()}
+                    else={
+                      <If when={ready() && reading() === 'trajectory'}>
+                        <View style={{ ...readingColumn, paddingVertical: 12 }}>
+                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            {trajectoryFiltering()
+                              ? tr('No matching execution records')
+                              : tr('No execution records')}
+                          </Text>
+                        </View>
+                      </If>
+                    }
+                  >
+                    <ConversationSkeleton delay={0} label={tr('Loading session history…')} />
+                  </If>
+                }
+              >
+                {entryRow}
+              </List>
+              <If when={platform.idiom !== 'terminal' && !historyInset() && historyAbove()}>
+                <HistoryEdgeFade inset={railInset} />
+              </If>
+              <If when={platform.idiom !== 'terminal' && historyBelow()}>
+                <HistoryEdgeFade inset={railInset} bottom />
+              </If>
+              <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
+                <View
+                  style={[
+                    {
+                      position: 'absolute',
+                      top: 0,
+                      bottom: 0,
+                      left: 0,
+                    },
+                    { pointerEvents: 'box-none', flexDirection: 'row' },
+                  ]}
+                >
+                  <MarkdownToc
+                    turnKey={turnToc.turnKey}
+                    items={turnToc.items}
+                    active={turnToc.activeId}
+                    mode={turnToc.mode}
+                    select={(item) => turnToc.jumpTo(item.id)}
+                  />
+                </View>
+              </If>
+              <If when={railShown()}>
+                <View
+                  style={[
+                    platform.idiom === 'terminal'
+                      ? { width: railWidth() }
+                      : {
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
+                        },
+                    { pointerEvents: 'box-none', flexDirection: 'row' },
+                  ]}
+                >
+                  {rail()}
+                </View>
+              </If>
               <View
                 style={[
                   {
                     position: 'absolute',
                     top: 0,
                     bottom: 0,
-                    left: 0,
+                    left: railInset(),
+                    right: railInset(),
                   },
-                  { pointerEvents: 'box-none', flexDirection: 'row' },
+                  { pointerEvents: 'box-none' },
                 ]}
               >
-                <MarkdownToc
-                  turnKey={turnToc.turnKey}
-                  items={turnToc.items}
-                  active={turnToc.activeId}
-                  mode={turnToc.mode}
-                  select={(item) => turnToc.jumpTo(item.id)}
+                <ReturnToLatest
+                  visible={
+                    showHistoryLatest() ||
+                    (innerReader() !== null && (!pausedAtEnd() || run() === 'running'))
+                  }
+                  paused={pausedAtEnd()}
+                  activate={inputAction(() => {
+                    returnJumpTarget.set(null);
+                    turnToc.cancelPendingJump();
+                    ownHandle.jumpLatest(null);
+                  }, null)}
+                  returnPrevious={
+                    platform.idiom === 'terminal'
+                      ? undefined
+                      : (workerJump() ?? {
+                          visible: returnJumpTarget() !== null,
+                          label: tr('Return to previous position'),
+                          activate: () => void restoreReturnJumpTarget(),
+                        })
+                  }
                 />
               </View>
-            </If>
-            <If when={railShown()}>
-              <View
-                style={[
-                  platform.idiom === 'terminal'
-                    ? { width: railWidth() }
-                    : {
-                        position: 'absolute',
-                        top: 0,
-                        bottom: 0,
-                        ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
-                      },
-                  { pointerEvents: 'box-none', flexDirection: 'row' },
-                ]}
-              >
-                {rail()}
-              </View>
-            </If>
-            <View
-              style={[
-                {
-                  position: 'absolute',
-                  top: 0,
-                  bottom: 0,
-                  left: railInset(),
-                  right: railInset(),
-                },
-                { pointerEvents: 'box-none' },
-              ]}
-            >
-              <ReturnToLatest
-                visible={
-                  showHistoryLatest() ||
-                  (innerReader() !== null && (!pausedAtEnd() || run() === 'running'))
-                }
-                paused={pausedAtEnd()}
-                activate={inputAction(() => {
-                  returnJumpTarget.set(null);
-                  turnToc.cancelPendingJump();
-                  ownHandle.jumpLatest(null);
-                }, null)}
-                returnPrevious={
-                  platform.idiom === 'terminal'
-                    ? undefined
-                    : {
-                        visible: returnJumpTarget() !== null,
-                        label: tr('Return to previous position'),
-                        activate: () => void restoreReturnJumpTarget(),
-                      }
-                }
-              />
             </View>
-          </View>
-          <Each of={compacting() === null ? [] : [compacting()!]} key={(progress) => progress.id}>
-            {(progress) => (
+            <Each of={compacting() === null ? [] : [compacting()!]} key={(progress) => progress.id}>
+              {(progress) => (
+                <View style={{ paddingLeft: railInset() }}>
+                  <View style={[readingColumn, { paddingRight: 16 }]}>
+                    <CompactionDivider state="running" startedAt={() => progress().startedAt} />
+                  </View>
+                </View>
+              )}
+            </Each>
+            <If
+              when={
+                compacting() === null &&
+                liveRecoveryLabel() !== null &&
+                !hasInlineRecoveryIndicator() &&
+                run() !== 'idle' &&
+                run() !== 'loading'
+              }
+            >
               <View style={{ paddingLeft: railInset() }}>
                 <View style={[readingColumn, { paddingRight: 16 }]}>
-                  <CompactionDivider state="running" startedAt={() => progress().startedAt} />
+                  <NoteDivider label={liveRecoveryLabel()!} />
                 </View>
               </View>
-            )}
-          </Each>
-          <If
-            when={
-              compacting() === null &&
-              liveRecoveryLabel() !== null &&
-              !hasInlineRecoveryIndicator() &&
-              run() !== 'idle' &&
-              run() !== 'loading'
-            }
+            </If>
+            <ConversationSelectionBar
+              controller={batchExport}
+              enabled={supportsForwarding() && reading() === 'chat'}
+              sessionId={sessionId}
+              title={displayTitle}
+              through={() => latestKnown}
+              collect={collectSelectedConversationItems}
+              destinations={props.forwardDestinations}
+            />
+          </View>
+          <Each
+            of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
+            key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
           >
-            <View style={{ paddingLeft: railInset() }}>
-              <View style={[readingColumn, { paddingRight: 16 }]}>
-                <NoteDivider label={liveRecoveryLabel()!} />
-              </View>
-            </View>
-          </If>
-          <ConversationSelectionBar
-            controller={batchExport}
-            enabled={supportsForwarding() && reading() === 'chat'}
-            sessionId={sessionId}
-            title={displayTitle}
-            through={() => latestKnown}
-            collect={collectSelectedConversationItems}
-            destinations={props.forwardDestinations}
-          />
-        </View>
-        <Each
-          of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
-          key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
-        >
-          {(item) => {
-            const selected = item();
-            const details =
-              selected.kind === 'trajectory-request' ? (
-                <TrajectoryRequestInspector
-                  sessionId={sessionId}
-                  request={() => {
-                    const current = selectedTrajectory();
-                    return current?.kind === 'trajectory-request'
-                      ? current.request
-                      : selected.request;
-                  }}
-                  requestIndex={() => {
-                    const current = selectedTrajectory();
-                    return current?.kind === 'trajectory-request'
-                      ? current.requestIndex
-                      : selected.requestIndex;
-                  }}
-                  locator={selectedTrajectoryRequestLocator}
-                  contextStore={requestContextStore}
-                  activeTab={trajectoryRequestTab}
-                  onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
-                  expanded={() => trajectoryContainerLayout().kind === 'expanded'}
-                  onToggleExpand={toggleTrajectorySurfaceMode}
-                  previewImage={props.previewImage}
-                  close={closeTrajectoryInspector}
-                />
-              ) : (
-                <TrajectoryInspector
-                  senders={senders}
-                  row={() => currentRow(selected.rowId)!}
-                  rowId={selected.rowId}
-                  timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
-                  sessionId={sessionId}
-                  through={() => latestKnown}
-                  previewImage={props.previewImage}
-                  previewTerminal={props.previewTerminal}
-                  openLink={openLink}
-                  toolProgress={toolProgress}
-                  maxHeight={() => Math.max(32, readingSize().height - 80)}
-                  close={closeTrajectoryInspector}
-                />
-              );
-            return (
-              <If
-                when={trajectoryContainerLayout().kind === 'expanded'}
-                else={
+            {(item) => {
+              const selected = item();
+              const details =
+                selected.kind === 'trajectory-request' ? (
+                  <TrajectoryRequestInspector
+                    sessionId={sessionId}
+                    request={() => {
+                      const current = selectedTrajectory();
+                      return current?.kind === 'trajectory-request'
+                        ? current.request
+                        : selected.request;
+                    }}
+                    requestIndex={() => {
+                      const current = selectedTrajectory();
+                      return current?.kind === 'trajectory-request'
+                        ? current.requestIndex
+                        : selected.requestIndex;
+                    }}
+                    locator={selectedTrajectoryRequestLocator}
+                    contextStore={requestContextStore}
+                    activeTab={trajectoryRequestTab}
+                    onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
+                    expanded={() => trajectoryContainerLayout().kind === 'expanded'}
+                    onToggleExpand={toggleTrajectorySurfaceMode}
+                    previewImage={props.previewImage}
+                    close={closeTrajectoryInspector}
+                  />
+                ) : (
+                  <TrajectoryInspector
+                    senders={senders}
+                    row={() => currentRow(selected.rowId)!}
+                    rowId={selected.rowId}
+                    timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
+                    sessionId={sessionId}
+                    through={() => latestKnown}
+                    previewImage={props.previewImage}
+                    previewTerminal={props.previewTerminal}
+                    openLink={openLink}
+                    toolProgress={toolProgress}
+                    maxHeight={() => Math.max(32, readingSize().height - 80)}
+                    close={closeTrajectoryInspector}
+                  />
+                );
+              return (
+                <If
+                  when={trajectoryContainerLayout().kind === 'expanded'}
+                  else={
+                    <View
+                      style={{
+                        width:
+                          trajectoryContainerLayout().kind === 'docked'
+                            ? (trajectoryContainerLayout() as { kind: 'docked'; width: number })
+                                .width
+                            : '100%',
+                        height:
+                          trajectoryContainerLayout().kind === 'docked'
+                            ? '100%'
+                            : (
+                                trajectoryContainerLayout() as {
+                                  kind: 'sheet';
+                                  height: '48%' | '78%';
+                                }
+                              ).height,
+                        flexDirection:
+                          trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
+                        flexShrink: 0,
+                        minHeight: 0,
+                        borderTopWidth:
+                          trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
+                        borderTopColor: C.lineSoft,
+                      }}
+                    >
+                      <If when={trajectoryContainerLayout().kind === 'docked'}>
+                        <View
+                          {...trajectoryResizePan.panHandlers}
+                          style={{
+                            width: 6,
+                            height: '100%',
+                            flexShrink: 0,
+                            alignItems: 'flex-start',
+                            justifyContent: 'center',
+                            cursor: 'col-resize',
+                            backgroundColor: C.panel,
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: lineWidth(),
+                              height: '100%',
+                              backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
+                            }}
+                          />
+                        </View>
+                      </If>
+                      <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                        {details}
+                      </View>
+                    </View>
+                  }
+                >
                   <View
                     style={{
-                      width:
-                        trajectoryContainerLayout().kind === 'docked'
-                          ? (trajectoryContainerLayout() as { kind: 'docked'; width: number }).width
-                          : '100%',
-                      height:
-                        trajectoryContainerLayout().kind === 'docked'
-                          ? '100%'
-                          : (
-                              trajectoryContainerLayout() as {
-                                kind: 'sheet';
-                                height: '48%' | '78%';
-                              }
-                            ).height,
-                      flexDirection:
-                        trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
-                      flexShrink: 0,
+                      position: 'absolute',
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      left: 0,
+                      flexDirection: 'row',
                       minHeight: 0,
-                      borderTopWidth:
-                        trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
-                      borderTopColor: C.lineSoft,
                     }}
                   >
-                    <If when={trajectoryContainerLayout().kind === 'docked'}>
-                      <View
-                        {...trajectoryResizePan.panHandlers}
-                        style={{
-                          width: 6,
-                          height: '100%',
-                          flexShrink: 0,
-                          alignItems: 'flex-start',
-                          justifyContent: 'center',
-                          cursor: 'col-resize',
-                          backgroundColor: C.panel,
-                        }}
-                      >
-                        <View
-                          style={{
-                            width: lineWidth(),
-                            height: '100%',
-                            backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
-                          }}
-                        />
-                      </View>
-                    </If>
-                    <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                    <View
+                      accessibilityLabel={tr('Return to docked view (Esc)')}
+                      onPress={() => trajectorySurfaceMode.set('docked')}
+                      style={{
+                        flex: 1,
+                        minWidth: 48,
+                        height: '100%',
+                        backgroundColor: 'rgba(0, 0, 0, 0.14)',
+                      }}
+                    />
+                    <View
+                      style={{
+                        width:
+                          trajectoryContainerLayout().kind === 'expanded'
+                            ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
+                                .width
+                            : '100%',
+                        height: '100%',
+                        flexShrink: 0,
+                        flexDirection: 'column',
+                        minHeight: 0,
+                        backgroundColor: C.panel,
+                        borderLeftWidth: lineWidth(),
+                        borderLeftColor: C.lineSoft,
+                      }}
+                    >
                       {details}
                     </View>
                   </View>
-                }
-              >
-                <View
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                    left: 0,
-                    flexDirection: 'row',
-                    minHeight: 0,
-                  }}
-                >
-                  <View
-                    accessibilityLabel={tr('Return to docked view (Esc)')}
-                    onPress={() => trajectorySurfaceMode.set('docked')}
-                    style={{
-                      flex: 1,
-                      minWidth: 48,
-                      height: '100%',
-                      backgroundColor: 'rgba(0, 0, 0, 0.14)',
-                    }}
-                  />
-                  <View
-                    style={{
-                      width:
-                        trajectoryContainerLayout().kind === 'expanded'
-                          ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
-                              .width
-                          : '100%',
-                      height: '100%',
-                      flexShrink: 0,
-                      flexDirection: 'column',
-                      minHeight: 0,
-                      backgroundColor: C.panel,
-                      borderLeftWidth: lineWidth(),
-                      borderLeftColor: C.lineSoft,
-                    }}
-                  >
-                    {details}
-                  </View>
-                </View>
-              </If>
-            );
-          }}
-        </Each>
-        <If when={inspectorShown() && !inspectorSideBySide()}>
-          <View
-            accessibilityElementsHidden
-            onPress={() => setInspectorOpen(false)}
-            style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
-          />
-        </If>
-        <If when={platform.idiom !== 'terminal'}>
-          <View
-            ref={(node) => {
-              inspectorSlot = node;
+                </If>
+              );
             }}
-            disabled={!inspectorShown()}
-            accessibilityElementsHidden={!inspectorShown()}
-            style={
-              inspectorSideBySide()
-                ? [
-                    {
-                      position: 'relative',
-                      width: inspectorDocked() ? inspectorWidth : 0,
-                      flexShrink: 0,
-                      minHeight: 0,
-                      overflow: 'hidden',
-                    },
-                    { pointerEvents: inspectorDocked() ? 'box-none' : 'none' },
-                  ]
-                : [
-                    { position: 'absolute', top: 0, bottom: 0, right: 0 },
-                    { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
-                  ]
-            }
-          >
-            <Presence
-              when={inspectorShown()}
-              onClose={() => {
-                inspectorMounted.set(false);
-                if (!untracked(inspectorOpen)) clearInspectorAssetIndex();
+          </Each>
+          <If when={inspectorShown() && !inspectorSideBySide()}>
+            <View
+              accessibilityElementsHidden
+              onPress={() => setInspectorOpen(false)}
+              style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+            />
+          </If>
+          <If when={platform.idiom !== 'terminal'}>
+            <View
+              ref={(node) => {
+                inspectorSlot = node;
               }}
-              class={inspectorMotion().class}
-              startingClass={inspectorMotion().startingClass}
-              endingClass={inspectorMotion().endingClass}
+              disabled={!inspectorShown()}
+              accessibilityElementsHidden={!inspectorShown()}
               style={
                 inspectorSideBySide()
                   ? [
                       {
-                        position: 'absolute',
-                        top: 0,
-                        bottom: 0,
-                        left: 0,
-                        width: inspectorWidth,
+                        position: 'relative',
+                        width: inspectorDocked() ? inspectorWidth : 0,
+                        flexShrink: 0,
                         minHeight: 0,
+                        overflow: 'hidden',
                       },
-                      { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      { pointerEvents: inspectorDocked() ? 'box-none' : 'none' },
                     ]
                   : [
-                      { flex: 1, minHeight: 0 },
+                      { position: 'absolute', top: 0, bottom: 0, right: 0 },
                       { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
                     ]
               }
             >
-              {renderInspector(false)}
-            </Presence>
-          </View>
+              <Presence
+                when={inspectorShown()}
+                onClose={() => {
+                  inspectorMounted.set(false);
+                  if (!untracked(inspectorOpen)) clearInspectorAssetIndex();
+                }}
+                class={inspectorMotion().class}
+                startingClass={inspectorMotion().startingClass}
+                endingClass={inspectorMotion().endingClass}
+                style={
+                  inspectorSideBySide()
+                    ? [
+                        {
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          left: 0,
+                          width: inspectorWidth,
+                          minHeight: 0,
+                        },
+                        { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      ]
+                    : [
+                        { flex: 1, minHeight: 0 },
+                        { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                      ]
+                }
+              >
+                {renderInspector(false)}
+              </Presence>
+            </View>
+          </If>
+        </View>
+        <Each of={familyAction() ? [familyAction()!] : []} key={(target) => target}>
+          {(item) => {
+            const target = item();
+            return (
+              <SessionActions
+                session={target.session}
+                action={target.action}
+                current={() => alive && familyAction() === target && props.visible()}
+                close={() => {
+                  if (familyAction() === target) familyAction.set(null);
+                }}
+                notice={(msg) =>
+                  toast.show({
+                    id: 'workbench.session-action-error',
+                    tone: 'danger',
+                    message: renderText(msg),
+                  })
+                }
+                change={async (action) => {
+                  await props.changeSession!(action);
+                }}
+                openSession={openFamilySession}
+                openBeside={
+                  canOpenFamilyBeside(target.session)
+                    ? () => props.openBeside?.(target.session.id)
+                    : undefined
+                }
+              />
+            );
+          }}
+        </Each>
+        <If when={props.visible() && bodyGallery.viewing() !== null}>
+          <ImageViewer
+            images={bodyGallery.images}
+            start={bodyGallery.viewing()!.id}
+            close={bodyGallery.close}
+          />
         </If>
       </View>
-      <Each of={familyAction() ? [familyAction()!] : []} key={(target) => target}>
-        {(item) => {
-          const target = item();
-          return (
-            <SessionActions
-              session={target.session}
-              action={target.action}
-              current={() => alive && familyAction() === target && props.visible()}
-              close={() => {
-                if (familyAction() === target) familyAction.set(null);
-              }}
-              notice={(msg) =>
-                toast.show({
-                  id: 'workbench.session-action-error',
-                  tone: 'danger',
-                  message: renderText(msg),
-                })
-              }
-              change={async (action) => {
-                await props.changeSession!(action);
-              }}
-              openSession={openFamilySession}
-              openBeside={
-                canOpenFamilyBeside(target.session)
-                  ? () => props.openBeside?.(target.session.id)
-                  : undefined
-              }
-            />
-          );
-        }}
-      </Each>
-    </View>
+    </BodyImageGalleryProvider>
   );
 }
 const historyEdgeFadeHeight = 14;

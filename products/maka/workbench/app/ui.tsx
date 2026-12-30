@@ -55,12 +55,29 @@ import {
   topChromeBar,
   windowDrag,
 } from './chrome';
+import {
+  actionPressColorOf,
+  alphaHex,
+  DEFAULT_PALETTE_DARK,
+  DEFAULT_PALETTE_LIGHT,
+  defaultPaletteColors,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  layeredColor,
+  MOTION_TOKENS,
+  resolveElevationShadow,
+  resolveFilledAccentText,
+  STATUS_DOT_RADIUS,
+  STATUS_DOT_SIZE,
+  stateOverlayAlpha,
+  type StateOverlay,
+} from '@maka-agent/ui/tokens';
+import { useDelayedLoading } from '@maka-agent/ui';
 import { appearance } from './appearance';
 import {
   contrast,
   controlWellRadius,
   darkBackground,
-  defaultRuntimePalette,
   lookChoice,
   lookElevation,
   lookRadius,
@@ -70,6 +87,7 @@ import {
   PILL,
   sideMarkPalette,
   presetLooks,
+  sameLookColors,
   shapeValue,
   type Look,
   type LookTokens,
@@ -127,62 +145,10 @@ export function textTooltip(
 // The canvas has three layers and the content is the extreme one: the panel is the window's lightest
 // surface in light and its darkest in dark; the sidebar sits one step toward the middle (about 2%
 // ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
-const DARK = {
-  ...defaultRuntimePalette.dark,
-  accentHover: '#93c5fd',
-  /** Text and icons on an accent fill. */
-  onAccent: '#0d1016',
-  /** The fill of the one action a view leads with (Send, a dialog's confirm): ink, not a hue. */
-  action: '#eceff5',
-  /** `action` hovered or pressed. */
-  actionHover: '#d5dce7',
-  /** Text and icons on an `action` fill. */
-  onAction: '#11151d',
-  /** Maka's own mark: the logo's blue. */
-  brand: '#60a5fa',
-  warning: '#fbbf24',
-  danger: '#f87171',
-  /** Lines and state layers are the ink (`text`) at a fixed opacity, so one reads alike on every
-   * surface it crosses. `line` (10% in light, 11% in dark) frames a field or the panel's edge and
-   * marks a focused composer. */
-  line: '#eceff51c',
-  /** The quiet line (6%, 7% in dark): what rests on the panel (a message, a tool's card, a menu)
-   * and the rules that divide rows. */
-  lineSoft: '#eceff511',
-  /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
-  pressed: '#2b3344',
-  success: '#4ade80',
-  added: '#1a3326',
-  removed: '#3a2228',
-  /** Behind a dialog. */
-  scrim: '#00000099',
-  /** Under what floats: menus and popovers. */
-  shadow: '#00000099',
-  /** Light along a lifted surface's top edge. */
-  highlight: '#ffffff0e',
-};
-const LIGHT: typeof DARK = {
-  ...defaultRuntimePalette.light,
-  accentHover: '#1d4ed8',
-  onAccent: '#ffffff',
-  action: '#141820',
-  actionHover: '#2a3140',
-  onAction: '#ffffff',
-  brand: '#2563eb',
-  warning: '#b45309',
-  danger: '#b91c1c',
-  line: '#1418201a',
-  lineSoft: '#14182010',
-  pressed: '#dfe4eb',
-  success: '#15803d',
-  added: '#e2f3e6',
-  removed: '#fbe7e8',
-  scrim: '#0c121c40',
-  shadow: '#0c121c24',
-  highlight: '#ffffff',
-};
+const DARK = DEFAULT_PALETTE_DARK;
+const LIGHT = DEFAULT_PALETTE_LIGHT;
 /** The default palette's colors in one appearance. */
-export const defaultColors = (dark: boolean) => (dark ? DARK : LIGHT);
+export const defaultColors = defaultPaletteColors;
 /** Whether `look` (null for the default palette) is dark: the window's appearance in effect
  * (`setColorScheme`), or with a look, whether its background is; terminals keep the dark
  * colors. */
@@ -272,7 +238,8 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
   const current = () => {
     if (platform.idiom === 'terminal') return null;
     const value = look();
-    if (!value) return null;
+    if (!value || (value.base === 'default' && sameLookColors(value, presetLooks.default)))
+      return null;
     const dark = appearanceDark ?? colorScheme() !== 'light';
     if (made?.look !== value || made.dark !== dark) {
       const picked = value.cssVars[dark ? 'dark' : 'light'];
@@ -320,29 +287,8 @@ export const C = lookColors(() => appearance.look());
  * and metadata `caption`/`small`, secondary rows `secondary`, reading text `body`, a pane's or
  * card's title `title`, a page heading `heading`, and the one greeting a view may lead with
  * `display`. */
-export const fontSizes = {
-  micro: 10,
-  caption: 11,
-  small: 12,
-  secondary: 13,
-  body: 14,
-  /** A third-level heading in a reply: between reading text and a title. */
-  subtitle: 15,
-  title: 16,
-  /** A second-level section heading in desktop chat replies. */
-  section: 18,
-  heading: 20,
-  display: 24,
-} as const;
-/** The weights the interface uses; text carries no other. Text is light by default: `medium`
- * marks emphasis (a selected row, a control's label), `semibold` only a dialog's or page's
- * title, and section headers stay `regular` in `muted`. */
-export const fontWeights = {
-  regular: '400',
-  medium: '500',
-  semibold: '600',
-  bold: '700',
-} as const;
+export const fontSizes = FONT_SIZES;
+export const fontWeights = FONT_WEIGHTS;
 /** The greeting a new conversation leads with: large, tight, regular weight. */
 export const displayTextStyle = {
   fontSize: fontSizes.display,
@@ -376,58 +322,7 @@ export const pageTitleTextStyle = {
  * Semantic motion tokens aligned by usage with `transitions-ds/_tokens.css`.
  * Components read these by intent rather than picking raw millisecond literals.
  */
-export const motion = {
-  hoverIn: 120,
-  hoverOut: 200,
-  press: 80,
-  release: 150,
-  pressScale: 0.97,
-  pressScaleIcon: 0.95,
-
-  overlayEnter: 250,
-  overlayExit: 150,
-  panelEnter: 300,
-  panelExit: 200,
-  sheetEnter: 400,
-  sheetExit: 250,
-  toastEnter: 350,
-  toastExit: 250,
-  tooltipDelay: 80,
-  tooltipEnter: 150,
-
-  swapText: 150,
-  swapIcon: 250,
-  slide: 250,
-  collapse: 250,
-
-  listEnter: 250,
-  listExit: 150,
-  listCollapse: 200,
-  stagger: 40,
-
-  indicatorIn: 150,
-  indicatorOut: 100,
-  feedbackDelay: 300,
-  feedbackMin: 500,
-  shake: 280,
-  spin: 800,
-  pulse: 2000,
-
-  ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-  easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
-  easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
-  easePop: 'cubic-bezier(0.34, 1.36, 0.64, 1)',
-  easePopCurve: [0.34, 1.36, 0.64, 1] as readonly [number, number, number, number],
-  easeOut: 'ease-out',
-  easeSwap: 'ease-in-out',
-  easeDrawer: 'cubic-bezier(0.32, 0.72, 0, 1)',
-
-  distanceEnter: 4,
-  scaleModal: 0.96,
-  scaleDropdownIn: 0.97,
-  scaleDropdownOut: 0.99,
-  scaleTooltip: 0.98,
-} as const;
+export const motion = MOTION_TOKENS;
 
 const EASE_TW = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
 
@@ -874,33 +769,19 @@ export const fieldBoxStyle = () =>
 // element takes `stateLayer(state)` as its fill; one with a fill of its own takes
 // `layered(fill, state)`. A hover also raises the label one text level where it was muted.
 // Terminals keep their solid steps.
-const STATE_ALPHA = {
-  /** A sidebar row hovered: the quietest step. */
-  quiet: { light: 0.042, dark: 0.048 },
-  hover: { light: 0.06, dark: 0.075 },
-  selected: { light: 0.075, dark: 0.09 },
-  press: { light: 0.09, dark: 0.11 },
-} as const;
 const TERMINAL_STATE = {
   quiet: 'raised',
   hover: 'raised',
   selected: 'raised',
   press: 'pressed',
 } as const;
-export type State = keyof typeof STATE_ALPHA;
-const alphaHex = (alpha: number) =>
-  Math.round(alpha * 255)
-    .toString(16)
-    .padStart(2, '0');
-/** Whether the look in effect draws its states, lines and focus strongly. */
+export type State = StateOverlay;
 export const highContrast = () => {
   const value = platform.idiom === 'terminal' ? null : appearance.look();
   return !!value && lookChoice(value, 'contrast') === 'high';
 };
-/** The ink's opacity for `state` in a light or dark appearance; high contrast draws it stronger. */
-export const stateAlphaOf = (state: State, dark: boolean, high: boolean) =>
-  STATE_ALPHA[state][dark ? 'dark' : 'light'] * (high ? 1.7 : 1);
-const stateAlpha = (state: State) => stateAlphaOf(state, isDark(), highContrast());
+export const stateAlphaOf = stateOverlayAlpha;
+const stateAlpha = (state: State) => stateOverlayAlpha(state, isDark(), highContrast());
 /** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
 export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
 /** The `state` layer as a fill, for an element that is transparent at rest. */
@@ -908,7 +789,13 @@ export const stateLayer = (state: State) =>
   platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : ink(stateAlpha(state));
 /** `fill` with the `state` layer laid over it, for an element with a fill of its own. */
 export const layered = (fill: string, state: State) =>
-  platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : mix(fill, C.text, stateAlpha(state));
+  platform.idiom === 'terminal'
+    ? C[TERMINAL_STATE[state]]
+    : layeredColor(fill, C.text, state, isDark(), highContrast());
+export const filledButtonAccentColor = (fill: string) =>
+  platform.idiom === 'terminal'
+    ? C.accentText
+    : resolveFilledAccentText(C.accentText, fill, C.text, isDark(), highContrast());
 /** A selected row: the selected layer and a 1-point ring of ink inside its edge. */
 export const selectedRowStyle = () =>
   platform.idiom === 'terminal'
@@ -973,39 +860,34 @@ export const swatchFocusStyle = () =>
  * `dark` names; terminals draw none. */
 export function lookDepth(look: () => Look | null, dark?: boolean) {
   const colors = lookColors(look, dark);
-  const { raisedShadow, controlShadow, floatingShadow } = lookShape(look, dark);
+  const { controlShadow } = lookShape(look, dark);
   const terminal = platform.idiom === 'terminal';
   const elevation = () => lookElevation(look());
   const darkInk = () => darkBackground(colors.background);
+  const appearanceDark = () => dark ?? colorScheme() !== 'light';
   const lit = () => elevation() === 'lifted';
   const inked = (alpha: number) => `${colors.text}${alphaHex(alpha)}`;
-  const lift = (big: [number, number, number], small: [number, number, number]) => {
-    const dark = darkInk();
-    const shade = (alpha: number) =>
-      dark ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : inked(alpha);
-    const top = lit() ? `inset 0 1px 0 ${colors.highlight}, ` : '';
-    return `${top}0 ${big[0]}px ${big[1]}px ${big[2]}px ${shade(0.06)}, 0 ${small[0]}px ${small[1]}px ${small[2]}px ${shade(0.03)}`;
-  };
-  const shadow = (level: 1 | 2 | 3) =>
-    level === 1
-      ? lift([14, 34, -10], [2, 6, -1])
-      : level === 2
-        ? lift([14, 36, -4], [4, 12, -2])
-        : lift([24, 56, -12], [6, 16, -4]);
+  const shadow = (level: 1 | 2 | 3, allowTerminal = false) =>
+    resolveElevationShadow(
+      level,
+      terminal ? null : look(),
+      colors,
+      appearanceDark(),
+      allowTerminal ? false : terminal,
+    );
   return {
     /** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from
      * the OS. */
     topHighlightStyle: () =>
       terminal || !lit() ? {} : { boxShadow: `inset 0 1px 0 ${colors.highlight}` },
     /** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
-    floatingElevation: () => floatingShadow(shadow(2)),
+    floatingElevation: () => shadow(2, true) ?? '',
     /** Level 3, a modal dialog's shadow: the floating one, farther. */
-    dialogElevation: () => floatingShadow(shadow(3)),
+    dialogElevation: () => shadow(3, true) ?? '',
     /** Level 1: a look's own raised shadow, else the lift; none for a flat look. */
     sheetElevation: () => {
-      const own = raisedShadow();
-      if ('boxShadow' in own) return own;
-      return terminal || !lit() ? {} : { boxShadow: shadow(1) };
+      const boxShadow = shadow(1);
+      return boxShadow ? { boxShadow } : {};
     },
     /** A raised control on the sidebar (New conversation): the sheet's fill, an ink ring and a
      * small level-1 lift, a pill a step out of the canvas. A flat look keeps the ring alone, a
@@ -1154,7 +1036,10 @@ export const composerFieldStyle = (focused = false, standalone = false) => ({
 export const floatingStyle = () => ({
   padding: 4,
   minHeight: 0,
-  maxWidth: Math.max(0, windowSize().width - 16),
+  maxWidth:
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
   borderColor: C.lineSoft,
@@ -1199,7 +1084,7 @@ export const filledActiveStyle = (fill: string) => ({ backgroundColor: layered(f
 export const actionPressColor = () =>
   platform.idiom === 'terminal'
     ? C.pressed
-    : mix(C.actionHover, C.onAction, isDark() ? 0.14 : 0.12);
+    : actionPressColorOf(C.actionHover, C.onAction, isDark());
 export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
 export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
 
@@ -1395,71 +1280,7 @@ export function Button(props: ButtonProps) {
  * tasks never flash a 1-frame spinner, and once shown holds it for at least `minHold`
  * (default `motion.feedbackMin`, 500ms).
  */
-export function useDelayedLoading(
-  loading: () => boolean,
-  options?: { delay?: number; minHold?: number },
-): () => boolean {
-  const delay = options?.delay ?? motion.feedbackDelay;
-  const minHold = options?.minHold ?? motion.feedbackMin;
-  const shown = signal(false);
-  let shownAt: number | null = null;
-  let revealTimer: ReturnType<typeof setTimeout> | null = null;
-  let hideTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const clearTimers = () => {
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (hideTimer !== null) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-    }
-  };
-
-  effect(() => {
-    if (loading()) {
-      if (hideTimer !== null) {
-        clearTimeout(hideTimer);
-        hideTimer = null;
-      }
-      if (untracked(shown) || revealTimer !== null) return;
-      if (delay <= 0) {
-        shownAt = Date.now();
-        shown.set(true);
-        return;
-      }
-      revealTimer = setTimeout(() => {
-        revealTimer = null;
-        shownAt = Date.now();
-        shown.set(true);
-      }, delay);
-      return;
-    }
-    if (revealTimer !== null) {
-      clearTimeout(revealTimer);
-      revealTimer = null;
-    }
-    if (!untracked(shown)) return;
-    const elapsed = shownAt === null ? minHold : Date.now() - shownAt;
-    const remaining = minHold - elapsed;
-    if (remaining <= 0) {
-      shownAt = null;
-      shown.set(false);
-      return;
-    }
-    if (hideTimer === null) {
-      hideTimer = setTimeout(() => {
-        hideTimer = null;
-        shownAt = null;
-        shown.set(false);
-      }, remaining);
-    }
-  });
-
-  cleanup(clearTimers);
-  return shown;
-}
+export { useDelayedLoading };
 
 const LOADING_SWAP_MS = 200;
 
@@ -1878,7 +1699,8 @@ export function animateDisclosure() {
   if (!reduceMotion())
     LayoutAnimation.configureNext({
       duration: motion.collapse,
-      update: { type: 'bezier', bezier: [...motion.easeCurve] },
+      update: { type: 'spring', ...motion.weight },
+      delete: { type: 'easeOut', property: 'opacity', duration: motion.listExit },
     });
 }
 export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
@@ -2271,9 +2093,9 @@ export function PanelToggle(props: {
             position: 'absolute',
             end: 3,
             top: 3,
-            width: 6,
-            height: 6,
-            borderRadius: 3,
+            width: STATUS_DOT_SIZE,
+            height: STATUS_DOT_SIZE,
+            borderRadius: STATUS_DOT_RADIUS,
             backgroundColor: C.accent,
             pointerEvents: 'none',
           }}

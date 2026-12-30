@@ -62,11 +62,14 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                     self.needs_layout = true;
                 }
-                self.windows
-                    .entry(id)
-                    .or_default()
-                    .pending
-                    .merge(&attributes);
+                let window = self.windows.entry(id).or_default();
+                let repaint = attributes
+                    .background_color
+                    .is_some_and(|color| color != window.background_color());
+                window.pending.merge(&attributes);
+                if repaint && let Ok(key) = self.key(id) {
+                    self.mark(key, dirty::VIEW);
+                }
             }
             DesktopCommand::SetQuitMode(mode) => {
                 self.quit_mode = Some(mode);
@@ -197,6 +200,11 @@ impl<M: TextEngine> Core<M> {
                         options.builtin,
                     ),
                 );
+                if options.attributes.background_color.flatten().is_some()
+                    && let Ok(key) = self.key(id)
+                {
+                    self.mark(key, dirty::VIEW);
+                }
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
                 self.key_ancestry_dirty = true;

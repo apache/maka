@@ -473,6 +473,8 @@ fn step_spec(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -598,6 +600,7 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
 }
 

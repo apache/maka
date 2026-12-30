@@ -139,6 +139,7 @@ export function RoomMessageRow(props: {
   onOpenLink(target: string, restoreFocus: () => boolean): Promise<void>;
   onPreviewImage(image: ImagePreview): void;
   onOpenAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: string | (() => string | undefined);
   onUserScroll(): void;
   onStop?: (messageId: string) => void;
   isStopping?: () => boolean;
@@ -370,6 +371,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              galleryOwner={props.galleryOwner}
               virtualized={own() && !ownMarkdownVirtualized() ? false : undefined}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
@@ -510,7 +512,9 @@ export function RoomMessageRow(props: {
             text={() => props.message().content.text}
             expanded={expanded}
             menu={bodyMenu}
-            onCollapse={selection.clear}
+            onToggle={(open) => {
+              if (!open) selection.clear();
+            }}
           >
             {messageBody()}
           </UserMessageBody>
@@ -522,6 +526,7 @@ export function RoomMessageRow(props: {
           through={props.through()}
           roomMessageId={props.guest ? undefined : props.message().id}
           messageKey={props.message().id}
+          galleryOwner={props.galleryOwner}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
           openAttachment={props.onOpenAttachment}

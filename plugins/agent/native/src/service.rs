@@ -1228,6 +1228,19 @@ impl Handler for Agent {
             "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.baka_outbox(&decode(input)?).await?)
             }),
+            "watchDesktopOverlay" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: DesktopOverlayRead = decode(input)?;
+                let mut changes = owner.desktop_overlay_changes();
+                loop {
+                    let state = changes.borrow_and_update().clone();
+                    context.emit(encode(state)?).await?;
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                        result = changes.changed() => result.map_err(|_| "baka_observation_closed")?,
+                    }
+                }
+            }),
             "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: BakaOutboxRead = decode(input)?;
                 let mut changes = owner.baka_changes();
@@ -1245,6 +1258,7 @@ impl Handler for Agent {
                             .as_ref()
                             .map(|update| update.revision),
                         page.open_choices.len(),
+                        page.call_revision,
                     );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);

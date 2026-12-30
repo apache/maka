@@ -90,6 +90,7 @@ const DOMAIN_ORDER = [
 export function SettingsRootScreen(props: {
   bottomPadding: number;
   modelSettingsRevision: number;
+  onOpenLog(): void;
   onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
@@ -229,6 +230,17 @@ export function SettingsRootScreen(props: {
           </InsetGroup>
 
           <InsetGroup header={tr('This iPhone')}>
+            <If when={platform.os === 'ios'}>
+              <GroupRow
+                leading={
+                  <IconBadge name="network" background={token('teal')} size={28} iconSize={16} />
+                }
+                title={tr('Diagnostics')}
+                chevron
+                divider
+                onPress={props.onOpenLog}
+              />
+            </If>
             <MenuButton
               accessibilityLabel={tr('Language')}
               title={tr('Language')}

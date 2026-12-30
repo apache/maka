@@ -297,6 +297,7 @@ export function RoomView(props: {
       </HostProvider>
     ),
     open: rooms.open,
+    viewing: rooms.viewing,
     evictRoom: rooms.evictRoom,
     get openBeside() {
       return canOpenSide() && !input.blocked() ? openBeside : undefined;
@@ -309,6 +310,7 @@ export function RoomView(props: {
     navigation: rooms.navigation,
     navigationExpanded: rooms.navigationExpanded,
     navigationContentHeight: rooms.navigationContentHeight,
+    navigationUnfolded: rooms.navigationUnfolded,
     sides: sidePanes,
     closeSide: () => void setSide(null),
     preferredSide,
@@ -367,7 +369,16 @@ export function RoomView(props: {
         of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
         key={(viewer) => viewer}
       >
-        {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
+        {(viewer) => {
+          const current = viewer();
+          return (
+            <ImageViewer
+              images={current.gallery ? current.gallery.images : [current.image]}
+              selection={current.selection}
+              close={current.close}
+            />
+          );
+        }}
       </Each>
     </HostProvider>
   );

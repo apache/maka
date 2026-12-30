@@ -118,39 +118,54 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhysicalStop {
+pub enum PhysicalStop {
     Activity,
     Escape,
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
-#[derive(Default)]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 pub(crate) struct InterruptState {
+    cancel: CancellationToken,
     reason: std::sync::Mutex<Option<PhysicalStop>>,
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 impl InterruptState {
-    pub(crate) fn record(&self, stop: PhysicalStop) {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            reason: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn record(&self, stop: PhysicalStop) {
         let mut slot = self.reason.lock().unwrap();
         // Preserve Escape over Activity so an emergency stop is never downgraded.
         if *slot != Some(PhysicalStop::Escape) {
             *slot = Some(stop);
         }
+        drop(slot);
+        self.cancel.cancel();
     }
 
-    pub(crate) fn get(&self) -> Option<PhysicalStop> {
+    fn get(&self) -> Option<PhysicalStop> {
         *self.reason.lock().unwrap()
     }
 }
 
 #[cfg(any(test, all(windows, feature = "native-desktop")))]
-pub(crate) fn cancel_stop_reason(
-    physical: Option<PhysicalStop>,
-    cancelled: bool,
-) -> Option<&'static str> {
+fn cancel_stop_reason(physical: Option<PhysicalStop>, cancelled: bool) -> Option<&'static str> {
     match physical {
         Some(PhysicalStop::Escape) => Some("emergency"),
         Some(PhysicalStop::Activity) => Some("user_input"),
@@ -165,6 +180,10 @@ use maka_workspace_api::computer::{BrowserRequest, DesktopRequest};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+#[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
+mod physical_stop;
+#[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
+pub use physical_stop::PhysicalStopMonitor;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 mod steps;
 #[cfg(all(feature = "native-desktop", any(windows, target_os = "linux")))]
@@ -314,11 +333,15 @@ mod interrupt_tests {
 
     #[test]
     fn physical_stop_distinguishes_escape_from_activity_and_preserves_escape() {
-        let state = InterruptState::default();
+        let parent = super::CancellationToken::new();
+        let foreground = parent.child_token();
+        let background = parent.child_token();
+        let state = InterruptState::new(foreground.clone());
         assert_eq!(cancel_stop_reason(state.get(), false), None);
         assert_eq!(cancel_stop_reason(state.get(), true), Some("cancelled"));
 
         state.record(PhysicalStop::Activity);
+        assert!(foreground.is_cancelled());
         assert_eq!(cancel_stop_reason(state.get(), true), Some("user_input"));
 
         state.record(PhysicalStop::Escape);
@@ -327,6 +350,8 @@ mod interrupt_tests {
         // Subsequent mouse/key activity must not downgrade a recorded Escape emergency stop.
         state.record(PhysicalStop::Activity);
         assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
+        assert!(!parent.is_cancelled());
+        assert!(!background.is_cancelled());
     }
 }
 
